@@ -62,10 +62,10 @@ pub struct Severities {
     pub medium: u32,
     #[serde(default)]
     pub low: u32,
-    #[serde(default)]
-    pub relevant_critical: u32,
-    #[serde(default)]
-    pub relevant_high: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relevant_critical: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relevant_high: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]

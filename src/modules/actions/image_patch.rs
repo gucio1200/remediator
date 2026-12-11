@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 
-use super::image_bump::{disabled, image_of, patched_prefix, pinned_current, replacements};
+use super::image_bump::{disabled, image_of, patched_prefix, pinned_current, public_fields, replacements};
 use super::{ActionModule, Input, Rendered};
 use crate::api::{ActionKind, Decision, ImageTarget, RemediationOption};
 use crate::tools::engine::{self, Current};
@@ -43,7 +43,7 @@ impl ActionModule for ImagePatch {
         let (current, occurrences) = pinned_current(input.target, input.findings, &input.snapshot.files, patched_prefix(input.policy))?
             .with_context(|| format!("{} is no longer pinned in the repository", base.name()))?;
         let replacements = replacements(&input.snapshot.files, &occurrences, &current.image, &target)?;
-        let (title, body) = patch_text(&current, &base, &target);
+        let (title, body) = patch_text(&current, &base, &target)?;
         Ok(Rendered { title, body, replacements, ..Rendered::default() })
     }
 }
@@ -84,21 +84,18 @@ fn patch_option(prefix: &str, current: &Current, base: &ImageRef, report: &Repor
     })
 }
 
-fn patch_text(current: &Current, base: &ImageRef, target: &ImageRef) -> (String, String) {
+fn patch_text(current: &Current, base: &ImageRef, target: &ImageRef) -> Result<(String, String)> {
     let tag = base.tag.as_deref().unwrap_or_default();
     let short = base.short();
+    let (from, source) = (current.image.name(), base.name());
+    public_fields(&[&from, &target.name(), &source], &[tag, target.tag.as_deref().unwrap_or_default()])?;
     let issue = if current.patched {
         format!("{short} runs a patched build and upstream has released {tag}")
     } else {
-        format!("{short} {tag} ships OS packages that have newer fixed versions")
+        format!("The OS packages in {short} {tag} are out of date")
     };
-    let body = format!(
-        "Issue:\n- {issue}\n\nSolution:\n- Move {} to {}, a build of {}:{tag} with patched OS packages",
-        current.image.name(),
-        pinned_name(target),
-        base.name()
-    );
-    (format!("Patch {short} {tag} OS packages"), body)
+    let body = format!("Issue:\n- {issue}\n\nSolution:\n- Move {from} to {}, a build of {source}:{tag} with updated OS packages", pinned_name(target));
+    Ok((format!("Update {short} {tag} OS packages"), body))
 }
 
 fn pinned_name(target: &ImageRef) -> String {
@@ -181,7 +178,7 @@ mod tests {
             assert_eq!(text.matches(replacement.find.as_str()).count(), replacement.count as usize);
             *text = text.replace(replacement.find.as_str(), &replacement.replace);
         }
-        let (title, body) = patch_text(&current, &image_of(option.base.as_ref()).unwrap(), &patched);
+        let (title, body) = patch_text(&current, &image_of(option.base.as_ref()).unwrap(), &patched).unwrap();
         (changed, title, body)
     }
 
@@ -199,10 +196,10 @@ mod tests {
                 "image:\n  repository: {PREFIX}/ghcr.io/x/app\n  tag: 1.0.0-patched\n  digest: \"\"\nsidecar:\n  image: {PREFIX}/ghcr.io/x/app:1.0.0-patched\n"
             )
         );
-        assert_eq!(title, "Patch app 1.0.0 OS packages");
+        assert_eq!(title, "Update app 1.0.0 OS packages");
         assert_eq!(
             body,
-            format!("Issue:\n- app 1.0.0 ships OS packages that have newer fixed versions\n\nSolution:\n- Move ghcr.io/x/app to {PREFIX}/ghcr.io/x/app:1.0.0-patched, a build of ghcr.io/x/app:1.0.0 with patched OS packages")
+            format!("Issue:\n- The OS packages in app 1.0.0 are out of date\n\nSolution:\n- Move ghcr.io/x/app to {PREFIX}/ghcr.io/x/app:1.0.0-patched, a build of ghcr.io/x/app:1.0.0 with updated OS packages")
         );
         assert_public(&title);
         assert_public(&body);
@@ -218,10 +215,10 @@ mod tests {
         option.target = Some(ImageTarget { digest: Some(NEW.into()), ..option.target.clone().unwrap() });
         let (changed, title, body) = rendered(&repo, &findings, "ghcr.io/x/app", &option);
         assert_eq!(changed["k8s/b.yaml"], format!("image: {PREFIX}/ghcr.io/x/app:1.1.0-patched@{NEW}\n"));
-        assert_eq!(title, "Patch app 1.1.0 OS packages");
+        assert_eq!(title, "Update app 1.1.0 OS packages");
         assert_eq!(
             body,
-            format!("Issue:\n- app runs a patched build and upstream has released 1.1.0\n\nSolution:\n- Move {PREFIX}/ghcr.io/x/app to {PREFIX}/ghcr.io/x/app:1.1.0-patched, a build of ghcr.io/x/app:1.1.0 with patched OS packages")
+            format!("Issue:\n- app runs a patched build and upstream has released 1.1.0\n\nSolution:\n- Move {PREFIX}/ghcr.io/x/app to {PREFIX}/ghcr.io/x/app:1.1.0-patched, a build of ghcr.io/x/app:1.1.0 with updated OS packages")
         );
         assert_public(&title);
         assert_public(&body);

@@ -1068,12 +1068,12 @@ mod tests {
     #[tokio::test]
     async fn public_text_is_checked_on_title_body_and_branch() {
         let mut spec = bump();
-        spec.title = "Fix CVE-2024-12345 in sonarr".into();
+        spec.title = "Fix CVE-2099-0001 in sonarr".into();
         spec.body = "Removes 3 critical findings".into();
         let gate = run_gate(&spec).await;
         let public = check(&gate, "public-text");
         assert!(!public.passed);
-        assert_eq!(public.message, "the title has CVE id CVE-2024-12345; the body has the severity count \"3 critical\"");
+        assert_eq!(public.message, "the title has CVE id CVE-2099-0001; the body has the severity count \"3 critical\"");
     }
 
     #[tokio::test]
@@ -1092,11 +1092,11 @@ mod tests {
     #[tokio::test]
     async fn added_lines_must_be_safe_to_publish() {
         let mut spec = bump();
-        spec.replacements = vec![replacement(&format!("{APP}/helmrelease.yaml"), "tag: 4.0.11", "tag: 4.0.12 # drops CVE-2024-12345", 1)];
+        spec.replacements = vec![replacement(&format!("{APP}/helmrelease.yaml"), "tag: 4.0.11", "tag: 4.0.12 # drops CVE-2099-0001", 1)];
         let blocked = run_gate(&spec).await;
         let public = check(&blocked, "public-files");
         assert!(!public.passed);
-        assert_eq!(public.message, format!("{APP}/helmrelease.yaml adds CVE id CVE-2024-12345"));
+        assert_eq!(public.message, format!("{APP}/helmrelease.yaml adds CVE id CVE-2099-0001"));
         assert!(blocked.checks.iter().all(|check| check.name != "render"));
 
         let hosted = HELMRELEASE.replace("    image:\n", "    url: http://sonarr.media.svc.cluster.local\n    image:\n");
