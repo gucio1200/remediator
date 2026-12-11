@@ -295,7 +295,7 @@ fn chart_options(site: &ChartSite, current: &ImageRef, mut candidates: Vec<Chart
 fn chart_text(chart: &ChartRef, version: &str, short: &str) -> (String, String) {
     let title = format!("Update {} chart to {version}", chart.name);
     let body = format!(
-        "Issue:\n- {short} from the {} {} chart has a newer upstream build with fixes\n\nSolution:\n- Move the {} chart from {} to {version}",
+        "Issue:\n- {short} from the {} {} chart is out of date\n\nSolution:\n- Update the {} chart from {} to {version}",
         chart.name, chart.version, chart.name, chart.version
     );
     (title, body)
@@ -476,7 +476,7 @@ echo '{"matches":[]}'"#;
         assert_eq!(title, "Update app-template chart to 5.4.0");
         assert_eq!(
             body,
-            "Issue:\n- prowlarr from the app-template 5.3.0 chart has a newer upstream build with fixes\n\nSolution:\n- Move the app-template chart from 5.3.0 to 5.4.0"
+            "Issue:\n- prowlarr from the app-template 5.3.0 chart is out of date\n\nSolution:\n- Update the app-template chart from 5.3.0 to 5.4.0"
         );
         assert_public(&title);
         assert_public(&body);

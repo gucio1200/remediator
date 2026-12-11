@@ -11,7 +11,9 @@ use serde_saphyr::granit_parser::{Event, Parser};
 use super::{ActionModule, Input, Rendered};
 use crate::api::{ActionKind, Decision, Evidence, FailedControl, Finding, FindingType, FixPath, Location, LocationForm, RemediationOption, RuntimeFacts, ValueChange, WorkloadRef};
 use crate::context::Context;
+use crate::modules::analysts::prompt;
 use crate::tools::repo::Files;
+use crate::tools::sanitize;
 
 const APP_TEMPLATE: &str = "app-template";
 const PLACEHOLDER: &str = "YOUR_VALUE";
@@ -39,6 +41,7 @@ const SETUID_TOOLS: [&str; 6] = ["sudo", "su", "doas", "s6-overlay-suexec", "fus
 const API_MARKERS: [&str; 5] = ["kubernetes.default", "default/kubernetes", "kube-apiserver", ":6443", "tcp-6443"];
 const API_ENTITIES: [&str; 2] = ["host", "remote-node"];
 const EVIDENCE_LIMIT: usize = 30;
+const MAX_BULLETS: usize = 3;
 
 pub struct Hardening;
 
@@ -76,8 +79,8 @@ impl ActionModule for Hardening {
     }
 
     async fn render(&self, input: &Input<'_>, option: &RemediationOption, decision: Option<&Decision>) -> anyhow::Result<Rendered> {
-        let workload = input.target.workload.as_ref().map_or("the workload", |workload| workload.name.as_str());
-        rendered(workload, option, decision)
+        let workload = input.target.workload.as_ref().ok_or_else(|| anyhow!("the remediation has no workload target"))?;
+        rendered(&workload.name, option, decision)
     }
 }
 
@@ -112,24 +115,43 @@ fn rendered(workload: &str, option: &RemediationOption, decision: Option<&Decisi
     if let Some(change) = changes.iter().find(|change| change.value.contains(PLACEHOLDER)) {
         anyhow::bail!("the value for {} is a placeholder", change.key);
     }
-    Ok(Rendered {
-        title: format!("Harden {workload} security context"),
-        body: body(workload, &changes),
-        changes,
-        ..Rendered::default()
-    })
+    for change in &changes {
+        prompt::check_change(change, option)?;
+    }
+    ensure!(sanitize::name(workload), "the workload name {} cannot be published", prompt::clip(workload, 80));
+    Ok(Rendered { title: format!("Set the security context of {workload}"), body: body(workload, &changes)?, changes, ..Rendered::default() })
 }
 
-fn body(workload: &str, changes: &[ValueChange]) -> String {
-    let mut lines = vec!["Issue:".to_string(), format!("- {workload} runs with more privileges than it needs"), String::new(), "Solution:".to_string()];
+fn body(workload: &str, changes: &[ValueChange]) -> anyhow::Result<String> {
+    let mut items: Vec<String> = Vec::new();
     for change in changes {
-        let value = change.value.split_whitespace().collect::<Vec<_>>().join(" ");
-        let line = format!("- set {} to {value}", short_key(&change.key));
-        if !lines.contains(&line) {
-            lines.push(line);
+        let key = short_key(&change.key);
+        let value = change.value.trim();
+        ensure!(sanitize::key(key) && sanitize::value(value), "the change of {key} cannot be published");
+        let item = match key.strip_suffix("[+]") {
+            Some(list) => format!("add {} to {}", sanitize::code(value), sanitize::code(list)),
+            None => format!("set {} to {}", sanitize::code(key), sanitize::code(value)),
+        };
+        if !items.contains(&item) {
+            items.push(item);
         }
     }
-    lines.join("\n")
+    let per_bullet = items.len().div_ceil(MAX_BULLETS).max(1);
+    let bullets: Vec<String> = items.chunks(per_bullet).map(|chunk| format!("- {}", capitalized(&listed(chunk)))).collect();
+    Ok(format!("Issue:\n- {workload} has security context settings to update\n\nSolution:\n{}", bullets.join("\n")))
+}
+
+fn listed(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut characters = text.chars();
+    characters.next().map_or_else(String::new, |first| first.to_ascii_uppercase().to_string() + characters.as_str())
 }
 
 fn short_key(key: &str) -> &str {
@@ -1553,18 +1575,47 @@ spec:
     fn renders_options_and_decisions() {
         let options = Case::release(RELEASE, Evidence::default()).options(vec![escalation("app", 0), non_root_control()]);
         let output = rendered("web", &options[0], None).unwrap();
-        assert_eq!(output.title, "Harden web security context");
-        assert_eq!(output.body, "Issue:\n- web runs with more privileges than it needs\n\nSolution:\n- set allowPrivilegeEscalation to false");
+        assert_eq!(output.title, "Set the security context of web");
+        assert_eq!(output.body, "Issue:\n- web has security context settings to update\n\nSolution:\n- Set `allowPrivilegeEscalation` to `false`");
         assert_eq!(output.changes, options[0].changes);
         assert!(rendered("web", &options[1], None).is_err());
         let mut decision = Decision { option: options[1].id.clone(), action: ActionKind::Hardening, ..Decision::default() };
         assert!(rendered("web", &options[1], Some(&decision)).is_err());
         decision.changes = options[1].changes.clone();
+        assert!(rendered("web", &options[1], Some(&decision)).unwrap().body.ends_with("Solution:\n- Set `allowPrivilegeEscalation` to `false`"));
         decision.changes.push(ValueChange { key: container_key("app", "runAsUser"), value: "568".into(), ..options[1].changes[0].clone() });
-        let analysed = rendered("web", &options[1], Some(&decision)).unwrap();
-        assert!(analysed.body.ends_with("- set allowPrivilegeEscalation to false\n- set runAsUser to 568"));
-        decision.changes[1].value = PLACEHOLDER.into();
         assert!(rendered("web", &options[1], Some(&decision)).is_err());
+        let free = RemediationOption { changes: Vec::new(), ..options[1].clone() };
+        let analysed = rendered("web", &free, Some(&decision)).unwrap();
+        assert!(analysed.body.ends_with("Solution:\n- Set `allowPrivilegeEscalation` to `false`\n- Set `runAsUser` to `568`"));
+        for value in [PLACEHOLDER, "0", "568 @octocat"] {
+            decision.changes[1].value = value.into();
+            assert!(rendered("web", &free, Some(&decision)).is_err(), "{value}");
+        }
+        decision.changes[1].value = "568".into();
+        assert!(rendered("Web <b>", &free, Some(&decision)).is_err());
+        decision.changes[0].value = "true".into();
+        assert!(rendered("web", &options[1], Some(&decision)).is_err());
+    }
+
+    #[test]
+    fn pull_request_text_stays_short_and_neutral() {
+        let change = |key: &str, value: &str| ValueChange { file: "k8s/app/helmrelease.yaml".into(), key: key.into(), value: value.into(), ..ValueChange::default() };
+        let changes = vec![
+            change(&container_key("app", "allowPrivilegeEscalation"), "false"),
+            change(&container_key("app", "readOnlyRootFilesystem"), "true"),
+            change(&container_key("app", "capabilities.drop[+]"), "NET_RAW"),
+            change(&container_key("app", "runAsUser"), "568"),
+            change("spec.values.persistence.tmp.type", "emptyDir"),
+            change(&container_key("init", "allowPrivilegeEscalation"), "false"),
+        ];
+        let text = body("web", &changes).unwrap();
+        assert_eq!(
+            text,
+            "Issue:\n- web has security context settings to update\n\nSolution:\n- Set `allowPrivilegeEscalation` to `false` and set `readOnlyRootFilesystem` to `true`\n- Add `NET_RAW` to `capabilities.drop` and set `runAsUser` to `568`\n- Set `persistence.tmp.type` to `emptyDir`"
+        );
+        assert!(sanitize::public_text(&text).is_empty(), "{:?}", sanitize::public_text(&text));
+        assert!(body("web", &[change(&container_key("app", "runAsUser"), "1`2")]).is_err());
     }
 
     #[test]

@@ -10,6 +10,7 @@ use super::{ActionModule, Input, Rendered};
 use crate::api::{ActionKind, Advisory, Decision, Evidence, Finding, FindingType, LABEL_REMEDIATION, MANAGER, RemediationOption};
 use crate::context::Context;
 use crate::tools::image::ImageRef;
+use crate::tools::scan::OS_PACKAGES;
 
 const GROUP: &str = "kubescape.io";
 const VERSION: &str = "v1beta1";
@@ -113,14 +114,14 @@ fn eligible(findings: &[Finding], evidence: &Evidence) -> bool {
 fn not_relevant(findings: &[Finding]) -> bool {
     let vulnerabilities: Vec<&Finding> = findings.iter().filter(|finding| finding.spec.kind == FindingType::Vulnerability).collect();
     !vulnerabilities.is_empty()
-        && vulnerabilities.iter().all(|finding| finding.spec.severities.relevant_critical == 0 && finding.spec.severities.relevant_high == 0)
+        && vulnerabilities.iter().all(|finding| finding.spec.severities.relevant_critical == Some(0) && finding.spec.severities.relevant_high == Some(0))
 }
 
 fn not_loaded(evidence: &Evidence, serious: &[&Advisory]) -> bool {
     let Some(runtime) = evidence.runtime.as_ref().filter(|runtime| runtime.profile_complete) else {
         return false;
     };
-    serious.iter().all(|advisory| !loaded(&advisory.package, &runtime.loaded_packages))
+    serious.iter().all(|advisory| OS_PACKAGES.contains(&advisory.package_type.as_str()) && !loaded(&advisory.package, &runtime.loaded_packages))
 }
 
 fn loaded(package: &str, libraries: &[String]) -> bool {
@@ -226,6 +227,7 @@ mod tests {
             id: id.into(),
             severity: severity.into(),
             package: package.into(),
+            package_type: "deb".into(),
             fixed_in: fixed.iter().map(|version| version.to_string()).collect(),
             ..Advisory::default()
         }
@@ -244,13 +246,13 @@ mod tests {
         }
     }
 
-    fn finding(relevant_high: u32) -> Finding {
+    fn finding(relevant_high: Option<u32>) -> Finding {
         Finding::new(
             "scan",
             FindingSpec {
                 source: "kubescape".into(),
                 kind: FindingType::Vulnerability,
-                severities: Severities { high: 2, relevant_high, ..Severities::default() },
+                severities: Severities { high: 2, relevant_critical: relevant_high.map(|_| 0), relevant_high, ..Severities::default() },
                 ..FindingSpec::default()
             },
         )
@@ -270,19 +272,41 @@ mod tests {
     #[test]
     fn offered_only_without_fixes_and_without_loaded_packages() {
         let unfixed = vec![advisory("TEST-1", "Critical", "libfoo", &[]), advisory("TEST-2", "Medium", "libbar", &["1.2"])];
-        assert!(eligible(&[finding(0)], &evidence(unfixed.clone(), &["libother.so.1"])));
-        assert!(!eligible(&[finding(1)], &evidence(unfixed.clone(), &[])));
-        assert!(!eligible(&[finding(0)], &evidence(unfixed.clone(), &["libfoo.so.2"])));
+        assert!(eligible(&[finding(Some(0))], &evidence(unfixed.clone(), &["libother.so.1"])));
+        assert!(!eligible(&[finding(Some(1))], &evidence(unfixed.clone(), &[])));
+        assert!(!eligible(&[finding(Some(0))], &evidence(unfixed.clone(), &["libfoo.so.2"])));
         assert!(!eligible(&[], &evidence(unfixed.clone(), &[])));
         let fixed = vec![advisory("TEST-1", "High", "libfoo", &["2.2"])];
-        assert!(!eligible(&[finding(0)], &evidence(fixed, &[])));
+        assert!(!eligible(&[finding(Some(0))], &evidence(fixed, &[])));
         let mut incomplete = evidence(unfixed.clone(), &[]);
         incomplete.runtime = Some(RuntimeFacts::default());
-        assert!(!eligible(&[finding(0)], &incomplete));
+        assert!(!eligible(&[finding(Some(0))], &incomplete));
         let mut fixable = evidence(unfixed, &[]);
         fixable.baseline = Some(ScanSummary { fixable: 1, ..ScanSummary::default() });
-        assert!(!eligible(&[finding(0)], &fixable));
-        assert!(!eligible(&[finding(0)], &evidence(vec![advisory("TEST-3", "Low", "libbaz", &[])], &[])));
+        assert!(!eligible(&[finding(Some(0))], &fixable));
+        assert!(!eligible(&[finding(Some(0))], &evidence(vec![advisory("TEST-3", "Low", "libbaz", &[])], &[])));
+    }
+
+    #[test]
+    fn unknown_relevancy_is_not_irrelevant() {
+        let unfixed = vec![advisory("TEST-1", "Critical", "libfoo", &[])];
+        assert!(!eligible(&[finding(None)], &evidence(unfixed.clone(), &[])));
+        assert!(!eligible(&[finding(Some(0)), finding(None)], &evidence(unfixed.clone(), &[])));
+        let mut partial = finding(Some(0));
+        partial.spec.severities.relevant_critical = None;
+        assert!(!eligible(&[partial], &evidence(unfixed, &[])));
+    }
+
+    #[test]
+    fn packages_outside_the_os_count_as_loaded() {
+        for kind in ["go-module", "java-archive", "python", "npm", "binary", ""] {
+            let unfixed = vec![Advisory { package_type: kind.into(), ..advisory("TEST-1", "Critical", "golang.org/x/net", &[]) }];
+            assert!(!eligible(&[finding(Some(0))], &evidence(unfixed, &["libother.so.1"])), "{kind}");
+        }
+        for kind in OS_PACKAGES {
+            let unfixed = vec![Advisory { package_type: kind.into(), ..advisory("TEST-1", "Critical", "libfoo", &[]) }];
+            assert!(eligible(&[finding(Some(0))], &evidence(unfixed, &["libother.so.1"])), "{kind}");
+        }
     }
 
     #[test]

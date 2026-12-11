@@ -118,7 +118,8 @@ One `RemediationPolicy` per operator, named by the `POLICY` setting (chart value
 | `sources.kubescape.posture` | `true` | Failed posture controls. |
 | `sources.kubescape.postureMinimumSeverity` | `Medium` | Lowest control severity that counts. |
 | `sources.excludeNamespaces` | `[]` | Workloads in these namespaces are ignored. |
-| `actions.imageBump`, `imagePatch`, `chartBump`, `valuesImageOverride`, `hardening`, `networkPolicy`, `exception` | `Propose` | `Disabled`, `DryRun` or `Propose`. `dryRun: true` turns every `Propose` into `DryRun`; `imagePatch` stays off without `patching`. |
+| `actions.imageBump`, `imagePatch`, `chartBump`, `valuesImageOverride`, `hardening`, `networkPolicy`, `exception` | `Propose` | `Disabled`, `DryRun` or `Propose`. `dryRun: true` turns every `Propose` into `DryRun`; `imagePatch` stays off without `patching`; `exception` stays `DryRun` without `applyExceptions`. |
+| `actions.applyExceptions` | `false` | Opt-in to apply exceptions in the cluster without a review; until then an exception the analyst picks only shows in the Remediation status. |
 | `patching.type` | `CopaWorkflow` | Patcher module. |
 | `patching.registryPrefix` | required | Registry path the patched images are pushed to; the packages must be public, because scans pull without credentials. |
 | `patching.workflow` | required | Workflow file the forge dispatches. |
@@ -146,9 +147,10 @@ Operator settings are environment variables; the chart sets `POLICY`, `CONTROLLE
 
 - Dry run by default: nothing reaches the repository until `dryRun: false`.
 - Gate checks: every proposal is re-applied on the latest base branch and each check lands in `status.gate`; a failed check blocks the pull request.
-- Public repositories: pull request titles, bodies and branch names go through a text sanitizer, so vulnerability ids, counts, IP addresses and internal hostnames stay in the in-cluster status.
+- Public repositories: pull request titles and bodies say only what changes, built from image and chart names, versions, workload names, setting keys and release-note links. Image bumps, patches, overrides and hardening check each field against a grammar, and hardening shows settings and values as inline code, so they cannot mention people or add links. A sanitizer that strips invisible characters and normalizes Unicode then screens titles, bodies, branch names and added lines for advisory ids, severity words and counts, IP addresses and internal hostnames, which stay in the in-cluster status.
+- Analyst changes only tighten: a change an option offers comes back with its offered value, and other hardening changes must match an allow-list per setting, such as `privileged: false`, `allowPrivilegeEscalation: false`, `runAsUser` from 1, `capabilities.drop` with `ALL`, `seccompProfile.type: RuntimeDefault` or `persistence.<name>.type: emptyDir`; mappings and other keys are refused.
 - Nothing merges by itself: the operator opens pull requests and a person merges them; a failed rollout gets a revert pull request, which also waits for review.
-- Exceptions stay in the cluster: the exception action applies a Kubescape `ClusterSecurityException` labelled `remediation.gucio1200.github.io/remediation=<name>`, with an expiry of at most `limits.exceptionMaxDays`, and never commits it. The chart grants that only with `exceptions.enabled=true`.
+- Exceptions stay in the cluster: the exception action applies a Kubescape `ClusterSecurityException` labelled `remediation.gucio1200.github.io/remediation=<name>`, with an expiry of at most `limits.exceptionMaxDays`, and never commits it. The chart grants that only with `exceptions.enabled=true`, and the operator applies one only with `actions.applyExceptions: true`. An exception also needs Kubescape relevancy data with no relevant critical or high findings, and a complete runtime profile in which no serious OS package is loaded; packages outside the OS always count as loaded.
 - Least privilege: read-only access to workloads, network objects, GitOps objects and Kubescape results; writes only to its own resources and events in its namespace; Secrets only by name.
 - No registry credentials: images, including patched ones, are pulled anonymously, so patched images must live in public packages.
 

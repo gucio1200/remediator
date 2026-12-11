@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 
-use super::image_bump::{disabled, image_of, release_notes, running_images, scan_candidates};
+use super::image_bump::{disabled, from, image_of, public_fields, release_notes, running_images, scan_candidates, tagged};
 use super::{ActionModule, Input, Rendered};
 use crate::api::{ActionKind, Decision, ImageTarget, Location, LocationForm, ReleaseNote, RemediationOption, ValueChange};
 use crate::tools::engine::{self, Candidate, Current};
@@ -39,7 +39,7 @@ impl ActionModule for ValuesImageOverride {
         if option.changes.is_empty() {
             bail!("the option carries no values change");
         }
-        let (title, body) = override_text(&base, &target, &input.evidence.releases);
+        let (title, body) = override_text(&base, &target, &input.evidence.releases)?;
         Ok(Rendered { title, body, changes: option.changes.clone(), ..Rendered::default() })
     }
 }
@@ -104,19 +104,21 @@ fn changes(site: &Site, current: &ImageRef, target: &ImageTarget) -> Vec<ValueCh
     changes
 }
 
-fn override_text(base: &ImageRef, target: &ImageRef, releases: &[ReleaseNote]) -> (String, String) {
+fn override_text(base: &ImageRef, target: &ImageRef, releases: &[ReleaseNote]) -> Result<(String, String)> {
     let old = base.tag.as_deref().unwrap_or_default();
     let new = target.tag.as_deref().unwrap_or_default();
+    let name = target.name();
+    public_fields(&[&base.name(), &name], &[old, new])?;
     let title = format!("Override {} image to {new}", target.short());
     let mut body = format!(
-        "Issue:\n- {} {old} from the chart defaults has a newer upstream build with fixes\n\nSolution:\n- Override {} from {old} to {new} in the HelmRelease values",
-        base.short(),
-        target.name()
+        "Issue:\n- {} from the chart defaults is out of date\n\nSolution:\n- Override {name}{} to {new} in the HelmRelease values",
+        tagged(&base.short(), old),
+        from(old)
     );
     if let Some(url) = release_notes(releases, new) {
         body.push_str(&format!("\n- Release notes: {url}"));
     }
-    (title, body)
+    Ok((title, body))
 }
 
 #[cfg(test)]
@@ -196,11 +198,11 @@ mod tests {
     fn pull_request_text_is_public() {
         let base = current().image;
         let target = ImageRef::parse(&format!("ghcr.io/emqx/emqx-operator:2.2.30@{NEW}")).unwrap();
-        let (title, body) = override_text(&base, &target, &[]);
+        let (title, body) = override_text(&base, &target, &[]).unwrap();
         assert_eq!(title, "Override emqx-operator image to 2.2.30");
         assert_eq!(
             body,
-            "Issue:\n- emqx-operator 2.2.29 from the chart defaults has a newer upstream build with fixes\n\nSolution:\n- Override ghcr.io/emqx/emqx-operator from 2.2.29 to 2.2.30 in the HelmRelease values"
+            "Issue:\n- emqx-operator 2.2.29 from the chart defaults is out of date\n\nSolution:\n- Override ghcr.io/emqx/emqx-operator from 2.2.29 to 2.2.30 in the HelmRelease values"
         );
         assert_public(&title);
         assert_public(&body);

@@ -143,6 +143,8 @@ pub struct ActionsSpec {
     pub network_policy: Mode,
     #[serde(default)]
     pub exception: Mode,
+    #[serde(default)]
+    pub apply_exceptions: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -299,6 +301,7 @@ impl RemediationPolicySpec {
             ValuesImageOverride => self.actions.values_image_override,
             Hardening => self.actions.hardening,
             NetworkPolicy => self.actions.network_policy,
+            Exception if !self.actions.apply_exceptions && self.actions.exception == Mode::Propose => Mode::DryRun,
             Exception => self.actions.exception,
             Wait | NoAction => Mode::Propose,
         };
@@ -323,5 +326,27 @@ impl RemediationPolicySpec {
             .and_then(|name| self.analysts.iter().find(|analyst| &analyst.name == name))
             .filter(|analyst| analyst.name != used)
             .or_else(|| self.analysts.iter().find(|analyst| analyst.name != used && analyst.kind == AnalystType::OpenAI))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::ActionKind;
+
+    #[test]
+    fn exceptions_need_an_explicit_opt_in() {
+        let mut spec = RemediationPolicySpec { dry_run: false, ..RemediationPolicySpec::default() };
+        assert_eq!(spec.mode(ActionKind::Exception), Mode::DryRun);
+        assert_eq!(spec.mode(ActionKind::Hardening), Mode::Propose);
+        spec.actions.apply_exceptions = true;
+        assert_eq!(spec.mode(ActionKind::Exception), Mode::Propose);
+        spec.actions.exception = Mode::Disabled;
+        assert_eq!(spec.mode(ActionKind::Exception), Mode::Disabled);
+        spec.actions.exception = Mode::Propose;
+        spec.dry_run = true;
+        assert_eq!(spec.mode(ActionKind::Exception), Mode::DryRun);
+        let parsed: ActionsSpec = serde_json::from_value(serde_json::json!({"exception": "Propose"})).unwrap();
+        assert!(!parsed.apply_exceptions);
     }
 }

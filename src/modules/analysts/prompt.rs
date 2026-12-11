@@ -1,8 +1,6 @@
 use std::collections::BTreeSet;
-use std::sync::LazyLock;
 
 use anyhow::{Context as _, bail, ensure};
-use regex::Regex;
 use serde_json::{Value, json};
 
 use super::Request;
@@ -14,24 +12,47 @@ pub const MAX_CHANGES: usize = 10;
 pub const MAX_VALUE: usize = 500;
 const SUMMARY_LIMIT: usize = 200;
 const NAME_LIMIT: usize = 80;
-const HARDENING_KEYS: [&str; 11] = [
-    "securityContext",
-    "allowPrivilegeEscalation",
-    "readOnlyRootFilesystem",
-    "runAsNonRoot",
-    "runAsUser",
-    "runAsGroup",
-    "capabilities",
-    "seccompProfile",
-    "automountServiceAccountToken",
-    "privileged",
-    "persistence",
-];
+const MAX_ID: u32 = 2_147_483_647;
+const PATH_LIMIT: usize = 200;
+const SEGMENT_LIMIT: usize = 128;
+const CAPABILITY_LIMIT: usize = 32;
+const SYSTEM_PATHS: [&str; 3] = ["/dev", "/proc", "/sys"];
 
-static KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+|\[[0-9]+\]|\[[A-Za-z0-9_-]+=[^\[\]]+\])*(?:\[\+\])?$").unwrap()
-});
-static SELECTOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[^\[\]]*\]").unwrap());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Allowed {
+    Exactly(&'static str),
+    Id,
+    Capability,
+    DropList,
+    MountPath,
+}
+
+impl Allowed {
+    fn accepts(self, value: &str) -> bool {
+        match self {
+            Allowed::Exactly(expected) => value == expected,
+            Allowed::Id => {
+                !value.starts_with('0') && value.bytes().all(|byte| byte.is_ascii_digit()) && value.parse::<u32>().is_ok_and(|id| (1..=MAX_ID).contains(&id))
+            }
+            Allowed::Capability => capability(value),
+            Allowed::DropList => value.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).is_some_and(|items| {
+                let names: Vec<&str> = items.split(',').map(str::trim).collect();
+                names.iter().all(|name| capability(name)) && names.contains(&"ALL")
+            }),
+            Allowed::MountPath => mount_path(value),
+        }
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Allowed::Exactly(expected) => expected,
+            Allowed::Id => "a numeric id from 1",
+            Allowed::Capability => "one capability name",
+            Allowed::DropList => "a list of capability names with ALL",
+            Allowed::MountPath => "an absolute path outside /dev, /proc and /sys",
+        }
+    }
+}
 
 struct Budget {
     advisories: usize,
@@ -95,39 +116,130 @@ fn check_changes(decision: &Decision, option: &RemediationOption, research: &Res
     for change in &decision.changes {
         let key = clip(&change.key, NAME_LIMIT);
         ensure!(files.contains(change.file.as_str()), "the change of {key} edits {}, which is not a location of the target", clip(&change.file, NAME_LIMIT));
-        ensure!(KEY.is_match(&change.key), "{key} is not a valid YAML path");
-        ensure!(change.value.chars().count() <= MAX_VALUE, "the value for {key} is longer than {MAX_VALUE} characters");
-        if option.changes.is_empty() {
-            ensure!(hardening_key(&change.key), "{key} is not a security context or persistence setting");
-        } else {
-            ensure!(offered(change, option), "{key} in {} is not one of the changes option {} offers", clip(&change.file, NAME_LIMIT), option.id);
-        }
-        let found = sanitize::public_text(&change.value);
-        ensure!(found.is_empty(), "the value for {key} is not safe to publish: it has {}", found.join(", "));
+        check_change(change, option)?;
     }
     Ok(())
 }
 
-fn offered(change: &ValueChange, option: &RemediationOption) -> bool {
-    option.changes.iter().any(|own| own.file == change.file && own.document == change.document && own.key == change.key)
+pub fn check_change(change: &ValueChange, option: &RemediationOption) -> anyhow::Result<()> {
+    let key = clip(&change.key, NAME_LIMIT);
+    ensure!(sanitize::key(&change.key), "{key} is not a valid YAML path");
+    ensure!(change.value.chars().count() <= MAX_VALUE, "the value for {key} is longer than {MAX_VALUE} characters");
+    let found = key_findings(&change.key);
+    ensure!(found.is_empty(), "{key} is not safe to publish: it has {}", found.join(", "));
+    let found = sanitize::public_text(&change.value);
+    ensure!(found.is_empty(), "the value for {key} is not safe to publish: it has {}", found.join(", "));
+    if !option.changes.is_empty() {
+        return offered(change, option);
+    }
+    let value = change.value.trim();
+    let allowed = setting(&change.key).with_context(|| format!("{key} is not a security context or persistence setting the analyst may change"))?;
+    ensure!(allowed.accepts(value), "{key} accepts only {}, not {}", allowed.describe(), clip(value, NAME_LIMIT));
+    Ok(())
 }
 
-fn hardening_key(key: &str) -> bool {
-    let plain = SELECTOR.replace_all(key, "");
-    let names: Vec<&str> = plain.split('.').collect();
-    let below_persistence = names.iter().position(|name| *name == "persistence").is_some_and(|at| names.len() > at + 2);
-    let leaf = match names.as_slice() {
-        [.., parent, last] => (Some(*parent), *last),
-        [last] => (None, *last),
-        [] => return false,
-    };
-    below_persistence
-        || match leaf {
-            (_, last) if HARDENING_KEYS.contains(&last) => true,
-            (Some("capabilities"), "drop" | "add") => true,
-            (Some("seccompProfile"), "type") => true,
-            _ => false,
+fn key_findings(key: &str) -> Vec<String> {
+    let segments = key.split(['.', '[', ']', '=']).filter(|segment| !segment.is_empty() && *segment != "+");
+    let mut found: Vec<String> = Vec::new();
+    for item in std::iter::once(key).chain(segments).flat_map(sanitize::public_text) {
+        if !found.contains(&item) {
+            found.push(item);
         }
+    }
+    found
+}
+
+fn offered(change: &ValueChange, option: &RemediationOption) -> anyhow::Result<()> {
+    let key = clip(&change.key, NAME_LIMIT);
+    let file = clip(&change.file, NAME_LIMIT);
+    let own = option
+        .changes
+        .iter()
+        .find(|own| own.file == change.file && own.document == change.document && own.key == change.key)
+        .with_context(|| format!("{key} in {file} is not one of the changes option {} offers", option.id))?;
+    ensure!(
+        own.value.trim() == change.value.trim(),
+        "{key} in {file} must keep the value {} that option {} offers",
+        clip(own.value.trim(), NAME_LIMIT),
+        option.id
+    );
+    Ok(())
+}
+
+fn setting(key: &str) -> Option<Allowed> {
+    let parts: Vec<(&str, &str)> = key.split('.').map(|part| part.find('[').map_or((part, ""), |at| part.split_at(at))).collect();
+    let names: Vec<&str> = parts.iter().map(|(name, _)| *name).collect();
+    let root = match names.as_slice() {
+        ["persistence", ..] => Some(0),
+        ["spec", "values", "persistence", ..] => Some(2),
+        _ => None,
+    };
+    if let Some(at) = root {
+        return parts[..=at].iter().all(|(_, brackets)| brackets.is_empty()).then(|| persistence(&parts[at + 1..])).flatten();
+    }
+    let last = parts.last()?.1;
+    let allowed = match names.as_slice() {
+        [.., "securityContext", "allowPrivilegeEscalation" | "privileged"] => Allowed::Exactly("false"),
+        [.., "securityContext", "readOnlyRootFilesystem" | "runAsNonRoot"] => Allowed::Exactly("true"),
+        [.., "securityContext", "runAsUser" | "runAsGroup"] => Allowed::Id,
+        [.., "securityContext", "capabilities", "drop"] => {
+            return match last {
+                "" => Some(Allowed::DropList),
+                "[+]" => Some(Allowed::Capability),
+                index if position(index) => Some(Allowed::Exactly("ALL")),
+                _ => None,
+            };
+        }
+        [.., "securityContext", "capabilities", "add"] => Allowed::Exactly("[]"),
+        [.., "securityContext", "seccompProfile", "type"] => Allowed::Exactly("RuntimeDefault"),
+        [.., "automountServiceAccountToken" | "hostNetwork" | "hostPID" | "hostIPC"] => Allowed::Exactly("false"),
+        _ => return None,
+    };
+    last.is_empty().then_some(allowed)
+}
+
+fn persistence(parts: &[(&str, &str)]) -> Option<Allowed> {
+    match parts {
+        [(_, ""), ("type", "")] => Some(Allowed::Exactly("emptyDir")),
+        [(_, ""), ("globalMounts", index), (field, "")] if position(index) => mount(field),
+        [(_, ""), ("advancedMounts", ""), (_, ""), (_, index), (field, "")] if position(index) => mount(field),
+        _ => None,
+    }
+}
+
+fn mount(field: &str) -> Option<Allowed> {
+    match field {
+        "path" => Some(Allowed::MountPath),
+        "readOnly" => Some(Allowed::Exactly("true")),
+        _ => None,
+    }
+}
+
+fn position(brackets: &str) -> bool {
+    brackets
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn capability(name: &str) -> bool {
+    name.len() <= CAPABILITY_LIMIT
+        && name.starts_with(|character: char| character.is_ascii_uppercase())
+        && name.chars().all(|character| character.is_ascii_uppercase() || character.is_ascii_digit() || character == '_')
+}
+
+fn mount_path(value: &str) -> bool {
+    value.len() <= PATH_LIMIT
+        && value.strip_prefix('/').is_some_and(|rest| rest.split('/').all(path_segment))
+        && !SYSTEM_PATHS.iter().any(|system| value == *system || value.strip_prefix(system).is_some_and(|rest| rest.starts_with('/')))
+}
+
+fn path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= SEGMENT_LIMIT
+        && segment != "."
+        && segment != ".."
+        && segment.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-'))
 }
 
 pub fn parse(text: &str) -> anyhow::Result<Decision> {
@@ -180,7 +292,8 @@ fn system(policy: &RemediationPolicy) -> String {
         "- Choose Wait when the fix is not released yet or the change is too risky now.".to_string(),
         format!("- Choose Exception only when no fix exists and runtime evidence shows the vulnerable packages are not loaded; then set exceptionDays to at most {days} and write a justification."),
         format!("- Only an option with requiresAnalyst takes changes: propose concrete changes limited to that option's files, which must be location paths, at most {MAX_CHANGES} of them. key is a dot path such as spec.values.securityContext.runAsNonRoot, with [N] for a list item by position, [name=x] for the list item named x and a trailing [+] to append to a list. value is the new YAML value as text, at most {MAX_VALUE} characters. document is null unless the option's own changes name one. Every other option gets an empty changes list."),
-        "- When the chosen option lists its own changes, use only their file, document and key; you may choose other values. Otherwise change only securityContext settings (allowPrivilegeEscalation, readOnlyRootFilesystem, runAsNonRoot, runAsUser, runAsGroup, privileged, capabilities.drop, capabilities.add, seccompProfile.type), automountServiceAccountToken and persistence entries.".to_string(),
+        "- When the chosen option lists its own changes, use only those changes and copy each one you keep with its file, document, key and value unchanged.".to_string(),
+        "- Otherwise change only these settings and only to these values: securityContext allowPrivilegeEscalation false, privileged false, readOnlyRootFilesystem true, runAsNonRoot true, runAsUser and runAsGroup a numeric id from 1, capabilities.drop a list that contains ALL or one capability name appended with [+], capabilities.add [], seccompProfile.type RuntimeDefault; automountServiceAccountToken, hostNetwork, hostPID and hostIPC false; persistence.<name>.type emptyDir and, for globalMounts[N] or advancedMounts.<controller>.<container>[N] of a persistence entry, path an absolute path and readOnly true. Never set a whole mapping.".to_string(),
         "- risk is how likely the change is to break the workload: Low, Medium or High.".to_string(),
         "- breakingChanges lists the breaking changes from the release notes that affect this target.".to_string(),
         "- summary is one short English sentence for a status column.".to_string(),
@@ -590,7 +703,7 @@ mod tests {
         let mut hardening = decision("hardening", ActionKind::Hardening);
         hardening.changes = vec![
             change("spec.values.controllers.app.containers.app.securityContext.readOnlyRootFilesystem"),
-            change("spec.values.controllers.app.containers[name=app].securityContext.capabilities.drop[+]"),
+            ValueChange { value: "ALL".into(), ..change("spec.values.controllers.app.containers[name=app].securityContext.capabilities.drop[+]") },
             change("spec.values.persistence.tmp.globalMounts[0].readOnly"),
         ];
         assert_eq!(validate(hardening, &research, &policy()).unwrap().changes.len(), 3);
@@ -623,7 +736,7 @@ mod tests {
         let mut days = decision("exception", ActionKind::Exception);
         days.exception_days = Some(31);
         assert!(error(days).contains("at most 30"));
-        for key in ["", ".a", "a.", "a..b", "a[+].b", "a[x]", "[0]", "a[name=]", "a b", "a[0", "a[+][+]"] {
+        for key in ["", ".a", "a.", "a..b", "a[+].b", "a[x]", "[0]", "a[name=]", "a b", "a[0", "a[+][+]", "a[name=b.c]", "a[name=<b>]"] {
             let mut bad = decision("hardening", ActionKind::Hardening);
             bad.changes = vec![change(key)];
             assert!(error(bad).contains("not a valid YAML path"), "{key}");
@@ -631,54 +744,158 @@ mod tests {
     }
 
     #[test]
-    fn analyst_changes_keep_to_the_keys_the_option_offers() {
+    fn analyst_changes_keep_to_the_changes_the_option_offers() {
         let key = "spec.values.controllers.app.containers.app.securityContext.readOnlyRootFilesystem";
         let mut offering = option("harden:C-0017", ActionKind::Hardening, true, 2);
         offering.changes = vec![ValueChange { document: Some("HelmRelease/prowlarr".into()), ..change(key) }];
         let research = research(vec![offering]);
         let policy = policy();
         let answer = |changes: Vec<ValueChange>| Decision { changes, ..decision("harden:C-0017", ActionKind::Hardening) };
+        let error = |changes: Vec<ValueChange>| format!("{:#}", validate(answer(changes), &research, &policy).unwrap_err());
+        let same = ValueChange { document: Some("HelmRelease/prowlarr".into()), value: " true ".into(), ..change(key) };
+        assert_eq!(validate(answer(vec![same]), &research, &policy).unwrap().changes.len(), 1);
         let other_value = ValueChange { document: Some("HelmRelease/prowlarr".into()), value: "false".into(), ..change(key) };
-        assert_eq!(validate(answer(vec![other_value]), &research, &policy).unwrap().changes[0].value, "false");
+        let flipped = error(vec![other_value]);
+        assert!(flipped.contains("must keep the value true that option harden:C-0017 offers"), "{flipped}");
         let other_key = ValueChange { document: Some("HelmRelease/prowlarr".into()), ..change("spec.values.controllers.app.pod.securityContext.runAsUser") };
-        let error = format!("{:#}", validate(answer(vec![other_key]), &research, &policy).unwrap_err());
-        assert!(error.contains("is not one of the changes option harden:C-0017 offers"), "{error}");
-        let no_document = format!("{:#}", validate(answer(vec![change(key)]), &research, &policy).unwrap_err());
+        let added = error(vec![other_key]);
+        assert!(added.contains("is not one of the changes option harden:C-0017 offers"), "{added}");
+        let no_document = error(vec![change(key)]);
         assert!(no_document.contains("is not one of the changes"), "{no_document}");
     }
 
     #[test]
-    fn free_analyst_changes_are_limited_to_hardening_settings() {
+    fn free_analyst_changes_only_tighten_hardening_settings() {
         let research = standard();
         let policy = policy();
-        let error = |change: ValueChange| {
+        let error = |key: &str, value: &str| {
             let mut answer = decision("hardening", ActionKind::Hardening);
-            answer.changes = vec![change];
+            answer.changes = vec![ValueChange { value: value.into(), ..change(key) }];
             validate(answer, &research, &policy).err().map(|error| format!("{error:#}"))
         };
-        for key in [
-            "spec.values.persistence",
-            "spec.values.persistence.config.globalMounts[0].path",
-            "spec.values.defaultPodOptions.securityContext.seccompProfile.type",
-            "spec.values.defaultPodOptions.automountServiceAccountToken",
-            "spec.template.spec.containers[name=app].securityContext.capabilities.add[+]",
-            "spec.values.controllers.app.containers.app.securityContext.privileged",
+        for (key, value) in [
+            ("spec.values.controllers.app.containers.app.securityContext.allowPrivilegeEscalation", "false"),
+            ("spec.values.controllers.app.containers.app.securityContext.privileged", "false"),
+            ("spec.values.controllers.app.containers.app.securityContext.readOnlyRootFilesystem", "true"),
+            ("spec.values.controllers.app.pod.securityContext.runAsNonRoot", "true"),
+            ("spec.values.controllers.app.pod.securityContext.runAsUser", "568"),
+            ("spec.template.spec.securityContext.runAsGroup", "2147483647"),
+            ("spec.values.securityContext.capabilities.drop", "[ALL]"),
+            ("spec.values.securityContext.capabilities.drop", "[NET_RAW, ALL]"),
+            ("spec.template.spec.containers[name=app].securityContext.capabilities.drop[+]", "NET_RAW"),
+            ("spec.template.spec.containers[name=app].securityContext.capabilities.drop[0]", "ALL"),
+            ("spec.template.spec.containers[name=app].securityContext.capabilities.add", "[]"),
+            ("spec.values.defaultPodOptions.securityContext.seccompProfile.type", "RuntimeDefault"),
+            ("spec.values.defaultPodOptions.automountServiceAccountToken", "false"),
+            ("spec.template.spec.hostNetwork", "false"),
+            ("spec.values.persistence.tmp.type", "emptyDir"),
+            ("persistence.config.globalMounts[0].path", "/config"),
+            ("spec.values.persistence.config.globalMounts[1].readOnly", "true"),
+            ("spec.values.persistence.cache.advancedMounts.app.app[0].path", "/home/app/.cache"),
         ] {
-            assert_eq!(error(change(key)), None, "{key}");
+            assert_eq!(error(key, value), None, "{key} = {value}");
         }
         for key in [
             "spec.values.service.app.type",
+            "spec.values.persistence",
             "spec.values.persistence.tmp",
+            "spec.values.persistence.host.hostPath",
+            "spec.values.persistence.tmp.globalMounts[+]",
+            "spec.values.controllers.persistence.tmp.type",
+            "spec.values.controllers.app.containers.app.securityContext",
+            "spec.values.controllers.app.containers.app.securityContext.capabilities",
+            "spec.values.controllers.app.containers.app.securityContext.capabilities.add[+]",
+            "spec.values.controllers.app.containers.app.securityContext.seLinuxOptions.type",
+            "spec.values.controllers.app.containers.app.securityContext.seccompProfile.localhostProfile",
             "spec.values.controllers.app.containers.app.args[+]",
             "spec.values.controllers.app.containers.app.image.tag",
             "spec.values.ingress.app.annotations.add",
         ] {
-            assert!(error(change(key)).is_some_and(|text| text.contains("is not a security context or persistence setting")), "{key}");
+            assert!(error(key, "false").is_some_and(|text| text.contains("is not a security context or persistence setting")), "{key}");
         }
-        let unsafe_value = ValueChange { value: "[\"CVE-2024-12345\"]".into(), ..change("spec.values.securityContext.capabilities.drop") };
-        assert!(error(unsafe_value).is_some_and(|text| text.contains("is not safe to publish: it has CVE id CVE-2024-12345")));
-        let address = ValueChange { value: "192.0.2.10".into(), ..change("spec.values.securityContext.runAsUser") };
-        assert!(error(address).is_some_and(|text| text.contains("the IP address 192.0.2.10")));
+        for (key, value) in [
+            ("spec.values.securityContext.allowPrivilegeEscalation", "true"),
+            ("spec.values.securityContext.allowPrivilegeEscalation", "\"false\""),
+            ("spec.values.securityContext.runAsNonRoot", "false"),
+            ("spec.values.securityContext.runAsUser", "0"),
+            ("spec.values.securityContext.runAsUser", "007"),
+            ("spec.values.securityContext.runAsUser", "+5"),
+            ("spec.values.securityContext.runAsUser", "2147483648"),
+            ("spec.values.securityContext.capabilities.drop", "[NET_RAW]"),
+            ("spec.values.securityContext.capabilities.drop", "[ALL, sys_admin]"),
+            ("spec.values.securityContext.capabilities.drop[0]", "NET_RAW"),
+            ("spec.values.securityContext.capabilities.drop[+]", "net_raw"),
+            ("spec.values.securityContext.capabilities.add", "[SYS_ADMIN]"),
+            ("spec.values.securityContext.seccompProfile.type", "Unconfined"),
+            ("spec.values.securityContext.seccompProfile.type", "Localhost"),
+            ("spec.values.automountServiceAccountToken", "true"),
+            ("spec.values.hostPID", "true"),
+            ("spec.values.persistence.tmp.type", "hostPath"),
+            ("spec.values.persistence.tmp.globalMounts[0].path", "/"),
+            ("spec.values.persistence.tmp.globalMounts[0].path", "/proc/sys"),
+            ("spec.values.persistence.tmp.globalMounts[0].path", "/data/../etc"),
+            ("spec.values.persistence.tmp.globalMounts[0].path", "data"),
+            ("spec.values.persistence.tmp.globalMounts[0].readOnly", "false"),
+        ] {
+            assert!(error(key, value).is_some_and(|text| text.contains(" accepts only ")), "{key} = {value}");
+        }
+        let unsafe_value = error("spec.values.securityContext.capabilities.drop", "[\"CVE-2024-12345\"]");
+        assert!(unsafe_value.is_some_and(|text| text.contains("is not safe to publish: it has CVE id CVE-2024-12345")));
+        let address = error("spec.values.securityContext.runAsUser", "192.0.2.10");
+        assert!(address.is_some_and(|text| text.contains("the IP address 192.0.2.10")));
+        let unsafe_key = error("spec.values.persistence.CVE-2024-12345.type", "emptyDir");
+        assert!(unsafe_key.is_some_and(|text| text.contains("is not safe to publish: it has CVE id CVE-2024-12345")));
+    }
+
+    #[test]
+    fn review_b_free_hardening_changes_cannot_raise_privileges() {
+        let research = standard();
+        let policy = policy();
+        let accepted = |key: &str, value: &str| {
+            let mut answer = decision("hardening", ActionKind::Hardening);
+            answer.changes = vec![ValueChange { value: value.into(), ..change(key) }];
+            validate(answer, &research, &policy).is_ok()
+        };
+        let raising = [
+            ("spec.values.controllers.app.containers.app.securityContext.privileged", "true"),
+            ("spec.values.controllers.app.containers.app.securityContext", "{privileged: true, runAsUser: 0}"),
+            ("spec.template.spec.containers[name=app].securityContext.capabilities.add[+]", "SYS_ADMIN"),
+            ("spec.values.persistence.host.type", "hostPath"),
+            ("spec.values.persistence.host.hostPath", "/"),
+        ];
+        let passed: Vec<_> = raising.iter().filter(|(key, value)| accepted(key, value)).collect();
+        assert!(passed.is_empty(), "privilege-raising analyst changes pass validation: {passed:?}");
+    }
+
+    #[test]
+    fn review_b_offered_changes_keep_their_value() {
+        let key = "spec.values.controllers.app.containers.app.securityContext.allowPrivilegeEscalation";
+        let offered = RemediationOption { changes: vec![ValueChange { value: "false".into(), ..change(key) }], ..option("harden", ActionKind::Hardening, true, 1) };
+        let found = research(vec![offered]);
+        let mut answer = decision("harden", ActionKind::Hardening);
+        answer.changes = vec![ValueChange { value: "true".into(), ..change(key) }];
+        assert!(validate(answer, &found, &policy()).is_err(), "the analyst flipped an offered hardening value");
+    }
+
+    #[test]
+    fn review_b_analyst_values_cannot_carry_markdown_or_mentions() {
+        let research = standard();
+        let mut answer = decision("hardening", ActionKind::Hardening);
+        let value = "\"@octocat see [docs](https://evil.example/x) <img src=x>\"";
+        answer.changes = vec![ValueChange { value: value.into(), ..change("spec.values.securityContext.seccompProfile.type") }];
+        assert!(validate(answer, &research, &policy()).is_err(), "markdown, links and mentions reach the PR body");
+    }
+
+    #[test]
+    fn checked_changes_can_be_rechecked_without_research() {
+        let free = option("hardening", ActionKind::Hardening, true, 2);
+        let good = ValueChange { value: "false".into(), ..change("spec.values.securityContext.privileged") };
+        assert!(check_change(&good, &free).is_ok());
+        let raised = ValueChange { value: "true".into(), ..good.clone() };
+        assert!(check_change(&raised, &free).is_err());
+        let offering = RemediationOption { changes: vec![good.clone()], ..free.clone() };
+        assert!(check_change(&good, &offering).is_ok());
+        assert!(check_change(&raised, &offering).is_err());
     }
 
     #[test]

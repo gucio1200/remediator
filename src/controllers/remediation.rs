@@ -364,7 +364,8 @@ impl<'a> Orchestrator<'a> {
         }
         if let Some(module) = actions::find(action).filter(|module| module.in_cluster()) {
             if mode == Mode::DryRun {
-                self.settle(policy, Phase::DryRun, format!("Would apply {action:?} in the cluster"));
+                let opt_in = if action == ActionKind::Exception && !policy.spec.actions.apply_exceptions { "; set actions.applyExceptions to apply it" } else { "" };
+                self.settle(policy, Phase::DryRun, format!("Would apply {action:?} in the cluster{opt_in}"));
                 return Ok(());
             }
             let snapshot = self.ctx.snapshot(policy).await?;
