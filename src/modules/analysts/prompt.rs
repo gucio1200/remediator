@@ -839,12 +839,12 @@ mod tests {
         ] {
             assert!(error(key, value).is_some_and(|text| text.contains(" accepts only ")), "{key} = {value}");
         }
-        let unsafe_value = error("spec.values.securityContext.capabilities.drop", "[\"CVE-2024-12345\"]");
-        assert!(unsafe_value.is_some_and(|text| text.contains("is not safe to publish: it has CVE id CVE-2024-12345")));
+        let unsafe_value = error("spec.values.securityContext.capabilities.drop", "[\"CVE-2099-0001\"]");
+        assert!(unsafe_value.is_some_and(|text| text.contains("is not safe to publish: it has CVE id CVE-2099-0001")));
         let address = error("spec.values.securityContext.runAsUser", "192.0.2.10");
         assert!(address.is_some_and(|text| text.contains("the IP address 192.0.2.10")));
-        let unsafe_key = error("spec.values.persistence.CVE-2024-12345.type", "emptyDir");
-        assert!(unsafe_key.is_some_and(|text| text.contains("is not safe to publish: it has CVE id CVE-2024-12345")));
+        let unsafe_key = error("spec.values.persistence.CVE-2099-0001.type", "emptyDir");
+        assert!(unsafe_key.is_some_and(|text| text.contains("is not safe to publish: it has CVE id CVE-2099-0001")));
     }
 
     #[test]

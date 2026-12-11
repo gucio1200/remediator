@@ -15,6 +15,7 @@ use super::{ActionModule, Input, Rendered};
 use crate::api::{ActionKind, Decision, FileChange, Location, RemediationOption, ValueChange, WorkloadRef};
 use crate::context::Context;
 use crate::tools::repo::Files;
+use crate::tools::sanitize;
 
 const POLICY_FILE: &str = "networkpolicy.yaml";
 const KUSTOMIZATION: &str = "kustomization.yaml";
@@ -96,20 +97,21 @@ fn rules(count: usize) -> String {
 }
 
 fn rendered(workload: &str, directory: &str, files: &Files, built: Built) -> anyhow::Result<Rendered> {
+    ensure!(sanitize::name(workload), "the workload name {workload} cannot be published");
     let path = policy_path(directory);
     ensure!(!files.contains_key(&path), "{path} already exists");
     let kustomization_path = format!("{directory}/{KUSTOMIZATION}");
     let kustomization = files.get(&kustomization_path).ok_or_else(|| anyhow!("{kustomization_path} is missing"))?;
     let mut body = vec![
         "Issue:".to_string(),
-        format!("- {workload} accepts and opens any network connection"),
+        format!("- {workload} has a network policy to add"),
         String::new(),
         "Solution:".to_string(),
-        "- add a NetworkPolicy built from the traffic Kubescape observed".to_string(),
-        format!("- list it in {KUSTOMIZATION}"),
+        format!("- Add a network policy for {workload} from its observed traffic"),
+        format!("- List it in {KUSTOMIZATION}"),
     ];
     if built.opened > 0 {
-        body.push("- rules that named IP ranges keep only their ports".to_string());
+        body.push("- Rules that named IP ranges keep only their ports".to_string());
     }
     Ok(Rendered {
         title: format!("Add a network policy for {workload}"),
@@ -416,8 +418,12 @@ mod tests {
         let repo = files(&[("kustomization.yaml", KUSTOMIZATION_TEXT), ("helmrelease.yaml", "kind: HelmRelease\n")]);
         let output = rendered("web", DIRECTORY, &repo, build_policy("web", None, generated())).unwrap();
         assert_eq!(output.title, "Add a network policy for web");
-        assert!(output.body.starts_with("Issue:\n- web accepts and opens any network connection\n\nSolution:\n"));
-        assert!(output.body.ends_with("- rules that named IP ranges keep only their ports"));
+        assert_eq!(
+            output.body,
+            "Issue:\n- web has a network policy to add\n\nSolution:\n- Add a network policy for web from its observed traffic\n- List it in kustomization.yaml\n- Rules that named IP ranges keep only their ports"
+        );
+        assert!(crate::tools::sanitize::public_text(&output.body).is_empty());
+        assert!(rendered("Web <b>", DIRECTORY, &repo, build_policy("web", None, generated())).is_err());
         assert_eq!(output.files.len(), 1);
         assert_eq!(output.files[0].path, "k8s/apps/default/web/app/networkpolicy.yaml");
         assert!(output.files[0].content.as_deref().is_some_and(|content| content.contains("name: web-remediator")));

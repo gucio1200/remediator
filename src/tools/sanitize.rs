@@ -318,7 +318,7 @@ mod tests {
 
     #[test]
     fn advisory_ids_and_words_are_found() {
-        assert_eq!(public_text("Fixes CVE-2024-12345"), vec!["CVE id CVE-2024-12345"]);
+        assert_eq!(public_text("Fixes CVE-2099-0001"), vec!["CVE id CVE-2099-0001"]);
         assert_eq!(public_text("see ghsa-abcd-2345-wxyz"), vec!["GHSA id ghsa-abcd-2345-wxyz"]);
         assert_eq!(public_text("Removes known vulnerabilities"), vec!["the word \"vulnerabilities\""]);
         assert_eq!(public_text("Not exploitable"), vec!["the word \"exploitable\""]);
@@ -329,22 +329,22 @@ mod tests {
 
     #[test]
     fn advisory_ids_are_found_behind_any_separator_and_dash() {
-        assert_eq!(public_text("fix_CVE-2024-12345_now"), vec!["CVE id CVE-2024-12345"]);
-        assert_eq!(public_text("(cve-2024-1234),CVE-2025-56789"), vec!["CVE id cve-2024-1234", "CVE id CVE-2025-56789"]);
+        assert_eq!(public_text("fix_CVE-2099-0001_now"), vec!["CVE id CVE-2099-0001"]);
+        assert_eq!(public_text("(cve-2099-0002),CVE-2099-0003"), vec!["CVE id cve-2099-0002", "CVE id CVE-2099-0003"]);
         assert_eq!(public_text("see/GHSA-abcd-2345-wxyz"), vec!["GHSA id GHSA-abcd-2345-wxyz"]);
         for dash in ['\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}', '\u{2212}', '\u{FE58}', '\u{FE63}', '\u{FF0D}'] {
-            assert_eq!(public_text(&format!("Fixes CVE{dash}2024{dash}12345")), vec!["CVE id CVE-2024-12345"], "{dash:?}");
+            assert_eq!(public_text(&format!("Fixes CVE{dash}2099{dash}0001")), vec!["CVE id CVE-2099-0001"], "{dash:?}");
             assert_eq!(public_text(&format!("ghsa{dash}abcd{dash}2345{dash}wxyz")), vec!["GHSA id ghsa-abcd-2345-wxyz"], "{dash:?}");
         }
-        assert!(public_text("XCVE-2024-12345 and aGHSA-abcd-2345-wxyz").is_empty());
+        assert!(public_text("XCVE-2099-0001 and aGHSA-abcd-2345-wxyz").is_empty());
     }
 
     #[test]
     fn hidden_and_lookalike_characters_do_not_hide_ids() {
-        assert_eq!(public_text("CVE\u{200D}-2024\u{2060}-12345"), vec!["CVE id CVE-2024-12345"]);
-        assert_eq!(public_text("CVE\u{00A0}2024\u{3000}12345"), vec!["CVE id CVE-2024-12345"]);
-        assert_eq!(public_text("\u{FF23}\u{FF36}\u{FF25}-2024-12345"), vec!["CVE id CVE-2024-12345"]);
-        assert_eq!(public_text("\u{0421}V\u{0415}-2024-12345"), vec!["CVE id CVE-2024-12345"]);
+        assert_eq!(public_text("CVE\u{200D}-2099\u{2060}-0001"), vec!["CVE id CVE-2099-0001"]);
+        assert_eq!(public_text("CVE\u{00A0}2099\u{3000}0001"), vec!["CVE id CVE-2099-0001"]);
+        assert_eq!(public_text("\u{FF23}\u{FF36}\u{FF25}-2099-0001"), vec!["CVE id CVE-2099-0001"]);
+        assert_eq!(public_text("\u{0421}V\u{0415}-2099-0001"), vec!["CVE id CVE-2099-0001"]);
         assert_eq!(public_text("vul\u{00AD}nerable"), vec!["the word \"vulnerable\""]);
         assert_eq!(public_text("nas.h\u{043E}me"), vec!["the internal hostname nas.home"]);
     }
@@ -415,8 +415,8 @@ mod tests {
             "fixes DSA-9999-1",
             "fixes a critical issue",
             "fixes 3 vulns",
-            "fixes CVE\u{200B}-2024-12345",
-            "fixes CVE 2024 12345",
+            "fixes CVE\u{200B}-2099-0001",
+            "fixes CVE 2099 0001",
             "talks to nas.home",
             "talks to grafana.monitoring",
         ]
