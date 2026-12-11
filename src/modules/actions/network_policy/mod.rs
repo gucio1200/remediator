@@ -1,10 +1,13 @@
+mod generator;
+
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, anyhow, ensure};
 use async_trait::async_trait;
+use futures::{AsyncRead, AsyncReadExt};
 use k8s_openapi::api::networking::v1::{NetworkPolicy as KubeNetworkPolicy, NetworkPolicyPeer, NetworkPolicySpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, LabelSelectorRequirement, ObjectMeta};
-use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams};
+use kube::api::{Api, ApiResource, DynamicObject, GetParams, GroupVersionKind, ListParams};
 use serde_json::Value;
 
 use super::hardening::live_workload;
@@ -17,6 +20,7 @@ const POLICY_FILE: &str = "networkpolicy.yaml";
 const KUSTOMIZATION: &str = "kustomization.yaml";
 const NAMESPACE_LABEL: &str = "io.kubernetes.pod.namespace";
 const CILIUM_POLICY_LABELS: &str = "io.cilium.k8s.policy.";
+const MAX_PROFILE_BYTES: usize = 5 << 20;
 
 pub struct NetworkPolicy;
 
@@ -37,7 +41,7 @@ impl ActionModule for NetworkPolicy {
         if files.contains_key(&policy_path(&directory)) {
             return Ok(Vec::new());
         }
-        let Some(spec) = generated_spec(input.ctx, workload).await? else {
+        let Some(spec) = observed_spec(input.ctx, workload).await? else {
             return Ok(Vec::new());
         };
         let Some(object) = live_workload(input.ctx, workload).await? else {
@@ -54,7 +58,7 @@ impl ActionModule for NetworkPolicy {
         let workload = input.target.workload.as_ref().ok_or_else(|| anyhow!("the remediation has no workload target"))?;
         let files = &input.snapshot.files;
         let directory = app_directory(input.locations, files).ok_or_else(|| anyhow!("no {KUSTOMIZATION} sits next to the files of {}", workload.name))?;
-        let spec = generated_spec(input.ctx, workload).await?.ok_or_else(|| anyhow!("Kubescape has no generated network policy for {}", workload.name))?;
+        let spec = observed_spec(input.ctx, workload).await?.ok_or_else(|| anyhow!("Kubescape has no ready or completed container profile for {}", workload.name))?;
         let namespace = declares_namespace(input.locations, files).then(|| workload.namespace.clone());
         rendered(&workload.name, &directory, files, build_policy(&workload.name, namespace, spec))
     }
@@ -69,7 +73,7 @@ struct Built {
 
 fn option(workload: &WorkloadRef, directory: &str, built: &Built) -> RemediationOption {
     let mut notes = vec![format!(
-        "Kubescape generated a policy from the observed traffic with {} for ingress and {} for egress",
+        "Built from the traffic in the Kubescape container profiles with {} for ingress and {} for egress",
         rules(built.ingress),
         rules(built.egress)
     )];
@@ -136,16 +140,44 @@ fn declares_namespace(locations: &[Location], files: &Files) -> bool {
         .any(|document| document.pointer("/metadata/namespace").and_then(Value::as_str).is_some_and(|namespace| !namespace.is_empty()))
 }
 
-async fn generated_spec(ctx: &Context, workload: &WorkloadRef) -> anyhow::Result<Option<NetworkPolicySpec>> {
-    let gvk = GroupVersionKind::gvk("spdx.softwarecomposition.kubescape.io", "v1beta1", "GeneratedNetworkPolicy");
-    let resource = ApiResource::from_gvk_with_plural(&gvk, "generatednetworkpolicies");
-    let api: Api<DynamicObject> = Api::namespaced_with(ctx.client.clone(), &workload.namespace, &resource);
-    let name = format!("{}-{}", workload.kind.to_ascii_lowercase(), workload.name);
-    let Some(object) = api.get_opt(&name).await.with_context(|| format!("reading the generated network policy {name}"))? else {
+async fn observed_spec(ctx: &Context, workload: &WorkloadRef) -> anyhow::Result<Option<NetworkPolicySpec>> {
+    if workload.name.is_empty() || workload.name.len() > 63 {
         return Ok(None);
+    }
+    let gvk = GroupVersionKind::gvk("spdx.softwarecomposition.kubescape.io", "v1beta1", "ContainerProfile");
+    let resource = ApiResource::from_gvk_with_plural(&gvk, "containerprofiles");
+    let api: Api<DynamicObject> = Api::namespaced_with(ctx.client.clone(), &workload.namespace, &resource);
+    let params = ListParams::default().labels(&format!("{}={}", generator::NAME_LABEL, workload.name));
+    let listed = match api.list(&params).await {
+        Ok(list) => list.items,
+        Err(kube::Error::Api(status)) if status.is_not_found() => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("listing the container profiles of {}", workload.name)),
     };
-    let spec = object.data.pointer("/spec/spec").cloned().ok_or_else(|| anyhow!("the generated network policy {name} has no spec"))?;
-    serde_json::from_value(spec).map(Some).with_context(|| format!("the generated network policy {name} is not a NetworkPolicy"))
+    let mut observed = generator::Observed::default();
+    for name in listed.iter().filter(|profile| generator::belongs(workload, profile)).filter_map(|profile| profile.metadata.name.as_deref()) {
+        if let Some(profile) = read_profile(ctx, &api, name).await? {
+            observed.add(workload, &profile)?;
+        }
+    }
+    Ok(observed.policy())
+}
+
+async fn read_profile(ctx: &Context, api: &Api<DynamicObject>, name: &str) -> anyhow::Result<Option<DynamicObject>> {
+    let request = kube::core::Request::new(api.resource_url()).get(name, &GetParams::default()).with_context(|| format!("requesting the container profile {name}"))?;
+    let body = match ctx.client.request_stream(request).await {
+        Ok(body) => body,
+        Err(kube::Error::Api(status)) if status.is_not_found() => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading the container profile {name}")),
+    };
+    let body = capped(body, MAX_PROFILE_BYTES).await.with_context(|| format!("reading the container profile {name}"))?;
+    let body = body.ok_or_else(|| generator::TooLarge(format!("the container profile {name} is larger than {} MiB", MAX_PROFILE_BYTES >> 20)))?;
+    serde_json::from_slice(&body).map(Some).with_context(|| format!("the container profile {name} is not a Kubernetes object"))
+}
+
+async fn capped(body: impl AsyncRead + Unpin, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let mut read = Vec::new();
+    body.take(limit as u64 + 1).read_to_end(&mut read).await?;
+    Ok((read.len() <= limit).then_some(read))
 }
 
 fn pod_labels(object: &DynamicObject, kind: &str) -> BTreeMap<String, String> {
@@ -423,6 +455,15 @@ mod tests {
         assert!(!declares_namespace(std::slice::from_ref(&release), &repo));
         let namespaced = files(&[("helmrelease.yaml", "---\nkind: HelmRelease\nmetadata:\n  name: web\n  namespace: default\n---\nkind: ConfigMap\n")]);
         assert!(declares_namespace(&[release], &namespaced));
+    }
+
+    #[tokio::test]
+    async fn profile_bodies_over_the_cap_are_too_large() {
+        let profile = br#"{"metadata":{"name":"replicaset-web-7d9c5-app-1a2b"}}"#;
+        assert_eq!(capped(&profile[..], profile.len()).await.unwrap().as_deref(), Some(&profile[..]));
+        assert_eq!(capped(&profile[..], profile.len() - 1).await.unwrap(), None);
+        let oversized = vec![b' '; MAX_PROFILE_BYTES + 1];
+        assert_eq!(capped(&oversized[..], MAX_PROFILE_BYTES).await.unwrap(), None);
     }
 
     #[test]

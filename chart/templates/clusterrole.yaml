@@ -9,18 +9,16 @@ rules:
       - spdx.softwarecomposition.kubescape.io
     resources:
       - containerprofiles
-      - vulnerabilitymanifestsummaries
-      - workloadconfigurationscans
     verbs:
+      - get
       - list
   - apiGroups:
       - spdx.softwarecomposition.kubescape.io
     resources:
-      - generatednetworkpolicies
+      - vulnerabilitymanifestsummaries
+      - workloadconfigurationscans
     verbs:
-      - get
       - list
-      - watch
   - apiGroups:
       - ""
     resources:

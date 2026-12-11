@@ -1,0 +1,1265 @@
+[
+  {
+    "name": "ingress from pods",
+    "workload": {"kind": "Deployment", "namespace": "shop", "name": "nginx"},
+    "profiles": [
+      {
+        "metadata": {
+          "name": "replicaset-nginx-6b7c8-nginx-1a2b",
+          "namespace": "shop",
+          "labels": {
+            "kubescape.io/workload-kind": "Deployment",
+            "kubescape.io/workload-name": "nginx",
+            "kubescape.io/workload-container-name": "nginx"
+          },
+          "annotations": {"kubescape.io/status": "ready"}
+        },
+        "spec": {
+          "matchLabels": {"app": "nginx"},
+          "ingress": [
+            {
+              "identifier": "a1",
+              "type": "internal",
+              "ports": [{"name": "TCP-80", "protocol": "TCP", "port": 80}],
+              "podSelector": {"matchLabels": {"app": "nginx"}}
+            }
+          ]
+        }
+      }
+    ],
+    "policy": {
+      "podSelector": {"matchLabels": {"app": "nginx"}},
+      "ingress": [{"ports": [{"protocol": "TCP", "port": 80}], "from": [{"podSelector": {"matchLabels": {"app": "nginx"}}}]}],
+      "egress": [],
+      "policyTypes": ["Ingress", "Egress"]
+    }
+  },
+  {
+    "name": "profiles that are not available",
+    "workload": {"kind": "Deployment", "namespace": "shop", "name": "web"},
+    "profiles": [
+      {
+        "metadata": {
+          "name": "replicaset-web-7d9c5-app-1111",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "web", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/status": "initializing"}
+        },
+        "spec": {
+          "egress": [
+            {"identifier": "b1", "type": "internal", "ports": [{"name": "TCP-443", "protocol": "TCP", "port": 443}], "ipAddresses": ["192.0.2.10"]}
+          ]
+        }
+      },
+      {
+        "metadata": {
+          "name": "replicaset-web-7d9c5-app-2222",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "web", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/status": "too-large"}
+        },
+        "spec": {
+          "egress": [
+            {"identifier": "b2", "type": "internal", "ports": [{"name": "TCP-443", "protocol": "TCP", "port": 443}], "ipAddresses": ["192.0.2.11"]}
+          ]
+        }
+      },
+      {
+        "metadata": {
+          "name": "replicaset-web-7d9c5-app-3333",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "web", "kubescape.io/workload-container-name": "app"},
+          "annotations": {}
+        },
+        "spec": {
+          "egress": [
+            {"identifier": "b3", "type": "internal", "ports": [{"name": "TCP-443", "protocol": "TCP", "port": 443}], "ipAddresses": ["192.0.2.12"]}
+          ]
+        }
+      },
+      {
+        "metadata": {
+          "name": "replicaset-web-7d9c5-app-4444",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "web", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/status": "learning"}
+        },
+        "spec": {
+          "egress": [
+            {"identifier": "b4", "type": "internal", "ports": [{"name": "TCP-443", "protocol": "TCP", "port": 443}], "ipAddresses": ["192.0.2.13"]}
+          ]
+        }
+      }
+    ],
+    "policy": null
+  },
+  {
+    "name": "user managed profile without a status",
+    "workload": {"kind": "Deployment", "namespace": "shop", "name": "api"},
+    "profiles": [
+      {
+        "metadata": {
+          "name": "api-user",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "api", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/managed-by": "User"}
+        },
+        "spec": {
+          "matchLabels": {"app": "api"},
+          "egress": [
+            {
+              "identifier": "c1",
+              "type": "internal",
+              "ports": [{"name": "TCP-5432", "protocol": "TCP", "port": 5432}],
+              "podSelector": {"matchLabels": {"app": "db"}}
+            }
+          ]
+        }
+      }
+    ],
+    "policy": {
+      "podSelector": {"matchLabels": {"app": "api"}},
+      "ingress": [],
+      "egress": [{"ports": [{"protocol": "TCP", "port": 5432}], "to": [{"podSelector": {"matchLabels": {"app": "db"}}}]}],
+      "policyTypes": ["Ingress", "Egress"]
+    }
+  },
+  {
+    "name": "ports without a number",
+    "workload": {"kind": "Deployment", "namespace": "shop", "name": "nil-ports"},
+    "profiles": [
+      {
+        "metadata": {
+          "name": "replicaset-nil-ports-5c6d7-app-1a2b",
+          "namespace": "shop",
+          "labels": {
+            "kubescape.io/workload-kind": "Deployment",
+            "kubescape.io/workload-name": "nil-ports",
+            "kubescape.io/workload-container-name": "app"
+          },
+          "annotations": {"kubescape.io/status": "ready"}
+        },
+        "spec": {
+          "matchLabels": {"app": "web"},
+          "ingress": [
+            {
+              "identifier": "e1",
+              "type": "internal",
+              "ports": [{"name": "TCP-", "protocol": "TCP", "port": null}],
+              "namespaceSelector": {"matchLabels": {"ns": "other"}}
+            },
+            {
+              "identifier": "e2",
+              "type": "internal",
+              "ports": [{"name": "TCP-", "protocol": "TCP", "port": null}, {"name": "TCP-8080", "protocol": "TCP", "port": 8080}],
+              "namespaceSelector": {"matchLabels": {"ns": "front"}}
+            },
+            {
+              "identifier": "e3",
+              "type": "external",
+              "ports": [{"name": "TCP-", "protocol": "TCP", "port": null}, {"name": "TCP-80", "protocol": "TCP", "port": 80}],
+              "ipAddresses": ["192.0.2.0/24"]
+            }
+          ],
+          "egress": [
+            {
+              "identifier": "d1",
+              "type": "internal",
+              "ports": [{"name": "TCP-", "protocol": "TCP", "port": null}],
+              "podSelector": {"matchLabels": {"app": "db"}}
+            },
+            {
+              "identifier": "d2",
+              "type": "internal",
+              "ports": [{"name": "TCP-", "protocol": "TCP", "port": null}, {"name": "UDP-", "protocol": "UDP", "port": null}],
+              "podSelector": {"matchLabels": {"app": "cache"}},
+              "namespaceSelector": {"matchLabels": {"ns": "data"}}
+            },
+            {
+              "identifier": "d3",
+              "type": "internal",
+              "ports": [{"name": "TCP-", "protocol": "TCP", "port": null}, {"name": "TCP-5432", "protocol": "TCP", "port": 5432}],
+              "podSelector": {"matchLabels": {"app": "db"}}
+            },
+            {"identifier": "d4", "type": "internal", "ports": null, "podSelector": {"matchLabels": {"app": "queue"}}},
+            {"identifier": "d5", "type": "internal", "ports": [], "podSelector": {"matchLabels": {"app": "search"}}}
+          ]
+        }
+      }
+    ],
+    "policy": {
+      "podSelector": {"matchLabels": {"app": "web"}},
+      "ingress": [
+        {"ports": [{"protocol": "TCP", "port": 80}], "from": [{"ipBlock": {"cidr": "192.0.2.0/24"}}]},
+        {"ports": [{"protocol": "TCP", "port": 8080}], "from": [{"namespaceSelector": {"matchLabels": {"ns": "front"}}}]}
+      ],
+      "egress": [
+        {"ports": [{"protocol": "TCP", "port": 5432}], "to": [{"podSelector": {"matchLabels": {"app": "db"}}}]},
+        {"to": [{"podSelector": {"matchLabels": {"app": "queue"}}}]},
+        {"to": [{"podSelector": {"matchLabels": {"app": "search"}}}]}
+      ],
+      "policyTypes": ["Ingress", "Egress"]
+    }
+  },
+  {
+    "name": "address neighbors without ports",
+    "workload": {"kind": "Deployment", "namespace": "default", "name": "web"},
+    "profiles": [
+      {
+        "metadata": {
+          "name": "deployment-web",
+          "namespace": "default",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "web", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/status": "completed"}
+        },
+        "spec": {
+          "matchLabels": {"app": "web"},
+          "ingress": [{"identifier": "any-port", "type": "ingress", "ipAddress": "198.51.100.5"}],
+          "egress": [
+            {"identifier": "any-port", "type": "egress", "ipAddresses": ["192.0.2.5"]},
+            {"identifier": "https", "type": "egress", "ports": [{"name": "TCP-443", "protocol": "TCP", "port": 443}], "ipAddresses": ["192.0.2.6"]}
+          ]
+        }
+      }
+    ],
+    "policy": {
+      "podSelector": {"matchLabels": {"app": "web"}},
+      "ingress": [{"from": [{"ipBlock": {"cidr": "198.51.100.5/32"}}]}],
+      "egress": [
+        {"ports": [{"protocol": "TCP", "port": 443}], "to": [{"ipBlock": {"cidr": "192.0.2.6/32"}}]},
+        {"to": [{"ipBlock": {"cidr": "192.0.2.5/32"}}]}
+      ],
+      "policyTypes": ["Ingress", "Egress"]
+    }
+  },
+  {
+    "name": "service and host neighbors",
+    "workload": {"kind": "Deployment", "namespace": "kubescape", "name": "mc"},
+    "profiles": [
+      {
+        "metadata": {
+          "name": "replicaset-mc-8e9f0-app-1a2b",
+          "namespace": "kubescape",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "mc", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/status": "ready"}
+        },
+        "spec": {
+          "matchLabels": {"app": "mc-app"},
+          "ingress": [
+            {
+              "identifier": "svc",
+              "type": "internal",
+              "ports": [{"name": "TCP-7001", "protocol": "TCP", "port": 7001}],
+              "serviceRefNamespace": "default",
+              "serviceRefName": "kubernetes"
+            },
+            {
+              "identifier": "sel",
+              "type": "internal",
+              "ports": [{"name": "TCP-7002", "protocol": "TCP", "port": 7002}],
+              "serviceSelector": {"matchLabels": {"role": "repo"}}
+            },
+            {"identifier": "host", "type": "internal", "ports": [{"name": "TCP-7003", "protocol": "TCP", "port": 7003}], "entity": "host"},
+            {"identifier": "svc2", "type": "internal", "serviceRefNamespace": "default", "serviceRefName": "kubernetes"},
+            {
+              "identifier": "svc-dns",
+              "type": "internal",
+              "ports": [{"name": "TCP-7004", "protocol": "TCP", "port": 7004}],
+              "serviceRefNamespace": "monitoring",
+              "serviceRefName": "alertmanager",
+              "dnsNames": ["alertmanager.monitoring.svc.cluster.local."]
+            },
+            {
+              "identifier": "svc-ip",
+              "type": "internal",
+              "ports": [{"name": "TCP-80", "protocol": "TCP", "port": 80}],
+              "serviceRefNamespace": "monitoring",
+              "serviceRefName": "alertmanager",
+              "ipAddresses": ["192.0.2.3"]
+            },
+            {
+              "identifier": "svc-sel",
+              "type": "internal",
+              "ports": [{"name": "TCP-80", "protocol": "TCP", "port": 80}],
+              "serviceSelector": {"matchLabels": {"role": "monitoring"}},
+              "podSelector": {"matchLabels": {"app": "alertmanager"}}
+            },
+            {
+              "identifier": "host-ip",
+              "type": "internal",
+              "ports": [{"name": "TCP-10250", "protocol": "TCP", "port": 10250}],
+              "entity": "host",
+              "ipAddress": "192.0.2.254"
+            },
+            {
+              "identifier": "svc-empty-selector",
+              "type": "internal",
+              "ports": [{"name": "TCP-81", "protocol": "TCP", "port": 81}],
+              "serviceSelector": {}
+            }
+          ],
+          "egress": [
+            {
+              "identifier": "svc",
+              "type": "internal",
+              "ports": [{"name": "TCP-7001", "protocol": "TCP", "port": 7001}],
+              "serviceRefNamespace": "default",
+              "serviceRefName": "kubernetes"
+            },
+            {
+              "identifier": "sel",
+              "type": "internal",
+              "ports": [{"name": "TCP-7002", "protocol": "TCP", "port": 7002}],
+              "serviceSelector": {"matchLabels": {"role": "repo"}}
+            },
+            {"identifier": "host", "type": "internal", "ports": [{"name": "TCP-7003", "protocol": "TCP", "port": 7003}], "entity": "host"},
+            {"identifier": "svc2", "type": "internal", "serviceRefNamespace": "default", "serviceRefName": "kubernetes"},
+            {
+              "identifier": "svc-dns",
+              "type": "internal",
+              "ports": [{"name": "TCP-7004", "protocol": "TCP", "port": 7004}],
+              "serviceRefNamespace": "monitoring",
+              "serviceRefName": "alertmanager",
+              "dnsNames": ["alertmanager.monitoring.svc.cluster.local."]
+            },
+            {
+              "identifier": "svc-ip",
+              "type": "internal",
+              "ports": [{"name": "TCP-80", "protocol": "TCP", "port": 80}],
+              "serviceRefNamespace": "monitoring",
+              "serviceRefName": "alertmanager",
+              "ipAddresses": ["192.0.2.3"]
+            },
+            {
+              "identifier": "svc-sel",
+              "type": "internal",
+              "ports": [{"name": "TCP-80", "protocol": "TCP", "port": 80}],
+              "serviceSelector": {"matchLabels": {"role": "monitoring"}},
+              "podSelector": {"matchLabels": {"app": "alertmanager"}}
+            },
+            {
+              "identifier": "host-ip",
+              "type": "internal",
+              "ports": [{"name": "TCP-10250", "protocol": "TCP", "port": 10250}],
+              "entity": "host",
+              "ipAddress": "192.0.2.254"
+            },
+            {
+              "identifier": "svc-empty-selector",
+              "type": "internal",
+              "ports": [{"name": "TCP-81", "protocol": "TCP", "port": 81}],
+              "serviceSelector": {}
+            }
+          ]
+        }
+      }
+    ],
+    "policy": {
+      "podSelector": {"matchLabels": {"app": "mc-app"}},
+      "ingress": [
+        {"ports": [{"protocol": "TCP", "port": 80}], "from": [{"ipBlock": {"cidr": "192.0.2.3/32"}}]},
+        {"ports": [{"protocol": "TCP", "port": 10250}], "from": [{"ipBlock": {"cidr": "192.0.2.254/32"}}]},
+        {"ports": [{"protocol": "TCP", "port": 80}], "from": [{"podSelector": {"matchLabels": {"app": "alertmanager"}}}]}
+      ],
+      "egress": [
+        {"ports": [{"protocol": "TCP", "port": 80}], "to": [{"ipBlock": {"cidr": "192.0.2.3/32"}}]},
+        {"ports": [{"protocol": "TCP", "port": 10250}], "to": [{"ipBlock": {"cidr": "192.0.2.254/32"}}]},
+        {"ports": [{"protocol": "TCP", "port": 80}], "to": [{"podSelector": {"matchLabels": {"app": "alertmanager"}}}]}
+      ],
+      "policyTypes": ["Ingress", "Egress"]
+    }
+  },
+  {
+    "name": "address forms",
+    "workload": {"kind": "Deployment", "namespace": "shop", "name": "edge"},
+    "profiles": [
+      {
+        "metadata": {
+          "name": "replicaset-edge-4d5e6-app-1a2b",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "edge", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/status": "completed"}
+        },
+        "spec": {
+          "matchLabels": {"app": "edge"},
+          "ingress": [
+            {"identifier": "g1", "type": "external", "ports": [{"name": "TCP-22", "protocol": "TCP", "port": 22}], "ipAddress": "2001:db8::5"},
+            {"identifier": "g2", "type": "external", "ports": [{"name": "TCP-22", "protocol": "TCP", "port": 22}], "ipAddress": "::ffff:192.0.2.44"},
+            {"identifier": "g3", "type": "external", "ports": [{"name": "TCP-22", "protocol": "TCP", "port": 22}], "ipAddress": "bogus"},
+            {
+              "identifier": "g4",
+              "type": "internal",
+              "ports": [{"name": "TCP-9000", "protocol": "TCP", "port": 9000}],
+              "podSelector": {"matchLabels": {"app": "api"}},
+              "ipAddresses": ["192.0.2.30", "2001:db8::30"]
+            },
+            {
+              "identifier": "g5",
+              "type": "internal",
+              "ports": [{"name": "TCP-9001", "protocol": "TCP", "port": 9001}],
+              "podSelector": {"matchLabels": {"app": "web"}},
+              "ipAddresses": ["2001:db8::31"]
+            },
+            {
+              "identifier": "g6",
+              "type": "internal",
+              "ports": [{"name": "TCP-9002", "protocol": "TCP", "port": 9002}],
+              "namespaceSelector": {"matchLabels": {"ns": "edge"}},
+              "ipAddress": "192.0.2.32"
+            }
+          ],
+          "egress": [
+            {"identifier": "f1", "type": "external", "ports": [{"name": "TCP-80", "protocol": "TCP", "port": 80}], "ipAddresses": ["192.0.2.0/24"]},
+            {"identifier": "f2", "type": "external", "ports": [{"name": "TCP-80", "protocol": "TCP", "port": 80}], "ipAddresses": ["*"]},
+            {"identifier": "f3", "type": "external", "ports": [{"name": "TCP-81", "protocol": "TCP", "port": 81}], "ipAddresses": ["2001:db8::1"]},
+            {
+              "identifier": "f4",
+              "type": "external",
+              "ports": [{"name": "TCP-8080", "protocol": "TCP", "port": 8080}],
+              "ipAddresses": [
+                "2001:db8::/64",
+                "198.51.100.7",
+                "not-an-address",
+                "203.0.113.0/33",
+                "203.0.113.0/024",
+                "::ffff:192.0.2.9",
+                "203.0.113.0/+8",
+                "01.2.3.4"
+              ]
+            },
+            {
+              "identifier": "f5",
+              "type": "external",
+              "ports": [{"name": "UDP-53", "protocol": "UDP", "port": 53}],
+              "ipAddress": "203.0.113.9",
+              "ipAddresses": ["203.0.113.10"]
+            },
+            {
+              "identifier": "f6",
+              "type": "external",
+              "ports": [{"name": "TCP-25", "protocol": "TCP", "port": 25}],
+              "ipAddress": "203.0.113.11",
+              "ipAddresses": []
+            },
+            {
+              "identifier": "f7",
+              "type": "external",
+              "ports": [{"name": "TCP-25", "protocol": "TCP", "port": 25}],
+              "ipAddresses": ["203.0.113.12/32", "203.0.113.77/24", "198.51.100.0/0"]
+            },
+            {
+              "identifier": "f8",
+              "type": "external",
+              "ports": [{"name": "TCP-26", "protocol": "TCP", "port": 26}],
+              "ipAddresses": ["2001:db8::1", "not-an-address"],
+              "dns": "mail.example.com"
+            }
+          ]
+        }
+      }
+    ],
+    "policy": {
+      "podSelector": {"matchLabels": {"app": "edge"}},
+      "ingress": [
+        {
+          "ports": [{"protocol": "TCP", "port": 22}],
+          "from": [{"ipBlock": {"cidr": "2001:db8::5/128"}}, {"ipBlock": {"cidr": "::ffff:192.0.2.44/32"}}, {"ipBlock": {"cidr": "bogus/32"}}]
+        },
+        {
+          "ports": [{"protocol": "TCP", "port": 9000}],
+          "from": [{"podSelector": {"matchLabels": {"app": "api"}}}, {"ipBlock": {"cidr": "192.0.2.30/32"}}]
+        },
+        {"ports": [{"protocol": "TCP", "port": 9001}], "from": [{"podSelector": {"matchLabels": {"app": "web"}}}]},
+        {
+          "ports": [{"protocol": "TCP", "port": 9002}],
+          "from": [{"namespaceSelector": {"matchLabels": {"ns": "edge"}}}, {"ipBlock": {"cidr": "192.0.2.32/32"}}]
+        }
+      ],
+      "egress": [
+        {
+          "ports": [{"protocol": "TCP", "port": 25}],
+          "to": [
+            {"ipBlock": {"cidr": "198.51.100.0/0"}},
+            {"ipBlock": {"cidr": "203.0.113.11/32"}},
+            {"ipBlock": {"cidr": "203.0.113.12/32"}},
+            {"ipBlock": {"cidr": "203.0.113.77/24"}}
+          ]
+        },
+        {"ports": [{"protocol": "UDP", "port": 53}], "to": [{"ipBlock": {"cidr": "203.0.113.10/32"}}]},
+        {"ports": [{"protocol": "TCP", "port": 80}], "to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}, {"ipBlock": {"cidr": "192.0.2.0/24"}}]},
+        {"ports": [{"protocol": "TCP", "port": 8080}], "to": [{"ipBlock": {"cidr": "198.51.100.7/32"}}]}
+      ],
+      "policyTypes": ["Ingress", "Egress"]
+    }
+  },
+  {
+    "name": "selectors and pod labels",
+    "workload": {"kind": "StatefulSet", "namespace": "data", "name": "client"},
+    "profiles": [
+      {
+        "metadata": {
+          "name": "statefulset-client-app-1a2b",
+          "namespace": "data",
+          "labels": {
+            "kubescape.io/workload-kind": "StatefulSet",
+            "kubescape.io/workload-name": "client",
+            "kubescape.io/workload-container-name": "app"
+          },
+          "annotations": {"kubescape.io/status": "completed"}
+        },
+        "spec": {
+          "matchLabels": {"app": "client", "pod-template-hash": "kept-on-the-pod-selector"},
+          "ingress": [
+            {
+              "identifier": "j1",
+              "type": "internal",
+              "ports": [{"name": "TCP-8080", "protocol": "TCP", "port": 8080}],
+              "podSelector": {"matchLabels": {"app.kubernetes.io/name": "envoy"}},
+              "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "network"}}
+            },
+            {"identifier": "j2", "type": "internal", "podSelector": {"matchLabels": {"app": "web"}}},
+            {
+              "identifier": "j3",
+              "type": "internal",
+              "ports": [{"name": "TCP-80", "protocol": "TCP", "port": 80}],
+              "namespaceSelector": {"matchLabels": {}}
+            },
+            {
+              "identifier": "r0",
+              "type": "internal",
+              "ports": [{"name": "TCP-9092", "protocol": "TCP", "port": 9092}],
+              "podSelector": {
+                "matchLabels": {
+                  "app.kubernetes.io/name": "kafka",
+                  "apps.kubernetes.io/pod-index": "0",
+                  "statefulset.kubernetes.io/pod-name": "kafka-0"
+                }
+              }
+            },
+            {
+              "identifier": "r1",
+              "type": "internal",
+              "ports": [{"name": "TCP-9092", "protocol": "TCP", "port": 9092}],
+              "podSelector": {
+                "matchLabels": {
+                  "app.kubernetes.io/name": "kafka",
+                  "apps.kubernetes.io/pod-index": "1",
+                  "statefulset.kubernetes.io/pod-name": "kafka-1"
+                }
+              }
+            },
+            {
+              "identifier": "r2",
+              "type": "internal",
+              "ports": [{"name": "TCP-9092", "protocol": "TCP", "port": 9092}],
+              "podSelector": {
+                "matchLabels": {
+                  "app.kubernetes.io/name": "kafka",
+                  "apps.kubernetes.io/pod-index": "2",
+                  "statefulset.kubernetes.io/pod-name": "kafka-2"
+                }
+              }
+            }
+          ],
+          "egress": [
+            {
+              "identifier": "i1",
+              "type": "internal",
+              "ports": [{"name": "UDP-53", "protocol": "UDP", "port": 53}],
+              "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+              "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}
+            },
+            {
+              "identifier": "i2",
+              "type": "internal",
+              "ports": [{"name": "TCP-9090", "protocol": "TCP", "port": 9090}],
+              "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}
+            },
+            {
+              "identifier": "i3",
+              "type": "internal",
+              "ports": [{"name": "TCP-5432", "protocol": "TCP", "port": 5432}],
+              "podSelector": {
+                "matchLabels": {
+                  "app.kubernetes.io/name": "db",
+                  "pod-template-hash": "abc",
+                  "app.kubernetes.io/instance": "db-1",
+                  "helm.sh/chart": "db-1.0.0",
+                  "app.kubernetes.io/part-of": "shop"
+                }
+              }
+            },
+            {
+              "identifier": "h0",
+              "type": "internal",
+              "ports": [{"name": "TCP-9092", "protocol": "TCP", "port": 9092}],
+              "podSelector": {
+                "matchLabels": {
+                  "app.kubernetes.io/name": "kafka",
+                  "apps.kubernetes.io/pod-index": "0",
+                  "statefulset.kubernetes.io/pod-name": "kafka-0"
+                }
+              }
+            },
+            {
+              "identifier": "h1",
+              "type": "internal",
+              "ports": [{"name": "TCP-9092", "protocol": "TCP", "port": 9092}],
+              "podSelector": {
+                "matchLabels": {
+                  "app.kubernetes.io/name": "kafka",
+                  "apps.kubernetes.io/pod-index": "1",
+                  "statefulset.kubernetes.io/pod-name": "kafka-1"
+                }
+              }
+            },
+            {
+              "identifier": "h2",
+              "type": "internal",
+              "ports": [{"name": "TCP-9092", "protocol": "TCP", "port": 9092}],
+              "podSelector": {
+                "matchLabels": {
+                  "app.kubernetes.io/name": "kafka",
+                  "apps.kubernetes.io/pod-index": "2",
+                  "statefulset.kubernetes.io/pod-name": "kafka-2"
+                }
+              }
+            },
+            {
+              "identifier": "i4",
+              "type": "internal",
+              "ports": [{"name": "TCP-8080", "protocol": "TCP", "port": 8080}],
+              "podSelector": {"matchLabels": {"pod-template-hash": "abc", "controller-revision-hash": "def"}}
+            },
+            {
+              "identifier": "i5",
+              "type": "internal",
+              "ports": [{"name": "TCP-8081", "protocol": "TCP", "port": 8081}],
+              "podSelector": {
+                "matchExpressions": [{"key": "tier", "operator": "In", "values": ["web"]}, {"key": "pod-template-hash", "operator": "Exists"}]
+              }
+            },
+            {
+              "identifier": "i6",
+              "type": "internal",
+              "ports": [{"name": "TCP-8082", "protocol": "TCP", "port": 8082}],
+              "podSelector": {"matchLabels": {}},
+              "namespaceSelector": {"matchLabels": {}}
+            }
+          ]
+        }
+      }
+    ],
+    "policy": {
+      "podSelector": {"matchLabels": {"app": "client", "pod-template-hash": "kept-on-the-pod-selector"}},
+      "ingress": [
+        {
+          "ports": [{"protocol": "TCP", "port": 8080}],
+          "from": [
+            {
+              "podSelector": {"matchLabels": {"app.kubernetes.io/name": "envoy"}},
+              "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "network"}}
+            }
+          ]
+        },
+        {"from": [{"podSelector": {"matchLabels": {"app": "web"}}}]},
+        {"ports": [{"protocol": "TCP", "port": 80}], "from": [{"namespaceSelector": {}}]},
+        {"ports": [{"protocol": "TCP", "port": 9092}], "from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "kafka"}}}]}
+      ],
+      "egress": [
+        {
+          "ports": [{"protocol": "UDP", "port": 53}],
+          "to": [
+            {
+              "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+              "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}
+            }
+          ]
+        },
+        {"ports": [{"protocol": "TCP", "port": 9090}], "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}}]},
+        {
+          "ports": [{"protocol": "TCP", "port": 5432}],
+          "to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "db", "app.kubernetes.io/part-of": "shop"}}}]
+        },
+        {"ports": [{"protocol": "TCP", "port": 9092}], "to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "kafka"}}}]},
+        {"ports": [{"protocol": "TCP", "port": 8080}], "to": [{"podSelector": {}}]},
+        {
+          "ports": [{"protocol": "TCP", "port": 8081}],
+          "to": [
+            {
+              "podSelector": {
+                "matchExpressions": [{"key": "tier", "operator": "In", "values": ["web"]}, {"key": "pod-template-hash", "operator": "Exists"}]
+              }
+            }
+          ]
+        },
+        {"ports": [{"protocol": "TCP", "port": 8082}], "to": [{"podSelector": {}, "namespaceSelector": {}}]}
+      ],
+      "policyTypes": ["Ingress", "Egress"]
+    }
+  },
+  {
+    "name": "rules merged by port",
+    "workload": {"kind": "Deployment", "namespace": "shop", "name": "proxy"},
+    "profiles": [
+      {
+        "metadata": {
+          "name": "replicaset-proxy-3c4d5-app-1a2b",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "proxy", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/status": "completed"}
+        },
+        "spec": {
+          "matchLabels": {"app": "proxy"},
+          "ingress": [
+            {"identifier": "l1", "type": "external", "ports": [{"name": "TCP-8080", "protocol": "TCP", "port": 8080}], "ipAddresses": ["203.0.113.5"]},
+            {"identifier": "l2", "type": "external", "ports": [{"name": "TCP-8080", "protocol": "TCP", "port": 8080}], "ipAddress": "203.0.113.4"},
+            {
+              "identifier": "l3",
+              "type": "external",
+              "ports": [{"name": "SCTP-9999", "protocol": "SCTP", "port": 9999}],
+              "ipAddresses": ["203.0.113.6"]
+            },
+            {"identifier": "l4", "type": "external", "ports": [{"name": "TCP-8080", "protocol": "TCP", "port": 8080}], "dns": "client.example.com"}
+          ],
+          "egress": [
+            {"identifier": "k1", "type": "external", "ports": [{"name": "TCP-443", "protocol": "TCP", "port": 443}], "ipAddress": "192.0.2.20"},
+            {
+              "identifier": "k2",
+              "type": "external",
+              "ports": [{"name": "TCP-443", "protocol": "TCP", "port": 443}, {"name": "TCP-80", "protocol": "TCP", "port": 80}],
+              "ipAddresses": ["192.0.2.10"]
+            },
+            {"identifier": "k3", "type": "external", "ports": [{"name": "TCP-443", "protocol": "TCP", "port": 443}], "ipAddresses": ["192.0.2.10"]},
+            {
+              "identifier": "k4",
+              "type": "external",
+              "ports": [{"name": "TCP-443", "protocol": "TCP", "port": 443}, {"name": "TCP-80", "protocol": "TCP", "port": 80}],
+              "ipAddresses": ["192.0.2.10"]
+            },
+            {
+              "identifier": "k5",
+              "type": "external",
+              "ports": [{"name": "UDP-53", "protocol": "UDP", "port": 53}, {"name": "TCP-53", "protocol": "TCP", "port": 53}],
+              "ipAddresses": ["198.51.100.0/24"]
+            },
+            {
+              "identifier": "k6",
+              "type": "external",
+              "ports": [{"name": "tcp-8443", "protocol": "tcp", "port": 8443}],
+              "ipAddresses": ["198.51.100.8"]
+            },
+            {"identifier": "k7", "type": "external", "ports": [{"name": "TCP-443", "protocol": "TCP", "port": 443}], "dns": "updates.example.com"},
+            {
+              "identifier": "k8",
+              "type": "external",
+              "ports": [{"name": "TCP-853", "protocol": "TCP", "port": 853}],
+              "dnsNames": ["mirror.example.com."]
+            },
+            {
+              "identifier": "k9",
+              "type": "external",
+              "ports": [
+                {"name": "TCP-8000", "protocol": "TCP", "port": 8000},
+                {"name": "TCP-8000", "protocol": "TCP", "port": 8000},
+                {"name": "tcp-8000", "protocol": "tcp", "port": 8000}
+              ],
+              "ipAddresses": ["192.0.2.21"]
+            },
+            {"identifier": "k10", "type": "external", "ports": [{"name": "-8001", "protocol": "", "port": 8001}], "ipAddresses": ["192.0.2.22"]},
+            {
+              "identifier": "k11",
+              "type": "external",
+              "ports": [{"name": "sctp-8002", "protocol": "sctp", "port": 8002}],
+              "ipAddresses": ["192.0.2.23", "192.0.2.23"]
+            },
+            {
+              "identifier": "k12",
+              "type": "external",
+              "ports": [{"name": "TCP-443", "protocol": "TCP", "port": 443}],
+              "ipAddresses": ["192.0.2.100", "192.0.2.2"]
+            }
+          ]
+        }
+      }
+    ],
+    "policy": {
+      "podSelector": {"matchLabels": {"app": "proxy"}},
+      "ingress": [
+        {"ports": [{"protocol": "TCP", "port": 8080}], "from": [{"ipBlock": {"cidr": "203.0.113.4/32"}}, {"ipBlock": {"cidr": "203.0.113.5/32"}}]},
+        {"ports": [{"protocol": "SCTP", "port": 9999}], "from": [{"ipBlock": {"cidr": "203.0.113.6/32"}}]}
+      ],
+      "egress": [
+        {"ports": [{"protocol": "TCP", "port": 53}], "to": [{"ipBlock": {"cidr": "198.51.100.0/24"}}]},
+        {"ports": [{"protocol": "UDP", "port": 53}], "to": [{"ipBlock": {"cidr": "198.51.100.0/24"}}]},
+        {"ports": [{"protocol": "TCP", "port": 80}], "to": [{"ipBlock": {"cidr": "192.0.2.10/32"}}]},
+        {
+          "ports": [{"protocol": "TCP", "port": 443}],
+          "to": [
+            {"ipBlock": {"cidr": "192.0.2.10/32"}},
+            {"ipBlock": {"cidr": "192.0.2.100/32"}},
+            {"ipBlock": {"cidr": "192.0.2.2/32"}},
+            {"ipBlock": {"cidr": "192.0.2.20/32"}}
+          ]
+        },
+        {"ports": [{"protocol": "TCP", "port": 853}]},
+        {"ports": [{"protocol": "TCP", "port": 8000}], "to": [{"ipBlock": {"cidr": "192.0.2.21/32"}}]},
+        {"ports": [{"protocol": "", "port": 8001}], "to": [{"ipBlock": {"cidr": "192.0.2.22/32"}}]},
+        {"ports": [{"protocol": "SCTP", "port": 8002}], "to": [{"ipBlock": {"cidr": "192.0.2.23/32"}}]},
+        {"ports": [{"protocol": "TCP", "port": 8443}], "to": [{"ipBlock": {"cidr": "198.51.100.8/32"}}]}
+      ],
+      "policyTypes": ["Ingress", "Egress"]
+    }
+  },
+  {
+    "name": "selector from the first available profile",
+    "workload": {"kind": "Deployment", "namespace": "shop", "name": "cart"},
+    "profiles": [
+      {
+        "metadata": {
+          "name": "replicaset-cart-1a2b3-app-0001",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "cart", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/status": "initializing"}
+        },
+        "spec": {
+          "matchLabels": {"app": "cart", "generation": "new"},
+          "egress": [
+            {
+              "identifier": "s1",
+              "type": "internal",
+              "ports": [{"name": "TCP-6379", "protocol": "TCP", "port": 6379}],
+              "podSelector": {"matchLabels": {"app": "redis"}}
+            }
+          ]
+        }
+      },
+      {
+        "metadata": {
+          "name": "replicaset-cart-0f1e2-app-0002",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "cart", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/status": "ready"}
+        },
+        "spec": {
+          "matchLabels": {"app": "cart", "generation": "old"},
+          "egress": [
+            {
+              "identifier": "s2",
+              "type": "internal",
+              "ports": [{"name": "TCP-5432", "protocol": "TCP", "port": 5432}],
+              "podSelector": {"matchLabels": {"app": "db"}}
+            }
+          ]
+        }
+      },
+      {
+        "metadata": {
+          "name": "replicaset-cart-0f1e2-worker-0003",
+          "namespace": "shop",
+          "labels": {
+            "kubescape.io/workload-kind": "Deployment",
+            "kubescape.io/workload-name": "cart",
+            "kubescape.io/workload-container-name": "worker"
+          },
+          "annotations": {"kubescape.io/status": "completed"}
+        },
+        "spec": {
+          "matchLabels": {"app": "cart", "generation": "worker"},
+          "egress": [
+            {
+              "identifier": "s3",
+              "type": "internal",
+              "ports": [{"name": "TCP-5432", "protocol": "TCP", "port": 5432}],
+              "podSelector": {"matchLabels": {"app": "db"}}
+            }
+          ]
+        }
+      }
+    ],
+    "policy": {
+      "podSelector": {"matchLabels": {"app": "cart", "generation": "old"}},
+      "ingress": [],
+      "egress": [{"ports": [{"protocol": "TCP", "port": 5432}], "to": [{"podSelector": {"matchLabels": {"app": "db"}}}]}],
+      "policyTypes": ["Ingress", "Egress"]
+    }
+  },
+  {
+    "name": "rules with ports only before address rules",
+    "workload": {"kind": "Deployment", "namespace": "shop", "name": "mailer"},
+    "profiles": [
+      {
+        "metadata": {
+          "name": "replicaset-mailer-6c7d8-app-1a2b",
+          "namespace": "shop",
+          "labels": {
+            "kubescape.io/workload-kind": "Deployment",
+            "kubescape.io/workload-name": "mailer",
+            "kubescape.io/workload-container-name": "app"
+          },
+          "annotations": {"kubescape.io/status": "completed"}
+        },
+        "spec": {
+          "matchLabels": {"app": "mailer"},
+          "ingress": [
+            {"identifier": "u1", "type": "external", "ports": [{"name": "TCP-2525", "protocol": "TCP", "port": 2525}]},
+            {"identifier": "u2", "type": "external", "ports": [{"name": "TCP-2525", "protocol": "TCP", "port": 2525}], "ipAddress": "203.0.113.25"}
+          ],
+          "egress": [
+            {"identifier": "t1", "type": "external", "ports": [{"name": "TCP-443", "protocol": "TCP", "port": 443}], "dns": "api.example.com"},
+            {"identifier": "t2", "type": "external", "ports": [{"name": "TCP-443", "protocol": "TCP", "port": 443}], "ipAddresses": ["192.0.2.60"]},
+            {
+              "identifier": "t3",
+              "type": "external",
+              "ports": [{"name": "TCP-80", "protocol": "TCP", "port": 80}, {"name": "TCP-8443", "protocol": "TCP", "port": 8443}],
+              "dnsNames": ["cdn.example.com."]
+            },
+            {"identifier": "t4", "type": "external", "ports": [{"name": "TCP-8443", "protocol": "TCP", "port": 8443}], "dns": "push.example.com"},
+            {"identifier": "t5", "type": "external", "ports": [{"name": "TCP-443", "protocol": "TCP", "port": 443}], "ipAddresses": ["192.0.2.61"]}
+          ]
+        }
+      }
+    ],
+    "policy": {
+      "podSelector": {"matchLabels": {"app": "mailer"}},
+      "ingress": [
+        {"ports": [{"protocol": "TCP", "port": 2525}], "from": [{"ipBlock": {"cidr": "203.0.113.25/32"}}]},
+        {"ports": [{"protocol": "TCP", "port": 2525}], "from": [{"ipBlock": {"cidr": "203.0.113.25/32"}}]}
+      ],
+      "egress": [
+        {"ports": [{"protocol": "TCP", "port": 80}]},
+        {"ports": [{"protocol": "TCP", "port": 443}], "to": [{"ipBlock": {"cidr": "192.0.2.60/32"}}, {"ipBlock": {"cidr": "192.0.2.61/32"}}]},
+        {"ports": [{"protocol": "TCP", "port": 443}], "to": [{"ipBlock": {"cidr": "192.0.2.60/32"}}, {"ipBlock": {"cidr": "192.0.2.61/32"}}]},
+        {"ports": [{"protocol": "TCP", "port": 8443}]},
+        {"ports": [{"protocol": "TCP", "port": 8443}]}
+      ],
+      "policyTypes": ["Ingress", "Egress"]
+    }
+  },
+  {
+    "name": "profile without traffic",
+    "workload": {"kind": "Deployment", "namespace": "shop", "name": "quiet"},
+    "profiles": [
+      {
+        "metadata": {
+          "name": "replicaset-quiet-2b3c4-app-1a2b",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "quiet", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/status": "completed"}
+        },
+        "spec": {"matchLabels": {"app": "quiet"}}
+      }
+    ],
+    "policy": {"podSelector": {"matchLabels": {"app": "quiet"}}, "ingress": [], "egress": [], "policyTypes": ["Ingress", "Egress"]}
+  },
+  {
+    "name": "pod selector with expressions",
+    "workload": {"kind": "DaemonSet", "namespace": "system", "name": "agent"},
+    "profiles": [
+      {
+        "metadata": {
+          "name": "daemonset-agent-app-1a2b",
+          "namespace": "system",
+          "labels": {"kubescape.io/workload-kind": "DaemonSet", "kubescape.io/workload-name": "agent", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/status": "completed"}
+        },
+        "spec": {
+          "matchLabels": {},
+          "matchExpressions": [{"key": "app", "operator": "In", "values": ["agent"]}, {"key": "canary", "operator": "DoesNotExist"}],
+          "egress": [
+            {
+              "identifier": "m1",
+              "type": "internal",
+              "ports": [{"name": "TCP-6443", "protocol": "TCP", "port": 6443}],
+              "podSelector": {"matchLabels": {"component": "apiserver"}},
+              "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "default"}}
+            }
+          ]
+        }
+      }
+    ],
+    "policy": {
+      "podSelector": {"matchExpressions": [{"key": "app", "operator": "In", "values": ["agent"]}, {"key": "canary", "operator": "DoesNotExist"}]},
+      "ingress": [],
+      "egress": [
+        {
+          "ports": [{"protocol": "TCP", "port": 6443}],
+          "to": [
+            {
+              "podSelector": {"matchLabels": {"component": "apiserver"}},
+              "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "default"}}
+            }
+          ]
+        }
+      ],
+      "policyTypes": ["Ingress", "Egress"]
+    }
+  },
+  {
+    "name": "workload with several containers and generations",
+    "workload": {"kind": "Deployment", "namespace": "shop", "name": "web"},
+    "profiles": [
+      {
+        "metadata": {
+          "name": "replicaset-web-7d9c5-app-1a2b",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "web", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/status": "completed"}
+        },
+        "spec": {
+          "matchLabels": {"app.kubernetes.io/name": "web"},
+          "ingress": [
+            {
+              "identifier": "n1",
+              "type": "internal",
+              "ports": [{"name": "TCP-8080", "protocol": "TCP", "port": 8080}],
+              "podSelector": {"matchLabels": {"app.kubernetes.io/name": "envoy"}},
+              "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "network"}}
+            }
+          ],
+          "egress": [
+            {
+              "identifier": "n2",
+              "type": "internal",
+              "ports": [{"name": "UDP-53", "protocol": "UDP", "port": 53}],
+              "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+              "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}
+            },
+            {"identifier": "n3", "type": "external", "ports": [{"name": "TCP-443", "protocol": "TCP", "port": 443}], "ipAddresses": ["192.0.2.50"]}
+          ]
+        }
+      },
+      {
+        "metadata": {
+          "name": "replicaset-web-7d9c5-metrics-3c4d",
+          "namespace": "shop",
+          "labels": {
+            "kubescape.io/workload-kind": "Deployment",
+            "kubescape.io/workload-name": "web",
+            "kubescape.io/workload-container-name": "metrics"
+          },
+          "annotations": {"kubescape.io/status": "ready"}
+        },
+        "spec": {
+          "matchLabels": {"app.kubernetes.io/name": "web", "app.kubernetes.io/component": "metrics"},
+          "ingress": [
+            {
+              "identifier": "o1",
+              "type": "internal",
+              "ports": [{"name": "TCP-9100", "protocol": "TCP", "port": 9100}],
+              "podSelector": {"matchLabels": {"app.kubernetes.io/name": "prometheus"}},
+              "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}
+            }
+          ],
+          "egress": [
+            {
+              "identifier": "o2",
+              "type": "internal",
+              "ports": [{"name": "UDP-53", "protocol": "UDP", "port": 53}],
+              "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+              "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}
+            },
+            {"identifier": "o3", "type": "external", "ports": [{"name": "TCP-443", "protocol": "TCP", "port": 443}], "ipAddresses": ["192.0.2.51"]}
+          ]
+        }
+      },
+      {
+        "metadata": {
+          "name": "replicaset-web-5f6a8-app-5e6f",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "web", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/status": "completed"}
+        },
+        "spec": {
+          "matchLabels": {"app.kubernetes.io/name": "web"},
+          "egress": [
+            {
+              "identifier": "p1",
+              "type": "internal",
+              "ports": [{"name": "TCP-5432", "protocol": "TCP", "port": 5432}],
+              "podSelector": {"matchLabels": {"app": "db"}}
+            }
+          ]
+        }
+      },
+      {
+        "metadata": {
+          "name": "replicaset-web-5f6a8-app-6a7b",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "web", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/status": "initializing"}
+        },
+        "spec": {
+          "matchLabels": {"app.kubernetes.io/name": "web"},
+          "egress": [
+            {"identifier": "q1", "type": "external", "ports": [{"name": "TCP-22", "protocol": "TCP", "port": 22}], "ipAddresses": ["198.51.100.99"]}
+          ]
+        }
+      },
+      {
+        "metadata": {
+          "name": "statefulset-web-app-7a8b",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "StatefulSet", "kubescape.io/workload-name": "web", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/status": "completed"}
+        },
+        "spec": {
+          "matchLabels": {"app.kubernetes.io/name": "web"},
+          "egress": [
+            {"identifier": "q2", "type": "external", "ports": [{"name": "TCP-23", "protocol": "TCP", "port": 23}], "ipAddresses": ["198.51.100.98"]}
+          ]
+        }
+      },
+      {
+        "metadata": {
+          "name": "replicaset-web-9e8d7-app-9c0d",
+          "namespace": "other",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "web", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/status": "completed"}
+        },
+        "spec": {
+          "matchLabels": {"app.kubernetes.io/name": "web"},
+          "egress": [
+            {"identifier": "q3", "type": "external", "ports": [{"name": "TCP-24", "protocol": "TCP", "port": 24}], "ipAddresses": ["198.51.100.97"]}
+          ]
+        }
+      },
+      {
+        "metadata": {
+          "name": "web-user",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "web", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/managed-by": "User"}
+        },
+        "spec": {
+          "matchLabels": {"app.kubernetes.io/name": "web"},
+          "egress": [
+            {
+              "identifier": "q4",
+              "type": "external",
+              "ports": [{"name": "TCP-443", "protocol": "TCP", "port": 443}],
+              "ipAddresses": ["203.0.113.0/24"]
+            }
+          ]
+        }
+      },
+      {
+        "metadata": {
+          "name": "replicaset-web-2-1b2c3-app-4d5e",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "web-2", "kubescape.io/workload-container-name": "app"},
+          "annotations": {"kubescape.io/status": "completed"}
+        },
+        "spec": {
+          "matchLabels": {"app.kubernetes.io/name": "web-2"},
+          "egress": [
+            {"identifier": "q5", "type": "external", "ports": [{"name": "TCP-25", "protocol": "TCP", "port": 25}], "ipAddresses": ["198.51.100.96"]}
+          ]
+        }
+      },
+      {
+        "metadata": {
+          "name": "replicaset-web-0a1b2-cache-3c4d",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "deployment", "kubescape.io/workload-name": "web", "kubescape.io/workload-container-name": "cache"},
+          "annotations": {"kubescape.io/status": "completed"}
+        },
+        "spec": {
+          "matchLabels": {"app.kubernetes.io/name": "web"},
+          "egress": [
+            {
+              "identifier": "q6",
+              "type": "internal",
+              "ports": [{"name": "TCP-6379", "protocol": "TCP", "port": 6379}],
+              "podSelector": {"matchLabels": {"app": "redis"}}
+            }
+          ]
+        }
+      },
+      {
+        "metadata": {
+          "name": "replicaset-web-0a1b2-sidecar-5e6f",
+          "namespace": "shop",
+          "labels": {
+            "kubescape.io/workload-kind": "Deployment",
+            "kubescape.io/workload-name": "web",
+            "kubescape.io/workload-container-name": "sidecar"
+          },
+          "annotations": {"kubescape.io/status": "completed", "kubescape.io/managed-by": "Operator"}
+        },
+        "spec": {
+          "matchLabels": {"app.kubernetes.io/name": "web"},
+          "egress": [
+            {
+              "identifier": "q7",
+              "type": "internal",
+              "ports": [{"name": "TCP-4317", "protocol": "TCP", "port": 4317}],
+              "podSelector": {"matchLabels": {"app": "otel-collector"}}
+            }
+          ]
+        }
+      },
+      {
+        "metadata": {
+          "name": "replicaset-web-0a1b2-debug-7a8b",
+          "namespace": "shop",
+          "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": "web", "kubescape.io/workload-container-name": "debug"},
+          "annotations": {"kubescape.io/status": "failed", "kubescape.io/managed-by": "Operator"}
+        },
+        "spec": {
+          "matchLabels": {"app.kubernetes.io/name": "web"},
+          "egress": [
+            {
+              "identifier": "q8",
+              "type": "internal",
+              "ports": [{"name": "TCP-2345", "protocol": "TCP", "port": 2345}],
+              "podSelector": {"matchLabels": {"app": "debugger"}}
+            }
+          ]
+        }
+      }
+    ],
+    "policy": {
+      "podSelector": {"matchLabels": {"app.kubernetes.io/name": "web"}},
+      "ingress": [
+        {
+          "ports": [{"protocol": "TCP", "port": 8080}],
+          "from": [
+            {
+              "podSelector": {"matchLabels": {"app.kubernetes.io/name": "envoy"}},
+              "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "network"}}
+            }
+          ]
+        },
+        {
+          "ports": [{"protocol": "TCP", "port": 9100}],
+          "from": [
+            {
+              "podSelector": {"matchLabels": {"app.kubernetes.io/name": "prometheus"}},
+              "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}
+            }
+          ]
+        }
+      ],
+      "egress": [
+        {
+          "ports": [{"protocol": "TCP", "port": 443}],
+          "to": [{"ipBlock": {"cidr": "192.0.2.50/32"}}, {"ipBlock": {"cidr": "192.0.2.51/32"}}, {"ipBlock": {"cidr": "203.0.113.0/24"}}]
+        },
+        {
+          "ports": [{"protocol": "UDP", "port": 53}],
+          "to": [
+            {
+              "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+              "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}
+            }
+          ]
+        },
+        {"ports": [{"protocol": "TCP", "port": 5432}], "to": [{"podSelector": {"matchLabels": {"app": "db"}}}]},
+        {"ports": [{"protocol": "TCP", "port": 6379}], "to": [{"podSelector": {"matchLabels": {"app": "redis"}}}]},
+        {"ports": [{"protocol": "TCP", "port": 4317}], "to": [{"podSelector": {"matchLabels": {"app": "otel-collector"}}}]}
+      ],
+      "policyTypes": ["Ingress", "Egress"]
+    }
+  }
+]
