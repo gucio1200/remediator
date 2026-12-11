@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
@@ -13,6 +14,7 @@ use super::{Platform, Rollout};
 use crate::api::{ChartRef, Location, LocationForm, ObjectRef, Target, WorkloadRef};
 use crate::context::Context;
 use crate::modules::Snapshot;
+use crate::modules::forges::Forge;
 use crate::tools::image::ImageRef;
 use crate::tools::render;
 use crate::tools::repo::Files;
@@ -75,10 +77,10 @@ impl Platform for Flux {
         if owners.kustomizations.is_empty() && owners.releases.is_empty() {
             return Ok(Rollout::Applied);
         }
-        let wanted = Wanted::fetch(ctx, merged_sha).await;
+        let mut wanted = Wanted::fetch(ctx, merged_sha).await;
         let mut applied = Vec::new();
         for key in &owners.kustomizations {
-            applied.push(kustomization_rollout(ctx, key, &wanted).await?);
+            applied.push(kustomization_rollout(ctx, key, &mut wanted).await?);
         }
         let applied = combine(applied);
         if applied != Rollout::Applied {
@@ -722,26 +724,49 @@ async fn helm_locations(
 pub struct Wanted {
     merged: String,
     head: Option<String>,
+    forge: Option<Arc<dyn Forge>>,
+    checked: BTreeMap<String, bool>,
 }
 
 impl Wanted {
     pub fn new(merged: &str, head: Option<&str>) -> Wanted {
-        Wanted { merged: merged.trim().to_ascii_lowercase(), head: head.map(|head| head.trim().to_ascii_lowercase()) }
+        Wanted { merged: merged.trim().to_ascii_lowercase(), head: head.map(|head| head.trim().to_ascii_lowercase()), forge: None, checked: BTreeMap::new() }
     }
 
     pub async fn fetch(ctx: &Context, merged: &str) -> Wanted {
-        let head = match base_head(ctx).await {
-            Ok(head) => Some(head),
+        let forge = match base_forge(ctx).await {
+            Ok(forge) => forge,
             Err(error) => {
                 warn!(error = %format!("{error:#}"), "the base branch head is not available");
-                None
+                return Wanted::new(merged, None);
             }
         };
-        Wanted::new(merged, head.as_deref())
+        let head = forge.head().await.inspect_err(|error| warn!(error = %format!("{error:#}"), "the base branch head is not available")).ok();
+        Wanted { forge: Some(forge), ..Wanted::new(merged, head.as_deref()) }
     }
 
     pub fn includes(&self, sha: &str) -> bool {
-        same_sha(sha, &self.merged) || self.head.as_deref().is_some_and(|head| same_sha(sha, head))
+        same_sha(sha, &self.merged)
+            || self.head.as_deref().is_some_and(|head| same_sha(sha, head))
+            || self.checked.iter().any(|(checked, contains)| *contains && same_sha(sha, checked))
+    }
+
+    pub async fn learn(&mut self, sha: &str) {
+        let sha = sha.trim().to_ascii_lowercase();
+        if self.includes(&sha) || self.checked.contains_key(&sha) || revision_sha(&sha).is_none() || revision_sha(&self.merged).is_none() {
+            return;
+        }
+        let Some(forge) = self.forge.clone() else {
+            return;
+        };
+        let contains = match forge.contains(&sha, &self.merged).await {
+            Ok(contains) => contains,
+            Err(error) => {
+                warn!(error = %format!("{error:#}"), "the deployed commit could not be compared with the merged one");
+                false
+            }
+        };
+        self.checked.insert(sha, contains);
     }
 
     pub fn merged(&self) -> &str {
@@ -749,9 +774,9 @@ impl Wanted {
     }
 }
 
-async fn base_head(ctx: &Context) -> Result<String> {
+async fn base_forge(ctx: &Context) -> Result<Arc<dyn Forge>> {
     let policy = ctx.policy().await?;
-    ctx.forge(&policy).await?.head().await
+    ctx.forge(&policy).await
 }
 
 pub fn revision_sha(revision: &str) -> Option<String> {
@@ -938,11 +963,14 @@ fn kustomization_state(kustomization: &Value, source: &SourceState, wanted: &Wan
     Rollout::Pending(format!("{name} is applying {}", short(sha)))
 }
 
-async fn kustomization_rollout(ctx: &Context, key: &Key, wanted: &Wanted) -> Result<Rollout> {
+async fn kustomization_rollout(ctx: &Context, key: &Key, wanted: &mut Wanted) -> Result<Rollout> {
     let Some(kustomization) = fetch(ctx, &kustomizations(), key).await? else {
         return Ok(Rollout::Pending(format!("Kustomization {}/{} was not found", key.namespace, key.name)));
     };
     let source = kustomization_source(ctx, &kustomization).await?;
+    if let Some(sha) = &source.sha {
+        wanted.learn(sha).await;
+    }
     Ok(kustomization_state(&kustomization, &source, wanted))
 }
 
@@ -1334,6 +1362,87 @@ spec:
                 "conditions": [{"type": "Ready", "status": ready.0, "reason": ready.1, "message": ready.2, "observedGeneration": 3}]
             }
         })
+    }
+
+    const BETWEEN: &str = "2222222f2b1e9d8f6a3c5b7d9e0f1a2b3c4d5e6f";
+    const HEAD: &str = "3333333f2b1e9d8f6a3c5b7d9e0f1a2b3c4d5e6f";
+
+    #[derive(Default)]
+    struct Commits {
+        descendants: Vec<&'static str>,
+        broken: bool,
+        compared: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Forge for Commits {
+        async fn head(&self) -> Result<String> {
+            Ok(HEAD.into())
+        }
+
+        async fn snapshot(&self, _sha: &str) -> Result<Files> {
+            anyhow::bail!("not used")
+        }
+
+        async fn open_pull_requests(&self) -> Result<u32> {
+            anyhow::bail!("not used")
+        }
+
+        async fn propose(&self, _draft: &crate::modules::forges::Draft) -> Result<crate::api::PullRequestRef> {
+            anyhow::bail!("not used")
+        }
+
+        async fn pull_request(&self, _number: u64) -> Result<crate::modules::forges::PullRequestState> {
+            anyhow::bail!("not used")
+        }
+
+        async fn ready(&self, _number: u64) -> Result<()> {
+            anyhow::bail!("not used")
+        }
+
+        async fn revert(&self, _number: u64, _title: &str, _body: &str) -> Result<crate::api::PullRequestRef> {
+            anyhow::bail!("not used")
+        }
+
+        async fn contains(&self, sha: &str, ancestor: &str) -> Result<bool> {
+            self.compared.lock().unwrap().push(format!("{}...{}", short(ancestor), short(sha)));
+            if self.broken {
+                anyhow::bail!("compare {ancestor} with {sha}: GitHub answered 502 Bad Gateway");
+            }
+            Ok(self.descendants.contains(&sha))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_commit_that_contains_the_merge_counts_as_rolled_out() {
+        let commits = Arc::new(Commits { descendants: vec![BETWEEN], ..Commits::default() });
+        let mut wanted = Wanted { forge: Some(commits.clone()), ..Wanted::new(MERGED, Some(HEAD)) };
+        for sha in [MERGED, HEAD, BETWEEN, BETWEEN, OLDER, "main", ""] {
+            wanted.learn(sha).await;
+        }
+        assert!(wanted.includes(BETWEEN) && wanted.includes(&BETWEEN[..7]) && wanted.includes(HEAD));
+        assert!(!wanted.includes(OLDER));
+        assert_eq!(*commits.compared.lock().unwrap(), ["4c4a620...2222222", "4c4a620...1111111"]);
+        let between = source_state("ExternalArtifact flux-system/ai-kodi-mcp".into(), &artifact(BETWEEN));
+        let done = kustomization(ARTIFACT, ARTIFACT, BETWEEN, ("True", "ReconciliationSucceeded", "Applied revision"));
+        assert_eq!(kustomization_state(&done, &between, &wanted), Rollout::Applied);
+        assert!(matches!(kustomization_state(&done, &between, &Wanted::new(MERGED, Some(HEAD))), Rollout::Pending(_)));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_ancestry_keeps_waiting() {
+        let commits = Arc::new(Commits { broken: true, ..Commits::default() });
+        let mut wanted = Wanted { forge: Some(commits.clone()), ..Wanted::new(MERGED, None) };
+        wanted.learn(BETWEEN).await;
+        wanted.learn(BETWEEN).await;
+        assert!(!wanted.includes(BETWEEN));
+        assert_eq!(commits.compared.lock().unwrap().len(), 1);
+        let mut offline = Wanted::new(MERGED, None);
+        offline.learn(BETWEEN).await;
+        assert!(!offline.includes(BETWEEN));
+        let mut unmerged = Wanted { forge: Some(commits.clone()), ..Wanted::new("", None) };
+        unmerged.learn(BETWEEN).await;
+        assert_eq!(commits.compared.lock().unwrap().len(), 1);
     }
 
     #[test]

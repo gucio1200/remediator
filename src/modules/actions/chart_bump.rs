@@ -79,10 +79,10 @@ struct VersionSource {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Release {
-    name: String,
-    namespace: String,
-    values: String,
+pub(super) struct Release {
+    pub(super) name: String,
+    pub(super) namespace: String,
+    pub(super) values: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,7 +162,7 @@ fn version_source(files: &Files, chart: &ChartRef) -> Option<VersionSource> {
     })
 }
 
-fn release_of(files: &Files, location: &Location) -> Option<Release> {
+pub(super) fn release_of(files: &Files, location: &Location) -> Option<Release> {
     let owner = location.owner.as_ref();
     if owner.is_some_and(|owner| owner.kind != "HelmRelease") {
         return None;

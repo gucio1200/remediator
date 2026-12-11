@@ -2,13 +2,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use kube::ResourceExt;
 use kube::runtime::controller::{self, Action, Controller};
 use kube::runtime::watcher;
 use tracing::info;
 
+use super::{after, stamp};
 use crate::api::{Research, ResearchStatus, StepPhase};
 use crate::context::{Context, Error, current, now};
 use crate::research;
@@ -31,8 +32,9 @@ pub async fn run(ctx: Arc<Context>) {
 async fn reconcile(object: Arc<Research>, ctx: Arc<Context>) -> Result<Action, Error> {
     let result = refresh(&ctx, &object).await;
     ctx.metrics.reconciled("research", result.is_ok());
-    if let Err(error) = &result {
-        ctx.event(object.as_ref(), true, "Retrying", &format!("Research will be retried: {error:#}")).await;
+    match &result {
+        Ok(_) => super::recovered(object.as_ref()),
+        Err(error) => ctx.event(object.as_ref(), true, "Retrying", &format!("Research will be retried: {error:#}")).await,
     }
     Ok(result?)
 }
@@ -99,22 +101,11 @@ fn resumed(research: &Research) -> Option<&ResearchStatus> {
 }
 
 fn remaining(research: &Research, now: DateTime<Utc>) -> Option<Duration> {
-    let retry_at = resumed(research)?.retry_at.as_deref()?;
-    let at = DateTime::parse_from_rfc3339(retry_at).ok()?.with_timezone(&Utc);
-    (at - now).to_std().ok().filter(|left| !left.is_zero())
+    super::remaining(resumed(research)?.retry_at.as_deref(), now)
 }
 
 fn backoff(attempts: u32) -> Duration {
     RETRY_DELAY.saturating_mul(2u32.saturating_pow(attempts.saturating_sub(1))).min(RETRY_LIMIT)
-}
-
-fn after(now: DateTime<Utc>, wait: Duration) -> Option<String> {
-    let at = now.checked_add_signed(TimeDelta::from_std(wait).ok()?)?;
-    Some(stamp(at))
-}
-
-fn stamp(at: DateTime<Utc>) -> String {
-    at.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
 fn waiting(generation: Option<i64>, attempts: u32, cause: &Unavailable, now: DateTime<Utc>) -> ResearchStatus {
@@ -145,6 +136,7 @@ fn retried(generation: Option<i64>, attempts: u32, error: &anyhow::Error, now: D
 mod tests {
     use super::*;
     use crate::api::{ResearchSpec, Target};
+    use chrono::TimeDelta;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 
     fn research(generation: Option<i64>, status: Option<ResearchStatus>) -> Research {

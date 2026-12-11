@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use kube::ResourceExt;
 use kube::runtime::controller::{Action, Controller};
@@ -23,6 +24,9 @@ pub async fn run(ctx: Arc<Context>) {
 async fn reconcile(patch: Arc<Patch>, ctx: Arc<Context>) -> Result<Action, Error> {
     let result = advance(&ctx, &patch).await;
     ctx.metrics.reconciled("patch", result.is_ok());
+    if result.is_ok() {
+        super::recovered(patch.as_ref());
+    }
     Ok(result?)
 }
 
@@ -38,10 +42,21 @@ fn resume(patch: &Patch) -> Option<PatchStatus> {
     }
 }
 
+fn scheduled(previous: Option<&PatchStatus>, next: PatchStatus, now: DateTime<Utc>) -> Option<PatchStatus> {
+    if previous == Some(&next) {
+        return None;
+    }
+    let retry_at = if finished(next.phase) { None } else { super::after(now, POLL) };
+    Some(PatchStatus { retry_at, ..next })
+}
+
 async fn advance(ctx: &Context, patch: &Patch) -> anyhow::Result<Action> {
     let Some(status) = resume(patch) else {
         return Ok(Action::await_change());
     };
+    if let Some(wait) = super::remaining(status.retry_at.as_deref(), Utc::now()) {
+        return Ok(Action::requeue(wait));
+    }
     let policy = ctx.policy().await?;
     let (next, patcher) = match patchers::select(&policy) {
         Some(patcher) => {
@@ -54,7 +69,7 @@ async fn advance(ctx: &Context, patch: &Patch) -> anyhow::Result<Action> {
         }
     };
     let next = PatchStatus { observed_generation: patch.metadata.generation, ..next };
-    if patch.status.as_ref() != Some(&next) {
+    if let Some(next) = scheduled(patch.status.as_ref(), next.clone(), Utc::now()) {
         let name = patch.name_any();
         ctx.apply_status::<Patch, _>(&name, &next).await?;
         if patch.status.as_ref().map(|status| status.phase) != Some(next.phase) {
@@ -106,5 +121,17 @@ mod tests {
     #[test]
     fn changed_spec_restarts_a_running_patch() {
         assert_eq!(resume(&patch(3, status(PatchPhase::Scanning, 2))), Some(PatchStatus::default()));
+    }
+
+    #[test]
+    fn a_changed_status_carries_its_next_poll() {
+        let now = DateTime::parse_from_rfc3339("2026-12-10T10:01:00Z").unwrap().with_timezone(&Utc);
+        let building = status(PatchPhase::Building, 2).unwrap();
+        let written = scheduled(None, building, now).unwrap();
+        assert_eq!(written.retry_at.as_deref(), Some("2026-12-10T10:02:00Z"));
+        assert_eq!(super::super::remaining(written.retry_at.as_deref(), now), Some(POLL));
+        assert_eq!(scheduled(Some(&written), written.clone(), now), None);
+        let done = PatchStatus { phase: PatchPhase::Succeeded, ..written.clone() };
+        assert_eq!(scheduled(Some(&written), done, now).unwrap().retry_at, None);
     }
 }

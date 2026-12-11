@@ -1622,6 +1622,9 @@ spec:
                 required:
                 - name
                 type: object
+              retryAt:
+                nullable: true
+                type: string
               scan:
                 nullable: true
                 properties:
@@ -1866,6 +1869,9 @@ spec:
                 - number
                 - url
                 type: object
+              retryAt:
+                nullable: true
+                type: string
               updatedAt:
                 nullable: true
                 type: string
@@ -2004,6 +2010,9 @@ spec:
                 - Running
                 - Passed
                 - Failed
+                type: string
+              retryAt:
+                nullable: true
                 type: string
               revertProposal:
                 nullable: true
