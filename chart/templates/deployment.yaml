@@ -69,6 +69,12 @@ spec:
               value: /cache
             - name: GRYPE_DB_CACHE_DIR
               value: /cache/grype
+            - name: PATCH_NAMESPACE
+              value: {{ .Values.patchJobs.namespace | quote }}
+            - name: PATCH_RUNNER_IMAGE
+              value: {{ include "remediator.image" . | quote }}
+            - name: PATCH_BUILDKIT_IMAGE
+              value: {{ .Values.patchJobs.buildkitImage | quote }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
