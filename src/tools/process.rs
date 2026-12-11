@@ -8,6 +8,7 @@ use tokio::process::Command;
 pub const STDERR_TAIL: usize = 64 << 10;
 const READ_CHUNK: usize = 8192;
 const LONG_RUN: usize = 32;
+const LONG_SEGMENT: usize = 20;
 
 pub struct Output {
     pub status: ExitStatus,
@@ -84,7 +85,12 @@ static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
 static LONG_TOKEN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(&format!(r"[A-Za-z0-9+/_=-]{{{LONG_RUN},}}")).ok());
 
 fn opaque(run: &str) -> bool {
-    run.bytes().any(|b| b.is_ascii_uppercase()) && run.bytes().any(|b| b.is_ascii_lowercase()) && run.bytes().any(|b| b.is_ascii_digit())
+    run.split('/').any(|segment| {
+        segment.len() >= LONG_SEGMENT
+            && segment.bytes().any(|b| b.is_ascii_uppercase())
+            && segment.bytes().any(|b| b.is_ascii_lowercase())
+            && segment.bytes().any(|b| b.is_ascii_digit())
+    })
 }
 
 pub fn redact(text: &str) -> String {
@@ -141,5 +147,12 @@ mod tests {
         let plain = "[0002] ERROR failed to catalog: - oci-registry: UNAUTHORIZED: authentication required for ghcr.io/home-operations/prowlarr-some-long-name@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
         assert_eq!(redact(plain), plain);
         assert_eq!(redact("the token service of ghcr.io is down"), "the token service of ghcr.io is down");
+    }
+
+    #[test]
+    fn paths_with_random_parts_survive_redaction() {
+        let path = "Error: accumulating resources: open /tmp/.tmpAbC123/proposals/proposal-XyZ789/k8s/apps/media/sonarr/app/missing.yaml: no such file or directory";
+        assert_eq!(redact(path), path);
+        assert_eq!(redact("key Ab3dEfGhIjKlMnOpQrStUv/Wx4zAbCdEfGh+IjKl="), "key [redacted]");
     }
 }
