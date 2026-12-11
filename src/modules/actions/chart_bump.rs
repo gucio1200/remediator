@@ -17,7 +17,7 @@ use crate::tools::plan;
 use crate::tools::registry::Registry;
 use crate::tools::render;
 use crate::tools::repo::Files;
-use crate::tools::scan::Report;
+use crate::tools::scan::{Report, unavailable};
 use crate::tools::version::{self, Jump};
 
 pub struct ChartBump;
@@ -48,7 +48,7 @@ impl ActionModule for ChartBump {
             let Some(images) = rendered_images(&site, &version, &current).await else {
                 continue;
             };
-            let Some(scanned) = scan_all(input, images).await else {
+            let Some(scanned) = scan_all(input, images).await? else {
                 continue;
             };
             candidates.extend(assess(&baseline, &site.chart.version, &version, scanned));
@@ -243,18 +243,19 @@ async fn rendered_images(site: &ChartSite, version: &str, current: &ImageRef) ->
     (!images.is_empty() && !images.iter().any(|image| unchanged(image, current))).then_some(images)
 }
 
-async fn scan_all(input: &Input<'_>, images: Vec<ImageRef>) -> Option<Vec<(ImageRef, Arc<Report>)>> {
+async fn scan_all(input: &Input<'_>, images: Vec<ImageRef>) -> Result<Option<Vec<(ImageRef, Arc<Report>)>>> {
     let mut scanned = Vec::new();
     for image in images {
         match input.ctx.scan(input.policy, &engine::reference(&image)).await {
             Ok(report) => scanned.push((image, report)),
+            Err(error) if unavailable(&error).is_some() => return Err(error),
             Err(error) => {
                 warn!(image = %image, error = %format!("{error:#}"), "skipping a chart version whose image could not be scanned");
-                return None;
+                return Ok(None);
             }
         }
     }
-    Some(scanned)
+    Ok(Some(scanned))
 }
 
 fn assess(baseline: &Report, chart_version: &str, version: &str, scanned: Vec<(ImageRef, Arc<Report>)>) -> Option<ChartCandidate> {
@@ -303,9 +304,15 @@ fn chart_text(chart: &ChartRef, version: &str, short: &str) -> (String, String) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{LocationForm, ObjectRef};
-    use crate::modules::actions::image_bump::tests::{NEW, OLD, assert_public, files};
+    use crate::api::{Evidence, LocationForm, ObjectRef, Target};
+    use crate::context::tests::{OFFLINE, context};
+    use crate::modules::Snapshot;
+    use crate::modules::actions::image_bump::tests::{NEW, OLD, assert_public, files, policy};
     use crate::tools::plan::tests::report;
+
+    const SCANNER: &str = r#"[ "$1" = db ] && exit 0
+case "$1" in *broken*) echo "manifest unknown" >&2; exit 1;; esac
+echo '{"matches":[]}'"#;
 
     const OCI_REPOSITORY: &str = "---\n# yaml-language-server: $schema=https://example.invalid/ocirepository_v1.json\napiVersion: source.toolkit.fluxcd.io/v1\nkind: OCIRepository\nmetadata:\n  name: prowlarr\nspec:\n  interval: 15m\n  ref:\n    tag: 5.3.0\n  url: oci://ghcr.io/bjw-s-labs/helm/app-template\n";
     const OCI_RELEASE: &str = "---\napiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: &app prowlarr\nspec:\n  chartRef:\n    kind: OCIRepository\n    name: *app\n  values:\n    controllers:\n      prowlarr:\n        containers:\n          app:\n            env:\n              TZ: Europe/Warsaw\n";
@@ -441,6 +448,26 @@ mod tests {
         );
         assert_eq!(options[0].chart_version.as_deref(), Some("5.4.0"));
         assert_eq!(options[0].notes[0], "chart minor update");
+    }
+
+    #[tokio::test]
+    async fn chart_scans_stop_while_the_database_is_missing() {
+        let offline = tempfile::tempdir().unwrap();
+        let waiting = context(offline.path(), OFFLINE);
+        let policy = policy(false);
+        let target = Target::image("ghcr.io/home-operations/prowlarr");
+        let snapshot = Snapshot { sha: "abc".into(), files: repo() };
+        let evidence = Evidence::default();
+        let input = Input { ctx: &waiting, policy: &policy, name: "prowlarr-0a1b2c3d4e", target: &target, findings: &[], snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[] };
+        let images = vec![image("ghcr.io/home-operations/prowlarr:3.2.0.5840")];
+        let error = scan_all(&input, images.clone()).await.unwrap_err();
+        assert!(unavailable(&error).is_some(), "{error:#}");
+        let online = tempfile::tempdir().unwrap();
+        let ready = context(online.path(), SCANNER);
+        let input = Input { ctx: &ready, ..input };
+        let scanned = scan_all(&input, images).await.unwrap().expect("the image is scanned");
+        assert_eq!(scanned.len(), 1);
+        assert!(scan_all(&input, vec![image("ghcr.io/home-operations/broken:1")]).await.unwrap().is_none());
     }
 
     #[test]

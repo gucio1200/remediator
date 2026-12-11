@@ -234,6 +234,10 @@ impl std::fmt::Display for Unavailable {
 
 impl std::error::Error for Unavailable {}
 
+pub fn unavailable(error: &anyhow::Error) -> Option<&Unavailable> {
+    error.chain().find_map(|cause| cause.downcast_ref::<Unavailable>())
+}
+
 #[derive(Clone)]
 pub struct Scanner {
     pub binary: PathBuf,
@@ -243,7 +247,7 @@ pub struct Scanner {
 
 impl Scanner {
     pub async fn scan(&self, reference: &str) -> Result<Report> {
-        let scratch = self.scratch.join(SCANS.fetch_add(1, Ordering::Relaxed).to_string());
+        let scratch = self.scratch.join(format!("{}-{}", std::process::id(), SCANS.fetch_add(1, Ordering::Relaxed)));
         tokio::fs::create_dir_all(&scratch).await.with_context(|| format!("create {}", scratch.display()))?;
         let report = self.run(reference, &scratch).await;
         remove(&scratch).await;
@@ -339,7 +343,7 @@ pub async fn remove(path: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     pub fn sample(entries: &[(&str, &str, &str, &str, bool)]) -> String {
@@ -443,7 +447,7 @@ mod tests {
         assert!(advisories[0].summary.ends_with('…'));
     }
 
-    fn tool(dir: &Path, body: &str) -> PathBuf {
+    pub fn tool(dir: &Path, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("grype");
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -469,8 +473,21 @@ echo '{"matches":[]}'"#,
         let report = scanner.scan("docker.io/library/alpine:3").await.unwrap();
         assert!(report.findings.is_empty());
         let scratch = used(root.path());
-        assert!(scratch.starts_with(root.path().join("scans")));
+        assert_eq!(scratch.parent(), Some(root.path().join("scans").as_path()));
+        let name = scratch.file_name().unwrap().to_string_lossy().into_owned();
+        let (process, number) = name.split_once('-').expect("the directory is named after the process and the scan");
+        assert_eq!(process, std::process::id().to_string());
+        assert!(number.parse::<u64>().is_ok(), "{name}");
         assert!(!scratch.exists());
+        scanner.scan("docker.io/library/alpine:3").await.unwrap();
+        assert_ne!(used(root.path()), scratch);
+    }
+
+    #[test]
+    fn the_database_wait_is_found_behind_context() {
+        let error = anyhow::Error::new(Unavailable("network down".into())).context("scanning ghcr.io/example/app:1").context("ImageBump options");
+        assert_eq!(unavailable(&error).map(ToString::to_string).as_deref(), Some("Waiting for the vulnerability database: network down"));
+        assert!(unavailable(&anyhow::anyhow!("grype failed on ghcr.io/example/app:1: manifest unknown")).is_none());
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ use crate::tools::image::ImageRef;
 use crate::tools::plan::{self, Decision, Scanned};
 use crate::tools::registry::Registry;
 use crate::tools::repo::{self, Files, Occurrence};
-use crate::tools::scan::{Report, Scanner};
+use crate::tools::scan::{Report, Scanner, unavailable};
 use crate::tools::version::{self, Jump};
 
 pub const PATCHED_SUFFIX: &str = "-patched";
@@ -132,15 +132,23 @@ where
     Scan: Fn(String) -> Pending,
     Pending: Future<Output = Result<Arc<Report>>>,
 {
+    let mut found = candidates(registry, current).await?;
+    found.retain(|candidate| wanted(candidate));
+    scan_each(current, found, scan).await
+}
+
+async fn scan_each<Scan, Pending>(current: &Current, candidates: Vec<Candidate>, scan: Scan) -> Result<Vec<Scanned>>
+where
+    Scan: Fn(String) -> Pending,
+    Pending: Future<Output = Result<Arc<Report>>>,
+{
     let mut scanned = Vec::new();
-    for candidate in candidates(registry, current).await? {
-        if !wanted(&candidate) {
-            continue;
-        }
+    for candidate in candidates {
         let reference = format!("{}@{}", current.upstream.name(), candidate.digest);
         info!(image = %current.upstream.name(), tag = %candidate.tag, "scanning candidate");
         match scan(reference.clone()).await {
             Ok(report) => scanned.push(Scanned { tag: candidate.tag, digest: candidate.digest, jump: candidate.jump, report }),
+            Err(error) if unavailable(&error).is_some() => return Err(error),
             Err(error) => warn!(image = %reference, error = %format!("{error:#}"), "skipping a candidate that could not be scanned"),
         }
     }
@@ -221,5 +229,30 @@ mod tests {
         assert_eq!(reference(&image), format!("ghcr.io/x/app@{DIGEST}"));
         assert_eq!(reference(&ImageRef { digest: None, ..image.clone() }), "ghcr.io/x/app:1.2.0");
         assert_eq!(image_target(&image).to_string(), image.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_missing_database_stops_candidate_scans() {
+        let current = Current::new(ImageRef::parse(&format!("ghcr.io/x/app:1.2.0@{DIGEST}")).unwrap(), None);
+        let candidate = |tag: &str| Candidate { tag: tag.into(), digest: format!("sha256:{tag}"), jump: Jump::Minor };
+        let found = vec![candidate("1.2.1"), candidate("1.3.0")];
+        let scanned = scan_each(&current, found.clone(), |reference| async move {
+            if reference.ends_with("1.2.1") {
+                bail!("grype failed on {reference}: manifest unknown");
+            }
+            Ok(Arc::new(Report::default()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(scanned.iter().map(|scanned| scanned.tag.as_str()).collect::<Vec<_>>(), vec!["1.3.0"]);
+        let tried = std::cell::Cell::new(0);
+        let error = scan_each(&current, found, |_| {
+            tried.set(tried.get() + 1);
+            async { Err(anyhow::Error::new(crate::tools::scan::Unavailable("network down".into())).context("scanning")) }
+        })
+        .await
+        .unwrap_err();
+        assert!(unavailable(&error).is_some());
+        assert_eq!(tried.get(), 1);
     }
 }

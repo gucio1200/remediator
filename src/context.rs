@@ -163,6 +163,11 @@ impl Context {
         self.database_updater().clean().await;
     }
 
+    pub async fn ready_to_scan(&self) -> anyhow::Result<()> {
+        drop(self.database().await?);
+        Ok(())
+    }
+
     async fn database(&self) -> anyhow::Result<RwLockReadGuard<'_, Freshness>> {
         let state = self.database.read().await;
         let state = if state.current() {
@@ -317,4 +322,69 @@ pub fn current<K: Resource>(object: &K, observed: Option<i64>) -> bool {
 
 pub fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::tools::scan::tests::tool;
+    use crate::tools::scan::unavailable;
+
+    pub const OFFLINE: &str = r#"[ "$1" = db ] || exit 3
+echo "network down" >&2
+exit 1"#;
+
+    pub fn context(root: &Path, grype: &str) -> Context {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let settings = Settings {
+            namespace: "remediator".into(),
+            policy: "default".into(),
+            instance: None,
+            grype: tool(root, &format!("echo \"$*\" >> \"$(dirname \"$0\")/calls\"\n{grype}")),
+            grype_cache: Some(cache),
+            workdir: root.join("work"),
+            resync: Duration::from_secs(900),
+            metrics_port: 0,
+            controllers: Vec::new(),
+        };
+        let client = Client::try_from(kube::Config::new("http://127.0.0.1:9".parse().unwrap())).unwrap();
+        Context::new(client, settings, Arc::new(Metrics::new()))
+    }
+
+    pub fn calls(root: &Path) -> Vec<String> {
+        std::fs::read_to_string(root.join("calls")).unwrap_or_default().lines().map(String::from).collect()
+    }
+
+    #[tokio::test]
+    async fn scans_wait_while_no_database_is_installed() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = context(root.path(), OFFLINE);
+        let error = ctx.ready_to_scan().await.unwrap_err();
+        assert_eq!(unavailable(&error).map(ToString::to_string).as_deref(), Some("Waiting for the vulnerability database: grype db update failed: network down"));
+        assert!(ctx.database.try_write().is_ok());
+        let policy = RemediationPolicy::new("default", Default::default());
+        let error = ctx.scan(&policy, "docker.io/library/alpine:3").await.unwrap_err();
+        assert!(unavailable(&error).is_some());
+        assert!(ctx.ready_to_scan().await.is_err());
+        assert_eq!(calls(root.path()), vec!["db update"]);
+    }
+
+    #[tokio::test]
+    async fn scans_go_ahead_with_a_fresh_or_an_old_database() {
+        let fresh = tempfile::tempdir().unwrap();
+        let ctx = context(fresh.path(), "exit 0");
+        ctx.ready_to_scan().await.unwrap();
+        assert!(ctx.database.try_write().is_ok());
+        let old = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(old.path().join("cache/6")).unwrap();
+        std::fs::write(old.path().join("cache/6/vulnerability.db"), b"").unwrap();
+        let ctx = context(old.path(), OFFLINE);
+        ctx.ready_to_scan().await.unwrap();
+        assert!(ctx.database.try_write().is_ok());
+        assert_eq!(calls(old.path()), vec!["db update"]);
+    }
 }

@@ -41,6 +41,7 @@ pub async fn investigate(ctx: &Context, research: &Research) -> Result<ResearchS
             if images.is_empty() {
                 return Ok(failed(format!("No finding names an image of {}", wanted.name())));
             }
+            ctx.ready_to_scan().await?;
             images
         }
         TargetType::Workload if workloads.is_empty() => return Ok(failed("The target names no workload")),
@@ -90,7 +91,7 @@ pub async fn investigate(ctx: &Context, research: &Research) -> Result<ResearchS
             evidence: &evidence,
             rejected: &research.spec.rejected,
         };
-        options::collect(&input, &mut notes).await
+        options::collect(&input, &mut notes).await?
     };
     Ok(ResearchStatus {
         phase: StepPhase::Completed,

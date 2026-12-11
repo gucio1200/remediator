@@ -1268,6 +1268,9 @@ spec:
                 - Completed
                 - Failed
                 type: string
+              retryAt:
+                nullable: true
+                type: string
             type: object
         required:
         - spec

@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use futures::StreamExt;
 use kube::ResourceExt;
 use kube::runtime::controller::{self, Action, Controller};
@@ -11,11 +12,13 @@ use tracing::info;
 use crate::api::{Research, ResearchStatus, StepPhase};
 use crate::context::{Context, Error, current, now};
 use crate::research;
-use crate::tools::scan::Unavailable;
+use crate::tools::scan::{Unavailable, unavailable};
 
 const STARTED: &str = "Collecting evidence";
 const ATTEMPTS: u32 = 5;
 const DATABASE_WAIT: Duration = Duration::from_secs(60);
+const RETRY_DELAY: Duration = Duration::from_secs(60);
+const RETRY_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 pub async fn run(ctx: Arc<Context>) {
     Controller::new(ctx.api::<Research>(), watcher::Config::default())
@@ -57,10 +60,13 @@ async fn refresh(ctx: &Context, cached: &Research) -> anyhow::Result<Action> {
     let Some(object) = latest.filter(outdated) else {
         return Ok(Action::await_change());
     };
+    if let Some(wait) = remaining(&object, Utc::now()) {
+        return Ok(Action::requeue(wait));
+    }
     let generation = object.metadata.generation;
-    let attempts = match object.status.as_ref() {
-        Some(status) if status.phase == StepPhase::Running && status.observed_generation == generation => status.attempts,
-        _ => {
+    let attempts = match resumed(&object) {
+        Some(status) => status.attempts,
+        None => {
             ctx.apply_status::<Research, _>(&name, &started(generation)).await?;
             0
         }
@@ -68,12 +74,11 @@ async fn refresh(ctx: &Context, cached: &Research) -> anyhow::Result<Action> {
     let mut status = match research::investigate(ctx, &object).await {
         Ok(status) => status,
         Err(error) => {
-            let paused = error.chain().find_map(|cause| cause.downcast_ref::<Unavailable>()).map(|unavailable| waiting(generation, attempts, unavailable));
-            if let Some(status) = paused {
-                ctx.apply_status::<Research, _>(&name, &status).await?;
+            if let Some(cause) = unavailable(&error) {
+                ctx.apply_status::<Research, _>(&name, &waiting(generation, attempts, cause, Utc::now())).await?;
                 return Ok(Action::requeue(DATABASE_WAIT));
             }
-            let status = retried(generation, attempts + 1, &error);
+            let status = retried(generation, attempts + 1, &error, Utc::now());
             ctx.apply_status::<Research, _>(&name, &status).await?;
             if status.phase == StepPhase::Failed {
                 info!(research = %name, attempts = status.attempts, "research gave up");
@@ -89,24 +94,49 @@ async fn refresh(ctx: &Context, cached: &Research) -> anyhow::Result<Action> {
     Ok(Action::await_change())
 }
 
-fn waiting(generation: Option<i64>, attempts: u32, unavailable: &Unavailable) -> ResearchStatus {
+fn resumed(research: &Research) -> Option<&ResearchStatus> {
+    research.status.as_ref().filter(|status| status.phase == StepPhase::Running && status.observed_generation == research.metadata.generation)
+}
+
+fn remaining(research: &Research, now: DateTime<Utc>) -> Option<Duration> {
+    let retry_at = resumed(research)?.retry_at.as_deref()?;
+    let at = DateTime::parse_from_rfc3339(retry_at).ok()?.with_timezone(&Utc);
+    (at - now).to_std().ok().filter(|left| !left.is_zero())
+}
+
+fn backoff(attempts: u32) -> Duration {
+    RETRY_DELAY.saturating_mul(2u32.saturating_pow(attempts.saturating_sub(1))).min(RETRY_LIMIT)
+}
+
+fn after(now: DateTime<Utc>, wait: Duration) -> Option<String> {
+    let at = now.checked_add_signed(TimeDelta::from_std(wait).ok()?)?;
+    Some(stamp(at))
+}
+
+fn stamp(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn waiting(generation: Option<i64>, attempts: u32, cause: &Unavailable, now: DateTime<Utc>) -> ResearchStatus {
     ResearchStatus {
         observed_generation: generation,
         phase: StepPhase::Running,
-        message: Some(unavailable.to_string()),
+        message: Some(cause.to_string()),
         attempts,
+        retry_at: after(now, DATABASE_WAIT),
         ..ResearchStatus::default()
     }
 }
 
-fn retried(generation: Option<i64>, attempts: u32, error: &anyhow::Error) -> ResearchStatus {
+fn retried(generation: Option<i64>, attempts: u32, error: &anyhow::Error, now: DateTime<Utc>) -> ResearchStatus {
     let failed = attempts >= ATTEMPTS;
     ResearchStatus {
         observed_generation: generation,
         phase: if failed { StepPhase::Failed } else { StepPhase::Running },
         message: Some(format!("Attempt {attempts} of {ATTEMPTS} failed: {error:#}")),
         attempts,
-        completed_at: failed.then(now),
+        completed_at: failed.then(|| stamp(now)),
+        retry_at: if failed { None } else { after(now, backoff(attempts)) },
         ..ResearchStatus::default()
     }
 }
@@ -126,6 +156,10 @@ mod tests {
 
     fn status(generation: i64, phase: StepPhase) -> Option<ResearchStatus> {
         Some(ResearchStatus { observed_generation: Some(generation), phase, ..ResearchStatus::default() })
+    }
+
+    fn at(seconds: i64) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-11T10:00:00Z").unwrap().with_timezone(&Utc) + TimeDelta::seconds(seconds)
     }
 
     #[test]
@@ -148,32 +182,65 @@ mod tests {
         assert_eq!(running.observed_generation, Some(3));
         assert_eq!(running.message.as_deref(), Some(STARTED));
         assert!(running.options.is_empty() && running.locations.is_empty() && running.evidence_hash.is_none());
+        assert!(running.retry_at.is_none());
     }
 
     #[test]
     fn failures_retry_and_then_settle() {
         let error = anyhow::anyhow!("GitHub is unreachable");
-        let first = retried(Some(4), 1, &error);
+        let first = retried(Some(4), 1, &error, at(0));
         assert_eq!(first.phase, StepPhase::Running);
         assert_eq!(first.attempts, 1);
         assert!(first.completed_at.is_none());
+        assert_eq!(first.retry_at, Some(stamp(at(60))));
         assert!(outdated(&research(Some(4), Some(first))));
-        let last = retried(Some(4), ATTEMPTS, &error);
+        let last = retried(Some(4), ATTEMPTS, &error, at(0));
         assert_eq!(last.phase, StepPhase::Failed);
         assert_eq!(last.message.as_deref(), Some("Attempt 5 of 5 failed: GitHub is unreachable"));
-        assert!(last.completed_at.is_some());
+        assert_eq!(last.completed_at, Some(stamp(at(0))));
+        assert!(last.retry_at.is_none());
         assert!(!outdated(&research(Some(4), Some(last))));
+    }
+
+    #[test]
+    fn retries_back_off_up_to_a_limit() {
+        let error = anyhow::anyhow!("GitHub is unreachable");
+        let schedule: Vec<Option<String>> = (1..=ATTEMPTS).map(|attempts| retried(Some(4), attempts, &error, at(0)).retry_at).collect();
+        assert_eq!(schedule, vec![Some(stamp(at(60))), Some(stamp(at(120))), Some(stamp(at(240))), Some(stamp(at(480))), None]);
+        assert_eq!(backoff(0), RETRY_DELAY);
+        assert_eq!(backoff(4), Duration::from_secs(480));
+        assert_eq!(backoff(5), RETRY_LIMIT);
+        assert_eq!(backoff(u32::MAX), RETRY_LIMIT);
+    }
+
+    #[test]
+    fn a_scheduled_retry_waits_until_it_is_due() {
+        let error = anyhow::anyhow!("GitHub is unreachable");
+        let retry = retried(Some(4), 2, &error, at(0));
+        assert_eq!(remaining(&research(Some(4), Some(retry.clone())), at(1)), Some(Duration::from_secs(119)));
+        assert_eq!(remaining(&research(Some(4), Some(retry.clone())), at(120)), None);
+        assert_eq!(remaining(&research(Some(4), Some(retry.clone())), at(600)), None);
+        assert_eq!(remaining(&research(Some(5), Some(retry.clone())), at(1)), None);
+        let failed = ResearchStatus { phase: StepPhase::Failed, ..retry.clone() };
+        assert_eq!(remaining(&research(Some(4), Some(failed)), at(1)), None);
+        let unreadable = ResearchStatus { retry_at: Some("soon".into()), ..retry };
+        assert_eq!(remaining(&research(Some(4), Some(unreadable)), at(1)), None);
+        assert_eq!(remaining(&research(Some(4), Some(started(Some(4)))), at(1)), None);
+        assert_eq!(remaining(&research(Some(4), None), at(1)), None);
     }
 
     #[test]
     fn a_missing_database_waits_without_using_an_attempt() {
         let error = anyhow::Error::new(Unavailable("unable to download db: connection reset by peer".into())).context("scanning ghcr.io/example/app:1");
-        let unavailable = error.chain().find_map(|cause| cause.downcast_ref::<Unavailable>()).expect("the database error is found");
-        let status = waiting(Some(4), 2, unavailable);
+        let cause = unavailable(&error).expect("the database error is found");
+        let status = waiting(Some(4), 2, cause, at(0));
         assert_eq!(status.phase, StepPhase::Running);
         assert_eq!(status.attempts, 2);
         assert_eq!(status.message.as_deref(), Some("Waiting for the vulnerability database: unable to download db: connection reset by peer"));
         assert!(status.completed_at.is_none());
+        assert_eq!(status.retry_at, Some(stamp(at(60))));
+        assert_eq!(remaining(&research(Some(4), Some(status.clone())), at(45)), Some(Duration::from_secs(15)));
         assert!(outdated(&research(Some(4), Some(status))));
+        assert!(unavailable(&anyhow::anyhow!("GitHub is unreachable")).is_none());
     }
 }
