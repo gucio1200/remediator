@@ -1,13 +1,19 @@
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
+use tracing::debug;
 
+use super::chart_bump::{Release, release_of};
 use super::image_bump::{disabled, image_of, release_notes, running_images, scan_candidates};
 use super::{ActionModule, Input, Rendered};
 use crate::api::{ActionKind, Decision, ImageTarget, Location, LocationForm, ReleaseNote, RemediationOption, ValueChange};
+use crate::controllers::verification::deployed_as;
 use crate::tools::engine::{self, Candidate, Current};
 use crate::tools::image::ImageRef;
 use crate::tools::plan::{self, Scanned};
+use crate::tools::repo::Files;
+use crate::tools::render;
 use crate::tools::version::Jump;
+use crate::tools::yamledit;
 
 pub struct ValuesImageOverride;
 
@@ -30,7 +36,12 @@ impl ActionModule for ValuesImageOverride {
         let current = Current::new(image, None);
         let baseline = input.ctx.scan(input.policy, &engine::reference(&current.image)).await?;
         let scanned = scan_candidates(input, &current, |candidate| worth_overriding(candidate, input.rejected)).await?;
-        Ok(override_options(&site, &current, plan::preferred(&baseline, scanned, false)))
+        let preferred = plan::preferred(&baseline, scanned, false);
+        let pin = match preferred.first() {
+            Some(first) => pin_for(input, &site, &current, first).await,
+            None => Pin::Tag,
+        };
+        Ok(override_options(&site, &current, preferred, pin))
     }
 
     async fn render(&self, input: &Input<'_>, option: &RemediationOption, _decision: Option<&Decision>) -> Result<Rendered> {
@@ -49,14 +60,75 @@ struct Site {
     file: String,
     document: String,
     values_path: String,
+    location: Location,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pin {
+    Tag,
+    InTag,
+    Digest,
 }
 
 fn chart_default(locations: &[Location]) -> Option<Site> {
     locations.iter().filter(|location| location.form == LocationForm::ChartDefault).find_map(|location| {
         let owner = location.owner.as_ref().filter(|owner| owner.kind == "HelmRelease")?;
         let values_path = location.values_path.as_deref().map(|path| path.trim_matches('.')).filter(|path| !path.is_empty())?;
-        Some(Site { file: location.path.clone(), document: format!("HelmRelease/{}", owner.name), values_path: values_path.to_string() })
+        Some(Site {
+            file: location.path.clone(),
+            document: format!("HelmRelease/{}", owner.name),
+            values_path: values_path.to_string(),
+            location: location.clone(),
+        })
     })
+}
+
+async fn pin_for(input: &Input<'_>, site: &Site, current: &Current, candidate: &Scanned) -> Pin {
+    let (Some(chart), Some(content)) = (site.location.chart.as_ref(), input.snapshot.files.get(&site.file)) else {
+        return Pin::Tag;
+    };
+    let target = target_of(current, candidate, true);
+    for pin in [Pin::InTag, Pin::Digest] {
+        let Some(release) = overridden(site, content, &current.image, &target, pin) else {
+            continue;
+        };
+        match render::helm_template(chart, &release.values, &release.name, &release.namespace).await {
+            Ok(manifests) if pinned(&manifests, &target) => return pin,
+            Ok(_) => {}
+            Err(error) => {
+                debug!(chart = %chart.name, error = %format!("{error:#}"), "the chart could not be rendered with a pinned image");
+                return Pin::Tag;
+            }
+        }
+    }
+    Pin::Tag
+}
+
+fn overridden(site: &Site, content: &str, current: &ImageRef, target: &ImageTarget, pin: Pin) -> Option<Release> {
+    let mut text = content.to_string();
+    for change in changes(site, current, target, pin) {
+        text = yamledit::set(&text, change.document.as_deref(), &change.key, &change.value).ok()?;
+    }
+    release_of(&Files::from([(site.file.clone(), text)]), &site.location)
+}
+
+fn pinned(manifests: &str, target: &ImageTarget) -> bool {
+    let (Some(tag), Some(digest)) = (target.tag.as_deref(), target.digest.as_deref()) else {
+        return false;
+    };
+    let marker = format!("{tag}@");
+    let mut lines = manifests.lines().filter(|line| line.contains(digest) || line.contains(&marker)).peekable();
+    lines.peek().is_some() && lines.all(|line| image_line(line).is_some_and(|image| deployed_as(target, &image)))
+}
+
+fn image_line(line: &str) -> Option<ImageRef> {
+    let line = line.trim_start();
+    let value = line.strip_prefix("- ").unwrap_or(line).trim_start().strip_prefix("image:")?;
+    ImageRef::parse(value.trim().trim_matches(['"', '\'']))
+}
+
+fn target_of(current: &Current, candidate: &Scanned, digest: bool) -> ImageTarget {
+    ImageTarget { name: current.upstream.name(), tag: Some(candidate.tag.clone()), digest: digest.then(|| candidate.digest.clone()) }
 }
 
 fn override_id(tag: &str) -> String {
@@ -67,17 +139,17 @@ fn worth_overriding(candidate: &Candidate, rejected: &[String]) -> bool {
     candidate.jump != Jump::Rebuild && !rejected.contains(&override_id(&candidate.tag))
 }
 
-fn override_options(site: &Site, current: &Current, preferred: Vec<Scanned>) -> Vec<RemediationOption> {
+fn override_options(site: &Site, current: &Current, preferred: Vec<Scanned>, pin: Pin) -> Vec<RemediationOption> {
     preferred
         .into_iter()
         .enumerate()
         .map(|(position, candidate)| {
-            let target = ImageTarget { name: current.upstream.name(), tag: Some(candidate.tag.clone()), digest: Some(candidate.digest.clone()) };
+            let target = target_of(current, &candidate, pin != Pin::Tag);
             RemediationOption {
                 id: override_id(&candidate.tag),
                 action: ActionKind::ValuesImageOverride,
                 base: Some(engine::image_target(&current.image)),
-                changes: changes(site, &current.image, &target),
+                changes: changes(site, &current.image, &target, pin),
                 target: Some(target),
                 requires_analyst: candidate.jump == Jump::Major,
                 scan: Some(candidate.report.summary()),
@@ -89,7 +161,7 @@ fn override_options(site: &Site, current: &Current, preferred: Vec<Scanned>) -> 
         .collect()
 }
 
-fn changes(site: &Site, current: &ImageRef, target: &ImageTarget) -> Vec<ValueChange> {
+fn changes(site: &Site, current: &ImageRef, target: &ImageTarget, pin: Pin) -> Vec<ValueChange> {
     let change = |field: &str, value: &str| ValueChange {
         file: site.file.clone(),
         document: Some(site.document.clone()),
@@ -97,7 +169,12 @@ fn changes(site: &Site, current: &ImageRef, target: &ImageTarget) -> Vec<ValueCh
         value: value.to_string(),
         reason: String::new(),
     };
-    let mut changes = vec![change("tag", target.tag.as_deref().unwrap_or_default())];
+    let tag = target.tag.as_deref().unwrap_or_default();
+    let mut changes = match (pin, target.digest.as_deref()) {
+        (Pin::InTag, Some(digest)) => vec![change("tag", &format!("{tag}@{digest}"))],
+        (Pin::Digest, Some(digest)) => vec![change("tag", tag), change("digest", digest)],
+        _ => vec![change("tag", tag)],
+    };
     if target.name != current.name() {
         changes.push(change("repository", &target.name));
     }
@@ -156,7 +233,7 @@ mod tests {
         let site = chart_default(&[location(LocationForm::ChartDefault, "HelmRelease", Some("image"))]).unwrap();
         let baseline = report(&[("A", "apk", true), ("B", "go-module", true)]);
         let candidates = vec![scanned("3.0.1", Jump::Major, report(&[])), scanned("2.2.30", Jump::Patch, report(&[("B", "go-module", true)]))];
-        let options = override_options(&site, &current(), plan::preferred(&baseline, candidates, false));
+        let options = override_options(&site, &current(), plan::preferred(&baseline, candidates, false), Pin::Tag);
         let ids: Vec<&str> = options.iter().map(|option| option.id.as_str()).collect();
         assert_eq!(ids, vec!["override:3.0.1", "override:2.2.30"]);
         assert!(options[0].requires_analyst);
@@ -172,15 +249,70 @@ mod tests {
                 reason: String::new(),
             }]
         );
+        assert_eq!(options[1].target.as_ref().and_then(|target| target.digest.clone()), None);
+    }
+
+    #[test]
+    fn an_override_counts_as_deployed() {
+        let site = chart_default(&[location(LocationForm::ChartDefault, "HelmRelease", Some("image"))]).unwrap();
+        let baseline = report(&[("A", "apk", true)]);
+        let options = override_options(&site, &current(), plan::preferred(&baseline, vec![scanned("2.2.30", Jump::Patch, report(&[]))], false), Pin::Tag);
+        let option = &options[0];
+        let target = option.target.clone().unwrap();
+        let tag = &option.changes.iter().find(|change| change.key.ends_with(".tag")).unwrap().value;
+        let rendered = ImageRef::parse(&format!("{}:{tag}", target.name)).unwrap();
+        assert!(deployed_as(&target, &rendered), "verification waits for {target}, the chart renders {rendered}");
+    }
+
+    #[test]
+    fn pinned_overrides_count_as_deployed() {
+        let site = chart_default(&[location(LocationForm::ChartDefault, "HelmRelease", Some("image"))]).unwrap();
+        let candidate = Scanned { digest: NEW.into(), ..scanned("2.2.30", Jump::Patch, report(&[])) };
+        let value = |option: &RemediationOption, field: &str| option.changes.iter().find(|change| change.key.ends_with(field)).map(|change| change.value.clone());
+        let in_tag = override_options(&site, &current(), vec![candidate.clone()], Pin::InTag).remove(0);
+        let target = in_tag.target.clone().unwrap();
+        assert_eq!(target.digest.as_deref(), Some(NEW));
+        assert_eq!(value(&in_tag, ".tag"), Some(format!("2.2.30@{NEW}")));
+        assert!(deployed_as(&target, &ImageRef::parse(&format!("{}:{}", target.name, value(&in_tag, ".tag").unwrap())).unwrap()));
+        let split = override_options(&site, &current(), vec![candidate], Pin::Digest).remove(0);
+        assert_eq!(value(&split, ".tag").as_deref(), Some("2.2.30"));
+        assert_eq!(value(&split, ".digest").as_deref(), Some(NEW));
+        assert!(deployed_as(&target, &ImageRef::parse(&format!("{}@{NEW}", target.name)).unwrap()));
+    }
+
+    #[test]
+    fn pinning_needs_the_digest_in_the_image_fields_only() {
+        let target = ImageTarget { name: "ghcr.io/emqx/emqx-operator".into(), tag: Some("2.2.30".into()), digest: Some(NEW.into()) };
+        let image = format!("ghcr.io/emqx/emqx-operator:2.2.30@{NEW}");
+        assert!(pinned(&format!("spec:\n  containers:\n    - name: manager\n      image: \"{image}\"\n"), &target));
+        assert!(pinned(&format!("containers:\n- image: {image}\n  name: manager\n"), &target));
+        assert!(!pinned("containers:\n- image: ghcr.io/emqx/emqx-operator:2.2.30\n", &target));
+        let label = format!("metadata:\n  labels:\n    app.kubernetes.io/version: \"{}\"\n", &format!("2.2.30@{NEW}")[..63]);
+        assert!(!pinned(&format!("{label}spec:\n  containers:\n    - image: {image}\n"), &target));
+        assert!(!pinned(&format!("containers:\n- image: ghcr.io/emqx/other:2.2.30@{NEW}\n"), &target));
+        assert!(!pinned(&format!("containers:\n- image: {image}\n"), &ImageTarget { digest: None, ..target }));
+    }
+
+    #[test]
+    fn the_override_is_rendered_from_the_release_values() {
+        let site = chart_default(&[location(LocationForm::ChartDefault, "HelmRelease", Some("image"))]).unwrap();
+        let release = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: emqx-operator\n  namespace: database\nspec:\n  values:\n    replicaCount: 1\n";
+        let target = ImageTarget { name: "ghcr.io/emqx/emqx-operator".into(), tag: Some("2.2.30".into()), digest: Some(NEW.into()) };
+        let rendered = overridden(&site, release, &current().image, &target, Pin::InTag).unwrap();
+        assert_eq!((rendered.name.as_str(), rendered.namespace.as_str()), ("emqx-operator", "database"));
+        assert!(rendered.values.contains(&format!("2.2.30@{NEW}")), "{}", rendered.values);
+        assert!(rendered.values.contains("replicaCount: 1"), "{}", rendered.values);
+        let split = overridden(&site, release, &current().image, &target, Pin::Digest).unwrap();
+        assert!(split.values.contains(&format!("digest: {NEW}")), "{}", split.values);
     }
 
     #[test]
     fn repository_changes_only_with_a_new_name() {
-        let site = Site { file: "f.yaml".into(), document: "HelmRelease/app".into(), values_path: "image".into() };
+        let site = Site { file: "f.yaml".into(), document: "HelmRelease/app".into(), values_path: "image".into(), location: Location::default() };
         let same = ImageTarget { name: "ghcr.io/emqx/emqx-operator".into(), tag: Some("2.2.30".into()), digest: Some(NEW.into()) };
-        assert_eq!(changes(&site, &current().image, &same).len(), 1);
+        assert_eq!(changes(&site, &current().image, &same, Pin::Tag).len(), 1);
         let renamed = ImageTarget { name: "ghcr.io/gucio1200/patched/ghcr.io/emqx/emqx-operator".into(), ..same };
-        let keys: Vec<String> = changes(&site, &current().image, &renamed).into_iter().map(|change| change.key).collect();
+        let keys: Vec<String> = changes(&site, &current().image, &renamed, Pin::Tag).into_iter().map(|change| change.key).collect();
         assert_eq!(keys, vec!["spec.values.image.tag", "spec.values.image.repository"]);
     }
 

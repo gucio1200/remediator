@@ -260,7 +260,7 @@ fn missing_images(template: Option<&PodSpec>, expected: &[ImageTarget]) -> Vec<S
     expected.iter().filter(|wanted| !deployed.iter().any(|image| deployed_as(wanted, image))).map(ToString::to_string).collect()
 }
 
-fn deployed_as(wanted: &ImageTarget, image: &ImageRef) -> bool {
+pub(crate) fn deployed_as(wanted: &ImageTarget, image: &ImageRef) -> bool {
     let same_name = ImageRef::parse(&wanted.name).is_some_and(|name| name.name() == image.name());
     same_name
         && match (&wanted.digest, &wanted.tag) {
