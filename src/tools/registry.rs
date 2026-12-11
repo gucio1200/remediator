@@ -1,76 +1,367 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::sync::Mutex;
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use oci_client::client::{ClientConfig, ClientProtocol};
-use oci_client::secrets::RegistryAuth;
-use oci_client::{Client, Reference};
+use anyhow::{Context, Result, anyhow, bail};
+use reqwest::header::{ACCEPT, WWW_AUTHENTICATE};
+use reqwest::redirect::{Attempt, Policy};
+use reqwest::{Method, Response, StatusCode, Url};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
-use crate::tools::image::ImageRef;
+use crate::tools::endpoint::read_limited;
+use crate::tools::image::{self, ImageRef};
 
 const PAGE: usize = 1000;
 const MAX_TAGS: usize = 20000;
+const MAX_PAGES: usize = 40;
+const REDIRECTS: usize = 5;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const CALL_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_MANIFEST: usize = 4 << 20;
+const MAX_CONFIG: usize = 8 << 20;
+const MAX_TAG_PAGE: usize = 32 << 20;
+const MAX_TOKEN: usize = 256 << 10;
+const MAX_ERROR: usize = 64 << 10;
+const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
+const TOKEN_HOSTS: [(&str, &str); 5] = [
+    ("docker.io", "auth.docker.io"),
+    ("lscr.io", "ghcr.io"),
+    ("registry.gitlab.com", "gitlab.com"),
+    ("docker.elastic.co", "docker-auth.elastic.co"),
+    ("registry.developers.crunchydata.com", "registry-auth.developers.crunchydata.com"),
+];
+const ERROR_CODES: [&str; 14] = [
+    "BLOB_UNKNOWN",
+    "BLOB_UPLOAD_INVALID",
+    "BLOB_UPLOAD_UNKNOWN",
+    "DENIED",
+    "DIGEST_INVALID",
+    "MANIFEST_BLOB_UNKNOWN",
+    "MANIFEST_INVALID",
+    "MANIFEST_UNKNOWN",
+    "NAME_INVALID",
+    "NAME_UNKNOWN",
+    "SIZE_INVALID",
+    "TOOMANYREQUESTS",
+    "UNAUTHORIZED",
+    "UNSUPPORTED",
+];
 
 pub struct Registry {
-    client: Client,
+    http: reqwest::Client,
+    tokens: Mutex<HashMap<String, String>>,
+}
+
+#[derive(Deserialize)]
+struct TagPage {
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct Token {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    access_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    #[serde(default)]
+    config: Option<Descriptor>,
+    #[serde(default)]
+    manifests: Vec<Descriptor>,
+}
+
+#[derive(Deserialize)]
+struct Descriptor {
+    digest: String,
+    #[serde(default)]
+    platform: Option<Platform>,
+}
+
+#[derive(Deserialize)]
+struct Platform {
+    #[serde(default)]
+    architecture: String,
+    #[serde(default)]
+    os: String,
+}
+
+fn follow(attempt: Attempt) -> reqwest::redirect::Action {
+    if attempt.previous().len() >= REDIRECTS {
+        attempt.error("too many redirects")
+    } else if attempt.url().scheme() == "https" {
+        attempt.follow()
+    } else {
+        attempt.error("redirect to an address that is not https")
+    }
 }
 
 impl Registry {
     pub fn new() -> Registry {
-        Registry { client: Client::new(ClientConfig { protocol: ClientProtocol::Https, ..Default::default() }) }
+        let http = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .https_only(true)
+            .redirect(Policy::custom(follow))
+            .build()
+            .unwrap_or_default();
+        Registry { http, tokens: Mutex::new(HashMap::new()) }
     }
 
-    fn reference(image: &ImageRef, tag: &str) -> Reference {
-        Reference::with_tag(image.registry.clone(), image.repository.clone(), tag.to_string())
-    }
-
-    fn pinned(image: &ImageRef) -> Result<Reference> {
+    fn pinned(image: &ImageRef) -> Result<&str> {
         match (&image.digest, &image.tag) {
-            (Some(digest), _) => Ok(Reference::with_digest(image.registry.clone(), image.repository.clone(), digest.clone())),
-            (None, Some(tag)) => Ok(Registry::reference(image, tag)),
+            (Some(digest), _) => Ok(digest),
+            (None, Some(tag)) => Ok(tag),
             (None, None) => bail!("{} has no tag or digest", image.name()),
         }
     }
 
-    pub async fn tags(&self, image: &ImageRef) -> Result<Vec<String>> {
-        let reference = Registry::reference(image, "latest");
-        let mut found: Vec<String> = Vec::new();
-        let mut last: Option<String> = None;
-        loop {
-            let page = self
-                .client
-                .list_tags(&reference, &RegistryAuth::Anonymous, Some(PAGE), last.as_deref())
-                .await
-                .with_context(|| format!("list tags of {}", image.name()))?;
-            let count = page.tags.len();
-            let next = page.tags.last().cloned();
-            found.extend(page.tags);
-            if count < PAGE || found.len() >= MAX_TAGS || next.is_none() || next == last {
-                break;
-            }
-            last = next;
+    async fn request(&self, method: &Method, url: &Url, accept: Option<&str>, token: Option<&str>) -> Result<Response> {
+        let mut builder = self.http.request(method.clone(), url.clone());
+        if let Some(accept) = accept {
+            builder = builder.header(ACCEPT, accept);
         }
-        found.sort();
-        found.dedup();
-        Ok(found)
+        if let Some(token) = token {
+            builder = builder.bearer_auth(token);
+        }
+        builder.send().await.map_err(|error| anyhow::Error::new(error.without_url()).context("the registry is unreachable"))
+    }
+
+    async fn send(&self, image: &ImageRef, method: Method, url: Url, accept: Option<&str>) -> Result<Response> {
+        let key = format!("{}/{}", image.registry, image.repository);
+        let cached = self.tokens.lock().ok().and_then(|tokens| tokens.get(&key).cloned());
+        let response = self.request(&method, &url, accept, cached.as_deref()).await?;
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+        let found = response.headers().get(WWW_AUTHENTICATE).and_then(|value| value.to_str().ok()).and_then(challenge);
+        let (realm, service) = found.ok_or_else(|| anyhow!("{} asks for credentials", image.registry))?;
+        let token = self.token(image, &realm, service.as_deref()).await?;
+        if let Ok(mut tokens) = self.tokens.lock() {
+            tokens.insert(key, token.clone());
+        }
+        let response = self.request(&method, &url, accept, Some(&token)).await?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            bail!("{} refused anonymous access to {}", image.registry, image.repository);
+        }
+        Ok(response)
+    }
+
+    async fn token(&self, image: &ImageRef, realm: &str, service: Option<&str>) -> Result<String> {
+        let url = token_url(&image.registry, realm, service, &image.repository)?;
+        let response = self.request(&Method::GET, &url, None, None).await?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("the token service of {} answered HTTP {status}", image.registry);
+        }
+        let body = read_limited(response, MAX_TOKEN).await?;
+        let token: Option<Token> = serde_json::from_slice(&body).ok();
+        token
+            .and_then(|token| token.token.or(token.access_token))
+            .filter(|token| !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()))
+            .ok_or_else(|| anyhow!("the token service of {} sent no token", image.registry))
+    }
+
+    async fn manifest(&self, image: &ImageRef, reference: &str) -> Result<Manifest> {
+        let response = self.send(image, Method::GET, address(image, &manifest_path(reference)?)?, Some(MANIFEST_TYPES)).await?;
+        if !response.status().is_success() {
+            return Err(failure(response).await);
+        }
+        let body = read_limited(response, MAX_MANIFEST).await?;
+        if image::valid_digest(reference) && sha256(&body) != reference {
+            bail!("the manifest does not match digest {reference}");
+        }
+        serde_json::from_slice(&body).context("the manifest is not JSON")
+    }
+
+    async fn config(&self, image: &ImageRef) -> Result<String> {
+        let mut manifest = self.manifest(image, Registry::pinned(image)?).await?;
+        if manifest.config.is_none() {
+            let digest = platform(&manifest.manifests, architecture()).context("the image index has no image for linux")?;
+            manifest = self.manifest(image, &digest).await?;
+        }
+        let digest = manifest.config.map(|config| config.digest).filter(|digest| image::valid_digest(digest)).context("the manifest names no image config")?;
+        let response = self.send(image, Method::GET, address(image, &format!("blobs/{digest}"))?, None).await?;
+        if !response.status().is_success() {
+            return Err(failure(response).await);
+        }
+        let body = read_limited(response, MAX_CONFIG).await?;
+        if sha256(&body) != digest {
+            bail!("the image config does not match digest {digest}");
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
+    }
+
+    pub async fn tags(&self, image: &ImageRef) -> Result<Vec<String>> {
+        bounded(async {
+            let mut found: Vec<String> = Vec::new();
+            let mut last: Option<String> = None;
+            for _ in 0..MAX_PAGES {
+                let mut url = address(image, "tags/list")?;
+                url.query_pairs_mut().append_pair("n", &PAGE.to_string());
+                if let Some(last) = &last {
+                    url.query_pairs_mut().append_pair("last", last);
+                }
+                let response = self.send(image, Method::GET, url, None).await?;
+                if !response.status().is_success() {
+                    return Err(failure(response).await);
+                }
+                let page: TagPage = serde_json::from_slice(&read_limited(response, MAX_TAG_PAGE).await?).context("the tag list is not JSON")?;
+                let tags = page.tags.unwrap_or_default();
+                let count = tags.len();
+                let next = tags.last().cloned();
+                found.extend(tags.into_iter().filter(|tag| image::valid_tag(tag)));
+                if count < PAGE || found.len() >= MAX_TAGS || next.is_none() || next == last {
+                    break;
+                }
+                last = next;
+            }
+            found.sort();
+            found.dedup();
+            Ok(found)
+        })
+        .await
+        .with_context(|| format!("list tags of {}", image.name()))
     }
 
     pub async fn digest(&self, image: &ImageRef, tag: &str) -> Result<Option<String>> {
-        let reference = Registry::reference(image, tag);
-        match self.client.fetch_manifest_digest(&reference, &RegistryAuth::Anonymous).await {
-            Ok(digest) => Ok(Some(digest)),
-            Err(oci_client::errors::OciDistributionError::ImageManifestNotFoundError(_)) => Ok(None),
-            Err(error) => Err(error).with_context(|| format!("resolve {}:{tag}", image.name())),
-        }
+        bounded(async {
+            let url = address(image, &manifest_path(tag)?)?;
+            let response = self.send(image, Method::HEAD, url.clone(), Some(MANIFEST_TYPES)).await?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            let named = response.headers().get("docker-content-digest").and_then(|value| value.to_str().ok()).map(str::trim);
+            if let Some(digest) = named.filter(|digest| response.status().is_success() && image::valid_digest(digest)) {
+                return Ok(Some(digest.to_string()));
+            }
+            let response = self.send(image, Method::GET, url, Some(MANIFEST_TYPES)).await?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !response.status().is_success() {
+                return Err(failure(response).await);
+            }
+            Ok(Some(sha256(&read_limited(response, MAX_MANIFEST).await?)))
+        })
+        .await
+        .with_context(|| format!("resolve {}:{tag}", image.name()))
     }
 
     pub async fn labels(&self, image: &ImageRef) -> Result<BTreeMap<String, String>> {
-        let reference = Registry::pinned(image)?;
-        let (_, _, config) = self
-            .client
-            .pull_manifest_and_config(&reference, &RegistryAuth::Anonymous)
-            .await
-            .with_context(|| format!("read the image config of {image}"))?;
+        let config = bounded(self.config(image)).await.with_context(|| format!("read the image config of {image}"))?;
         config_labels(&config).with_context(|| format!("the image config of {image} is not JSON"))
+    }
+}
+
+async fn bounded<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(CALL_TIMEOUT, work)
+        .await
+        .map_err(|elapsed| anyhow::Error::new(elapsed).context(format!("the registry did not answer within {} seconds", CALL_TIMEOUT.as_secs())))?
+}
+
+fn api_host(registry: &str) -> &str {
+    if registry == "docker.io" { "registry-1.docker.io" } else { registry }
+}
+
+fn host(registry: &str) -> &str {
+    match registry.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => registry.split(':').next().unwrap_or_default(),
+    }
+}
+
+fn address(image: &ImageRef, path: &str) -> Result<Url> {
+    if !image::valid_registry(&image.registry) || !image::valid_repository(&image.repository) {
+        bail!("the image name is not a valid registry address");
+    }
+    Url::parse(&format!("https://{}/v2/{}/{path}", api_host(&image.registry), image.repository)).context("the image name is not a valid registry address")
+}
+
+fn manifest_path(reference: &str) -> Result<String> {
+    if !image::valid_tag(reference) && !image::valid_digest(reference) {
+        bail!("the tag is not valid");
+    }
+    Ok(format!("manifests/{reference}"))
+}
+
+fn challenge(header: &str) -> Option<(String, Option<String>)> {
+    let (scheme, mut rest) = header.trim().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let mut parameters = HashMap::new();
+    while !rest.trim().is_empty() {
+        let (key, after) = rest.split_once('=')?;
+        let after = after.trim_start();
+        let (value, remainder) = match after.strip_prefix('"') {
+            Some(quoted) => {
+                let end = quoted.find('"')?;
+                (&quoted[..end], &quoted[end + 1..])
+            }
+            None => {
+                let end = after.find(',').unwrap_or(after.len());
+                (after[..end].trim(), &after[end..])
+            }
+        };
+        parameters.insert(key.trim().to_ascii_lowercase(), value.to_string());
+        rest = remainder.trim_start().strip_prefix(',').unwrap_or(remainder);
+    }
+    Some((parameters.remove("realm")?, parameters.remove("service")))
+}
+
+fn token_url(registry: &str, realm: &str, service: Option<&str>, repository: &str) -> Result<Url> {
+    let mut url = Url::parse(realm).ok().filter(|url| url.scheme() == "https").ok_or_else(|| anyhow!("the token service of {registry} is not https"))?;
+    let realm_host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let own = [host(registry), host(api_host(registry))].iter().any(|name| name.eq_ignore_ascii_case(&realm_host));
+    let listed = TOKEN_HOSTS.iter().any(|(from, to)| *from == registry && *to == realm_host);
+    if !(own || listed) || !url.username().is_empty() || url.password().is_some() {
+        bail!("the token service of {registry} is not on the registry host");
+    }
+    if let Some(service) = service {
+        url.query_pairs_mut().append_pair("service", service);
+    }
+    url.query_pairs_mut().append_pair("scope", &format!("repository:{repository}:pull"));
+    Ok(url)
+}
+
+fn architecture() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+fn platform(manifests: &[Descriptor], architecture: &str) -> Option<String> {
+    let linux: Vec<&Descriptor> = manifests.iter().filter(|descriptor| descriptor.platform.as_ref().is_some_and(|platform| platform.os == "linux")).collect();
+    let on = |wanted: &str| linux.iter().find(|descriptor| descriptor.platform.as_ref().is_some_and(|platform| platform.architecture == wanted)).copied();
+    on(architecture).or_else(|| on("amd64")).or_else(|| linux.first().copied()).map(|descriptor| descriptor.digest.clone()).filter(|digest| image::valid_digest(digest))
+}
+
+fn sha256(body: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(body)))
+}
+
+fn error_code(body: &[u8]) -> Option<&'static str> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let code = value.pointer("/errors/0/code")?.as_str()?;
+    ERROR_CODES.iter().find(|known| **known == code).copied()
+}
+
+async fn failure(response: Response) -> anyhow::Error {
+    let status = response.status();
+    match read_limited(response, MAX_ERROR).await.ok().and_then(|body| error_code(&body)) {
+        Some(code) => anyhow!("the registry answered HTTP {status} ({code})"),
+        None => anyhow!("the registry answered HTTP {status}"),
     }
 }
 
@@ -88,6 +379,8 @@ fn config_labels(config: &str) -> Result<BTreeMap<String, String>> {
 mod tests {
     use super::*;
 
+    const DIGEST: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
+
     #[test]
     fn reads_labels_from_the_image_config() {
         let config = r#"{"architecture":"amd64","os":"linux","config":{"Env":["PATH=/bin"],"Labels":{"org.opencontainers.image.source":"https://github.com/Prowlarr/Prowlarr","build":"7","number":1}},"rootfs":{"type":"layers","diff_ids":[]}}"#;
@@ -101,11 +394,76 @@ mod tests {
 
     #[test]
     fn pins_by_digest_then_tag() {
-        let digest = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
-        let image = ImageRef::parse(&format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{digest}")).unwrap();
-        assert_eq!(Registry::pinned(&image).unwrap().digest(), Some(digest));
+        let image = ImageRef::parse(&format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{DIGEST}")).unwrap();
+        assert_eq!(Registry::pinned(&image).unwrap(), DIGEST);
         let image = ImageRef::parse("ghcr.io/home-operations/prowlarr:3.1.0.5799").unwrap();
-        assert_eq!(Registry::pinned(&image).unwrap().tag(), Some("3.1.0.5799"));
+        assert_eq!(Registry::pinned(&image).unwrap(), "3.1.0.5799");
         assert!(Registry::pinned(&ImageRef::parse("ghcr.io/home-operations/prowlarr").unwrap()).is_err());
+    }
+
+    #[test]
+    fn addresses_use_the_api_host_and_valid_references() {
+        let image = ImageRef::parse("python:3.15").unwrap();
+        assert_eq!(address(&image, &manifest_path("3.15").unwrap()).unwrap().as_str(), "https://registry-1.docker.io/v2/library/python/manifests/3.15");
+        let image = ImageRef::parse("[::1]:5000/team/app:1").unwrap();
+        assert_eq!(address(&image, "tags/list").unwrap().as_str(), "https://[::1]:5000/v2/team/app/tags/list");
+        assert!(manifest_path("../../x").is_err());
+        assert!(manifest_path(DIGEST).is_ok());
+        let forged = ImageRef { registry: "evil.example?x=1".into(), ..ImageRef::parse("ghcr.io/a/b:1").unwrap() };
+        assert!(address(&forged, "tags/list").is_err());
+    }
+
+    #[test]
+    fn challenges_name_the_realm_and_service() {
+        let docker = r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io""#;
+        assert_eq!(challenge(docker), Some(("https://auth.docker.io/token".into(), Some("registry.docker.io".into()))));
+        let scoped = r#"Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:user/image:pull,push""#;
+        assert_eq!(challenge(scoped), Some(("https://ghcr.io/token".into(), Some("ghcr.io".into()))));
+        assert_eq!(challenge("Bearer realm=\"https://gcr.io/v2/token\",service=gcr.io"), Some(("https://gcr.io/v2/token".into(), Some("gcr.io".into()))));
+        assert_eq!(challenge(r#"Basic realm="registry""#), None);
+        assert_eq!(challenge(r#"Bearer service="ghcr.io""#), None);
+        assert_eq!(challenge(r#"Bearer realm="https://ghcr.io/token"#), None);
+    }
+
+    #[test]
+    fn token_realms_stay_on_https_and_known_hosts() {
+        let url = token_url("docker.io", "https://auth.docker.io/token", Some("registry.docker.io"), "library/python").unwrap();
+        assert_eq!(url.as_str(), "https://auth.docker.io/token?service=registry.docker.io&scope=repository%3Alibrary%2Fpython%3Apull");
+        assert!(token_url("ghcr.io", "https://ghcr.io/token", Some("ghcr.io"), "a/b").is_ok());
+        assert!(token_url("lscr.io", "https://ghcr.io/token", Some("ghcr.io"), "a/b").is_ok());
+        assert!(token_url("registry.example:5000", "https://registry.example:5001/auth", None, "a/b").is_ok());
+        let refused = |registry: &str, realm: &str| token_url(registry, realm, None, "a/b").unwrap_err().to_string();
+        assert_eq!(refused("ghcr.io", "http://ghcr.io/token"), "the token service of ghcr.io is not https");
+        assert_eq!(refused("evil.example", "https://192.0.2.1/latest"), "the token service of evil.example is not on the registry host");
+        assert_eq!(refused("evil.example", "https://kubernetes.default.svc/api"), "the token service of evil.example is not on the registry host");
+        assert_eq!(refused("evil.example", "https://auth.docker.io/token"), "the token service of evil.example is not on the registry host");
+        assert_eq!(refused("ghcr.io", "https://user:pass@ghcr.io/token"), "the token service of ghcr.io is not on the registry host");
+        assert_eq!(refused("ghcr.io", "file:///etc/passwd"), "the token service of ghcr.io is not https");
+    }
+
+    #[test]
+    fn indexes_resolve_to_a_linux_image() {
+        let index: Manifest = serde_json::from_value(serde_json::json!({
+            "manifests": [
+                {"digest": DIGEST.replace('0', "1"), "platform": {"os": "unknown", "architecture": "unknown"}},
+                {"digest": DIGEST.replace('0', "2"), "platform": {"os": "linux", "architecture": "arm64"}},
+                {"digest": DIGEST, "platform": {"os": "linux", "architecture": "amd64"}},
+            ]
+        }))
+        .unwrap();
+        assert_eq!(platform(&index.manifests, "arm64"), Some(DIGEST.replace('0', "2")));
+        assert_eq!(platform(&index.manifests, "amd64").as_deref(), Some(DIGEST));
+        assert_eq!(platform(&index.manifests, "riscv64").as_deref(), Some(DIGEST));
+        assert_eq!(platform(&index.manifests[..1], "amd64"), None);
+    }
+
+    #[test]
+    fn errors_keep_only_known_codes() {
+        assert_eq!(error_code(br#"{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown","detail":"<script>"}]}"#), Some("MANIFEST_UNKNOWN"));
+        assert_eq!(error_code(br#"{"errors":[{"code":"Bearer realm=http://evil"}]}"#), None);
+        assert_eq!(error_code(b"<html>proxy error</html>"), None);
+        assert_eq!(sha256(b""), "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(host("registry.example:5000"), "registry.example");
+        assert_eq!(host("[::1]:5000"), "::1");
     }
 }

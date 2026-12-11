@@ -53,8 +53,17 @@ pub fn github_repository(source: &str) -> Option<String> {
     let mut parts = path.trim_start_matches([':', '/']).split(['/', '#', '?']);
     let owner = parts.next()?;
     let name = parts.next()?.trim_end_matches(".git");
-    let valid = |part: &str| !part.is_empty() && part.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'));
-    (valid(owner) && valid(name)).then(|| format!("{owner}/{name}"))
+    (valid_owner(owner) && valid_name(name)).then(|| format!("{owner}/{name}"))
+}
+
+fn valid_owner(owner: &str) -> bool {
+    (1..=39).contains(&owner.len()) && !owner.starts_with('-') && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn valid_name(name: &str) -> bool {
+    (1..=100).contains(&name.len())
+        && !name.bytes().all(|b| b == b'.')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn release_version(tag: &str, image: &str) -> Option<Version> {
@@ -152,5 +161,23 @@ mod tests {
         assert_eq!(github_repository("https://gitlab.com/owner/repo"), None);
         assert_eq!(github_repository("https://github.com/owner"), None);
         assert_eq!(github_repository("https://notgithub.com/owner/repo"), None);
+    }
+
+    #[test]
+    fn review_b_rejects_dot_segments_in_sources() {
+        assert_eq!(github_repository("https://github.com/../.."), None);
+        assert_eq!(github_repository("https://github.com/owner/.."), None);
+    }
+
+    #[test]
+    fn owners_and_names_follow_github_rules() {
+        assert_eq!(github_repository("https://github.com/owner/..."), None);
+        assert_eq!(github_repository("https://github.com/-owner/repo"), None);
+        assert_eq!(github_repository("https://github.com/own_er/repo"), None);
+        assert_eq!(github_repository(&format!("https://github.com/{}/repo", "a".repeat(40))), None);
+        assert_eq!(github_repository(&format!("https://github.com/owner/{}", "a".repeat(101))), None);
+        assert_eq!(github_repository("https://github.com/owner/re%2Fpo"), None);
+        assert_eq!(github_repository("https://github.com/my-org/.github").as_deref(), Some("my-org/.github"));
+        assert_eq!(github_repository("https://github.com/owner/repo_name.rs").as_deref(), Some("owner/repo_name.rs"));
     }
 }

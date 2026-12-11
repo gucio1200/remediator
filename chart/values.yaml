@@ -45,6 +45,12 @@ metrics:
     interval: 1m
     labels: {}
 
+networkPolicy:
+  enabled: false
+  metricsFrom: []
+  apiServerPort: 6443
+  extraEgress: []
+
 dashboard:
   enabled: false
   annotations: {}

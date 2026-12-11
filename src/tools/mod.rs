@@ -1,6 +1,8 @@
+pub mod endpoint;
 pub mod engine;
 pub mod image;
 pub mod plan;
+pub mod process;
 pub mod registry;
 pub mod render;
 pub mod repo;

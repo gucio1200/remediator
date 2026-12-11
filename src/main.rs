@@ -34,7 +34,7 @@ async fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
-    let settings = context::Settings::from_env();
+    let settings = context::Settings::from_env()?;
     let client = kube::Client::try_default().await?;
     let metrics = Arc::new(metrics::Metrics::new());
     let port = settings.metrics_port;
@@ -68,7 +68,7 @@ async fn plan(args: &[String]) -> Result<()> {
     let root = PathBuf::from(option("--repo").context("--repo is required")?);
     let prefix = option("--prefix").unwrap_or_else(|| "k8s/".into());
     let patched_prefix = option("--patched-prefix").unwrap_or_default();
-    let settings = context::Settings::from_env();
+    let settings = context::Settings::from_env()?;
     let image = tools::image::ImageRef::parse(&reference).context("invalid image reference")?;
     let files = tools::repo::from_directory(&root, &prefix)?;
     let database = tools::scan::Database { binary: settings.grype.clone(), cache: settings.grype_cache.clone(), timeout: Duration::from_secs(1800) };

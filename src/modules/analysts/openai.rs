@@ -2,28 +2,31 @@ use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
 use async_trait::async_trait;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Analyst, Answer, Request, prompt};
 use crate::api::AnalystSpec;
+use crate::tools::endpoint;
 
 const SCHEMA_NAME: &str = "remediation_decision";
 const EXCERPT: usize = 300;
+const MAX_ANSWER: usize = 4 << 20;
 
 pub struct OpenAi {
     spec: AnalystSpec,
-    key: Option<String>,
+    key: Option<SecretString>,
     model: String,
     url: reqwest::Url,
     http: reqwest::Client,
 }
 
 impl OpenAi {
-    pub fn new(spec: AnalystSpec, key: Option<String>) -> anyhow::Result<OpenAi> {
+    pub fn new(spec: AnalystSpec, key: Option<SecretString>) -> anyhow::Result<OpenAi> {
         let model = spec.model.clone().filter(|model| !model.trim().is_empty()).with_context(|| format!("analyst {} has no model", spec.name))?;
         let address = format!("{}/chat/completions", spec.endpoint.trim().trim_end_matches('/'));
-        let url = reqwest::Url::parse(&address).with_context(|| format!("analyst {} has an invalid endpoint", spec.name))?;
+        let url = endpoint_url(&spec, &address)?;
         Ok(OpenAi { key: credential(key), model, url, http: client()?, spec })
     }
 
@@ -45,7 +48,7 @@ impl OpenAi {
     fn http_request(&self, request: &Request) -> anyhow::Result<reqwest::Request> {
         let mut builder = self.http.post(self.url.clone()).timeout(timeout(&self.spec)).json(&self.body(request));
         if let Some(key) = &self.key {
-            builder = builder.bearer_auth(key);
+            builder = builder.bearer_auth(key.expose_secret());
         }
         builder.build().context("building the analyst request")
     }
@@ -103,11 +106,17 @@ fn answer(body: &str, model: &str) -> anyhow::Result<Answer> {
 }
 
 pub(super) fn client() -> anyhow::Result<reqwest::Client> {
-    reqwest::Client::builder().build().context("creating the HTTP client")
+    reqwest::Client::builder().redirect(endpoint::redirects()).build().context("creating the HTTP client")
 }
 
-pub(super) fn credential(key: Option<String>) -> Option<String> {
-    key.map(|key| key.trim().to_string()).filter(|key| !key.is_empty())
+pub(super) fn endpoint_url(spec: &AnalystSpec, address: &str) -> anyhow::Result<reqwest::Url> {
+    let url = reqwest::Url::parse(address).with_context(|| format!("analyst {} has an invalid endpoint", spec.name))?;
+    endpoint::require_secure(&url).with_context(|| format!("analyst {} has an insecure endpoint", spec.name))?;
+    Ok(url)
+}
+
+pub(super) fn credential(key: Option<SecretString>) -> Option<SecretString> {
+    key.map(|key| SecretString::from(key.expose_secret().trim())).filter(|key| !key.expose_secret().is_empty())
 }
 
 pub(super) fn timeout(spec: &AnalystSpec) -> Duration {
@@ -118,7 +127,11 @@ pub(super) async fn fetch(http: &reqwest::Client, request: reqwest::Request) -> 
     let seconds = request.timeout().map(Duration::as_secs).unwrap_or_default();
     let response = http.execute(request).await.map_err(|error| failure(error, seconds, "the endpoint is unreachable"))?;
     let status = response.status();
-    let body = response.text().await.map_err(|error| failure(error, seconds, "the answer could not be read"))?;
+    let body = endpoint::read_limited(response, MAX_ANSWER).await.map_err(|error| match error.downcast::<reqwest::Error>() {
+        Ok(error) => failure(error, seconds, "the answer could not be read"),
+        Err(error) => error,
+    })?;
+    let body = String::from_utf8_lossy(&body).into_owned();
     if !status.is_success() {
         bail!("the endpoint answered HTTP {status}: {}", excerpt(&body));
     }
@@ -149,7 +162,7 @@ mod tests {
         AnalystSpec {
             name: "litellm".into(),
             kind: AnalystType::OpenAI,
-            endpoint: "http://litellm.example:4000/v1/".into(),
+            endpoint: "http://litellm.litellm.svc.cluster.local:4000/v1/".into(),
             model: model.map(str::to_string),
             credentials: None,
             timeout_seconds: 120,
@@ -182,7 +195,7 @@ mod tests {
     fn request_follows_the_chat_completions_shape() {
         let analyst = OpenAi::new(spec(Some("ha-assist")), Some(" sk-test\n".into())).unwrap();
         let built = analyst.http_request(&request()).unwrap();
-        assert_eq!(built.url().as_str(), "http://litellm.example:4000/v1/chat/completions");
+        assert_eq!(built.url().as_str(), "http://litellm.litellm.svc.cluster.local:4000/v1/chat/completions");
         assert_eq!(built.method(), reqwest::Method::POST);
         assert_eq!(built.headers()["authorization"], "Bearer sk-test");
         assert_eq!(built.timeout(), Some(&Duration::from_secs(120)));
@@ -212,6 +225,29 @@ mod tests {
         assert!(format!("{:#}", OpenAi::new(spec(None), None).err().unwrap()).contains("has no model"));
         let broken = AnalystSpec { endpoint: "not a url".into(), ..spec(Some("m")) };
         assert!(format!("{:#}", OpenAi::new(broken, None).err().unwrap()).contains("invalid endpoint"));
+    }
+
+    #[test]
+    fn keys_go_only_to_https_or_cluster_services() {
+        let plain = AnalystSpec { endpoint: "http://litellm.example:4000/v1/".into(), ..spec(Some("m")) };
+        let error = format!("{:#}", OpenAi::new(plain, Some("sk-test".into())).err().unwrap());
+        assert!(error.starts_with("analyst litellm has an insecure endpoint: only https is allowed"), "{error}");
+        let public = AnalystSpec { endpoint: "https://api.example.com/v1".into(), ..spec(Some("m")) };
+        let built = OpenAi::new(public, Some("sk-test".into())).unwrap().http_request(&request()).unwrap();
+        assert_eq!(built.url().as_str(), "https://api.example.com/v1/chat/completions");
+        assert!(built.headers()["authorization"].is_sensitive());
+    }
+
+    #[tokio::test]
+    async fn answers_are_read_up_to_a_limit() {
+        use crate::tools::endpoint::tests::{reply, serve};
+        let http = client().unwrap();
+        let huge = "x".repeat(MAX_ANSWER + 1);
+        let address = serve(vec![reply("200 OK", &[], &huge), reply("502 Bad Gateway", &[], r#"{"error":{"message":"upstream down"}}"#)]).await;
+        let request = http.post(format!("http://{address}/")).build().unwrap();
+        assert_eq!(format!("{:#}", fetch(&http, request).await.unwrap_err()), "the response is larger than 4 MiB");
+        let request = http.post(format!("http://{address}/")).build().unwrap();
+        assert_eq!(format!("{:#}", fetch(&http, request).await.unwrap_err()), "the endpoint answered HTTP 502 Bad Gateway: upstream down");
     }
 
     #[test]

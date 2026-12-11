@@ -2,19 +2,21 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use async_trait::async_trait;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
 
 use super::{Message, Notifier};
 
 pub struct Discord {
     http: reqwest::Client,
-    webhook: String,
+    webhook: SecretString,
 }
 
 impl Discord {
-    pub fn new(webhook: String) -> Discord {
+    pub fn new(webhook: SecretString) -> Discord {
         let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_default();
-        Discord { http, webhook: webhook.trim().to_string() }
+        let webhook = SecretString::from(webhook.expose_secret().trim());
+        Discord { http, webhook }
     }
 }
 
@@ -35,7 +37,7 @@ pub fn content(message: &Message) -> String {
 impl Notifier for Discord {
     async fn send(&self, message: &Message) -> anyhow::Result<()> {
         let body = json!({"content": content(message), "allowed_mentions": {"parse": []}});
-        let response = self.http.post(&self.webhook).json(&body).send().await.map_err(reqwest::Error::without_url).context("send the Discord message")?;
+        let response = self.http.post(self.webhook.expose_secret()).json(&body).send().await.map_err(reqwest::Error::without_url).context("send the Discord message")?;
         response.error_for_status().map_err(reqwest::Error::without_url).context("Discord refused the message")?;
         Ok(())
     }
@@ -66,7 +68,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_requests_do_not_reveal_the_webhook() {
-        let error = Discord::new(format!("ftp://discord.example/api/webhooks/1/{TOKEN}")).send(&message()).await.unwrap_err();
+        let error = Discord::new(format!("ftp://discord.example/api/webhooks/1/{TOKEN}").into()).send(&message()).await.unwrap_err();
         let text = format!("{error:#}");
         assert!(text.starts_with("send the Discord message: builder error"), "{text}");
         assert!(!text.contains(TOKEN), "{text}");
@@ -83,7 +85,7 @@ mod tests {
                 let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
             }
         });
-        let error = Discord::new(format!("http://{address}/api/webhooks/1/{TOKEN}")).send(&message()).await.unwrap_err();
+        let error = Discord::new(format!("http://{address}/api/webhooks/1/{TOKEN}").into()).send(&message()).await.unwrap_err();
         let text = format!("{error:#}");
         assert!(text.contains("Discord refused the message") && text.contains("401"), "{text}");
         assert!(!text.contains(TOKEN), "{text}");
