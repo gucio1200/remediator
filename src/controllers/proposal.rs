@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use kube::ResourceExt;
 use kube::runtime::controller::{Action, Config as ControllerConfig, Controller};
@@ -12,7 +13,7 @@ use kube::runtime::watcher;
 use serde_json::Value;
 
 use crate::api::{FileChange, GateCheck, Proposal, ProposalPhase, ProposalSpec, ProposalStatus, PullRequestRef, Replacement, RepositorySpec, ValueChange};
-use crate::context::{Context, Error, current, now};
+use crate::context::{Context, Error, current};
 use crate::modules::forges::{Checks, Draft, Forge, PullState, Refused};
 use crate::tools::repo::Files;
 use crate::tools::{render, sanitize, yamledit};
@@ -38,9 +39,42 @@ pub async fn run(ctx: Arc<Context>) {
 }
 
 async fn reconcile(proposal: Arc<Proposal>, ctx: Arc<Context>) -> Result<Action, Error> {
-    let result = step(&ctx, &proposal).await;
+    let result = refresh(&ctx, &proposal).await;
     ctx.metrics.reconciled("proposal", result.is_ok());
+    if result.is_ok() {
+        super::recovered(proposal.as_ref());
+    }
     Ok(result?)
+}
+
+async fn refresh(ctx: &Context, cached: &Proposal) -> Result<Action> {
+    if let Some(action) = idle(cached, Utc::now()) {
+        return Ok(action);
+    }
+    let name = cached.name_any();
+    let latest = ctx.api::<Proposal>().get_opt(&name).await.with_context(|| format!("read proposal {name}"))?;
+    let Some(proposal) = latest else {
+        return Ok(Action::await_change());
+    };
+    if let Some(action) = idle(&proposal, Utc::now()) {
+        return Ok(action);
+    }
+    step(ctx, &proposal).await
+}
+
+fn idle(proposal: &Proposal, now: DateTime<Utc>) -> Option<Action> {
+    if proposal.metadata.deletion_timestamp.is_some() {
+        return Some(Action::await_change());
+    }
+    let status = proposal.status.as_ref().filter(|status| current(proposal, status.observed_generation))?;
+    if settled(status.phase) {
+        return Some(Action::await_change());
+    }
+    super::remaining(status.retry_at.as_deref(), now).map(Action::requeue)
+}
+
+fn settled(phase: ProposalPhase) -> bool {
+    matches!(phase, ProposalPhase::Blocked | ProposalPhase::DryRun | ProposalPhase::Merged | ProposalPhase::Closed | ProposalPhase::Failed)
 }
 
 async fn step(ctx: &Context, proposal: &Proposal) -> Result<Action> {
@@ -49,23 +83,21 @@ async fn step(ctx: &Context, proposal: &Proposal) -> Result<Action> {
     let mut status = before.clone();
     let wait = match (before.phase, &before.pull_request) {
         (ProposalPhase::Draft | ProposalPhase::Open, Some(pull)) if fresh => follow(ctx, pull, &mut status).await,
-        (ProposalPhase::Blocked | ProposalPhase::DryRun | ProposalPhase::Merged | ProposalPhase::Closed | ProposalPhase::Failed, _) if fresh => None,
+        (phase, _) if fresh && settled(phase) => None,
         _ => evaluate(ctx, proposal, &mut status).await,
     };
-    save(ctx, proposal, &before, status).await?;
+    if let Some(status) = changed(&before, status, wait, Utc::now()) {
+        save(ctx, proposal, &before, &status).await?;
+    }
     Ok(wait.map_or_else(Action::await_change, Action::requeue))
 }
 
 async fn evaluate(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatus) -> Option<Duration> {
     *status = ProposalStatus { observed_generation: proposal.metadata.generation, ..ProposalStatus::default() };
-    let wait = match attempt(ctx, &proposal.spec, status).await {
+    match attempt(ctx, &proposal.spec, status).await {
         Ok(wait) => wait,
         Err(error) => setback(status, &error),
-    };
-    if status.phase == ProposalPhase::Pending {
-        status.observed_generation = None;
     }
-    wait
 }
 
 fn setback(status: &mut ProposalStatus, error: &anyhow::Error) -> Option<Duration> {
@@ -117,13 +149,16 @@ async fn track(ctx: &Context, pull: &PullRequestRef, status: &mut ProposalStatus
     poll(pull, forge.as_ref(), status).await
 }
 
-async fn save(ctx: &Context, proposal: &Proposal, before: &ProposalStatus, mut status: ProposalStatus) -> Result<()> {
-    status.updated_at = before.updated_at.clone();
+fn changed(before: &ProposalStatus, status: ProposalStatus, wait: Option<Duration>, now: DateTime<Utc>) -> Option<ProposalStatus> {
+    let status = ProposalStatus { updated_at: before.updated_at.clone(), retry_at: before.retry_at.clone(), ..status };
     if status == *before {
-        return Ok(());
+        return None;
     }
-    status.updated_at = Some(now());
-    ctx.apply_status::<Proposal, _>(&proposal.name_any(), &status).await?;
+    Some(ProposalStatus { updated_at: Some(super::stamp(now)), retry_at: wait.and_then(|wait| super::after(now, wait)), ..status })
+}
+
+async fn save(ctx: &Context, proposal: &Proposal, before: &ProposalStatus, status: &ProposalStatus) -> Result<()> {
+    ctx.apply_status::<Proposal, _>(&proposal.name_any(), status).await?;
     if status.phase != before.phase {
         let warning = matches!(status.phase, ProposalPhase::Blocked | ProposalPhase::Closed | ProposalPhase::Failed);
         ctx.event(proposal, warning, &format!("{:?}", status.phase), status.message.as_deref().unwrap_or_default()).await;
@@ -519,10 +554,21 @@ impl Render for Kustomize {
             match render::kustomize_build(tree.path(), directory).await {
                 Ok(_) => {}
                 Err(error) if environmental(&error) => return Err(error.context(format!("kustomize build {directory} could not run"))),
-                Err(error) => broken.push(Broken { directory: directory.clone(), error: format!("{error:#}") }),
+                Err(error) => broken.push(Broken { directory: directory.clone(), error: relative(&format!("{error:#}"), tree.path()) }),
             }
         }
         Ok(broken)
+    }
+}
+
+fn relative(error: &str, root: &Path) -> String {
+    let mut roots = vec![root.to_string_lossy().into_owned()];
+    roots.extend(std::fs::canonicalize(root).ok().map(|real| real.to_string_lossy().into_owned()));
+    roots.sort_by_key(|root| std::cmp::Reverse(root.len()));
+    let text = roots.iter().fold(error.to_string(), |text, root| text.replace(&format!("{root}/"), "").replace(root.as_str(), "."));
+    match text.split_once(": ...") {
+        Some((head, cut)) => format!("{head}: ...{}", cut.split_once(char::is_whitespace).map_or("", |(_, rest)| rest)),
+        None => text,
     }
 }
 
@@ -1080,6 +1126,79 @@ mod tests {
         assert_eq!(setback(&mut status, &error), Some(RETRY));
         assert_eq!(status.phase, ProposalPhase::Pending);
         assert!(status.message.as_deref().unwrap_or_default().starts_with("Retrying in 5 minutes: The base does not render"));
+    }
+
+    #[tokio::test]
+    async fn a_base_failure_status_is_stable_between_attempts() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let fake = scratch.path().join("kustomize");
+        std::fs::write(&fake, "#!/bin/sh\necho \"Error: accumulating resources: open $3/missing.yaml: no such file or directory\" >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        unsafe { std::env::set_var("KUSTOMIZE_PATH", &fake) };
+        let renderer = Kustomize { workdir: scratch.path().join("proposals") };
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            let error = gate(&bump(), &base(), &repository("k8s/"), &renderer).await.err().expect("an error");
+            let mut status = ProposalStatus::default();
+            assert_eq!(setback(&mut status, &error), Some(RETRY));
+            statuses.push(status);
+        }
+        assert_eq!(statuses[0], statuses[1]);
+        let message = statuses[0].message.clone().unwrap_or_default();
+        assert!(message.contains(&format!("open {APP}/missing.yaml")) && !message.contains(&*scratch.path().to_string_lossy()), "{message}");
+    }
+
+    #[test]
+    fn render_errors_name_paths_inside_the_repository() {
+        let root = Path::new("/tmp/remediator/proposals/proposal-AbC123");
+        let other = Path::new("/tmp/remediator/proposals/proposal-XyZ789");
+        let full = "kustomize build failed: open /tmp/remediator/proposals/proposal-AbC123/k8s/apps/a.yaml: no such file or directory";
+        assert_eq!(relative(full, root), "kustomize build failed: open k8s/apps/a.yaml: no such file or directory");
+        assert_eq!(relative("kustomize build failed: lstat /tmp/remediator/proposals/proposal-AbC123: not found", root), "kustomize build failed: lstat .: not found");
+        let cut = |rest: &str| format!("kustomize build failed: ...{rest}/k8s/apps/a.yaml: no such file or directory");
+        assert_eq!(relative(&cut("bC123"), root), "kustomize build failed: ...no such file or directory");
+        assert_eq!(relative(&cut("yZ789"), other), relative(&cut("bC123"), root));
+        assert_eq!(relative("kustomize build failed: missing.yaml not found", root), "kustomize build failed: missing.yaml not found");
+    }
+
+    #[test]
+    fn a_scheduled_retry_waits_until_it_is_due() {
+        let start = DateTime::parse_from_rfc3339("2026-12-11T10:00:00Z").unwrap().with_timezone(&Utc);
+        let later = |seconds| start + chrono::TimeDelta::seconds(seconds);
+        let mut proposal = Proposal::new("sonarr-0a1b2c3d4e", bump());
+        proposal.metadata.generation = Some(3);
+        let pending = ProposalStatus { observed_generation: Some(3), retry_at: crate::controllers::after(start, RETRY), ..with_phase(ProposalPhase::Pending) };
+        proposal.status = Some(pending.clone());
+        assert_eq!(idle(&proposal, later(60)), Some(Action::requeue(Duration::from_secs(240))));
+        assert_eq!(idle(&proposal, later(300)), None);
+        proposal.metadata.generation = Some(4);
+        assert_eq!(idle(&proposal, later(60)), None);
+        proposal.metadata.generation = Some(3);
+        proposal.status = Some(ProposalStatus { phase: ProposalPhase::Merged, ..pending });
+        assert_eq!(idle(&proposal, later(0)), Some(Action::await_change()));
+        proposal.status = None;
+        assert_eq!(idle(&proposal, later(0)), None);
+    }
+
+    #[test]
+    fn only_a_changed_status_is_written_with_its_retry_time() {
+        let now = DateTime::parse_from_rfc3339("2026-12-11T10:00:00Z").unwrap().with_timezone(&Utc);
+        let before = ProposalStatus {
+            observed_generation: Some(3),
+            message: Some("Retrying in 5 minutes: GitHub answered 502 Bad Gateway".into()),
+            updated_at: Some("2026-12-11T09:55:00Z".into()),
+            retry_at: Some("2026-12-11T10:00:00Z".into()),
+            ..with_phase(ProposalPhase::Pending)
+        };
+        let again = ProposalStatus { updated_at: None, retry_at: None, ..before.clone() };
+        assert_eq!(changed(&before, again, Some(RETRY), now), None);
+        let moved = ProposalStatus { message: Some("The base branch moved, checking the change again".into()), ..before.clone() };
+        let written = changed(&before, moved, Some(RECHECK), now).unwrap();
+        assert_eq!(written.updated_at.as_deref(), Some("2026-12-11T10:00:00Z"));
+        assert_eq!(written.retry_at.as_deref(), Some("2026-12-11T10:00:15Z"));
+        let blocked = ProposalStatus { phase: ProposalPhase::Blocked, ..before.clone() };
+        assert_eq!(changed(&before, blocked, None, now).unwrap().retry_at, None);
     }
 
     #[tokio::test]

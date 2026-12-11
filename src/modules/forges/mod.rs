@@ -86,6 +86,9 @@ pub trait Forge: Send + Sync {
     async fn releases(&self, _repository: &str) -> anyhow::Result<Vec<Release>> {
         anyhow::bail!("this repository provider cannot read release notes")
     }
+    async fn contains(&self, _sha: &str, _ancestor: &str) -> anyhow::Result<bool> {
+        anyhow::bail!("this repository provider cannot compare commits")
+    }
 }
 
 pub async fn build(ctx: &Context, policy: &RemediationPolicy) -> anyhow::Result<Arc<dyn Forge>> {

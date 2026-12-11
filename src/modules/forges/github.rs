@@ -275,6 +275,16 @@ impl Forge for GitHub {
             .await
             .map_err(explain(format!("read the releases of {repository}")))
     }
+
+    async fn contains(&self, sha: &str, ancestor: &str) -> Result<bool> {
+        let query = [("per_page", "1")];
+        let comparison: Value = match self.client.get(self.route(&format!("compare/{ancestor}...{sha}")), Some(&query[..])).await {
+            Ok(comparison) => comparison,
+            Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 404 => return Ok(false),
+            Err(error) => return Err(explain(format!("compare {ancestor} with {sha}"))(error)),
+        };
+        comparison["behind_by"].as_u64().map(|behind| behind == 0).with_context(|| format!("GitHub did not compare {ancestor} with {sha}"))
+    }
 }
 
 #[derive(Deserialize)]
