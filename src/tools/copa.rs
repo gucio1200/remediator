@@ -24,16 +24,7 @@ const MESSAGE_HEAD: usize = 600;
 const MESSAGE_TAIL: usize = 2400;
 const TAIL_LINES: usize = 40;
 const TOOL_TIMEOUT: Duration = Duration::from_secs(600);
-const NAME_LENGTH: usize = 255;
 
-static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"^(?P<host>[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)(?::(?P<port>[0-9]{1,5}))?",
-        r"/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*",
-        r"(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})|@(?P<digest>sha256:[a-f0-9]{64}))?$",
-    ))
-    .unwrap()
-});
 static PLATFORM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9]+/[a-z0-9_]+(?:/[a-z0-9]+)?$").unwrap());
 static SOURCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~%-]+)*/?$").unwrap());
 
@@ -48,14 +39,12 @@ pub fn reference(text: &str, pin: Pin) -> Result<()> {
         Pin::Tag => "host[:port]/path:tag",
         Pin::Digest => "host[:port]/path@sha256:<digest>",
     };
-    let valid = REFERENCE.captures(text).is_some_and(|parts| {
-        let host = &parts["host"];
+    let valid = ImageRef::parse(text).is_some_and(|image| {
         let pinned = match pin {
-            Pin::Tag => parts.name("tag"),
-            Pin::Digest => parts.name("digest"),
+            Pin::Tag => image.tag.is_some() && image.digest.is_none(),
+            Pin::Digest => image.tag.is_none() && image.digest.is_some(),
         };
-        let named = host.contains('.') || host == "localhost" || parts.name("port").is_some();
-        named && pinned.is_some_and(|pinned| pinned.start() <= NAME_LENGTH + 1)
+        pinned && image.to_string() == text
     });
     ensure!(valid, "{text:?} is not an image reference of the form {form}");
     Ok(())
@@ -472,7 +461,7 @@ mod tests {
         for valid in &pinned {
             assert!(reference(valid, Pin::Digest).is_ok(), "{valid}");
         }
-        for valid in [TARGET, "localhost:5000/a/b:1.0", "ghcr.io/x/y__z:v1_2.3-rc", "registry.example:443/a-b/c.d:latest"] {
+        for valid in [TARGET, "localhost:5000/a/b:1.0", "ghcr.io/x/y__z:v1_2.3-rc", "registry.example:443/a-b/c.d:latest", "[::1]:5000/a/b:1.0"] {
             assert!(reference(valid, Pin::Tag).is_ok(), "{valid}");
         }
         let both = format!("ghcr.io/x/y:1@{INDEX}");
@@ -492,6 +481,12 @@ mod tests {
             "ghcr.io/x/y;id:1",
             "$(id).io/x:1",
             "ghcr.io/x/y:-1",
+            "ghcr.io/a-/b:1",
+            "registry.example:0/a/b:1",
+            "registry.example:65536/a/b:1",
+            "docker.io/alpine:3",
+            "index.docker.io/library/alpine:3",
+            " ghcr.io/x/y:1",
             both.as_str(),
             long.as_str(),
         ];
