@@ -39,6 +39,9 @@ pub async fn run(ctx: Arc<Context>) {
 async fn reconcile(verification: Arc<Verification>, ctx: Arc<Context>) -> Result<Action, Error> {
     let result = verify(&ctx, &verification).await;
     ctx.metrics.reconciled("verification", result.is_ok());
+    if result.is_ok() {
+        super::recovered(verification.as_ref());
+    }
     Ok(result?)
 }
 
@@ -47,11 +50,14 @@ async fn verify(ctx: &Context, verification: &Verification) -> anyhow::Result<Ac
     let Some(previous) = resume(verification, now) else {
         return Ok(Action::await_change());
     };
+    if let Some(wait) = super::remaining(previous.retry_at.as_deref(), now) {
+        return Ok(Action::requeue(wait));
+    }
     let policy = ctx.policy().await?;
     let observation = observe(ctx, &policy, &verification.spec).await;
     let judged = judge(&previous, observation, verification.spec.deadline_minutes, now);
     let status = VerificationStatus { observed_generation: verification.metadata.generation, ..judged };
-    if verification.status.as_ref() != Some(&status) {
+    if let Some(status) = scheduled(verification.status.as_ref(), status.clone(), now) {
         let name = verification.name_any();
         ctx.apply_status::<Verification, _>(&name, &status).await?;
         if verification.status.as_ref().map(|status| status.phase) != Some(status.phase) {
@@ -61,6 +67,14 @@ async fn verify(ctx: &Context, verification: &Verification) -> anyhow::Result<Ac
         }
     }
     Ok(if status.phase == VerificationPhase::Running { Action::requeue(POLL) } else { Action::await_change() })
+}
+
+fn scheduled(previous: Option<&VerificationStatus>, status: VerificationStatus, now: DateTime<Utc>) -> Option<VerificationStatus> {
+    if previous == Some(&status) {
+        return None;
+    }
+    let retry_at = if status.phase == VerificationPhase::Running { super::after(now, POLL) } else { None };
+    Some(VerificationStatus { retry_at, ..status })
 }
 
 fn resume(verification: &Verification, now: DateTime<Utc>) -> Option<VerificationStatus> {

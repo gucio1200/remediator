@@ -86,4 +86,6 @@ pub struct ProposalStatus {
     pub pull_request: Option<PullRequestRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<String>,
 }

@@ -1554,6 +1554,9 @@ spec:
                 - NothingToPatch
                 - Failed
                 type: string
+              retryAt:
+                nullable: true
+                type: string
               runId:
                 minimum: 0.0
                 nullable: true
@@ -1800,6 +1803,9 @@ spec:
                 - number
                 - url
                 type: object
+              retryAt:
+                nullable: true
+                type: string
               updatedAt:
                 nullable: true
                 type: string
@@ -1938,6 +1944,9 @@ spec:
                 - Running
                 - Passed
                 - Failed
+                type: string
+              retryAt:
+                nullable: true
                 type: string
               revertProposal:
                 nullable: true
