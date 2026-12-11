@@ -1,3 +1,4 @@
+pub mod copa;
 pub mod engine;
 pub mod image;
 pub mod plan;
