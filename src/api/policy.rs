@@ -150,18 +150,106 @@ pub struct ActionsSpec {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 pub enum PatcherType {
     #[default]
-    CopaWorkflow,
+    CopaJob,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+pub enum RegistryAuthType {
+    #[default]
+    None,
+    DockerConfigSecret,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryAuthSpec {
+    #[serde(rename = "type", default)]
+    pub kind: RegistryAuthType,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub secret: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SigningSpec {
+    pub secret: String,
+    #[serde(default)]
+    pub transparency_log: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchResources {
+    #[serde(default = "patch_cpu")]
+    pub cpu: String,
+    #[serde(default = "patch_memory")]
+    pub memory: String,
+    #[serde(default = "patch_storage")]
+    pub storage: String,
+}
+
+fn patch_cpu() -> String {
+    "2".into()
+}
+
+fn patch_memory() -> String {
+    "4Gi".into()
+}
+
+fn patch_storage() -> String {
+    "20Gi".into()
+}
+
+impl Default for PatchResources {
+    fn default() -> Self {
+        PatchResources { cpu: patch_cpu(), memory: patch_memory(), storage: patch_storage() }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchingSpec {
     #[serde(rename = "type", default)]
     pub kind: PatcherType,
     pub registry_prefix: String,
-    pub workflow: String,
-    #[serde(default = "main_branch")]
-    pub git_ref: String,
+    #[serde(default = "linux_amd64")]
+    pub platform: String,
+    #[serde(default)]
+    pub registry_auth: RegistryAuthSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing: Option<SigningSpec>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub package_repository: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub buildkit_config: String,
+    #[serde(default)]
+    pub resources: PatchResources,
+    #[serde(default = "job_ttl")]
+    pub ttl_seconds_after_finished: u32,
+}
+
+fn linux_amd64() -> String {
+    "linux/amd64".into()
+}
+
+fn job_ttl() -> u32 {
+    86400
+}
+
+impl Default for PatchingSpec {
+    fn default() -> Self {
+        PatchingSpec {
+            kind: PatcherType::default(),
+            registry_prefix: String::new(),
+            platform: linux_amd64(),
+            registry_auth: RegistryAuthSpec::default(),
+            signing: None,
+            package_repository: String::new(),
+            buildkit_config: String::new(),
+            resources: PatchResources::default(),
+            ttl_seconds_after_finished: job_ttl(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]

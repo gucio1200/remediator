@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result};
-use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams};
+use futures::{AsyncRead, AsyncReadExt};
+use kube::api::{Api, ApiResource, DynamicObject, GetParams, GroupVersionKind, ListParams};
 use serde::Deserialize;
 
 use super::{limited, optional};
@@ -16,10 +17,17 @@ const STATUS_ANNOTATION: &str = "kubescape.io/status";
 const COMPLETION_ANNOTATION: &str = "kubescape.io/completion";
 const WRITE_FLAGS: [&str; 5] = ["O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"];
 const NAMESPACE_NAME_LABEL: &str = "kubernetes.io/metadata.name";
+const MAX_PROFILE_BYTES: usize = 5 << 20;
 
 pub struct Profile {
     complete: bool,
     spec: ProfileSpec,
+}
+
+impl From<&DynamicObject> for Profile {
+    fn from(profile: &DynamicObject) -> Profile {
+        Profile { complete: complete(profile), spec: spec(profile) }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -79,28 +87,53 @@ fn container_profiles() -> ApiResource {
     ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk("spdx.softwarecomposition.kubescape.io", "v1beta1", "ContainerProfile"), "containerprofiles")
 }
 
-pub async fn profiles(ctx: &Context, workload: &WorkloadRef) -> Result<Vec<DynamicObject>> {
+pub async fn profiles(ctx: &Context, workload: &WorkloadRef, containers: Option<&BTreeSet<String>>) -> Result<Vec<Profile>> {
     if workload.name.is_empty() || workload.name.len() > 63 {
         return Ok(Vec::new());
     }
     let api = Api::<DynamicObject>::namespaced_with(ctx.client.clone(), &workload.namespace, &container_profiles());
     let params = ListParams::default().labels(&format!("{NAME_LABEL}={}", workload.name));
-    optional(api.list(&params).await.map(|list| list.items)).with_context(|| format!("list container profiles of {}/{}", workload.namespace, workload.name))
+    let listed = optional(api.list(&params).await.map(|list| list.items)).with_context(|| format!("list container profiles of {}/{}", workload.namespace, workload.name))?;
+    let mut found = Vec::new();
+    for name in chosen(workload, containers, &listed) {
+        if let Some(profile) = read(ctx, &api, name).await? {
+            found.push(Profile::from(&profile));
+        }
+    }
+    Ok(found)
 }
 
-pub fn chosen(workload: &WorkloadRef, containers: Option<&BTreeSet<String>>, profiles: &[DynamicObject]) -> Vec<Profile> {
-    let mut newest: BTreeMap<String, &DynamicObject> = BTreeMap::new();
+fn chosen<'a>(workload: &WorkloadRef, containers: Option<&BTreeSet<String>>, profiles: &'a [DynamicObject]) -> Vec<&'a str> {
+    let mut newest: BTreeMap<&str, &DynamicObject> = BTreeMap::new();
     for profile in profiles.iter().filter(|profile| belongs(profile, workload) && !series(profile)) {
-        let container = label(profile, CONTAINER_LABEL).to_string();
-        if containers.is_some_and(|wanted| !wanted.contains(&container)) {
+        let container = label(profile, CONTAINER_LABEL);
+        if containers.is_some_and(|wanted| !wanted.contains(container)) {
             continue;
         }
-        let newer = newest.get(&container).is_none_or(|current| profile.metadata.creation_timestamp > current.metadata.creation_timestamp);
+        let newer = newest.get(container).is_none_or(|current| profile.metadata.creation_timestamp > current.metadata.creation_timestamp);
         if newer {
             newest.insert(container, profile);
         }
     }
-    newest.into_values().map(|profile| Profile { complete: complete(profile), spec: spec(profile) }).collect()
+    newest.into_values().filter_map(|profile| profile.metadata.name.as_deref()).collect()
+}
+
+async fn read(ctx: &Context, api: &Api<DynamicObject>, name: &str) -> Result<Option<DynamicObject>> {
+    let request = kube::core::Request::new(api.resource_url()).get(name, &GetParams::default()).with_context(|| format!("request the container profile {name}"))?;
+    let body = match ctx.client.request_stream(request).await {
+        Ok(body) => body,
+        Err(kube::Error::Api(status)) if status.is_not_found() => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("read the container profile {name}")),
+    };
+    let body = capped(body, MAX_PROFILE_BYTES).await.with_context(|| format!("read the container profile {name}"))?;
+    let body = body.with_context(|| format!("the container profile {name} is larger than {} MiB", MAX_PROFILE_BYTES >> 20))?;
+    serde_json::from_slice(&body).map(Some).with_context(|| format!("the container profile {name} is not a Kubernetes object"))
+}
+
+async fn capped(body: impl AsyncRead + Unpin, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let mut read = Vec::new();
+    body.take(limit as u64 + 1).read_to_end(&mut read).await?;
+    Ok((read.len() <= limit).then_some(read))
 }
 
 pub fn facts(profiles: &[Profile]) -> Option<RuntimeFacts> {
@@ -266,9 +299,8 @@ mod tests {
             profile("replicaset-sonarr-bbb-exporter-3333", "sonarr", "exporter", "2026-12-01T10:00:00Z", "partial", json!({"capabilities": null, "execs": [{"path": "/exporter"}]})),
             profile("replicaset-sonarr-mcp-ccc-app-4444", "sonarr-mcp", "app", "2026-12-06T10:00:00Z", "complete", json!({"capabilities": ["NET_RAW"]})),
         ];
-        let all = chosen(&workload("Deployment", "sonarr"), None, &profiles);
-        assert_eq!(all.len(), 2);
-        let found = facts(&all).unwrap();
+        assert_eq!(chosen(&workload("Deployment", "sonarr"), None, &profiles), vec!["replicaset-sonarr-bbb-app-2222", "replicaset-sonarr-bbb-exporter-3333"]);
+        let found = facts(&[Profile::from(&profiles[1]), Profile::from(&profiles[3])]).unwrap();
         assert!(!found.profile_complete);
         assert_eq!(found.capabilities, vec!["CHOWN", "NET_BIND_SERVICE"]);
         assert_eq!(found.execs, vec!["/app/bin/Sonarr", "/bin/sh", "/exporter"]);
@@ -277,9 +309,8 @@ mod tests {
         assert_eq!(found.ingress, vec!["pods app.kubernetes.io/name=envoy in network TCP-8989"]);
         assert_eq!(found.egress, vec!["host", "service downloads/qbittorrent", "updates.example.com TCP-443"]);
         let wanted = BTreeSet::from(["app".to_string()]);
-        let app = facts(&chosen(&workload("Deployment", "sonarr"), Some(&wanted), &profiles)).unwrap();
-        assert!(app.profile_complete);
-        assert!(app.execs.iter().all(|path| path != "/exporter"));
+        assert_eq!(chosen(&workload("Deployment", "sonarr"), Some(&wanted), &profiles), vec!["replicaset-sonarr-bbb-app-2222"]);
+        assert!(facts(&[Profile::from(&profiles[1])]).unwrap().profile_complete);
     }
 
     #[test]
@@ -298,8 +329,15 @@ mod tests {
     #[test]
     fn broken_specs_count_as_empty() {
         let odd = profile("replicaset-sonarr-bbb-app-2222", "sonarr", "app", "2026-12-01T10:00:00Z", "complete", json!({"capabilities": "all"}));
-        let found = facts(&chosen(&workload("Deployment", "sonarr"), None, &[odd])).unwrap();
+        let found = facts(&[Profile::from(&odd)]).unwrap();
         assert!(found.profile_complete);
         assert!(found.capabilities.is_empty());
+    }
+
+    #[tokio::test]
+    async fn profile_reads_stop_at_the_cap() {
+        let body = br#"{"metadata":{"name":"replicaset-sonarr-bbb-app-2222"}}"#;
+        assert_eq!(capped(&body[..], body.len()).await.unwrap().as_deref(), Some(&body[..]));
+        assert_eq!(capped(&body[..], body.len() - 1).await.unwrap(), None);
     }
 }

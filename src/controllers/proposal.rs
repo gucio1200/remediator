@@ -724,14 +724,11 @@ fn tail(text: &str, limit: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::Mutex;
-
-    use chrono::{DateTime, Utc};
 
     use super::*;
     use crate::api::ActionKind;
-    use crate::modules::forges::{PullRequestState, WorkflowRun};
+    use crate::modules::forges::PullRequestState;
 
     const APP: &str = "k8s/apps/media/sonarr/app";
     const HELMRELEASE: &str = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: sonarr\nspec:\n  values:\n    image:\n      repository: ghcr.io/home-operations/sonarr\n      tag: 4.0.11\n";
@@ -780,14 +777,6 @@ mod tests {
         async fn revert(&self, number: u64, title: &str, body: &str) -> Result<PullRequestRef> {
             self.reverted.lock().unwrap().push((number, title.into(), body.into()));
             Ok(PullRequestRef { number: 9, url: "https://github.com/o/r/pull/9".into(), head_sha: "beef".into(), ..PullRequestRef::default() })
-        }
-
-        async fn dispatch(&self, _workflow: &str, _git_ref: &str, _inputs: &BTreeMap<String, String>) -> Result<()> {
-            Ok(())
-        }
-
-        async fn workflow_run(&self, _workflow: &str, _title: &str, _since: DateTime<Utc>) -> Result<Option<WorkflowRun>> {
-            Ok(None)
         }
 
         async fn open_pull_request(&self, _branch: &str) -> Result<Option<PullRequestRef>> {

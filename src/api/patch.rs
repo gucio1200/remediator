@@ -17,7 +17,8 @@ use super::common::{ImageTarget, ScanSummary};
     printcolumn = r#"{"name":"Remediation","type":"string","jsonPath":".spec.remediation"}"#,
     printcolumn = r#"{"name":"Target","type":"string","jsonPath":".spec.target"}"#,
     printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#,
-    printcolumn = r#"{"name":"Run","type":"string","priority":1,"jsonPath":".status.runUrl"}"#,
+    printcolumn = r#"{"name":"Job","type":"string","priority":1,"jsonPath":".status.job"}"#,
+    printcolumn = r#"{"name":"Message","type":"string","priority":1,"jsonPath":".status.message"}"#,
     printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#
 )]
 #[serde(rename_all = "camelCase")]
@@ -31,8 +32,8 @@ pub struct PatchSpec {
 pub enum PatchPhase {
     #[default]
     Pending,
-    Dispatched,
-    Running,
+    Building,
+    Scanning,
     Succeeded,
     NothingToPatch,
     Failed,
@@ -48,11 +49,15 @@ pub struct PatchStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dispatched_at: Option<String>,
+    pub job: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<u64>,
+    pub started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_url: Option<String>,
+    pub built_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed: Option<ImageTarget>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patched: Option<ImageTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
