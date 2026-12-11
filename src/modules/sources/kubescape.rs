@@ -168,9 +168,22 @@ fn workload_of(labels: &BTreeMap<String, String>) -> Option<WorkloadRef> {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 struct SummarySpec {
     severities: SeverityCounters,
+    vulnerabilities_ref: References,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct References {
+    relevant: Reference,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Reference {
+    name: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -207,7 +220,9 @@ fn vulnerabilities(objects: &[DynamicObject], patched_prefix: Option<&str>) -> V
 fn summary_of(object: &DynamicObject) -> Option<Summary> {
     let image = image_of(object.metadata.annotations.as_ref()?)?;
     let workload = workload_of(object.metadata.labels.as_ref()?)?;
-    let counters = spec::<SummarySpec>(object)?.severities;
+    let found = spec::<SummarySpec>(object)?;
+    let relevancy = !found.vulnerabilities_ref.relevant.name.is_empty();
+    let counters = found.severities;
     Some(Summary {
         image,
         workload,
@@ -216,8 +231,8 @@ fn summary_of(object: &DynamicObject) -> Option<Summary> {
             high: counters.high.all,
             medium: counters.medium.all,
             low: counters.low.all,
-            relevant_critical: counters.critical.relevant,
-            relevant_high: counters.high.relevant,
+            relevant_critical: relevancy.then_some(counters.critical.relevant),
+            relevant_high: relevancy.then_some(counters.high.relevant),
         },
         reference: reference(object, SUMMARY_KIND),
     })
@@ -241,7 +256,7 @@ fn image_target(image: &ImageRef) -> ImageTarget {
 
 fn vulnerability_finding(image: ImageTarget, summaries: &[Summary], patched_prefix: Option<&str>) -> Option<Observed> {
     let first = summaries.first()?;
-    let severities = summaries.iter().fold(Severities::default(), |found, summary| highest(found, &summary.severities));
+    let severities = summaries.iter().map(|summary| summary.severities.clone()).reduce(|found, next| highest(found, &next)).unwrap_or_default();
     let patched = upstream(&first.image, patched_prefix).is_some();
     if severities.critical == 0 && severities.high == 0 && !patched {
         return None;
@@ -270,8 +285,8 @@ fn highest(found: Severities, next: &Severities) -> Severities {
         high: found.high.max(next.high),
         medium: found.medium.max(next.medium),
         low: found.low.max(next.low),
-        relevant_critical: found.relevant_critical.max(next.relevant_critical),
-        relevant_high: found.relevant_high.max(next.relevant_high),
+        relevant_critical: found.relevant_critical.zip(next.relevant_critical).map(|(left, right)| left.max(right)),
+        relevant_high: found.relevant_high.zip(next.relevant_high).map(|(left, right)| left.max(right)),
     }
 }
 
@@ -669,6 +684,21 @@ mod tests {
     }
 
     #[test]
+    fn summaries_without_relevancy_leave_it_unknown() {
+        let tag = format!("{PROWLARR}:3.1.0.5799");
+        let id = format!("{PROWLARR}@{DIGEST}");
+        let mut unfiltered = summary("media", "prowlarr", "init", &tag, &id, 1, 5);
+        unfiltered.data["spec"]["vulnerabilitiesRef"].as_object_mut().unwrap().remove("relevant");
+        let alone = vulnerabilities(std::slice::from_ref(&unfiltered), None);
+        assert_eq!((alone[0].spec.severities.relevant_critical, alone[0].spec.severities.relevant_high), (None, None));
+        let mixed = vulnerabilities(&[summary("media", "prowlarr", "app", &tag, &id, 2, 5), unfiltered], None);
+        assert_eq!(mixed.len(), 1);
+        assert_eq!((mixed[0].spec.severities.critical, mixed[0].spec.severities.relevant_critical), (2, None));
+        let filtered = vulnerabilities(&[summary("media", "prowlarr", "app", &tag, &id, 0, 5)], None);
+        assert_eq!((filtered[0].spec.severities.relevant_critical, filtered[0].spec.severities.relevant_high), (Some(0), Some(0)));
+    }
+
+    #[test]
     fn same_image_in_two_workloads_is_one_finding() {
         let tag = format!("{PROWLARR}:3.1.0.5799");
         let id = format!("{PROWLARR}@{DIGEST}");
@@ -691,7 +721,7 @@ mod tests {
             .map(|workload| format!("{} {} {}/{} {}", workload.api_version, workload.kind, workload.namespace, workload.name, workload.container.as_deref().unwrap_or("-")))
             .collect();
         assert_eq!(workloads, ["apps/v1 Deployment downloads/prowlarr app", "apps/v1 Deployment media/prowlarr app", "apps/v1 Deployment media/prowlarr init"]);
-        assert_eq!(finding.spec.severities, Severities { critical: 2, high: 5, medium: 4, low: 2, relevant_critical: 1, relevant_high: 0 });
+        assert_eq!(finding.spec.severities, Severities { critical: 2, high: 5, medium: 4, low: 2, relevant_critical: Some(1), relevant_high: Some(0) });
         assert_eq!(finding.spec.source_refs.len(), 3);
         assert_eq!(
             finding.spec.source_refs[0],

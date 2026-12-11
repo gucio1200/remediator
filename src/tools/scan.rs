@@ -11,7 +11,7 @@ use crate::api::{Advisory, ScanSummary};
 use crate::tools::{endpoint, process};
 
 pub const SERIOUS: [&str; 2] = ["Critical", "High"];
-const OS_PACKAGES: [&str; 5] = ["apk", "deb", "rpm", "alpm", "portage"];
+pub const OS_PACKAGES: [&str; 5] = ["apk", "deb", "rpm", "alpm", "portage"];
 const SEVERITY_ORDER: [&str; 5] = ["Critical", "High", "Medium", "Low", "Negligible"];
 const SUMMARY_LENGTH: usize = 240;
 const ERROR_LENGTH: usize = 600;

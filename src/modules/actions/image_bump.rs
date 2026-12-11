@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use async_trait::async_trait;
 use regex::Regex;
 
@@ -12,6 +12,7 @@ use crate::tools::image::ImageRef;
 use crate::tools::plan::{self, Scanned};
 use crate::tools::registry::Registry;
 use crate::tools::repo::{self, Files, Form, Occurrence};
+use crate::tools::sanitize;
 
 static KEY_VALUE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^\s*(?:-\s+)?(?:registry|repository|tag|digest):\s*(?P<quote>["']?)(?P<value>[^"'\s#]+)"#).unwrap());
@@ -47,7 +48,7 @@ impl ActionModule for ImageBump {
         }
         let replacements = replacements(&input.snapshot.files, &occurrences, &base, &target)?;
         let current = Current::new(base, patched_prefix(input.policy));
-        let (title, body) = bump_text(&current, &target, &input.evidence.releases);
+        let (title, body) = bump_text(&current, &target, &input.evidence.releases)?;
         Ok(Rendered { title, body, replacements, ..Rendered::default() })
     }
 }
@@ -81,26 +82,43 @@ pub(super) fn notes(current: &Current, candidate: &Scanned) -> Vec<String> {
     notes
 }
 
-fn bump_text(current: &Current, target: &ImageRef, releases: &[ReleaseNote]) -> (String, String) {
+fn bump_text(current: &Current, target: &ImageRef, releases: &[ReleaseNote]) -> Result<(String, String)> {
     let old = current.image.tag.as_deref().unwrap_or_default();
     let new = target.tag.as_deref().unwrap_or_default();
     let short = target.short();
+    let name = target.name();
+    public_fields(&[&name], &[old, new])?;
     let (title, mut body) = if current.patched {
-        let body = format!(
-            "Issue:\n- {short} runs a patched build and upstream has caught up\n\nSolution:\n- Move {} back to the upstream image {new}",
-            target.name()
-        );
-        (format!("Update {short} to {new}"), body)
+        (format!("Update {short} to {new}"), format!("Issue:\n- {short} runs a patched build and upstream has caught up\n\nSolution:\n- Move {name} back to the upstream image {new}"))
+    } else if old == new {
+        (format!("Rebuild {short} {new}"), format!("Issue:\n- {short} {old} has a newer upstream build\n\nSolution:\n- Update {name} {old} to the newer build"))
     } else {
-        let title = if old == new { format!("Rebuild {short} {new}") } else { format!("Update {short} to {new}") };
-        (title, format!("Issue:\n- {short} {old} has a newer upstream build with fixes\n\nSolution:\n- Move {} from {old} to {new}", target.name()))
+        (format!("Update {short} to {new}"), format!("Issue:\n- {} is out of date\n\nSolution:\n- Update {name}{} to {new}", tagged(&short, old), from(old)))
     };
     if current.upstream.tag.as_deref() != Some(new)
         && let Some(url) = release_notes(releases, new)
     {
         body.push_str(&format!("\n- Release notes: {url}"));
     }
-    (title, body)
+    Ok((title, body))
+}
+
+pub(super) fn public_fields(images: &[&str], versions: &[&str]) -> Result<()> {
+    for image in images {
+        ensure!(sanitize::image(image), "the image name {image} cannot be published");
+    }
+    for version in versions.iter().filter(|version| !version.is_empty()) {
+        ensure!(sanitize::version(version), "the version {version} cannot be published");
+    }
+    Ok(())
+}
+
+pub(super) fn tagged(short: &str, tag: &str) -> String {
+    if tag.is_empty() { short.to_string() } else { format!("{short} {tag}") }
+}
+
+pub(super) fn from(tag: &str) -> String {
+    if tag.is_empty() { String::new() } else { format!(" from {tag}") }
 }
 
 pub(super) fn release_notes<'a>(releases: &'a [ReleaseNote], tag: &str) -> Option<&'a str> {
@@ -112,7 +130,7 @@ pub(super) fn release_notes<'a>(releases: &'a [ReleaseNote], tag: &str) -> Optio
             !released.is_empty() && version.strip_prefix(released).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '+', '_']))
         })
         .map(|note| note.url.as_str())
-        .filter(|url| url.starts_with("https://") && !url.contains(char::is_whitespace) && !ADVISORY.is_match(url))
+        .filter(|url| sanitize::url(url) && !ADVISORY.is_match(url) && sanitize::public_text(url).is_empty())
 }
 
 fn version_part(tag: &str) -> &str {
@@ -665,10 +683,10 @@ pub(super) mod tests {
     fn patched_images_say_upstream_has_caught_up() {
         let releases =
             vec![ReleaseNote { tag: "v1.1.0".into(), url: "https://github.com/x/app/releases/tag/v1.1.0".into(), ..ReleaseNote::default() }];
-        let (title, body) = bump_text(&patched(), &image(&format!("ghcr.io/x/app:1.0.0@{NEW}")), &releases);
+        let (title, body) = bump_text(&patched(), &image(&format!("ghcr.io/x/app:1.0.0@{NEW}")), &releases).unwrap();
         assert_eq!(title, "Update app to 1.0.0");
         assert_eq!(body, "Issue:\n- app runs a patched build and upstream has caught up\n\nSolution:\n- Move ghcr.io/x/app back to the upstream image 1.0.0");
-        let (title, body) = bump_text(&patched(), &image(&format!("ghcr.io/x/app:1.1.0@{NEW}")), &releases);
+        let (title, body) = bump_text(&patched(), &image(&format!("ghcr.io/x/app:1.1.0@{NEW}")), &releases).unwrap();
         assert_eq!(title, "Update app to 1.1.0");
         assert!(body.ends_with("back to the upstream image 1.1.0\n- Release notes: https://github.com/x/app/releases/tag/v1.1.0"));
         assert_public(&title);
@@ -684,6 +702,14 @@ pub(super) mod tests {
         assert_eq!(release_notes(&releases, "1.2"), Some("https://example.org/release-1.2"));
         assert_eq!(release_notes(&releases, "1.2.3"), None);
         assert_eq!(release_notes(&releases, "1.27.30"), None);
+        let unsafe_notes = vec![
+            ReleaseNote { tag: "v3.0.0".into(), url: "https://example.org/v3.0.0?ref=@octocat".into(), ..ReleaseNote::default() },
+            ReleaseNote { tag: "v3.1.0".into(), url: "https://git.home/app/v3.1.0".into(), ..ReleaseNote::default() },
+            ReleaseNote { tag: "v3.2.0".into(), url: "https://example.org/<img>/v3.2.0".into(), ..ReleaseNote::default() },
+        ];
+        assert_eq!(release_notes(&unsafe_notes, "3.0.0"), None);
+        assert_eq!(release_notes(&unsafe_notes, "3.1.0"), None);
+        assert_eq!(release_notes(&unsafe_notes, "3.2.0"), None);
     }
 
     #[test]
@@ -696,21 +722,28 @@ pub(super) mod tests {
             ReleaseNote { tag: "v3.1.0.5801".into(), url: "https://github.com/advisories/GHSA-aaaa-bbbb-cccc".into(), ..ReleaseNote::default() },
             ReleaseNote { tag: "v3.1.0.5799".into(), url: "https://github.com/Prowlarr/Prowlarr/releases/tag/v3.1.0.5799".into(), ..ReleaseNote::default() },
         ];
-        let (title, body) = bump_text(&current, &target, &releases);
+        let (title, body) = bump_text(&current, &target, &releases).unwrap();
         assert_eq!(title, "Update prowlarr to 3.2.0.5840");
         assert_eq!(
             body,
-            "Issue:\n- prowlarr 3.1.0.5799 has a newer upstream build with fixes\n\nSolution:\n- Move ghcr.io/home-operations/prowlarr from 3.1.0.5799 to 3.2.0.5840\n- Release notes: https://github.com/Prowlarr/Prowlarr/releases/tag/v3.2.0.5840"
+            "Issue:\n- prowlarr 3.1.0.5799 is out of date\n\nSolution:\n- Update ghcr.io/home-operations/prowlarr from 3.1.0.5799 to 3.2.0.5840\n- Release notes: https://github.com/Prowlarr/Prowlarr/releases/tag/v3.2.0.5840"
         );
         assert_public(&title);
         assert_public(&body);
         let advisory = image(&format!("ghcr.io/home-operations/prowlarr:3.1.0.5801@{NEW}"));
-        let (_, body) = bump_text(&current, &advisory, &releases);
+        let (_, body) = bump_text(&current, &advisory, &releases).unwrap();
         assert!(!body.contains("Release notes"));
         assert_public(&body);
-        let (title, body) = bump_text(&current, &ImageRef { digest: Some(NEW.into()), ..base.clone() }, &releases);
+        let (title, body) = bump_text(&current, &ImageRef { digest: Some(NEW.into()), ..base.clone() }, &releases).unwrap();
         assert_eq!(title, "Rebuild prowlarr 3.1.0.5799");
-        assert!(body.ends_with("from 3.1.0.5799 to 3.1.0.5799"));
+        assert_eq!(body, "Issue:\n- prowlarr 3.1.0.5799 has a newer upstream build\n\nSolution:\n- Update ghcr.io/home-operations/prowlarr 3.1.0.5799 to the newer build");
+        assert_public(&body);
+        let untagged = Current::new(image(&format!("ghcr.io/home-operations/prowlarr@{OLD}")), None);
+        let (_, body) = bump_text(&untagged, &target, &[]).unwrap();
+        assert_eq!(body, "Issue:\n- prowlarr is out of date\n\nSolution:\n- Update ghcr.io/home-operations/prowlarr to 3.2.0.5840");
+        assert!(ImageRef::parse(&format!("Ev!l.example/x/prowlarr:3.2.0.5840@{NEW}")).is_none());
+        let odd = ImageRef { registry: "Ev!l.example".into(), repository: "x/prowlarr".into(), ..target.clone() };
+        assert!(bump_text(&current, &odd, &[]).is_err());
     }
 
     #[test]

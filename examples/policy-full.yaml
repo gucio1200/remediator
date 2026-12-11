@@ -29,6 +29,7 @@ spec:
     hardening: Propose
     networkPolicy: DryRun
     exception: DryRun
+    applyExceptions: false
   patching:
     type: CopaJob
     registryPrefix: ghcr.io/example/patched

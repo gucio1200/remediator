@@ -31,6 +31,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "signal", "sync", "net", "fs", "io-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+unicode-normalization = "0.1"
 
 [profile.release]
 lto = "thin"
