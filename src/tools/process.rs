@@ -84,13 +84,14 @@ static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
 
 static LONG_TOKEN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(&format!(r"[A-Za-z0-9+/_=-]{{{LONG_RUN},}}")).ok());
 
+fn mixed(text: &str) -> bool {
+    text.bytes().any(|b| b.is_ascii_uppercase()) && text.bytes().any(|b| b.is_ascii_lowercase()) && text.bytes().any(|b| b.is_ascii_digit())
+}
+
 fn opaque(run: &str) -> bool {
-    run.split('/').any(|segment| {
-        segment.len() >= LONG_SEGMENT
-            && segment.bytes().any(|b| b.is_ascii_uppercase())
-            && segment.bytes().any(|b| b.is_ascii_lowercase())
-            && segment.bytes().any(|b| b.is_ascii_digit())
-    })
+    let letters = run.bytes().filter(u8::is_ascii_alphabetic).count();
+    let upper = run.bytes().filter(u8::is_ascii_uppercase).count();
+    mixed(run) && (4 * upper >= letters || run.split('/').any(|segment| segment.len() >= LONG_SEGMENT && mixed(segment)))
 }
 
 pub fn redact(text: &str) -> String {
@@ -154,5 +155,8 @@ mod tests {
         let path = "Error: accumulating resources: open /tmp/.tmpAbC123/proposals/proposal-XyZ789/k8s/apps/media/sonarr/app/missing.yaml: no such file or directory";
         assert_eq!(redact(path), path);
         assert_eq!(redact("key Ab3dEfGhIjKlMnOpQrStUv/Wx4zAbCdEfGh+IjKl="), "key [redacted]");
+        assert_eq!(redact("key Ab3dEfGhIjKlMn/OpQrStUvWx4zAb/CdEfGhIjKl5="), "key [redacted]");
+        let pod = "GET apis/apps/v1/namespaces/default/deployments/Sonarr2/scale failed";
+        assert_eq!(redact(pod), pod);
     }
 }
