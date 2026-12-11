@@ -154,6 +154,7 @@ async fn observe(ctx: &Context, workloads: &[WorkloadRef], notes: &mut Vec<Strin
     let mut facts = Vec::new();
     let mut exposure = Vec::new();
     let mut profiles = Vec::new();
+    let mut unreadable = false;
     let mut neighbourhoods: BTreeMap<String, exposure::Neighbourhood> = BTreeMap::new();
     for (reference, containers) in group(workloads).into_iter().take(MAX_WORKLOADS) {
         if let Some(found) = workload::fetch(ctx, &reference).await? {
@@ -166,12 +167,16 @@ async fn observe(ctx: &Context, workloads: &[WorkloadRef], notes: &mut Vec<Strin
             }
             facts.push(found.facts);
         }
-        match runtime::profiles(ctx, &reference).await {
-            Ok(listed) => profiles.extend(runtime::chosen(&reference, containers.as_ref(), &listed)),
-            Err(error) => notes.push(format!("Runtime profiles are not readable: {error:#}")),
+        match runtime::profiles(ctx, &reference, containers.as_ref()).await {
+            Ok(found) => profiles.extend(found),
+            Err(error) => {
+                unreadable = true;
+                notes.push(format!("Runtime profiles are not readable: {error:#}"));
+            }
         }
     }
-    Ok(Observed { workload: workload::merge(facts), exposure: limited(exposure), runtime: runtime::facts(&profiles) })
+    let runtime = if unreadable { None } else { runtime::facts(&profiles) };
+    Ok(Observed { workload: workload::merge(facts), exposure: limited(exposure), runtime })
 }
 
 fn group(workloads: &[WorkloadRef]) -> BTreeMap<WorkloadRef, Option<BTreeSet<String>>> {
@@ -262,9 +267,19 @@ mod tests {
         assert!(!patched_image(&policy, &ImageRef::parse("ghcr.io/owner/patched/docker.io/library/python:3.15-alpine").unwrap()));
         assert!(!patched_image(&policy, &ImageRef::parse("docker.io/library/python:3.15-alpine-patched").unwrap()));
     }
+    use std::net::Ipv4Addr;
+    use std::sync::{Arc, Mutex};
+
+    use kube::Client;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
     use crate::api::{ActionKind, Advisory, FindingSpec, ImageTarget, ScanSummary};
+    use crate::context::tests::context;
 
     const DIGEST: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
+    const PROFILES: &str = "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/namespaces/media/containerprofiles";
 
     fn workload(name: &str, container: Option<&str>) -> WorkloadRef {
         WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "media".into(), name: name.into(), container: container.map(Into::into) }
@@ -356,5 +371,108 @@ mod tests {
         assert_eq!(limited[29], "/data/28");
         assert_eq!(shorten("abcdef", 4), "abc…");
         assert_eq!(shorten("abc", 4), "abc");
+    }
+
+    fn stored(workload: &str, name: &str, container: &str, created: &str, spec: Value) -> Value {
+        json!({
+            "apiVersion": "spdx.softwarecomposition.kubescape.io/v1beta1",
+            "kind": "ContainerProfile",
+            "metadata": {
+                "name": name,
+                "namespace": "media",
+                "creationTimestamp": created,
+                "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": workload, "kubescape.io/workload-container-name": container},
+                "annotations": {"kubescape.io/status": "completed", "kubescape.io/completion": "complete"}
+            },
+            "spec": spec
+        })
+    }
+
+    async fn storage(profiles: Vec<Value>) -> (Client, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let profiles = Arc::new(profiles);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (profiles, seen) = (profiles.clone(), seen.clone());
+                tokio::spawn(async move { answer(stream, &profiles, &seen).await });
+            }
+        });
+        let client = Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap();
+        (client, requests)
+    }
+
+    async fn answer(mut stream: TcpStream, profiles: &[Value], seen: &Mutex<Vec<String>>) {
+        let mut head = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => return,
+                Ok(read) => head.extend_from_slice(&buffer[..read]),
+            }
+        }
+        let target = String::from_utf8_lossy(&head).split_whitespace().nth(1).unwrap_or_default().to_string();
+        seen.lock().unwrap().push(target.clone());
+        let path = target.split('?').next().unwrap_or_default();
+        let named = path.strip_prefix(PROFILES).and_then(|rest| rest.strip_prefix('/')).and_then(|name| profiles.iter().find(|profile| profile["metadata"]["name"] == name));
+        let (status, body) = match named {
+            _ if path == PROFILES => {
+                let full = target.contains("fullSpec");
+                let items: Vec<Value> = profiles.iter().map(|profile| if full { profile.clone() } else { json!({"metadata": profile["metadata"].clone(), "spec": {}}) }).collect();
+                ("200 OK", json!({"apiVersion": "spdx.softwarecomposition.kubescape.io/v1beta1", "kind": "ContainerProfileList", "metadata": {}, "items": items}))
+            }
+            Some(profile) => ("200 OK", profile.clone()),
+            None => ("404 Not Found", json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "reason": "NotFound", "code": 404})),
+        };
+        let body = serde_json::to_vec(&body).unwrap();
+        let head = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(&body).await;
+        let _ = stream.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn runtime_facts_come_from_the_full_profiles() {
+        let app = json!({"capabilities": ["NET_BIND_SERVICE"], "execs": [{"path": "/app/bin/Sonarr"}], "opens": [{"path": "/usr/lib/libssl.so.3", "flags": ["O_RDONLY"]}]});
+        let profiles = vec![
+            stored("sonarr", "replicaset-sonarr-aaa-app-1111", "app", "2026-11-01T10:00:00Z", json!({"capabilities": ["SYS_ADMIN"]})),
+            stored("sonarr", "replicaset-sonarr-bbb-app-2222", "app", "2026-12-01T10:00:00Z", app),
+            stored("sonarr", "replicaset-sonarr-bbb-exporter-3333", "exporter", "2026-12-01T10:00:00Z", json!({"execs": [{"path": "/exporter"}]})),
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = context(root.path(), "exit 0");
+        let (client, requests) = storage(profiles).await;
+        ctx.client = client;
+        let mut notes = Vec::new();
+        let runtime = observe(&ctx, &[workload("sonarr", None)], &mut notes).await.unwrap().runtime.unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(runtime.profile_complete);
+        assert_eq!(runtime.capabilities, vec!["NET_BIND_SERVICE"]);
+        assert_eq!(runtime.execs, vec!["/app/bin/Sonarr", "/exporter"]);
+        assert_eq!(runtime.loaded_packages, vec!["libssl.so.3"]);
+        let requests = requests.lock().unwrap().clone();
+        assert!(requests.iter().all(|request| !request.contains("fullSpec")), "{requests:?}");
+        let prefix = format!("{PROFILES}/");
+        let read: Vec<&str> = requests.iter().filter_map(|request| request.strip_prefix(prefix.as_str())).collect();
+        assert_eq!(read, vec!["replicaset-sonarr-bbb-app-2222", "replicaset-sonarr-bbb-exporter-3333"]);
+    }
+
+    #[tokio::test]
+    async fn oversized_profiles_leave_out_all_runtime_facts() {
+        let huge = json!({"execs": [{"path": "/app/bin/Sonarr", "args": ["x".repeat(5 << 20)]}]});
+        let profiles = vec![
+            stored("radarr", "replicaset-radarr-ccc-app-5555", "app", "2026-12-01T10:00:00Z", json!({"capabilities": ["CHOWN"]})),
+            stored("sonarr", "replicaset-sonarr-bbb-app-2222", "app", "2026-12-01T10:00:00Z", huge),
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = context(root.path(), "exit 0");
+        let (client, _) = storage(profiles).await;
+        ctx.client = client;
+        let mut notes = Vec::new();
+        let observed = observe(&ctx, &[workload("sonarr", None), workload("radarr", None)], &mut notes).await.unwrap();
+        assert!(observed.runtime.is_none());
+        assert_eq!(notes, vec!["Runtime profiles are not readable: the container profile replicaset-sonarr-bbb-app-2222 is larger than 5 MiB"]);
     }
 }

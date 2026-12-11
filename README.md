@@ -24,7 +24,7 @@ Child resources share the Remediation's name, so `kubectl get research,analysis,
 
 ## Quick start
 
-Needs the Kubescape operator (vulnerability and configuration scans; container profiles for the network policy action) and Flux or Argo CD.
+Needs the Kubescape operator (vulnerability and configuration scans; container profiles for runtime evidence and the network policy action) and Flux or Argo CD.
 
 1. Install the chart. Helm creates the CRDs on the first install.
 
@@ -92,6 +92,8 @@ Every capability sits behind a trait in `src/modules/<kind>/mod.rs`.
 | Notifiers | Discord | `Notifier` | `notifiers/mod.rs` `notify()` |
 
 The network policy action builds the policy from the workload's Kubescape container profiles with a Rust port of the Kubescape storage generator, so it also works when the storage serves no `GeneratedNetworkPolicy` (`storage.disableVirtualCRDs`). It reads each profile by name in the workload's namespace and proposes nothing when a profile is larger than 5 MiB or the profiles record more than 1,000 neighbors, 10,000 ports or 10,000 addresses. The port and its fixtures are under the Apache License 2.0; see `src/modules/actions/network_policy/NOTICE`.
+
+Research takes its runtime evidence from the same profiles: it lists them by the workload label, which returns metadata only, and reads the newest profile of each container by name, at most 5 MiB. When a profile is larger or cannot be read, the research records no runtime facts and says why in its message.
 
 To add a module:
 
