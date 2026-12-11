@@ -1,0 +1,8 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "github>gucio1200/renovate-config",
+    "github>gucio1200/renovate-config:automerge-github-actions",
+    "customManagers:dockerfileVersions",
+  ],
+}
