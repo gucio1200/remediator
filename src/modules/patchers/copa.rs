@@ -223,7 +223,7 @@ impl Builder<'_> {
             Err(problem) => return Ok(self.finish(status, PatchPhase::Failed, problem)),
         };
         let Some(target) = ImageRef::parse(&patch.spec.target).filter(|image| image.tag.is_some() && image.digest.is_none()) else {
-            return Ok(self.finish(status, PatchPhase::Failed, format!("the patch target {} is not an image with a tag", patch.spec.target)));
+            return Ok(self.finish(status, PatchPhase::Failed, format!("the patch target {} is not a valid image reference with a tag", patch.spec.target)));
         };
         match status.phase {
             PatchPhase::Pending => self.start(status, patch, &base).await,
@@ -545,7 +545,7 @@ fn progress(pod: Option<&Pod>, job: &str, base: &ImageRef) -> String {
 fn base_image(base: &ImageTarget) -> Result<ImageRef, String> {
     ImageRef::parse(&base.to_string())
         .filter(|image| image.tag.is_some() && image.digest.is_some())
-        .ok_or_else(|| format!("the base image {base} needs a tag and a digest"))
+        .ok_or_else(|| format!("the base image {base} is not a valid image reference with a tag and a digest"))
 }
 
 fn summary(report: &Report) -> ScanSummary {
@@ -889,7 +889,7 @@ mod tests {
         unpinned.spec.base.digest = None;
         let status = advance(&cluster, &images(&[]), &unpinned, 0).await;
         assert_eq!(status.phase, PatchPhase::Failed);
-        assert!(message(&status).contains("needs a tag and a digest"));
+        assert!(message(&status).contains("is not a valid image reference with a tag and a digest"));
         assert!(cluster.created.lock().unwrap().is_empty());
     }
 
@@ -900,15 +900,18 @@ mod tests {
         flag.spec.target = "--output=x.y/patched/prowlarr:3.2.0-patched".into();
         let status = advance(&cluster, &images(&[]), &flag, 0).await;
         assert_eq!(status.phase, PatchPhase::Failed);
-        assert_eq!(
-            message(&status),
-            r#"no Job was created: the target: "--output=x.y/patched/prowlarr:3.2.0-patched" is not an image reference of the form host[:port]/path:tag"#
-        );
+        assert_eq!(message(&status), "the patch target --output=x.y/patched/prowlarr:3.2.0-patched is not a valid image reference with a tag");
+        let mut spaced = patch(None);
+        spaced.spec.target = format!(" {TARGET}");
+        let status = advance(&cluster, &images(&[]), &spaced, 0).await;
+        assert_eq!(status.phase, PatchPhase::Failed);
+        assert_eq!(message(&status), format!(r#"no Job was created: the target: " {TARGET}" is not an image reference of the form host[:port]/path:tag"#));
         let mut base = patch(None);
         base.spec.base.name = "ghcr.io;id/home-operations/prowlarr".into();
         let status = advance(&cluster, &images(&[]), &base, 0).await;
         assert_eq!(status.phase, PatchPhase::Failed);
-        assert!(message(&status).contains("the base image: \"ghcr.io;id/home-operations/prowlarr@sha256:"), "{}", message(&status));
+        assert!(message(&status).starts_with("the base image ghcr.io;id/home-operations/prowlarr:3.2.0@sha256:"), "{}", message(&status));
+        assert!(message(&status).ends_with("is not a valid image reference with a tag and a digest"), "{}", message(&status));
         assert!(cluster.created.lock().unwrap().is_empty());
     }
 

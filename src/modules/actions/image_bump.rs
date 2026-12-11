@@ -741,7 +741,8 @@ pub(super) mod tests {
         let untagged = Current::new(image(&format!("ghcr.io/home-operations/prowlarr@{OLD}")), None);
         let (_, body) = bump_text(&untagged, &target, &[]).unwrap();
         assert_eq!(body, "Issue:\n- prowlarr is out of date\n\nSolution:\n- Update ghcr.io/home-operations/prowlarr to 3.2.0.5840");
-        let odd = image(&format!("Ev!l.example/x/prowlarr:3.2.0.5840@{NEW}"));
+        assert!(ImageRef::parse(&format!("Ev!l.example/x/prowlarr:3.2.0.5840@{NEW}")).is_none());
+        let odd = ImageRef { registry: "Ev!l.example".into(), repository: "x/prowlarr".into(), ..target.clone() };
         assert!(bump_text(&current, &odd, &[]).is_err());
     }
 

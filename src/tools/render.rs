@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::os::unix::process::ExitStatusExt;
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -10,12 +10,13 @@ use tokio::process::Command;
 
 use crate::api::ChartRef;
 use crate::tools::image::ImageRef;
-use crate::tools::yamledit;
+use crate::tools::{endpoint, process, yamledit};
 
 const HELM_TIMEOUT: Duration = Duration::from_secs(180);
 const KUSTOMIZE_TIMEOUT: Duration = Duration::from_secs(120);
 const ERROR_LINES: usize = 3;
 const ERROR_CHARS: usize = 400;
+const MAX_OUTPUT: usize = 64 << 20;
 
 pub async fn helm_template(chart: &ChartRef, values: &str, release: &str, namespace: &str) -> Result<String> {
     let release = option_value(release, "release name")?;
@@ -211,6 +212,8 @@ fn chart_args(chart: &ChartRef) -> Result<Vec<String>> {
         }
         vec![reference]
     } else if repository.starts_with("https://") || repository.starts_with("http://") {
+        let address = reqwest::Url::parse(&repository).with_context(|| format!("chart {name} has an invalid repository"))?;
+        endpoint::require_secure(&address).with_context(|| format!("chart {name} has an insecure repository"))?;
         vec![name, "--repo".into(), repository]
     } else {
         bail!("chart {name} has no oci:// or https:// repository");
@@ -229,7 +232,7 @@ fn helm_args(command: &[&str], chart: &ChartRef, options: &[&str]) -> Result<Vec
 }
 
 fn kustomize_args(directory: &Path) -> Vec<String> {
-    vec!["build".into(), "--load-restrictor=LoadRestrictionsNone".into(), directory.to_string_lossy().into_owned()]
+    vec!["build".into(), "--load-restrictor=LoadRestrictionsRootOnly".into(), directory.to_string_lossy().into_owned()]
 }
 
 fn inside_repository(path: &str) -> Result<PathBuf> {
@@ -246,19 +249,22 @@ fn inside_repository(path: &str) -> Result<PathBuf> {
 
 async fn run(binary: &Path, args: &[String], env: &[(&str, PathBuf)], timeout: Duration, what: &str) -> Result<String> {
     let mut command = Command::new(binary);
-    command.args(args).stdin(Stdio::null()).kill_on_drop(true);
+    command.args(args);
     for (name, value) in env {
         command.env(name, value);
     }
-    let output = match tokio::time::timeout(timeout, command.output()).await {
+    let output = match tokio::time::timeout(timeout, process::output(&mut command, MAX_OUTPUT)).await {
         Ok(output) => output.with_context(|| format!("could not run {}", binary.display()))?,
         Err(elapsed) => return Err(anyhow::Error::new(elapsed).context(format!("{what} timed out after {}s", timeout.as_secs()))),
     };
+    if output.overflow {
+        bail!("{what} printed more than {} of output", endpoint::size(MAX_OUTPUT));
+    }
     if let Some(signal) = output.status.signal() {
         return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, format!("{what} was stopped by signal {signal}")).into());
     }
     if !output.status.success() {
-        bail!("{what} failed: {}", error_tail(&String::from_utf8_lossy(&output.stderr), output.status));
+        bail!("{what} failed: {}", error_tail(&output.stderr, output.status));
     }
     String::from_utf8(output.stdout).with_context(|| format!("{what} printed text that is not UTF-8"))
 }
@@ -268,7 +274,7 @@ fn error_tail(stderr: &str, status: ExitStatus) -> String {
     if lines.is_empty() {
         return status.to_string();
     }
-    let tail = lines[lines.len().saturating_sub(ERROR_LINES)..].join("; ");
+    let tail = process::redact(&lines[lines.len().saturating_sub(ERROR_LINES)..].join("; "));
     let count = tail.chars().count();
     if count <= ERROR_CHARS {
         return tail;
@@ -407,7 +413,7 @@ data:
         assert!(inside_repository("/etc").is_err());
         assert!(inside_repository("k8s/../../etc").is_err());
         let directory = Path::new("/work/repo").join(inside_repository("./k8s/apps").unwrap());
-        assert_eq!(kustomize_args(&directory), ["build", "--load-restrictor=LoadRestrictionsNone", "/work/repo/k8s/apps"]);
+        assert_eq!(kustomize_args(&directory), ["build", "--load-restrictor=LoadRestrictionsRootOnly", "/work/repo/k8s/apps"]);
     }
 
     #[test]
@@ -419,6 +425,24 @@ data:
         let long = format!("Error: {}", "x".repeat(600));
         let tail = error_tail(&long, status);
         assert!(tail.starts_with("...") && tail.chars().count() == ERROR_CHARS + 3);
+        let leaked = "Error: looks like \"https://bot:hunter2@charts.example.com\" is not a valid chart repository";
+        assert_eq!(error_tail(leaked, status), "Error: looks like \"https://[redacted]@charts.example.com\" is not a valid chart repository");
+    }
+
+    #[test]
+    fn plain_http_repositories_must_be_cluster_services() {
+        let show = |chart: &ChartRef| helm_args(&["show", "values"], chart, &[]);
+        let error = show(&chart("app", "1.0", "http://charts.example.com")).unwrap_err();
+        assert_eq!(format!("{error:#}"), "chart app has an insecure repository: only https is allowed, or plain http to a cluster Service (*.svc or *.svc.cluster.local)");
+        let local = show(&chart("app", "1.0", "http://chartmuseum.charts.svc:8080")).unwrap();
+        assert_eq!(local, ["show", "values", "app", "--repo", "http://chartmuseum.charts.svc:8080", "--version", "1.0"]);
+    }
+
+    #[tokio::test]
+    async fn huge_output_stops_the_tool() {
+        let error = run(Path::new("/bin/sh"), &shell("yes manifest"), &[], Duration::from_secs(60), "helm template").await.unwrap_err();
+        assert_eq!(error.to_string(), "helm template printed more than 64 MiB of output");
+        assert!(error.chain().all(|cause| !cause.is::<std::io::Error>()));
     }
 
     #[test]

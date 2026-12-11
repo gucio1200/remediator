@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::Secret;
 use kube::api::ListParams;
 use tracing::warn;
 
@@ -50,9 +49,7 @@ async fn problems(ctx: &Context, policy: &RemediationPolicy) -> Vec<String> {
         problems.push("repository.credentialsSecret is empty, so the repository is read-only and no pull request can be opened".into());
     }
     for name in secrets {
-        if ctx.api::<Secret>().get_opt(&name).await.ok().flatten().is_none() {
-            problems.push(format!("secret {name} is missing"));
-        }
+        problems.extend(secret_problem(&name, ctx.secret_exists(&name).await));
     }
     for name in [&policy.spec.routing.default_analyst, &policy.spec.routing.deep_analyst].into_iter().flatten() {
         if !policy.spec.analysts.iter().any(|analyst| &analyst.name == name) {
@@ -60,6 +57,14 @@ async fn problems(ctx: &Context, policy: &RemediationPolicy) -> Vec<String> {
         }
     }
     problems
+}
+
+fn secret_problem(name: &str, found: anyhow::Result<bool>) -> Option<String> {
+    match found {
+        Ok(true) => None,
+        Ok(false) => Some(format!("secret {name} is missing")),
+        Err(error) => Some(format!("{error:#}")),
+    }
 }
 
 async fn refresh(ctx: &Context, last: Option<&RemediationPolicyStatus>) -> anyhow::Result<RemediationPolicyStatus> {
@@ -100,5 +105,13 @@ mod tests {
         assert_eq!(status.verified, 1);
         assert_eq!(status.failed, 2);
         assert_eq!(status.phases.get("Waiting"), Some(&2));
+    }
+
+    #[test]
+    fn only_a_missing_secret_reads_as_missing() {
+        assert_eq!(secret_problem("github", Ok(true)), None);
+        assert_eq!(secret_problem("github", Ok(false)).as_deref(), Some("secret github is missing"));
+        let denied = Err(anyhow::anyhow!("forbidden").context("secret github is not readable"));
+        assert_eq!(secret_problem("github", denied).as_deref(), Some("secret github is not readable: forbidden"));
     }
 }

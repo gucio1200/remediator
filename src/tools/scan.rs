@@ -8,12 +8,15 @@ use serde::Deserialize;
 use tokio::process::Command;
 
 use crate::api::{Advisory, ScanSummary};
+use crate::tools::{endpoint, process};
 
 pub const SERIOUS: [&str; 2] = ["Critical", "High"];
 pub const OS_PACKAGES: [&str; 5] = ["apk", "deb", "rpm", "alpm", "portage"];
 const SEVERITY_ORDER: [&str; 5] = ["Critical", "High", "Medium", "Low", "Negligible"];
 const SUMMARY_LENGTH: usize = 240;
 const ERROR_LENGTH: usize = 600;
+const MAX_REPORT: usize = 256 << 20;
+const MAX_UPDATE_OUTPUT: usize = 1 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Finding {
@@ -260,15 +263,16 @@ impl Scanner {
             .arg(format!("registry:{reference}"))
             .args(["-o", "json"])
             .env("TMPDIR", scratch)
-            .env("GRYPE_DB_AUTO_UPDATE", "false")
-            .kill_on_drop(true);
-        let output = tokio::time::timeout(self.timeout, command.output())
+            .env("GRYPE_DB_AUTO_UPDATE", "false");
+        let output = tokio::time::timeout(self.timeout, process::output(&mut command, MAX_REPORT))
             .await
             .with_context(|| format!("grype timed out on {reference}"))?
             .with_context(|| format!("run grype on {reference}"))?;
+        if output.overflow {
+            bail!("grype printed more than {} for {reference}", endpoint::size(MAX_REPORT));
+        }
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("grype failed on {reference}: {}", one_line(&stderr, ERROR_LENGTH));
+            bail!("grype failed on {reference}: {}", one_line(&process::redact(&output.stderr), ERROR_LENGTH));
         }
         Report::from_json(&String::from_utf8_lossy(&output.stdout))
     }
@@ -292,14 +296,16 @@ impl Database {
 
     async fn run(&self) -> Result<()> {
         let mut command = Command::new(&self.binary);
-        command.args(["db", "update"]).kill_on_drop(true);
-        let output = tokio::time::timeout(self.timeout, command.output())
+        command.args(["db", "update"]);
+        let output = tokio::time::timeout(self.timeout, process::output(&mut command, MAX_UPDATE_OUTPUT))
             .await
             .context("grype db update timed out")?
             .context("run grype db update")?;
+        if output.overflow {
+            bail!("grype db update printed more than {}", endpoint::size(MAX_UPDATE_OUTPUT));
+        }
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("grype db update failed: {}", one_line(&stderr, ERROR_LENGTH));
+            bail!("grype db update failed: {}", one_line(&process::redact(&output.stderr), ERROR_LENGTH));
         }
         Ok(())
     }

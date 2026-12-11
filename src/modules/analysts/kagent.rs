@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::openai::{client, credential, fetch, timeout};
+use secrecy::{ExposeSecret, SecretString};
+
+use super::openai::{client, credential, endpoint_url, fetch, timeout};
 use super::{Analyst, Answer, Request, prompt};
 use crate::api::AnalystSpec;
 
@@ -15,21 +17,21 @@ const DETAIL: usize = 300;
 
 pub struct Kagent {
     spec: AnalystSpec,
-    key: Option<String>,
+    key: Option<SecretString>,
     url: reqwest::Url,
     http: reqwest::Client,
 }
 
 impl Kagent {
-    pub fn new(spec: AnalystSpec, key: Option<String>) -> anyhow::Result<Kagent> {
-        let url = reqwest::Url::parse(spec.endpoint.trim()).with_context(|| format!("analyst {} has an invalid endpoint", spec.name))?;
+    pub fn new(spec: AnalystSpec, key: Option<SecretString>) -> anyhow::Result<Kagent> {
+        let url = endpoint_url(&spec, spec.endpoint.trim())?;
         Ok(Kagent { key: credential(key), url, http: client()?, spec })
     }
 
     fn http_request(&self, request: &Request) -> anyhow::Result<reqwest::Request> {
         let mut builder = self.http.post(self.url.clone()).header("A2A-Version", A2A_VERSION).timeout(timeout(&self.spec)).json(&body(request, &message_id()));
         if let Some(key) = &self.key {
-            builder = builder.bearer_auth(key);
+            builder = builder.bearer_auth(key.expose_secret());
         }
         builder.build().context("building the kagent request")
     }
@@ -172,7 +174,7 @@ mod tests {
         AnalystSpec {
             name: "kagent".into(),
             kind: AnalystType::Kagent,
-            endpoint: "http://kagent.example:8083/api/a2a/kagent/cve-analyst/".into(),
+            endpoint: "http://kagent-controller.kagent.svc.cluster.local:8083/api/a2a/kagent/cve-analyst/".into(),
             model: model.map(str::to_string),
             credentials: None,
             timeout_seconds: 600,
@@ -197,7 +199,7 @@ mod tests {
         let built = analyst.http_request(&request()).unwrap();
         assert_eq!(built.headers()["a2a-version"], "0.3");
         assert!(built.headers().get("authorization").is_none());
-        assert_eq!(built.url().as_str(), "http://kagent.example:8083/api/a2a/kagent/cve-analyst/");
+        assert_eq!(built.url().as_str(), "http://kagent-controller.kagent.svc.cluster.local:8083/api/a2a/kagent/cve-analyst/");
         assert_eq!(built.timeout(), Some(&std::time::Duration::from_secs(600)));
         let with_key = Kagent::new(spec(None), Some("token\n".into())).unwrap().http_request(&request()).unwrap();
         assert_eq!(with_key.headers()["a2a-version"], "0.3");

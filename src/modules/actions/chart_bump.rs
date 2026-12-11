@@ -195,17 +195,27 @@ fn oci_path(repository: &str, name: &str) -> String {
     if path.ends_with(&format!("/{name}")) { path.to_string() } else { format!("{path}/{name}") }
 }
 
+const MAX_INDEX: usize = 64 << 20;
+
 async fn chart_versions(chart: &ChartRef) -> Result<Vec<String>> {
+    use crate::tools::endpoint;
     if chart.repository.starts_with("oci://") {
         let path = oci_path(&chart.repository, &chart.name);
         let image = ImageRef::parse(&path).with_context(|| format!("{path} is not a valid OCI chart reference"))?;
         return Registry::new().tags(&image).await;
     }
     let url = format!("{}/index.yaml", chart.repository.trim_end_matches('/'));
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(120)).build().context("build an HTTP client")?;
-    let response = client.get(&url).send().await.and_then(reqwest::Response::error_for_status).with_context(|| format!("fetch {url}"))?;
-    let text = response.text().await.with_context(|| format!("read {url}"))?;
-    index_versions(&text, &chart.name).with_context(|| format!("read the chart index {url}"))
+    let address = reqwest::Url::parse(&url).with_context(|| format!("{url} is not a valid chart index address"))?;
+    endpoint::require_secure(&address).with_context(|| format!("fetch {url}"))?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .redirect(endpoint::redirects())
+        .build()
+        .context("build an HTTP client")?;
+    let response = client.get(address).send().await.and_then(reqwest::Response::error_for_status).with_context(|| format!("fetch {url}"))?;
+    let body = endpoint::read_limited(response, MAX_INDEX).await.with_context(|| format!("read {url}"))?;
+    index_versions(&String::from_utf8_lossy(&body), &chart.name).with_context(|| format!("read the chart index {url}"))
 }
 
 fn index_versions(text: &str, name: &str) -> Result<Vec<String>> {
@@ -395,6 +405,13 @@ echo '{"matches":[]}'"#;
         assert_eq!(index_versions(index, "emqx-operator").unwrap(), vec!["2.2.30", "2.2.29"]);
         assert!(index_versions(index, "missing").unwrap().is_empty());
         assert!(index_versions("entries: [", "emqx").is_err());
+    }
+
+    #[tokio::test]
+    async fn chart_indexes_need_https_or_a_cluster_service() {
+        let chart = ChartRef { name: "app".into(), version: "1.0.0".into(), repository: "http://charts.example.com".into(), source_path: None };
+        let error = format!("{:#}", chart_versions(&chart).await.unwrap_err());
+        assert_eq!(error, "fetch http://charts.example.com/index.yaml: only https is allowed, or plain http to a cluster Service (*.svc or *.svc.cluster.local)");
     }
 
     #[test]

@@ -3,12 +3,15 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
+use chrono::Utc;
 use octocrab::models::pulls::PullRequest;
 use octocrab::models::repos::Object;
 use octocrab::models::{AppId, InstallationId, IssueState};
 use octocrab::params::State;
 use octocrab::params::repos::Reference;
+use octocrab::service::middleware::retry::RetryConfig;
 use octocrab::{EncodingKey, GitHubError, Octocrab};
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -21,6 +24,29 @@ const MAX_ARCHIVE: usize = 256 * 1024 * 1024;
 const READY: &str = "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }";
 const REVERT: &str = "mutation($id: ID!, $title: String!, $body: String!) { revertPullRequest(input: {pullRequestId: $id, title: $title, body: $body}) { revertPullRequest { number url headRefOid } } }";
 const REFUSING_GRAPHQL_ERRORS: [&str; 3] = ["FORBIDDEN", "NOT_FOUND", "UNPROCESSABLE"];
+const ATTEMPTS: u32 = 4;
+const BACKOFF: Duration = Duration::from_secs(1);
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
+const PULL_PAGES: u32 = 10;
+const PULLS_PER_PAGE: u8 = 100;
+
+macro_rules! retried {
+    ($action:expr, $call:expr) => {{
+        let mut attempt = 1;
+        loop {
+            match $call.await {
+                Ok(value) => break Ok(value),
+                Err(error) => match retry_delay(&error, attempt, Utc::now().timestamp().max(0) as u64) {
+                    Some(wait) => {
+                        attempt += 1;
+                        tokio::time::sleep(wait).await;
+                    }
+                    None => break Err(explain($action)(error)),
+                },
+            }
+        }
+    }};
+}
 
 pub struct GitHub {
     client: Octocrab,
@@ -53,7 +79,7 @@ impl GitHub {
 
     async fn commit(&self, base: &str, draft: &Draft) -> Result<String> {
         let git = self.client.git(&self.owner, &self.name);
-        let parent = git.get_commit(base).await.map_err(explain(format!("read commit {base}")))?;
+        let parent = retried!(format!("read commit {base}"), git.get_commit(base))?;
         let mut entries = Vec::new();
         for (path, content) in &draft.files {
             let sha = match content {
@@ -75,7 +101,7 @@ impl GitHub {
     async fn point_branch(&self, branch: &str, sha: &str) -> Result<()> {
         let git = self.client.git(&self.owner, &self.name);
         let reference = Reference::Branch(branch.to_string());
-        let existing = git.list_matching_refs(format!("heads/{branch}")).await.map_err(explain(format!("look up branch {branch}")))?;
+        let existing = retried!(format!("look up branch {branch}"), git.list_matching_refs(format!("heads/{branch}")))?;
         if existing.iter().any(|found| found.ref_field == format!("refs/heads/{branch}")) {
             git.update_ref(&reference, sha).force(true).send().await.map_err(explain(format!("update branch {branch}")))?;
         } else {
@@ -85,30 +111,26 @@ impl GitHub {
     }
 
     async fn find_pull(&self, branch: &str) -> Result<Option<PullRequest>> {
-        let page = self
-            .client
-            .pulls(&self.owner, &self.name)
-            .list()
-            .state(State::Open)
-            .head(format!("{}:{branch}", self.owner))
-            .per_page(10)
-            .send()
-            .await
-            .map_err(explain(format!("look up the pull request of {branch}")))?;
+        let page = retried!(
+            format!("look up the pull request of {branch}"),
+            self.client.pulls(&self.owner, &self.name).list().state(State::Open).head(format!("{}:{branch}", self.owner)).per_page(10).send()
+        )?;
         Ok(page.items.into_iter().next())
     }
 
     async fn open_pulls(&self) -> Result<Vec<PullRequest>> {
-        let page = self
-            .client
-            .pulls(&self.owner, &self.name)
-            .list()
-            .state(State::Open)
-            .per_page(100)
-            .send()
-            .await
-            .map_err(explain("list the open pull requests"))?;
-        self.client.all_pages(page).await.map_err(explain("list the open pull requests"))
+        let mut pulls = Vec::new();
+        for number in 1..=PULL_PAGES {
+            let mut page = retried!(
+                "list the open pull requests",
+                self.client.pulls(&self.owner, &self.name).list().state(State::Open).per_page(PULLS_PER_PAGE).page(number).send()
+            )?;
+            pulls.append(&mut page.items);
+            if page.next.is_none() {
+                return Ok(pulls);
+            }
+        }
+        bail!("list the open pull requests: there are more than {} open pull requests", PULL_PAGES * u32::from(PULLS_PER_PAGE))
     }
 
     async fn upsert_pull(&self, draft: &Draft) -> Result<PullRequest> {
@@ -121,22 +143,20 @@ impl GitHub {
                 .send()
                 .await
                 .map_err(explain(format!("update PR #{}", pull.number))),
-            None => pulls
-                .create(&draft.title, &draft.branch, &self.base)
-                .body(draft.body.clone())
-                .draft(true)
-                .send()
-                .await
-                .map_err(explain("open the pull request")),
+            None => match pulls.create(&draft.title, &draft.branch, &self.base).body(draft.body.clone()).draft(true).send().await {
+                Ok(pull) => Ok(pull),
+                Err(error) => match self.find_pull(&draft.branch).await {
+                    Ok(Some(pull)) => Ok(pull),
+                    _ => Err(explain("open the pull request")(error)),
+                },
+            },
         }
     }
 
     async fn checks(&self, sha: &str) -> Result<Checks> {
         let page = [("per_page", "100")];
-        let runs: CheckRuns =
-            self.client.get(self.route(&format!("commits/{sha}/check-runs")), Some(&page[..])).await.map_err(explain("read the check runs"))?;
-        let statuses: CombinedStatus =
-            self.client.get(self.route(&format!("commits/{sha}/status")), Some(&page[..])).await.map_err(explain("read the commit statuses"))?;
+        let runs: CheckRuns = retried!("read the check runs", self.client.get(self.route(&format!("commits/{sha}/check-runs")), Some(&page[..])))?;
+        let statuses: CombinedStatus = retried!("read the commit statuses", self.client.get(self.route(&format!("commits/{sha}/status")), Some(&page[..])))?;
         let results: Vec<Checks> = runs
             .check_runs
             .iter()
@@ -147,7 +167,7 @@ impl GitHub {
     }
 
     async fn node_id(&self, number: u64) -> Result<String> {
-        let pull = self.client.pulls(&self.owner, &self.name).get(number).await.map_err(explain(format!("read PR #{number}")))?;
+        let pull = retried!(format!("read PR #{number}"), self.client.pulls(&self.owner, &self.name).get(number))?;
         pull.node_id.with_context(|| format!("PR #{number} has no node id"))
     }
 
@@ -164,12 +184,7 @@ impl GitHub {
 #[async_trait]
 impl Forge for GitHub {
     async fn head(&self) -> Result<String> {
-        let reference = self
-            .client
-            .repos(&self.owner, &self.name)
-            .get_ref(&Reference::Branch(self.base.clone()))
-            .await
-            .map_err(explain(format!("read branch {}", self.base)))?;
+        let reference = retried!(format!("read branch {}", self.base), self.client.repos(&self.owner, &self.name).get_ref(&Reference::Branch(self.base.clone())))?;
         match reference.object {
             Object::Commit { sha, .. } => Ok(sha),
             _ => bail!("branch {} does not point at a commit", self.base),
@@ -178,8 +193,10 @@ impl Forge for GitHub {
 
     async fn snapshot(&self, sha: &str) -> Result<Files> {
         let action = format!("download {}/{} at {sha}", self.owner, self.name);
-        let response = self.client.repos(&self.owner, &self.name).download_tarball(sha.to_string()).await.map_err(explain(&action))?;
-        let response = octocrab::map_github_error(response).await.map_err(explain(&action))?;
+        let response = retried!(&action, async {
+            let response = self.client.repos(&self.owner, &self.name).download_tarball(sha.to_string()).await?;
+            octocrab::map_github_error(response).await
+        })?;
         let bytes = axum::body::to_bytes(axum::body::Body::new(response.into_body()), MAX_ARCHIVE)
             .await
             .map_err(|error| anyhow!("{action}: the archive could not be read: {error}"))?;
@@ -229,7 +246,7 @@ impl Forge for GitHub {
     }
 
     async fn pull_request(&self, number: u64) -> Result<PullRequestState> {
-        let pull = self.client.pulls(&self.owner, &self.name).get(number).await.map_err(explain(format!("read PR #{number}")))?;
+        let pull = retried!(format!("read PR #{number}"), self.client.pulls(&self.owner, &self.name).get(number))?;
         let state = if pull.merged_at.is_some() {
             PullState::Merged
         } else if matches!(pull.state, Some(IssueState::Closed)) {
@@ -270,18 +287,20 @@ impl Forge for GitHub {
     }
 
     async fn releases(&self, repository: &str) -> Result<Vec<Release>> {
-        self.client
-            .get(format!("/repos/{repository}/releases"), Some(&[("per_page", "30")][..]))
-            .await
-            .map_err(explain(format!("read the releases of {repository}")))
+        retried!(format!("read the releases of {repository}"), self.client.get(format!("/repos/{repository}/releases"), Some(&[("per_page", "30")][..])))
     }
 
     async fn contains(&self, sha: &str, ancestor: &str) -> Result<bool> {
         let query = [("per_page", "1")];
-        let comparison: Value = match self.client.get(self.route(&format!("compare/{ancestor}...{sha}")), Some(&query[..])).await {
-            Ok(comparison) => comparison,
-            Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 404 => return Ok(false),
-            Err(error) => return Err(explain(format!("compare {ancestor} with {sha}"))(error)),
+        let route = self.route(&format!("compare/{ancestor}...{sha}"));
+        let compared: Option<Value> = retried!(format!("compare {ancestor} with {sha}"), async {
+            match self.client.get::<Value, _, _>(&route, Some(&query[..])).await {
+                Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 404 => Ok(None),
+                other => other.map(Some),
+            }
+        })?;
+        let Some(comparison) = compared else {
+            return Ok(false);
         };
         comparison["behind_by"].as_u64().map(|behind| behind == 0).with_context(|| format!("GitHub did not compare {ancestor} with {sha}"))
     }
@@ -317,7 +336,7 @@ struct CommitStatus {
 
 enum Credentials {
     Anonymous,
-    Token(String),
+    Token(SecretString),
     App { app_id: u64, installation_id: u64, key: EncodingKey },
 }
 
@@ -326,19 +345,30 @@ fn secret_name(repository: &RepositorySpec) -> Option<&str> {
 }
 
 async fn credentials(ctx: &Context, secret: &str) -> Result<Credentials> {
-    if let Some(token) = ctx.secret_value(secret, "token").await.ok().filter(|token| !token.trim().is_empty()) {
-        return Ok(Credentials::Token(token.trim().to_string()));
+    let token = ctx.secret_value(secret, "token").await.ok().map(|token| SecretString::from(token.expose_secret().trim()));
+    if let Some(token) = token.filter(|token| !token.expose_secret().is_empty()) {
+        return Ok(Credentials::Token(token));
     }
     let missing = || format!("secret {secret} has neither a token nor app-id, installation-id and private-key");
-    let app_id = number(&ctx.secret_value(secret, "app-id").await.with_context(missing)?, secret, "app-id")?;
-    let installation_id = number(&ctx.secret_value(secret, "installation-id").await.with_context(missing)?, secret, "installation-id")?;
+    let app_id = number(ctx.secret_value(secret, "app-id").await.with_context(missing)?.expose_secret(), secret, "app-id")?;
+    let installation_id = number(ctx.secret_value(secret, "installation-id").await.with_context(missing)?.expose_secret(), secret, "installation-id")?;
     let pem = ctx.secret_value(secret, "private-key").await.with_context(missing)?;
-    let key = EncodingKey::from_rsa_pem(pem.as_bytes()).map_err(|_| anyhow!("secret {secret} key private-key is not an RSA private key in PEM form"))?;
+    let key = EncodingKey::from_rsa_pem(pem.expose_secret().as_bytes()).map_err(|_| anyhow!("secret {secret} key private-key is not an RSA private key in PEM form"))?;
     Ok(Credentials::App { app_id, installation_id, key })
 }
 
 fn client(credentials: Credentials) -> Result<Octocrab> {
-    let builder = Octocrab::builder().set_connect_timeout(Some(Duration::from_secs(10))).set_read_timeout(Some(Duration::from_secs(60)));
+    client_at(credentials, None)
+}
+
+fn client_at(credentials: Credentials, address: Option<&str>) -> Result<Octocrab> {
+    let mut builder = Octocrab::builder()
+        .add_retry_config(RetryConfig::None)
+        .set_connect_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(Duration::from_secs(60)));
+    if let Some(address) = address {
+        builder = builder.base_uri(address).map_err(explain("use the GitHub address"))?;
+    }
     match credentials {
         Credentials::Anonymous => builder.build().map_err(explain("build the anonymous GitHub client")),
         Credentials::Token(token) => builder.personal_token(token).build().map_err(explain("build the GitHub client")),
@@ -348,6 +378,53 @@ fn client(credentials: Credentials) -> Result<Octocrab> {
             .map_err(explain("build the GitHub App client"))?
             .installation(InstallationId(installation_id))
             .map_err(explain("use the GitHub App installation")),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Limits {
+    retry_after: Option<u64>,
+    remaining: Option<u64>,
+    reset: Option<u64>,
+}
+
+impl Limits {
+    fn of(source: &GitHubError) -> Limits {
+        let header = |name: &str| {
+            let value = source.headers.as_ref()?.get(name)?.to_str().ok()?;
+            value.trim().parse::<u64>().ok()
+        };
+        Limits { retry_after: header("retry-after"), remaining: header("x-ratelimit-remaining"), reset: source.rate_limit_reset.or_else(|| header("x-ratelimit-reset")) }
+    }
+}
+
+fn backoff(attempt: u32) -> Option<Duration> {
+    (attempt < ATTEMPTS).then(|| BACKOFF * 2u32.pow(attempt.saturating_sub(1)))
+}
+
+fn answer_wait(status: u16, message: &str, limits: Limits, now: u64, backoff: Duration) -> Option<Duration> {
+    let exhausted = limits.remaining == Some(0);
+    let limited = status == 429 || (status == 403 && (limits.retry_after.is_some() || exhausted || message.to_ascii_lowercase().contains("rate limit")));
+    let wait = if limited {
+        match (limits.retry_after, limits.reset) {
+            (Some(seconds), _) => Duration::from_secs(seconds),
+            (None, Some(reset)) if exhausted => Duration::from_secs(reset.saturating_sub(now) + 1),
+            _ => return None,
+        }
+    } else if matches!(status, 500 | 502 | 503 | 504) {
+        backoff
+    } else {
+        return None;
+    };
+    (wait <= LONGEST_WAIT).then_some(wait)
+}
+
+fn retry_delay(error: &octocrab::Error, attempt: u32, now: u64) -> Option<Duration> {
+    let backoff = backoff(attempt)?;
+    match error {
+        octocrab::Error::GitHub { source, .. } => answer_wait(source.status_code.as_u16(), &source.message, Limits::of(source), now, backoff),
+        octocrab::Error::Hyper { .. } | octocrab::Error::Service { .. } => Some(backoff),
+        _ => None,
     }
 }
 
@@ -495,6 +572,84 @@ mod tests {
         for status in [409, 429, 500, 502, 503] {
             assert!(!permanent(status, "Server Error", false), "{status}");
         }
+    }
+
+    #[test]
+    fn limits_wait_for_their_reset_and_failures_back_off() {
+        let none = Limits::default();
+        assert_eq!(backoff(1), Some(Duration::from_secs(1)));
+        assert_eq!(backoff(3), Some(Duration::from_secs(4)));
+        assert_eq!(backoff(ATTEMPTS), None);
+        assert_eq!(answer_wait(502, "Bad Gateway", none, 0, Duration::from_secs(2)), Some(Duration::from_secs(2)));
+        assert_eq!(answer_wait(404, "Not Found", none, 0, BACKOFF), None);
+        assert_eq!(answer_wait(422, "Validation Failed", none, 0, BACKOFF), None);
+        assert_eq!(answer_wait(403, "Resource not accessible by integration", none, 0, BACKOFF), None);
+        let later = Limits { retry_after: Some(5), ..none };
+        assert_eq!(answer_wait(429, "Too Many Requests", later, 0, BACKOFF), Some(Duration::from_secs(5)));
+        assert_eq!(answer_wait(403, "Forbidden", later, 0, BACKOFF), Some(Duration::from_secs(5)));
+        let exhausted = Limits { remaining: Some(0), reset: Some(1_010), ..none };
+        assert_eq!(answer_wait(403, "API rate limit exceeded", exhausted, 1_000, BACKOFF), Some(Duration::from_secs(11)));
+        let far = Limits { remaining: Some(0), reset: Some(4_600), ..none };
+        assert_eq!(answer_wait(403, "API rate limit exceeded", far, 1_000, BACKOFF), None);
+        assert_eq!(answer_wait(429, "Too Many Requests", none, 0, BACKOFF), None);
+        assert_eq!(answer_wait(403, "You have exceeded a secondary rate limit", Limits { retry_after: Some(120), ..none }, 0, BACKOFF), None);
+    }
+
+    fn pull_json(number: u64) -> String {
+        json!({"url": format!("https://api.github.com/repos/o/n/pulls/{number}"), "id": number, "number": number, "locked": false, "html_url": format!("https://github.com/o/n/pull/{number}"), "head": {"ref": "remediation/app", "sha": "abc"}, "base": {"ref": "main", "sha": "def"}}).to_string()
+    }
+
+    async fn forge(responses: Vec<String>) -> GitHub {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let address = crate::tools::endpoint::tests::serve(responses).await;
+        GitHub {
+            client: client_at(Credentials::Anonymous, Some(&format!("http://{address}"))).unwrap(),
+            owner: "o".into(),
+            name: "n".into(),
+            base: "main".into(),
+            prefix: String::new(),
+            branch_prefix: "remediation/".into(),
+        }
+    }
+
+    fn draft() -> Draft {
+        Draft { branch: "remediation/app".into(), base: "abc".into(), title: "Bump app".into(), body: "Body".into(), ..Draft::default() }
+    }
+
+    #[tokio::test]
+    async fn a_failed_create_finds_the_pull_request_it_opened() {
+        use crate::tools::endpoint::tests::reply;
+        let json = [("content-type", "application/json")];
+        let failed = reply("502 Bad Gateway", &json, r#"{"message":"Server Error"}"#);
+        let github = forge(vec![reply("200 OK", &json, "[]"), failed, reply("200 OK", &json, &format!("[{}]", pull_json(7)))]).await;
+        assert_eq!(github.upsert_pull(&draft()).await.unwrap().number, 7);
+        let refused = reply("422 Unprocessable Entity", &json, r#"{"message":"Validation Failed"}"#);
+        let github = forge(vec![reply("200 OK", &json, "[]"), refused, reply("200 OK", &json, "[]")]).await;
+        let error = github.upsert_pull(&draft()).await.unwrap_err();
+        assert!(error.downcast_ref::<Refused>().is_some());
+        assert_eq!(format!("{error:#}"), "GitHub refused to open the pull request: 422 Validation Failed");
+    }
+
+    #[tokio::test]
+    async fn reads_are_retried_after_server_errors() {
+        use crate::tools::endpoint::tests::reply;
+        let json = [("content-type", "application/json")];
+        let failed = reply("503 Service Unavailable", &json, r#"{"message":"Unavailable"}"#);
+        let github = forge(vec![failed, reply("200 OK", &json, &format!("[{}]", pull_json(9)))]).await;
+        assert_eq!(github.find_pull("remediation/app").await.unwrap().map(|pull| pull.number), Some(9));
+    }
+
+    #[tokio::test]
+    async fn comparisons_are_retried_and_unknown_commits_are_not_contained() {
+        use crate::tools::endpoint::tests::reply;
+        let json = [("content-type", "application/json")];
+        let failed = reply("503 Service Unavailable", &json, r#"{"message":"Unavailable"}"#);
+        let github = forge(vec![failed, reply("200 OK", &json, r#"{"behind_by":0,"ahead_by":3}"#)]).await;
+        assert!(github.contains("bbb", "aaa").await.unwrap());
+        let github = forge(vec![reply("200 OK", &json, r#"{"behind_by":2,"ahead_by":3}"#)]).await;
+        assert!(!github.contains("bbb", "aaa").await.unwrap());
+        let github = forge(vec![reply("404 Not Found", &json, r#"{"message":"Not Found"}"#)]).await;
+        assert!(!github.contains("bbb", "aaa").await.unwrap());
     }
 
     #[test]

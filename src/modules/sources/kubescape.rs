@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
 use async_trait::async_trait;
+use kube::Resource;
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams};
+use kube::core::ObjectList;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -18,6 +20,8 @@ const SOURCE: &str = "kubescape";
 const GROUP: &str = "spdx.softwarecomposition.kubescape.io";
 const VERSION: &str = "v1beta1";
 const FULL_SPEC: &str = "fullSpec";
+const PAGE_SIZE: u32 = 100;
+const MAX_PAGES: usize = 500;
 const COMPLETE_SCAN: usize = 10;
 const SUMMARY_KIND: &str = "VulnerabilityManifestSummary";
 const SCAN_KIND: &str = "WorkloadConfigurationScan";
@@ -73,12 +77,37 @@ impl Source for Kubescape {
 
 async fn list(ctx: &Context, kind: &str, plural: &str, selector: Option<&str>) -> anyhow::Result<Vec<DynamicObject>> {
     let resource = ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk(GROUP, VERSION, kind), plural);
-    let api: Api<DynamicObject> = Api::all_with(ctx.client.clone(), &resource);
-    let mut params = ListParams::default().at(FULL_SPEC);
+    let mut items = Vec::new();
+    let mut token: Option<String> = None;
+    let mut seen = BTreeSet::new();
+    for _ in 0..MAX_PAGES {
+        let mut request = kube::core::Request::new(DynamicObject::url_path(&resource, None)).list(&page_params(selector, token.as_deref()))?;
+        *request.uri_mut() = full_spec(&request.uri().to_string()).parse()?;
+        let page: ObjectList<DynamicObject> = ctx.client.request(request).await.map_err(|error| storage_error(error, plural))?;
+        items.extend(page.items);
+        match page.metadata.continue_.filter(|next| !next.is_empty()) {
+            None => return Ok(items),
+            Some(next) if !seen.insert(next.clone()) => bail!("listing Kubescape {plural}: the storage returned the same page twice"),
+            Some(next) => token = Some(next),
+        }
+    }
+    bail!("listing Kubescape {plural}: there are more than {} objects", MAX_PAGES * PAGE_SIZE as usize)
+}
+
+fn page_params(selector: Option<&str>, token: Option<&str>) -> ListParams {
+    let mut params = ListParams::default().limit(PAGE_SIZE);
     if let Some(selector) = selector {
         params = params.labels(selector);
     }
-    api.list(&params).await.map(|list| list.items).map_err(|error| storage_error(error, plural))
+    if let Some(token) = token {
+        params = params.continue_token(token);
+    }
+    params
+}
+
+fn full_spec(uri: &str) -> String {
+    let separator = if uri.contains('?') { '&' } else { '?' };
+    format!("{uri}{separator}resourceVersion={FULL_SPEC}")
 }
 
 fn storage_error(error: kube::Error, plural: &str) -> anyhow::Error {
@@ -865,6 +894,14 @@ mod tests {
         assert_eq!(minimum_severity("medium").unwrap(), Level::Medium);
         assert_eq!(minimum_severity("Mediun").unwrap_err().to_string(), "postureMinimumSeverity \"Mediun\" is not Low, Medium, High or Critical");
         assert_eq!(workload_selector(), "kubescape.io/workload-kind in (Deployment,StatefulSet,DaemonSet,ReplicaSet,Job,CronJob,Pod,ReplicationController)");
+        let resource = ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk(GROUP, VERSION, SCAN_KIND), "workloadconfigurationscans");
+        let first = kube::core::Request::new(DynamicObject::url_path(&resource, None)).list(&page_params(Some("a=b"), None)).unwrap();
+        let uri = full_spec(&first.uri().to_string());
+        assert!(uri.starts_with("/apis/spdx.softwarecomposition.kubescape.io/v1beta1/workloadconfigurationscans?"), "{uri}");
+        assert!(uri.contains("labelSelector=a%3Db") && uri.contains("limit=100") && uri.ends_with("&resourceVersion=fullSpec"), "{uri}");
+        let next = kube::core::Request::new(DynamicObject::url_path(&resource, None)).list(&page_params(None, Some("42"))).unwrap();
+        let uri = full_spec(&next.uri().to_string());
+        assert!(uri.contains("limit=100") && uri.contains("continue=42") && uri.ends_with("&resourceVersion=fullSpec"), "{uri}");
     }
 
     #[test]

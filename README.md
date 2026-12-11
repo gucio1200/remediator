@@ -75,7 +75,7 @@ Metrics on `:8080/metrics` (OpenMetrics):
 | `remediator_transitions_total` | `phase`, `action` |
 | `remediator_reconciles_total` | `controller`, `result` |
 
-`metrics.serviceMonitor.enabled=true` adds a ServiceMonitor; `dashboard.enabled=true` adds a Grafana dashboard ConfigMap labelled `grafana_dashboard: "1"` for the Grafana sidecar.
+Metrics and `/healthz` have no authentication and listen on every pod address; `networkPolicy.enabled=true` limits who reaches them. `metrics.serviceMonitor.enabled=true` adds a ServiceMonitor; `dashboard.enabled=true` adds a Grafana dashboard ConfigMap labelled `grafana_dashboard: "1"` for the Grafana sidecar.
 
 ## Modules
 
@@ -132,7 +132,7 @@ One `RemediationPolicy` per operator, named by the `POLICY` setting (chart value
 | `patching.buildkitConfig` | `""` | ConfigMap in the patch namespace whose `buildkitd.toml` configures BuildKit, for example registry mirrors or plain-HTTP registries. |
 | `patching.resources.cpu`, `memory`, `storage` | `2`, `4Gi`, `20Gi` | Limits of the BuildKit container and the size of its state volume. |
 | `patching.ttlSecondsAfterFinished` | `86400` | How long finished Jobs stay for inspection. |
-| `analysts[].name`, `endpoint` | required | Analyst name and URL. |
+| `analysts[].name`, `endpoint` | required | Analyst name and URL: `https://`, or plain `http://` only to a cluster Service (`*.svc`, `*.svc.cluster.local`). |
 | `analysts[].type` | `OpenAI` | `OpenAI` (chat completions, e.g. LiteLLM) or `Kagent` (A2A agent URL). |
 | `analysts[].model` | none | Model name for OpenAI-compatible endpoints. |
 | `analysts[].credentials` | none | `name` and `key` of a Secret holding the API key. |
@@ -158,7 +158,7 @@ Each Patch generation gets one Job in the patch namespace (chart value `patchJob
 
 The container writes the digest, or the error with the tool output, to its termination message, and the operator records it in the Patch status before it scans the base and the patched image with Grype. A missing vulnerability database keeps the Patch in `Scanning`, however long it takes; other scan errors are retried until `limits.patchTimeoutMinutes` passes. A failed Job reports the tool error, or the BuildKit log when BuildKit never started; BuildKit restarting three times or an image that cannot be pulled for ten minutes stops the Job early.
 
-The operator hands every value to the Job as a separate argument, never through a shell. A Patch fails before any Job exists when its base is not `host[:port]/path@sha256:<digest>`, its target is not `host[:port]/path:tag`, the platform is not `os/arch[/variant]` or `packageRepository` is not an https URL; the patch container checks them again.
+The operator hands every value to the Job as a separate argument, never through a shell. A Patch fails before any Job exists when its base is not `host[:port]/path@sha256:<digest>`, its target is not `host[:port]/path:tag`, the platform is not `os/arch[/variant]` or `packageRepository` is not an https URL; the patch container checks them again. Both checks use the image reference grammar of the whole operator: a DNS name or a bracketed IPv6 address as the host, a port from 1 to 65535, OCI path components, at most 255 characters before the tag or digest, and the reference written in full, as the operator prints it.
 
 The Job runs with `backoffLimit: 0`, `activeDeadlineSeconds` from `limits.patchTimeoutMinutes`, `ttlSecondsAfterFinished`, no service account token and resource limits. The patch container drops every capability on a read-only root filesystem. BuildKit runs as user 1000 with the seccomp and AppArmor profiles `Unconfined`, which the `privileged` Pod Security level allows, so the chart labels only the patch namespace that way; the operator's namespace stays `restricted`. Rootless BuildKit also needs unprivileged user namespaces on the nodes: `user.max_user_namespaces` above 0, which Talos sets to 0 by default.
 
@@ -172,7 +172,7 @@ cosign verify --key k8s://remediator-patch/cosign-key --insecure-ignore-tlog \
   ghcr.io/example/patched/docker.io/library/python@sha256:<digest>
 ```
 
-Operator settings are environment variables; the chart sets `POLICY`, `CONTROLLERS`, `METRICS_PORT`, `PATCH_NAMESPACE`, `PATCH_RUNNER_IMAGE` (the operator image) and `PATCH_BUILDKIT_IMAGE`, and `extraEnv` sets the rest: `POLICY` (`default`), `CONTROLLERS` (comma-separated subset of `sources,policy,remediation,research,analysis,patch,proposal,verification`; empty runs all), `RESYNC_SECONDS` (`900`), `METRICS_PORT` (`8080`), `GRYPE_PATH` (`grype`), `HELM_PATH` (`helm`), `KUSTOMIZE_PATH` (`kustomize`), `WORK_DIR` (`/tmp/remediator`).
+Operator settings are environment variables; the chart sets `POLICY`, `CONTROLLERS`, `METRICS_PORT`, `PATCH_NAMESPACE`, `PATCH_RUNNER_IMAGE` (the operator image) and `PATCH_BUILDKIT_IMAGE`, and `extraEnv` sets the rest: `POLICY` (`default`), `CONTROLLERS` (comma-separated subset of `sources,policy,remediation,research,analysis,patch,proposal,verification`; empty runs all), `RESYNC_SECONDS` (`900`, at least `60`), `METRICS_PORT` (`8080`), `GRYPE_PATH` (`grype`), `HELM_PATH` (`helm`), `KUSTOMIZE_PATH` (`kustomize`), `WORK_DIR` (`/tmp/remediator`).
 
 ## Safety
 
@@ -185,6 +185,8 @@ Operator settings are environment variables; the chart sets `POLICY`, `CONTROLLE
 - Least privilege: read-only access to workloads, network objects, GitOps objects and Kubescape results; writes only to its own resources and events in its namespace; Secrets only by name.
 - Registry credentials only in patch Jobs: the operator scans images, including patched ones, anonymously, so patched images must live in public packages; push credentials and the signing key stay in Secrets of the patch namespace, mounted only into the patch container.
 - Patch Jobs are isolated: in the patch namespace the operator may create and delete Jobs, read their pods and logs, and read only the Secrets the policy names.
+- Bounded outbound calls: analysts, Helm repositories and registries need https (plain http only to a cluster Service for analysts and Helm repositories), registry token services must sit on the registry host or a known auth host, and registry, analyst and Helm index responses and tool output have size limits.
+- Contained renders: `kustomize build` runs with `LoadRestrictionsRootOnly`, so a kustomization reads files only inside its own directory, and tool errors are redacted before they reach a status.
 
 ## Chart
 
@@ -207,6 +209,10 @@ Operator settings are environment variables; the chart sets `POLICY`, `CONTROLLE
 | `storage.cacheSizeLimit` | `16Gi` | emptyDir for the Grype database (3.5 GiB). An update keeps the old copy until the new one is in place, and two scans updating at once peaked at 10.6 GiB. |
 | `metrics.serviceMonitor.enabled` | `false` | ServiceMonitor for the Prometheus Operator. |
 | `dashboard.enabled` | `false` | Grafana dashboard ConfigMap. |
+| `networkPolicy.enabled` | `false` | NetworkPolicy: ingress only to the metrics port, egress only to DNS, port 443 and the API server. |
+| `networkPolicy.metricsFrom` | `[]` | Peers allowed to scrape metrics; empty allows every source. |
+| `networkPolicy.apiServerPort` | `6443` | Port the API server endpoints listen on. |
+| `networkPolicy.extraEgress` | `[]` | More egress rules, for example to an in-cluster analyst on plain http. |
 
 Helm does not upgrade CRDs; after an upgrade apply the ones of the new chart version, or let Flux do it with `install.crds` and `upgrade.crds` set to `CreateReplace`.
 

@@ -23,9 +23,14 @@ rules:
       - ""
     resources:
       - pods
-      - services
     verbs:
       - get
+      - list
+  - apiGroups:
+      - ""
+    resources:
+      - services
+    verbs:
       - list
   - apiGroups:
       - ""
@@ -50,12 +55,6 @@ rules:
     verbs:
       - get
   - apiGroups:
-      - discovery.k8s.io
-    resources:
-      - endpointslices
-    verbs:
-      - list
-  - apiGroups:
       - networking.k8s.io
     resources:
       - ingresses
@@ -67,14 +66,12 @@ rules:
       - networkpolicies
     verbs:
       - list
-      - watch
   - apiGroups:
       - cilium.io
     resources:
       - ciliumnetworkpolicies
     verbs:
       - list
-      - watch
   - apiGroups:
       - gateway.networking.k8s.io
     resources:
@@ -147,8 +144,6 @@ rules:
     verbs:
       - create
       - delete
-      - get
-      - list
       - patch
 ---
 apiVersion: rbac.authorization.k8s.io/v1

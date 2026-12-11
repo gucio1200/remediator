@@ -14,6 +14,8 @@ use kube::{Client, Resource};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
+use secrecy::SecretString;
+use secrecy::zeroize::Zeroize;
 use tokio::sync::{Mutex, RwLock, RwLockReadGuard, Semaphore};
 use tracing::warn;
 
@@ -54,27 +56,64 @@ pub struct Settings {
     pub controllers: Vec<String>,
 }
 
+const MIN_RESYNC_SECONDS: u64 = 60;
+
 impl Settings {
-    pub fn from_env() -> Settings {
-        let var = |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
-        let number = |name: &str, default: u64| var(name).and_then(|value| value.parse().ok()).unwrap_or(default);
-        Settings {
+    pub fn from_env() -> anyhow::Result<Settings> {
+        Settings::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result<Settings> {
+        let var = |name: &str| lookup(name).map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+        let resync = match var("RESYNC_SECONDS") {
+            Some(value) => value
+                .parse::<u64>()
+                .ok()
+                .filter(|seconds| *seconds >= MIN_RESYNC_SECONDS)
+                .ok_or_else(|| anyhow!("RESYNC_SECONDS must be a whole number of seconds, at least {MIN_RESYNC_SECONDS}, not {value:?}"))?,
+            None => 900,
+        };
+        let metrics_port = match var("METRICS_PORT") {
+            Some(value) => value
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port > 0)
+                .ok_or_else(|| anyhow!("METRICS_PORT must be a port from 1 to 65535, not {value:?}"))?,
+            None => 8080,
+        };
+        Ok(Settings {
             namespace: var("POD_NAMESPACE").unwrap_or_else(|| "remediator".into()),
             policy: var("POLICY").unwrap_or_else(|| "default".into()),
             instance: var("POD_NAME"),
             grype: var("GRYPE_PATH").unwrap_or_else(|| "grype".into()).into(),
             grype_cache: var("GRYPE_DB_CACHE_DIR").map(PathBuf::from),
             workdir: var("WORK_DIR").unwrap_or_else(|| "/tmp/remediator".into()).into(),
-            resync: Duration::from_secs(number("RESYNC_SECONDS", 900)),
-            metrics_port: number("METRICS_PORT", 8080) as u16,
+            resync: Duration::from_secs(resync),
+            metrics_port,
             controllers: var("CONTROLLERS")
                 .map(|value| value.split(',').map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect())
                 .unwrap_or_default(),
-        }
+        })
     }
 
     pub fn enabled(&self, controller: &str) -> bool {
         self.controllers.is_empty() || self.controllers.iter().any(|name| name == controller)
+    }
+}
+
+fn secret_key(mut secret: Secret, name: &str, key: &str) -> anyhow::Result<SecretString> {
+    let mut data = secret.data.take().unwrap_or_default();
+    let value = data.remove(key);
+    for other in data.values_mut() {
+        other.0.zeroize();
+    }
+    let mut bytes = value.ok_or_else(|| anyhow!("secret {name} has no key {key}"))?.0;
+    match String::from_utf8(std::mem::take(&mut bytes)) {
+        Ok(text) => Ok(SecretString::from(text)),
+        Err(error) => {
+            error.into_bytes().zeroize();
+            Err(anyhow!("secret {name} key {key} is not text"))
+        }
     }
 }
 
@@ -214,10 +253,14 @@ impl Context {
             .with_context(|| format!("reading RemediationPolicy {}", self.settings.policy))
     }
 
-    pub async fn secret_value(&self, name: &str, key: &str) -> anyhow::Result<String> {
+    pub async fn secret_value(&self, name: &str, key: &str) -> anyhow::Result<SecretString> {
         let secret = self.api::<Secret>().get(name).await.with_context(|| format!("secret {name} is not readable"))?;
-        let bytes = secret.data.as_ref().and_then(|data| data.get(key)).ok_or_else(|| anyhow!("secret {name} has no key {key}"))?;
-        String::from_utf8(bytes.0.clone()).with_context(|| format!("secret {name} key {key} is not text"))
+        secret_key(secret, name, key)
+    }
+
+    pub async fn secret_exists(&self, name: &str) -> anyhow::Result<bool> {
+        let found = self.api::<Secret>().get_metadata_opt(name).await.with_context(|| format!("secret {name} is not readable"))?;
+        Ok(found.is_some())
     }
 
     pub async fn apply<K>(&self, object: &K) -> anyhow::Result<K>
@@ -328,6 +371,11 @@ pub fn now() -> String {
 pub mod tests {
     use std::path::Path;
 
+    use std::collections::BTreeMap;
+
+    use k8s_openapi::ByteString;
+    use secrecy::ExposeSecret;
+
     use super::*;
     use crate::tools::scan::tests::tool;
     use crate::tools::scan::unavailable;
@@ -386,5 +434,38 @@ exit 1"#;
         ctx.ready_to_scan().await.unwrap();
         assert!(ctx.database.try_write().is_ok());
         assert_eq!(calls(old.path()), vec!["db update"]);
+    }
+
+    fn settings(pairs: &[(&str, &str)]) -> anyhow::Result<Settings> {
+        let values: HashMap<String, String> = pairs.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+        Settings::from_lookup(|name| values.get(name).cloned())
+    }
+
+    #[test]
+    fn settings_reject_ports_and_resync_periods_out_of_range() {
+        let defaults = settings(&[]).unwrap();
+        assert_eq!(defaults.metrics_port, 8080);
+        assert_eq!(defaults.resync, Duration::from_secs(900));
+        let set = settings(&[("METRICS_PORT", " 9090 "), ("RESYNC_SECONDS", "60")]).unwrap();
+        assert_eq!(set.metrics_port, 9090);
+        assert_eq!(set.resync, Duration::from_secs(60));
+        for port in ["65536", "0", "-1", "http"] {
+            let error = settings(&[("METRICS_PORT", port)]).unwrap_err();
+            assert!(error.to_string().starts_with("METRICS_PORT must be a port from 1 to 65535"), "{error}");
+        }
+        for seconds in ["0", "59", "1.5", "soon"] {
+            let error = settings(&[("RESYNC_SECONDS", seconds)]).unwrap_err();
+            assert!(error.to_string().starts_with("RESYNC_SECONDS must be a whole number of seconds, at least 60"), "{error}");
+        }
+    }
+
+    #[test]
+    fn secret_values_come_from_one_key() {
+        let data = BTreeMap::from([("token".to_string(), ByteString(b"value".to_vec())), ("other".to_string(), ByteString(b"x".to_vec()))]);
+        let secret = Secret { data: Some(data), ..Secret::default() };
+        assert_eq!(secret_key(secret.clone(), "github", "token").unwrap().expose_secret(), "value");
+        assert_eq!(secret_key(secret, "github", "missing").unwrap_err().to_string(), "secret github has no key missing");
+        let binary = Secret { data: Some(BTreeMap::from([("token".to_string(), ByteString(vec![0xff, 0xfe]))])), ..Secret::default() };
+        assert_eq!(secret_key(binary, "github", "token").unwrap_err().to_string(), "secret github key token is not text");
     }
 }

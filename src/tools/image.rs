@@ -1,4 +1,11 @@
 use std::fmt;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+const NAME_LENGTH: usize = 255;
+
+static COMPONENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$").unwrap());
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ImageRef {
@@ -8,26 +15,52 @@ pub struct ImageRef {
     pub digest: Option<String>,
 }
 
-fn valid_digest(digest: &str) -> bool {
+pub fn valid_digest(digest: &str) -> bool {
     digest
         .strip_prefix("sha256:")
         .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
 }
 
-fn valid_tag(tag: &str) -> bool {
+pub fn valid_tag(tag: &str) -> bool {
     !tag.is_empty()
         && tag.len() <= 128
         && tag.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
         && tag.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-fn valid_repository(repository: &str) -> bool {
-    !repository.is_empty()
-        && repository.split('/').all(|part| {
-            !part.is_empty()
-                && part.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
-        })
+fn valid_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn valid_host(host: &str) -> bool {
+    match host.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        Some(address) => address.parse::<std::net::Ipv6Addr>().is_ok(),
+        None => host.len() <= 253 && host.split('.').all(valid_label),
+    }
+}
+
+fn valid_port(port: &str) -> bool {
+    port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|port| port > 0)
+}
+
+pub fn valid_registry(registry: &str) -> bool {
+    let (host, port) = if registry.starts_with('[') {
+        match registry.find(']') {
+            Some(end) => registry.split_at(end + 1),
+            None => return false,
+        }
+    } else {
+        registry.find(':').map_or((registry, ""), |colon| registry.split_at(colon))
+    };
+    valid_host(host) && (port.is_empty() || port.strip_prefix(':').is_some_and(valid_port))
+}
+
+pub fn valid_repository(repository: &str) -> bool {
+    !repository.is_empty() && repository.split('/').all(|part| COMPONENT.is_match(part))
 }
 
 impl ImageRef {
@@ -64,7 +97,7 @@ impl ImageRef {
         } else {
             repository
         };
-        if !valid_repository(&repository) || registry.is_empty() {
+        if !valid_repository(&repository) || !valid_registry(&registry) || registry.len() + 1 + repository.len() > NAME_LENGTH {
             return None;
         }
         Some(ImageRef { registry, repository, tag, digest })
@@ -151,5 +184,37 @@ mod tests {
         assert!(ImageRef::parse("ghcr.io/A/b:tag").is_none());
         assert!(ImageRef::parse("ghcr.io/a/b:$(id)").is_none());
         assert!(ImageRef::parse("ghcr.io/a//b:1").is_none());
+    }
+
+    #[test]
+    fn review_b_rejects_bad_registries() {
+        let accepted: Vec<&str> = ["evil.example$(id)/app:1", "--config=x.y/app:1", "a;b.example/app:1", "ex ample.com/app:1", "evil.example?x=1/app:1"]
+            .into_iter()
+            .filter(|text| ImageRef::parse(text).is_some())
+            .collect();
+        assert!(accepted.is_empty(), "registries with shell or URL syntax are accepted: {accepted:?}");
+    }
+
+    #[test]
+    fn registries_are_hosts_with_an_optional_port() {
+        for text in ["localhost:5000/app:1", "[::1]:5000/team/app:1", "registry.k8s.io/pause:3.10", "my-registry.example.com:443/team/app:1", "192.0.2.10:5000/app:1"] {
+            assert!(ImageRef::parse(text).is_some(), "{text} is rejected");
+        }
+        for text in ["registry.example:0/app:1", "registry.example:65536/app:1", "registry.example:/app:1", "-bad.example/app:1", "bad-.example/app:1", "a..b/app:1", "[zz]:1/app:1", "[::1/app:1", "registry.example:80:80/app:1", "registry.example:+80/app:1"] {
+            assert!(ImageRef::parse(text).is_none(), "{text} is accepted");
+        }
+    }
+
+    #[test]
+    fn paths_follow_the_oci_grammar_and_names_stop_at_255() {
+        for text in ["ghcr.io/x/y__z:1", "ghcr.io/a-b/c.d:1", "ghcr.io/a---b/c:1", "registry.example/patched/docker.io/library/python:3"] {
+            assert!(ImageRef::parse(text).is_some(), "{text} is rejected");
+        }
+        for text in ["ghcr.io/a-/b:1", "ghcr.io/a..b/c:1", "ghcr.io/a___b:1", "ghcr.io/_a/b:1", "ghcr.io/a._b:1", "ghcr.io/a/.b:1"] {
+            assert!(ImageRef::parse(text).is_none(), "{text} is accepted");
+        }
+        let longest = format!("ghcr.io/{}", "a".repeat(NAME_LENGTH - 8));
+        assert_eq!(ImageRef::parse(&format!("{longest}:1")).map(|image| image.name().len()), Some(NAME_LENGTH));
+        assert!(ImageRef::parse(&format!("{longest}a:1")).is_none());
     }
 }
