@@ -27,6 +27,9 @@ pub async fn run(ctx: Arc<Context>) {
 async fn reconcile(analysis: Arc<Analysis>, ctx: Arc<Context>) -> Result<Action, Error> {
     let result = refresh(&ctx, &analysis).await;
     ctx.metrics.reconciled("analysis", result.is_ok());
+    if result.is_ok() {
+        super::recovered(analysis.as_ref());
+    }
     Ok(result?)
 }
 

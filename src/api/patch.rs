@@ -64,4 +64,6 @@ pub struct PatchStatus {
     pub scan: Option<ScanSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<String>,
 }
