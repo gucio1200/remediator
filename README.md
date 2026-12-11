@@ -45,10 +45,11 @@ Needs the Kubescape operator (vulnerability and configuration scans) and Flux or
 
    A token with the same permissions works too, stored under the key `token`. The same credentials read upstream release notes. Without `credentialsSecret` the operator reads a public repository anonymously, which works only in dry run.
 
-3. Apply a policy. It starts in dry run: the operator researches and gates every fix and stores the diff, but opens no pull request until you set `dryRun: false`.
+3. Apply a policy. Download the minimal example, set `repository.owner` and `repository.name` to your GitOps repository and apply it. It starts in dry run: the operator researches and gates every fix and stores the diff, but opens no pull request until you set `dryRun: false`.
 
    ```sh
-   kubectl -n remediator apply -f examples/policy-minimal.yaml
+   curl -fsSLO https://raw.githubusercontent.com/gucio1200/remediator/main/examples/policy-minimal.yaml
+   kubectl -n remediator apply -f policy-minimal.yaml
    ```
 
 `examples/policy-full.yaml` shows every module: LiteLLM and kagent analysts with routing, Copa patching, Discord notifications and limits. The operator pulls and scans images without registry credentials, so the packages under `patching.registryPrefix` (for example `ghcr.io/<owner>/patched/...`) must be public; scans of private ones fail. With the policy in Helm values (`--set-file` or a values file with `policy:`) the chart renders it and grants the Secrets it names, so `secrets` is only for a policy kept outside the chart.
@@ -166,20 +167,24 @@ Operator settings are environment variables; the chart sets `POLICY`, `CONTROLLE
 | `metrics.serviceMonitor.enabled` | `false` | ServiceMonitor for the Prometheus Operator. |
 | `dashboard.enabled` | `false` | Grafana dashboard ConfigMap. |
 
-Helm does not upgrade CRDs; after an upgrade run `kubectl apply --server-side -f chart/crds/remediation.yaml`, or let Flux do it with `install.crds` and `upgrade.crds` set to `CreateReplace`.
+Helm does not upgrade CRDs; after an upgrade apply the ones of the new chart version, or let Flux do it with `install.crds` and `upgrade.crds` set to `CreateReplace`.
+
+```sh
+helm show crds oci://ghcr.io/gucio1200/charts/remediator --version <version> | kubectl apply --server-side -f -
+```
 
 ## Build and release
 
 ```sh
-docker build -t remediator remediator
+docker build -t remediator .
 docker run --rm remediator crds
-docker run --rm -v "$PWD:/repo:ro" remediator plan --image ghcr.io/example/app:1.0.0@sha256:<digest> --repo /repo
+docker run --rm -v "<gitops checkout>:/repo:ro" remediator plan --image ghcr.io/example/app:1.0.0@sha256:<digest> --repo /repo
 ```
 
-`.github/workflows/remediator.yaml` runs `cargo test` and the CRD drift check on pull requests. Pushes to `main` publish `ghcr.io/<owner>/remediator:<short sha>` and `:main`, signed keyless with cosign, and the chart to `oci://ghcr.io/<owner>/charts/remediator` with the image digest pinned. Each build publishes the chart as `Chart.yaml`'s major and minor plus the workflow run number, so every version is new and Renovate can follow it.
+`.github/workflows/ci.yaml` runs `cargo test` and the CRD drift check on pull requests. Pushes to `main` publish `ghcr.io/<owner>/remediator:<short sha>` and `:main`, signed keyless with cosign, and the chart to `oci://ghcr.io/<owner>/charts/remediator` with the image digest pinned. Each build publishes the chart as `Chart.yaml`'s major and minor plus the workflow run number, so every version is new and Renovate can follow it.
 
 ```sh
 cosign verify ghcr.io/gucio1200/remediator:main \
-  --certificate-identity https://github.com/gucio1200/home-infra/.github/workflows/remediator.yaml@refs/heads/main \
+  --certificate-identity https://github.com/gucio1200/remediator/.github/workflows/ci.yaml@refs/heads/main \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
