@@ -1,10 +1,12 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::LazyLock;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -22,6 +24,42 @@ const MESSAGE_HEAD: usize = 600;
 const MESSAGE_TAIL: usize = 2400;
 const TAIL_LINES: usize = 40;
 const TOOL_TIMEOUT: Duration = Duration::from_secs(600);
+const NAME_LENGTH: usize = 255;
+
+static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?P<host>[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)(?::(?P<port>[0-9]{1,5}))?",
+        r"/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*",
+        r"(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})|@(?P<digest>sha256:[a-f0-9]{64}))?$",
+    ))
+    .unwrap()
+});
+static PLATFORM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9]+/[a-z0-9_]+(?:/[a-z0-9]+)?$").unwrap());
+static SOURCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~%-]+)*/?$").unwrap());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pin {
+    Tag,
+    Digest,
+}
+
+pub fn reference(text: &str, pin: Pin) -> Result<()> {
+    let form = match pin {
+        Pin::Tag => "host[:port]/path:tag",
+        Pin::Digest => "host[:port]/path@sha256:<digest>",
+    };
+    let valid = REFERENCE.captures(text).is_some_and(|parts| {
+        let host = &parts["host"];
+        let pinned = match pin {
+            Pin::Tag => parts.name("tag"),
+            Pin::Digest => parts.name("digest"),
+        };
+        let named = host.contains('.') || host == "localhost" || parts.name("port").is_some();
+        named && pinned.is_some_and(|pinned| pinned.start() <= NAME_LENGTH + 1)
+    });
+    ensure!(valid, "{text:?} is not an image reference of the form {form}");
+    Ok(())
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -69,7 +107,7 @@ impl Request {
             Some(text) => text.parse().with_context(|| format!("--timeout takes seconds, not {text}"))?,
             None => 1800,
         };
-        Ok(Request {
+        let request = Request {
             image: required("--image")?,
             target: required("--target")?,
             platform: option("--platform").unwrap_or_else(|| "linux/amd64".into()),
@@ -79,7 +117,19 @@ impl Request {
             key: option("--key").map(PathBuf::from),
             transparency_log: args.iter().any(|arg| arg == "--transparency-log"),
             scratch: option("--scratch").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp")),
-        })
+        };
+        request.check()?;
+        Ok(request)
+    }
+
+    pub fn check(&self) -> Result<()> {
+        reference(&self.image, Pin::Digest).context("the base image")?;
+        reference(&self.target, Pin::Tag).context("the target")?;
+        ensure!(PLATFORM.is_match(&self.platform), "the platform {:?} is not of the form os/arch[/variant]", self.platform);
+        if let Some(source) = &self.source {
+            ensure!(SOURCE.is_match(source), "the package repository {source:?} is not an https URL");
+        }
+        Ok(())
     }
 
     pub fn args(&self) -> Vec<String> {
@@ -207,6 +257,7 @@ async fn password(key: Option<&Path>) -> String {
 }
 
 pub async fn patch(request: &Request, tools: &dyn Tools) -> Result<Outcome> {
+    request.check()?;
     let base = ImageRef::parse(&request.image)
         .filter(|image| image.digest.is_some())
         .with_context(|| format!("the base image {} has no digest", request.image))?;
@@ -413,6 +464,61 @@ mod tests {
         };
         assert_eq!(Request::parse(&full.args()).unwrap(), full);
         assert!(Request::parse(&strings(&["--target", TARGET])).unwrap_err().to_string().contains("--image is required"));
+    }
+
+    #[test]
+    fn references_need_a_host_a_path_and_their_pin() {
+        let pinned = [format!("docker.io/library/alpine@{INDEX}"), format!("localhost:5000/patched/app@{AMD64}"), format!("ghcr.io/home-operations/prowlarr@{COPA}")];
+        for valid in &pinned {
+            assert!(reference(valid, Pin::Digest).is_ok(), "{valid}");
+        }
+        for valid in [TARGET, "localhost:5000/a/b:1.0", "ghcr.io/x/y__z:v1_2.3-rc", "registry.example:443/a-b/c.d:latest"] {
+            assert!(reference(valid, Pin::Tag).is_ok(), "{valid}");
+        }
+        let both = format!("ghcr.io/x/y:1@{INDEX}");
+        let long = format!("ghcr.io/{}:1", "a".repeat(250));
+        let invalid = [
+            "",
+            "--help",
+            "-ghcr.io/x/y:1",
+            "--output=x.y/patched/app:1",
+            "library/alpine:3",
+            "alpine:3",
+            "ghcr.io/x/y",
+            "ghcr.io/X/y:1",
+            "ghcr.io//y:1",
+            "ghcr.io/x/y:1 --push",
+            "ghcr.io/x/y:1\n--push",
+            "ghcr.io/x/y;id:1",
+            "$(id).io/x:1",
+            "ghcr.io/x/y:-1",
+            both.as_str(),
+            long.as_str(),
+        ];
+        for text in invalid {
+            assert!(reference(text, Pin::Tag).is_err(), "{text:?}");
+        }
+        assert!(reference(TARGET, Pin::Digest).is_err());
+        assert!(reference(&format!("ghcr.io/x/y@sha256:{}", "A".repeat(64)), Pin::Digest).is_err());
+        assert_eq!(reference("--help", Pin::Tag).unwrap_err().to_string(), r#""--help" is not an image reference of the form host[:port]/path:tag"#);
+    }
+
+    #[tokio::test]
+    async fn unsafe_requests_are_refused_before_any_tool_runs() {
+        let refused = [
+            Request { image: "--help".into(), ..request() },
+            Request { image: format!("docker.io/library/alpine:3@{INDEX}"), ..request() },
+            Request { target: "--output=x.y/patched/app:1".into(), ..request() },
+            Request { platform: "linux/amd64 --insecure".into(), ..request() },
+            Request { source: Some("http://github.com/example/patched".into()), ..request() },
+            Request { source: Some("https://github.com/example/patched --push".into()), ..request() },
+        ];
+        for request in refused {
+            let tools = FakeTools::new();
+            assert!(patch(&request, &tools).await.is_err(), "{request:?}");
+            assert!(tools.calls().is_empty(), "{request:?}");
+            assert!(Request::parse(&request.args()).is_err(), "{request:?}");
+        }
     }
 
     #[tokio::test]

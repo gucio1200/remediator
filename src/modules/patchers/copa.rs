@@ -240,17 +240,20 @@ impl Builder<'_> {
         if let Some(missing) = self.settings.missing() {
             return Ok(waiting(status, format!("Waiting for the operator setting {missing}, which names the image patch Jobs run")));
         }
+        let name = job_name(patch);
+        let plan = self.plan(patch, base, &name);
+        if let Err(error) = plan.request.check() {
+            return Ok(self.finish(status, PatchPhase::Failed, format!("no Job was created: {error:#}")));
+        }
         match self.credentials().await {
             Ok(None) => {}
             Ok(Some(problem)) => return Ok(waiting(status, problem)),
             Err(error) => return Ok(waiting(status, format!("{error:#}"))),
         }
-        let name = job_name(patch);
         let uid = patch.metadata.uid.clone().unwrap_or_default();
         for stale in self.cluster.jobs(&uid).await?.into_iter().filter(|job| *job != name) {
             self.cluster.delete(&stale).await?;
         }
-        let plan = self.plan(patch, base, &name);
         if let Err(error) = self.cluster.create(&job::build(&plan)).await {
             if let Some(rejected) = error.downcast_ref::<Rejected>() {
                 return Ok(self.finish(status, PatchPhase::Failed, rejected.to_string()));
@@ -887,6 +890,25 @@ mod tests {
         let status = advance(&cluster, &images(&[]), &unpinned, 0).await;
         assert_eq!(status.phase, PatchPhase::Failed);
         assert!(message(&status).contains("needs a tag and a digest"));
+        assert!(cluster.created.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unsafe_references_never_reach_a_job() {
+        let cluster = FakeCluster::default();
+        let mut flag = patch(None);
+        flag.spec.target = "--output=x.y/patched/prowlarr:3.2.0-patched".into();
+        let status = advance(&cluster, &images(&[]), &flag, 0).await;
+        assert_eq!(status.phase, PatchPhase::Failed);
+        assert_eq!(
+            message(&status),
+            r#"no Job was created: the target: "--output=x.y/patched/prowlarr:3.2.0-patched" is not an image reference of the form host[:port]/path:tag"#
+        );
+        let mut base = patch(None);
+        base.spec.base.name = "ghcr.io;id/home-operations/prowlarr".into();
+        let status = advance(&cluster, &images(&[]), &base, 0).await;
+        assert_eq!(status.phase, PatchPhase::Failed);
+        assert!(message(&status).contains("the base image: \"ghcr.io;id/home-operations/prowlarr@sha256:"), "{}", message(&status));
         assert!(cluster.created.lock().unwrap().is_empty());
     }
 
