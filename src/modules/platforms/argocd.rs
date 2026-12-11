@@ -92,7 +92,10 @@ impl Platform for ArgoCd {
         if managed.is_empty() {
             return Ok(Rollout::Applied);
         }
-        let wanted = Wanted::fetch(ctx, merged_sha).await;
+        let mut wanted = Wanted::fetch(ctx, merged_sha).await;
+        for sha in managed.iter().flat_map(|application| revision_shas(application)) {
+            wanted.learn(&sha).await;
+        }
         Ok(flux::combine(managed.into_iter().map(|application| application_state(application, &wanted)).collect()))
     }
 }
@@ -259,6 +262,11 @@ fn revisions<'a>(object: &'a Value, pointers: &[&str]) -> Vec<&'a str> {
         }
     }
     found
+}
+
+fn revision_shas(application: &Value) -> Vec<String> {
+    let operation = application.pointer("/status/operationState").map(|operation| revisions(operation, &["/operation/sync", "/syncResult"])).unwrap_or_default();
+    operation.into_iter().chain(revisions(application, &["/status/sync"])).filter_map(flux::revision_sha).collect()
 }
 
 fn application_state(application: &Value, wanted: &Wanted) -> Rollout {

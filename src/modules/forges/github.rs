@@ -313,6 +313,16 @@ impl Forge for GitHub {
                 })
             }))
     }
+
+    async fn contains(&self, sha: &str, ancestor: &str) -> Result<bool> {
+        let query = [("per_page", "1")];
+        let comparison: Value = self
+            .client
+            .get(self.route(&format!("compare/{ancestor}...{sha}")), Some(&query[..]))
+            .await
+            .map_err(explain(format!("compare {ancestor} with {sha}")))?;
+        comparison["behind_by"].as_u64().map(|behind| behind == 0).with_context(|| format!("GitHub did not compare {ancestor} with {sha}"))
+    }
 }
 
 #[derive(Deserialize)]
