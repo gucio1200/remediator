@@ -29,7 +29,10 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("plan") => plan(&args[1..]).await,
-        _ => bail!("usage: remediator <run | crds | plan --image REF --repo DIR [--prefix k8s/] [--patched-prefix PREFIX]>"),
+        Some("patch-image") => tools::copa::run(&args[1..]).await,
+        _ => bail!(
+            "usage: remediator <run | crds | plan --image REF --repo DIR [--prefix k8s/] [--patched-prefix PREFIX] | patch-image --image REF@DIGEST --target REF:TAG [--platform OS/ARCH] [--source URL] [--key FILE]>"
+        ),
     }
 }
 

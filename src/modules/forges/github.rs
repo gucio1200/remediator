@@ -1,10 +1,9 @@
-use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::Utc;
 use octocrab::models::pulls::PullRequest;
 use octocrab::models::repos::Object;
 use octocrab::models::{AppId, InstallationId, IssueState};
@@ -16,7 +15,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Checks, Draft, Forge, PullRequestState, PullState, Refused, Release, WorkflowRun};
+use super::{Checks, Draft, Forge, PullRequestState, PullState, Refused, Release};
 use crate::api::{PullRequestRef, RepositorySpec};
 use crate::context::Context;
 use crate::tools::repo::{self, Files};
@@ -287,41 +286,8 @@ impl Forge for GitHub {
         })
     }
 
-    async fn dispatch(&self, workflow: &str, git_ref: &str, inputs: &BTreeMap<String, String>) -> Result<()> {
-        let inputs = serde_json::to_value(inputs).context("encode the workflow inputs")?;
-        self.client
-            .actions()
-            .create_workflow_dispatch(&self.owner, &self.name, workflow, git_ref)
-            .inputs(inputs)
-            .send()
-            .await
-            .map_err(explain(format!("start workflow {workflow}")))
-    }
-
     async fn releases(&self, repository: &str) -> Result<Vec<Release>> {
         retried!(format!("read the releases of {repository}"), self.client.get(format!("/repos/{repository}/releases"), Some(&[("per_page", "30")][..])))
-    }
-
-    async fn workflow_run(&self, workflow: &str, title: &str, since: DateTime<Utc>) -> Result<Option<WorkflowRun>> {
-        let created = format!(">={}", since.to_rfc3339_opts(SecondsFormat::Secs, true));
-        let query = [("event", "workflow_dispatch"), ("created", created.as_str()), ("per_page", "50")];
-        let runs: Value =
-            retried!(format!("list the runs of workflow {workflow}"), self.client.get(self.route(&format!("actions/workflows/{workflow}/runs")), Some(&query[..])))?;
-        let started = |run: &Value| run["created_at"].as_str().and_then(|text| DateTime::parse_from_rfc3339(text).ok()).map(|at| at.with_timezone(&Utc));
-        Ok(runs["workflow_runs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|run| run["display_title"].as_str() == Some(title) && started(run).is_some_and(|at| at >= since))
-            .max_by_key(|run| started(run))
-            .and_then(|run| {
-                Some(WorkflowRun {
-                    id: run["id"].as_u64()?,
-                    url: run["html_url"].as_str().unwrap_or_default().to_string(),
-                    completed: run["status"].as_str() == Some("completed"),
-                    conclusion: run["conclusion"].as_str().map(str::to_string),
-                })
-            }))
     }
 }
 

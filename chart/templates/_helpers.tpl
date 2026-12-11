@@ -68,3 +68,26 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 {{- $names | compact | uniq | sortAlpha | toJson }}
 {{- end }}
+
+{{- define "remediator.patchJobs" -}}
+{{- $patching := dig "patching" (dict) (.Values.policy | default (dict)) }}
+{{- if or .Values.patchJobs.enabled $patching }}true{{ end }}
+{{- end }}
+
+{{- define "remediator.patchSecretNames" -}}
+{{- $names := list }}
+{{- range .Values.patchJobs.secrets }}
+{{- $names = append $names . }}
+{{- end }}
+{{- with (dig "patching" (dict) (.Values.policy | default (dict))) }}
+{{- with .registryAuth }}
+{{- if eq (.type | default "None") "DockerConfigSecret" }}
+{{- $names = append $names .secret }}
+{{- end }}
+{{- end }}
+{{- with .signing }}
+{{- $names = append $names .secret }}
+{{- end }}
+{{- end }}
+{{- $names | compact | uniq | sortAlpha | toJson }}
+{{- end }}

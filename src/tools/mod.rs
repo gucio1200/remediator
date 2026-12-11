@@ -1,3 +1,4 @@
+pub mod copa;
 pub mod endpoint;
 pub mod engine;
 pub mod image;
