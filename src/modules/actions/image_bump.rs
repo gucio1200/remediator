@@ -426,7 +426,7 @@ pub(super) mod tests {
     pub fn policy(patching: bool) -> RemediationPolicy {
         let spec = RemediationPolicySpec {
             repository: RepositorySpec { owner: "o".into(), name: "r".into(), credentials_secret: "s".into(), ..RepositorySpec::default() },
-            patching: patching.then(|| PatchingSpec { registry_prefix: PREFIX.into(), workflow: "copa-patch.yaml".into(), ..PatchingSpec::default() }),
+            patching: patching.then(|| PatchingSpec { registry_prefix: PREFIX.into(), ..PatchingSpec::default() }),
             ..RemediationPolicySpec::default()
         };
         RemediationPolicy::new("default", spec)

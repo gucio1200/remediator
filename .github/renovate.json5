@@ -5,4 +5,13 @@
     "github>gucio1200/renovate-config:automerge-github-actions",
     "customManagers:dockerfileVersions",
   ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "BuildKit image of the patch Jobs",
+      "managerFilePatterns": ["/(^|/)chart/values\\.yaml$/"],
+      "matchStrings": ["buildkitImage: \"?(?<depName>[^\\s:@\"]+):(?<currentValue>[^\\s@\"]+)@(?<currentDigest>sha256:[a-f0-9]{64})\"?"],
+      "datasourceTemplate": "docker",
+    },
+  ],
 }

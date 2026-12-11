@@ -16,7 +16,7 @@ Finding -> Remediation -> Research -> Analysis -> Patch -> Proposal -> Verificat
 | Remediation | One per image repository or workload. It drives the steps below and keeps the phase history. |
 | Research | Evidence (scans, locations in the repository) and ranked options from the action modules. |
 | Analysis | Optional. An LLM analyst picks one researched option; without analysts the best-ranked option that needs no judgment is used. |
-| Patch | Only for an image patch: the patcher builds and pushes a patched image. |
+| Patch | Only for an image patch: a Kubernetes Job runs Copa against a rootless BuildKit, pushes and signs the patched image, and the operator scans it before and after. |
 | Proposal | The gate re-applies the change on the latest base branch, checks it and opens the pull request (in dry run it only stores the diff). |
 | Verification | After the merge it waits for Flux or Argo CD to roll out the change and opens a revert pull request if the rollout fails. |
 
@@ -24,7 +24,7 @@ Child resources share the Remediation's name, so `kubectl get research,analysis,
 
 ## Quick start
 
-Needs the Kubescape operator (vulnerability and configuration scans; container profiles for the network policy action) and Flux or Argo CD.
+Needs the Kubescape operator (vulnerability and configuration scans; container profiles for runtime evidence and the network policy action) and Flux or Argo CD.
 
 1. Install the chart. Helm creates the CRDs on the first install.
 
@@ -34,7 +34,7 @@ Needs the Kubescape operator (vulnerability and configuration scans; container p
      --set 'secrets={remediator-github}'
    ```
 
-2. Give the operator access to the GitOps repository. A GitHub App is recommended: Contents, Pull requests and Actions read and write; Checks, Commit statuses and Metadata read; no Workflows permission, because the operator never writes `.github/`. Install it on the repository and store its credentials.
+2. Give the operator access to the GitOps repository. A GitHub App is recommended: Contents and Pull requests read and write; Checks, Commit statuses and Metadata read; no Workflows permission, because the operator never writes `.github/`. Install it on the repository and store its credentials.
 
    ```sh
    kubectl -n remediator create secret generic remediator-github \
@@ -88,10 +88,12 @@ Every capability sits behind a trait in `src/modules/<kind>/mod.rs`.
 | Actions | image bump, image patch, values override, chart bump, hardening, network policy, exception, wait | `ActionModule` | `actions/mod.rs` `all()` |
 | Analysts | OpenAI-compatible, kagent A2A | `Analyst` | `analysts/mod.rs` `build()` |
 | Forges | GitHub | `Forge` | `forges/mod.rs` `build()` |
-| Patchers | Copa workflow | `Patcher` | `patchers/mod.rs` `select()` |
+| Patchers | Copa Job | `Patcher` | `patchers/mod.rs` `select()` |
 | Notifiers | Discord | `Notifier` | `notifiers/mod.rs` `notify()` |
 
 The network policy action builds the policy from the workload's Kubescape container profiles with a Rust port of the Kubescape storage generator, so it also works when the storage serves no `GeneratedNetworkPolicy` (`storage.disableVirtualCRDs`). It reads each profile by name in the workload's namespace and proposes nothing when a profile is larger than 5 MiB or the profiles record more than 1,000 neighbors, 10,000 ports or 10,000 addresses. The port and its fixtures are under the Apache License 2.0; see `src/modules/actions/network_policy/NOTICE`.
+
+Research takes its runtime evidence from the same profiles: it lists them by the workload label, which returns metadata only, and reads the newest profile of each container by name, at most 5 MiB. When a profile is larger or cannot be read, the research records no runtime facts and says why in its message.
 
 To add a module:
 
@@ -119,10 +121,16 @@ One `RemediationPolicy` per operator, named by the `POLICY` setting (chart value
 | `sources.kubescape.postureMinimumSeverity` | `Medium` | Lowest control severity that counts. |
 | `sources.excludeNamespaces` | `[]` | Workloads in these namespaces are ignored. |
 | `actions.imageBump`, `imagePatch`, `chartBump`, `valuesImageOverride`, `hardening`, `networkPolicy`, `exception` | `Propose` | `Disabled`, `DryRun` or `Propose`. `dryRun: true` turns every `Propose` into `DryRun`; `imagePatch` stays off without `patching`. |
-| `patching.type` | `CopaWorkflow` | Patcher module. |
+| `patching.type` | `CopaJob` | Patcher module. |
 | `patching.registryPrefix` | required | Registry path the patched images are pushed to; the packages must be public, because scans pull without credentials. |
-| `patching.workflow` | required | Workflow file the forge dispatches. |
-| `patching.gitRef` | `main` | Ref the workflow runs on. |
+| `patching.platform` | `linux/amd64` | Platform patched from a multi-platform base. |
+| `patching.registryAuth.type` | `None` | `DockerConfigSecret` pushes with the `kubernetes.io/dockerconfigjson` Secret `registryAuth.secret` in the patch namespace; `None` pushes anonymously. |
+| `patching.signing.secret` | none | Secret in the patch namespace with `cosign.key` and, if the key has one, `cosign.password`; the Job signs the final digest. |
+| `patching.signing.transparencyLog` | `false` | Also upload the signature to the public Rekor log. |
+| `patching.packageRepository` | `""` | Sets the `org.opencontainers.image.source` label, for example `https://github.com/<owner>/patched`, so GHCR links each package to that repository. |
+| `patching.buildkitConfig` | `""` | ConfigMap in the patch namespace whose `buildkitd.toml` configures BuildKit, for example registry mirrors or plain-HTTP registries. |
+| `patching.resources.cpu`, `memory`, `storage` | `2`, `4Gi`, `20Gi` | Limits of the BuildKit container and the size of its state volume. |
+| `patching.ttlSecondsAfterFinished` | `86400` | How long finished Jobs stay for inspection. |
 | `analysts[].name`, `endpoint` | required | Analyst name and URL. |
 | `analysts[].type` | `OpenAI` | `OpenAI` (chat completions, e.g. LiteLLM) or `Kagent` (A2A agent URL). |
 | `analysts[].model` | none | Model name for OpenAI-compatible endpoints. |
@@ -138,9 +146,32 @@ One `RemediationPolicy` per operator, named by the `POLICY` setting (chart value
 | `limits.patchTimeoutMinutes` | `60` | One patch build. |
 | `notifications[]` | `[]` | `type: Discord` with `secret.name` and `secret.key` of the webhook URL. |
 
-The Copa workflow lives in the GitOps repository; the operator only dispatches it. It gets the input `image` (the base image with its digest), must set `run-name: Copa Patch ${{ inputs.image }}` so the operator finds its run, and pushes `<registryPrefix>/<registry>/<repository>:<tag>-patched`, for example `ghcr.io/example/patched/docker.io/library/python:3.15-alpine-patched`.
+### Patch Jobs
 
-Operator settings are environment variables; the chart sets `POLICY`, `CONTROLLERS` and `METRICS_PORT`, and `extraEnv` sets the rest: `POLICY` (`default`), `CONTROLLERS` (comma-separated subset of `sources,policy,remediation,research,analysis,patch,proposal,verification`; empty runs all), `RESYNC_SECONDS` (`900`), `METRICS_PORT` (`8080`), `GRYPE_PATH` (`grype`), `HELM_PATH` (`helm`), `KUSTOMIZE_PATH` (`kustomize`), `WORK_DIR` (`/tmp/remediator`).
+Each Patch generation gets one Job in the patch namespace (chart value `patchJobs.namespace`, default `remediator-patch`). BuildKit runs rootless in a native sidecar (an init container with `restartPolicy: Always`): its startup probe holds the patch container until the daemon answers, and the kubelet stops it once Copa is done, so the Job completes. The patch container runs the operator image with `remediator patch-image`:
+
+1. `crane` resolves the `patching.platform` image of the pinned base and checks its config.
+2. `copa patch --push` updates the OS packages and pushes `<registryPrefix>/<registry>/<repository>:<tag>-patched`, for example `ghcr.io/example/patched/docker.io/library/python:3.15-alpine-patched`. A base with no updates pushes nothing and ends as `NothingToPatch`.
+3. With `packageRepository`, `crane mutate` sets the source label and retags the result.
+4. With `signing`, `cosign sign --key` signs the final digest, offline unless `transparencyLog` is set.
+
+The container writes the digest, or the error with the tool output, to its termination message, and the operator records it in the Patch status before it scans the base and the patched image with Grype. A missing vulnerability database keeps the Patch in `Scanning`, however long it takes; other scan errors are retried until `limits.patchTimeoutMinutes` passes. A failed Job reports the tool error, or the BuildKit log when BuildKit never started; BuildKit restarting three times or an image that cannot be pulled for ten minutes stops the Job early.
+
+The operator hands every value to the Job as a separate argument, never through a shell. A Patch fails before any Job exists when its base is not `host[:port]/path@sha256:<digest>`, its target is not `host[:port]/path:tag`, the platform is not `os/arch[/variant]` or `packageRepository` is not an https URL; the patch container checks them again.
+
+The Job runs with `backoffLimit: 0`, `activeDeadlineSeconds` from `limits.patchTimeoutMinutes`, `ttlSecondsAfterFinished`, no service account token and resource limits. The patch container drops every capability on a read-only root filesystem. BuildKit runs as user 1000 with the seccomp and AppArmor profiles `Unconfined`, which the `privileged` Pod Security level allows, so the chart labels only the patch namespace that way; the operator's namespace stays `restricted`. Rootless BuildKit also needs unprivileged user namespaces on the nodes: `user.max_user_namespaces` above 0, which Talos sets to 0 by default.
+
+Registry credentials are a docker config Secret, the format `docker login` writes and `kubectl create secret docker-registry` creates, used by Copa, BuildKit, crane and cosign. GHCR accepts a personal access token (classic) with `write:packages`; it documents no GitHub App installation tokens for packages, so the operator does not mint them.
+
+```sh
+kubectl -n remediator-patch create secret docker-registry ghcr-push \
+  --docker-server=ghcr.io --docker-username=<user> --docker-password=<classic token>
+cosign generate-key-pair k8s://remediator-patch/cosign-key
+cosign verify --key k8s://remediator-patch/cosign-key --insecure-ignore-tlog \
+  ghcr.io/example/patched/docker.io/library/python@sha256:<digest>
+```
+
+Operator settings are environment variables; the chart sets `POLICY`, `CONTROLLERS`, `METRICS_PORT`, `PATCH_NAMESPACE`, `PATCH_RUNNER_IMAGE` (the operator image) and `PATCH_BUILDKIT_IMAGE`, and `extraEnv` sets the rest: `POLICY` (`default`), `CONTROLLERS` (comma-separated subset of `sources,policy,remediation,research,analysis,patch,proposal,verification`; empty runs all), `RESYNC_SECONDS` (`900`), `METRICS_PORT` (`8080`), `GRYPE_PATH` (`grype`), `HELM_PATH` (`helm`), `KUSTOMIZE_PATH` (`kustomize`), `WORK_DIR` (`/tmp/remediator`).
 
 ## Safety
 
@@ -150,7 +181,8 @@ Operator settings are environment variables; the chart sets `POLICY`, `CONTROLLE
 - Nothing merges by itself: the operator opens pull requests and a person merges them; a failed rollout gets a revert pull request, which also waits for review.
 - Exceptions stay in the cluster: the exception action applies a Kubescape `ClusterSecurityException` labelled `remediation.gucio1200.github.io/remediation=<name>`, with an expiry of at most `limits.exceptionMaxDays`, and never commits it. The chart grants that only with `exceptions.enabled=true`.
 - Least privilege: read-only access to workloads, network objects, GitOps objects and Kubescape results; writes only to its own resources and events in its namespace; Secrets only by name.
-- No registry credentials: images, including patched ones, are pulled anonymously, so patched images must live in public packages.
+- Registry credentials only in patch Jobs: the operator scans images, including patched ones, anonymously, so patched images must live in public packages; push credentials and the signing key stay in Secrets of the patch namespace, mounted only into the patch container.
+- Patch Jobs are isolated: in the patch namespace the operator may create and delete Jobs, read their pods and logs, and read only the Secrets the policy names.
 
 ## Chart
 
@@ -163,6 +195,11 @@ Operator settings are environment variables; the chart sets `POLICY`, `CONTROLLE
 | `controllers` | `[]` | Subset of controllers to run; empty runs all. |
 | `logLevel` | `info` | `RUST_LOG` filter. |
 | `exceptions.enabled` | `false` | Allow ClusterSecurityException writes. |
+| `patchJobs.enabled` | `false` | Render the patch namespace RBAC even when `policy.patching` is not in the values. |
+| `patchJobs.namespace` | `remediator-patch` | Namespace of the patch Jobs and their Secrets. |
+| `patchJobs.createNamespace` | `true` | Create that namespace with the `privileged` Pod Security level. |
+| `patchJobs.secrets` | `[]` | Extra Secret names in the patch namespace the operator may read, for a policy kept outside the chart. |
+| `patchJobs.buildkitImage` | `moby/buildkit` rootless, pinned | BuildKit image of the patch Jobs; Renovate updates it. |
 | `resources` | 100m and 1Gi requested, 6Gi limit | A Grype scan peaked at 2.6 GiB for a 2 GiB compressed image and at 5.1 GiB for a 7 GiB one. The operator runs two scans at once, and running out of memory restarts the whole container. |
 | `storage.tmpSizeLimit` | `16Gi` | emptyDir for the unpacked layers of the images being scanned, two at a time: 5.9 GiB for a 2 GiB compressed image, 18.6 GiB for a 7 GiB one. Going over evicts the pod. |
 | `storage.cacheSizeLimit` | `16Gi` | emptyDir for the Grype database (3.5 GiB). An update keeps the old copy until the new one is in place, and two scans updating at once peaked at 10.6 GiB. |

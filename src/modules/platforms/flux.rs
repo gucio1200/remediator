@@ -1404,14 +1404,6 @@ spec:
             anyhow::bail!("not used")
         }
 
-        async fn dispatch(&self, _workflow: &str, _git_ref: &str, _inputs: &BTreeMap<String, String>) -> Result<()> {
-            anyhow::bail!("not used")
-        }
-
-        async fn workflow_run(&self, _workflow: &str, _title: &str, _since: chrono::DateTime<chrono::Utc>) -> Result<Option<crate::modules::forges::WorkflowRun>> {
-            anyhow::bail!("not used")
-        }
-
         async fn contains(&self, sha: &str, ancestor: &str) -> Result<bool> {
             self.compared.lock().unwrap().push(format!("{}...{}", short(ancestor), short(sha)));
             if self.broken {

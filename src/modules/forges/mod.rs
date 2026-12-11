@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::api::{PullRequestRef, RemediationPolicy};
@@ -47,14 +46,6 @@ pub struct Draft {
     pub labels: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
-pub struct WorkflowRun {
-    pub id: u64,
-    pub url: String,
-    pub completed: bool,
-    pub conclusion: Option<String>,
-}
-
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Release {
@@ -86,8 +77,6 @@ pub trait Forge: Send + Sync {
     async fn pull_request(&self, number: u64) -> anyhow::Result<PullRequestState>;
     async fn ready(&self, number: u64) -> anyhow::Result<()>;
     async fn revert(&self, number: u64, title: &str, body: &str) -> anyhow::Result<PullRequestRef>;
-    async fn dispatch(&self, workflow: &str, git_ref: &str, inputs: &BTreeMap<String, String>) -> anyhow::Result<()>;
-    async fn workflow_run(&self, workflow: &str, title: &str, since: DateTime<Utc>) -> anyhow::Result<Option<WorkflowRun>>;
     async fn open_pull_request(&self, _branch: &str) -> anyhow::Result<Option<PullRequestRef>> {
         Ok(None)
     }

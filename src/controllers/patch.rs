@@ -95,7 +95,7 @@ mod tests {
     }
 
     fn status(phase: PatchPhase, observed: i64) -> Option<PatchStatus> {
-        Some(PatchStatus { phase, observed_generation: Some(observed), dispatched_at: Some("2026-12-10T10:00:00Z".into()), ..PatchStatus::default() })
+        Some(PatchStatus { phase, observed_generation: Some(observed), started_at: Some("2026-12-10T10:00:00Z".into()), ..PatchStatus::default() })
     }
 
     #[test]
@@ -105,9 +105,9 @@ mod tests {
 
     #[test]
     fn running_patches_continue_from_their_status() {
-        let resumed = resume(&patch(2, status(PatchPhase::Running, 2))).unwrap();
-        assert_eq!(resumed.phase, PatchPhase::Running);
-        assert_eq!(resumed.dispatched_at.as_deref(), Some("2026-12-10T10:00:00Z"));
+        let resumed = resume(&patch(2, status(PatchPhase::Building, 2))).unwrap();
+        assert_eq!(resumed.phase, PatchPhase::Building);
+        assert_eq!(resumed.started_at.as_deref(), Some("2026-12-10T10:00:00Z"));
     }
 
     #[test]
@@ -120,14 +120,14 @@ mod tests {
 
     #[test]
     fn changed_spec_restarts_a_running_patch() {
-        assert_eq!(resume(&patch(3, status(PatchPhase::Dispatched, 2))), Some(PatchStatus::default()));
+        assert_eq!(resume(&patch(3, status(PatchPhase::Scanning, 2))), Some(PatchStatus::default()));
     }
 
     #[test]
     fn a_changed_status_carries_its_next_poll() {
         let now = DateTime::parse_from_rfc3339("2026-12-10T10:01:00Z").unwrap().with_timezone(&Utc);
-        let dispatched = status(PatchPhase::Dispatched, 2).unwrap();
-        let written = scheduled(None, dispatched.clone(), now).unwrap();
+        let building = status(PatchPhase::Building, 2).unwrap();
+        let written = scheduled(None, building, now).unwrap();
         assert_eq!(written.retry_at.as_deref(), Some("2026-12-10T10:02:00Z"));
         assert_eq!(super::super::remaining(written.retry_at.as_deref(), now), Some(POLL));
         assert_eq!(scheduled(Some(&written), written.clone(), now), None);

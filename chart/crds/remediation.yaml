@@ -207,21 +207,66 @@ spec:
               patching:
                 nullable: true
                 properties:
-                  gitRef:
-                    default: main
+                  buildkitConfig:
                     type: string
+                  packageRepository:
+                    type: string
+                  platform:
+                    default: linux/amd64
+                    type: string
+                  registryAuth:
+                    default:
+                      type: None
+                    properties:
+                      secret:
+                        type: string
+                      type:
+                        default: None
+                        enum:
+                        - None
+                        - DockerConfigSecret
+                        type: string
+                    type: object
                   registryPrefix:
                     type: string
+                  resources:
+                    default:
+                      cpu: "2"
+                      memory: 4Gi
+                      storage: 20Gi
+                    properties:
+                      cpu:
+                        default: "2"
+                        type: string
+                      memory:
+                        default: 4Gi
+                        type: string
+                      storage:
+                        default: 20Gi
+                        type: string
+                    type: object
+                  signing:
+                    nullable: true
+                    properties:
+                      secret:
+                        type: string
+                      transparencyLog:
+                        default: false
+                        type: boolean
+                    required:
+                    - secret
+                    type: object
+                  ttlSecondsAfterFinished:
+                    default: 86400
+                    minimum: 0.0
+                    type: integer
                   type:
-                    default: CopaWorkflow
+                    default: CopaJob
                     enum:
-                    - CopaWorkflow
-                    type: string
-                  workflow:
+                    - CopaJob
                     type: string
                 required:
                 - registryPrefix
-                - workflow
                 type: object
               platform:
                 default: Auto
@@ -1478,8 +1523,12 @@ spec:
     - jsonPath: .status.phase
       name: Phase
       type: string
-    - jsonPath: .status.runUrl
-      name: Run
+    - jsonPath: .status.job
+      name: Job
+      priority: 1
+      type: string
+    - jsonPath: .status.message
+      name: Message
       priority: 1
       type: string
     - jsonPath: .metadata.creationTimestamp
@@ -1517,10 +1566,13 @@ spec:
           status:
             nullable: true
             properties:
+              builtAt:
+                nullable: true
+                type: string
               completedAt:
                 nullable: true
                 type: string
-              dispatchedAt:
+              job:
                 nullable: true
                 type: string
               message:
@@ -1548,20 +1600,27 @@ spec:
                 default: Pending
                 enum:
                 - Pending
-                - Dispatched
-                - Running
+                - Building
+                - Scanning
                 - Succeeded
                 - NothingToPatch
                 - Failed
                 type: string
+              pushed:
+                nullable: true
+                properties:
+                  digest:
+                    nullable: true
+                    type: string
+                  name:
+                    type: string
+                  tag:
+                    nullable: true
+                    type: string
+                required:
+                - name
+                type: object
               retryAt:
-                nullable: true
-                type: string
-              runId:
-                minimum: 0.0
-                nullable: true
-                type: integer
-              runUrl:
                 nullable: true
                 type: string
               scan:
@@ -1592,6 +1651,11 @@ spec:
                     minimum: 0.0
                     type: integer
                 type: object
+              signed:
+                type: boolean
+              startedAt:
+                nullable: true
+                type: string
             type: object
         required:
         - spec
