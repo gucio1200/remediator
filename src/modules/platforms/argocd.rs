@@ -93,8 +93,13 @@ impl Platform for ArgoCd {
             return Ok(Rollout::Applied);
         }
         let mut wanted = Wanted::fetch(ctx, merged_sha).await;
-        for sha in managed.iter().flat_map(|application| revision_shas(application)) {
-            wanted.learn(&sha).await;
+        for application in &managed {
+            let shas = revision_shas(application);
+            if !shas.iter().any(|sha| wanted.includes(sha)) {
+                for sha in &shas {
+                    wanted.learn(sha).await;
+                }
+            }
         }
         Ok(flux::combine(managed.into_iter().map(|application| application_state(application, &wanted)).collect()))
     }
