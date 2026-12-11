@@ -1,4 +1,5 @@
 mod copa;
+mod job;
 
 use async_trait::async_trait;
 
@@ -13,6 +14,6 @@ pub trait Patcher: Send + Sync {
 
 pub fn select(policy: &RemediationPolicy) -> Option<Box<dyn Patcher>> {
     policy.spec.patching.as_ref().map(|patching| match patching.kind {
-        PatcherType::CopaWorkflow => Box::new(copa::CopaWorkflow) as Box<dyn Patcher>,
+        PatcherType::CopaJob => Box::new(copa::CopaJob) as Box<dyn Patcher>,
     })
 }

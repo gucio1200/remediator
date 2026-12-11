@@ -1,0 +1,71 @@
+{{- if include "remediator.patchJobs" . }}
+{{- $namespace := .Values.patchJobs.namespace }}
+{{- $secrets := include "remediator.patchSecretNames" . | fromJsonArray }}
+{{- if .Values.patchJobs.createNamespace }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $namespace }}
+  labels:
+    {{- include "remediator.labels" . | nindent 4 }}
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/enforce-version: latest
+---
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "remediator.fullname" . }}-patch
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "remediator.labels" . | nindent 4 }}
+rules:
+  - apiGroups:
+      - batch
+    resources:
+      - jobs
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+      - list
+  - apiGroups:
+      - ""
+    resources:
+      - pods/log
+    verbs:
+      - get
+  {{- if $secrets }}
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    resourceNames:
+      {{- toYaml $secrets | nindent 6 }}
+    verbs:
+      - get
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "remediator.fullname" . }}-patch
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "remediator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "remediator.fullname" . }}-patch
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "remediator.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
