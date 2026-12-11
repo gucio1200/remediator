@@ -292,10 +292,15 @@ impl Forge for GitHub {
 
     async fn contains(&self, sha: &str, ancestor: &str) -> Result<bool> {
         let query = [("per_page", "1")];
-        let comparison: Value = match self.client.get(self.route(&format!("compare/{ancestor}...{sha}")), Some(&query[..])).await {
-            Ok(comparison) => comparison,
-            Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 404 => return Ok(false),
-            Err(error) => return Err(explain(format!("compare {ancestor} with {sha}"))(error)),
+        let route = self.route(&format!("compare/{ancestor}...{sha}"));
+        let compared: Option<Value> = retried!(format!("compare {ancestor} with {sha}"), async {
+            match self.client.get::<Value, _, _>(&route, Some(&query[..])).await {
+                Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 404 => Ok(None),
+                other => other.map(Some),
+            }
+        })?;
+        let Some(comparison) = compared else {
+            return Ok(false);
         };
         comparison["behind_by"].as_u64().map(|behind| behind == 0).with_context(|| format!("GitHub did not compare {ancestor} with {sha}"))
     }
@@ -632,6 +637,19 @@ mod tests {
         let failed = reply("503 Service Unavailable", &json, r#"{"message":"Unavailable"}"#);
         let github = forge(vec![failed, reply("200 OK", &json, &format!("[{}]", pull_json(9)))]).await;
         assert_eq!(github.find_pull("remediation/app").await.unwrap().map(|pull| pull.number), Some(9));
+    }
+
+    #[tokio::test]
+    async fn comparisons_are_retried_and_unknown_commits_are_not_contained() {
+        use crate::tools::endpoint::tests::reply;
+        let json = [("content-type", "application/json")];
+        let failed = reply("503 Service Unavailable", &json, r#"{"message":"Unavailable"}"#);
+        let github = forge(vec![failed, reply("200 OK", &json, r#"{"behind_by":0,"ahead_by":3}"#)]).await;
+        assert!(github.contains("bbb", "aaa").await.unwrap());
+        let github = forge(vec![reply("200 OK", &json, r#"{"behind_by":2,"ahead_by":3}"#)]).await;
+        assert!(!github.contains("bbb", "aaa").await.unwrap());
+        let github = forge(vec![reply("404 Not Found", &json, r#"{"message":"Not Found"}"#)]).await;
+        assert!(!github.contains("bbb", "aaa").await.unwrap());
     }
 
     #[test]
