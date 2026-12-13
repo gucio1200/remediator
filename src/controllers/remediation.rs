@@ -1401,7 +1401,7 @@ mod tests {
             assert!(proposal.spec.dry_run);
             assert_eq!(proposal.metadata.generation, Some(3));
             assert_eq!(serde_json::to_value(ProposalSpec { dry_run: false, ..proposal.spec.clone() }).unwrap(), serde_json::to_value(&waiting.spec).unwrap());
-            let gate = Gate { checks: Vec::new(), changed: Files::new(), diff: None };
+            let gate = Gate { checks: Vec::new(), changed: Files::new(), diff: None, note: None };
             let mut evaluated = ProposalStatus::default();
             submit(&proposal.spec, &gate, "c0ffee", 5, forge.as_ref(), &mut evaluated).await.unwrap();
             assert_eq!(evaluated.phase, ProposalPhase::DryRun);
