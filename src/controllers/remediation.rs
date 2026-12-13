@@ -14,7 +14,8 @@ use tracing::{info, warn};
 
 use crate::api::*;
 use crate::context::{Context, Error, child_meta, current, now};
-use crate::metrics::TransitionLabels;
+use crate::flow::{self, Trigger};
+use crate::metrics::{DecisionLabels, ReasonLabel, TransitionLabels};
 use crate::modules::actions::{self, Input};
 use crate::modules::notifiers::{self, Message};
 
@@ -96,6 +97,57 @@ enum Choice {
     Fallback(Option<String>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    Start,
+    Missing,
+    Changed,
+    Due,
+}
+
+fn trigger(cause: Cause, before: &RemediationStatus, previous: Option<&ResearchSpec>, findings: &[Finding], rejected: &[String]) -> Trigger {
+    let names: Vec<String> = findings.iter().map(|finding| finding.name_any()).collect();
+    let (added, removed): (Vec<String>, Vec<String>) = match previous {
+        Some(previous) => (
+            names.iter().filter(|name| !previous.findings.contains(name)).cloned().collect(),
+            previous.findings.iter().filter(|name| !names.contains(name)).cloned().collect(),
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+    let newly_rejected: Vec<&str> =
+        previous.map(|previous| rejected.iter().filter(|id| !previous.rejected.contains(id)).map(String::as_str).collect()).unwrap_or_default();
+    let (reason, detail) = match cause {
+        Cause::Start if before.phase.is_none() => ("new", format!("{} findings name this target", names.len())),
+        Cause::Start => ("retry", before.message.clone().filter(|message| !message.is_empty()).unwrap_or_else(|| "the remediation started again".into())),
+        Cause::Missing => ("research-missing", "the Research object disappeared".into()),
+        Cause::Due => (
+            "re-evaluation",
+            match &before.next_evaluation {
+                Some(at) => format!("the evaluation planned for {at} is due"),
+                None => "no evaluation was planned".into(),
+            },
+        ),
+        Cause::Changed if before.seed.is_none() => ("new", format!("{} findings name this target", names.len())),
+        Cause::Changed if !newly_rejected.is_empty() => ("option-rejected", format!("rejected {}", newly_rejected.join(", "))),
+        Cause::Changed if !added.is_empty() || !removed.is_empty() => ("findings-changed", format!("{} findings added, {} removed", added.len(), removed.len())),
+        Cause::Changed => ("scan-changed", "a new scan changed the severities, controls or workloads of the findings".into()),
+    };
+    Trigger { reason, detail, added, removed }
+}
+
+fn analysis_reason(existing: Option<&Analysis>, evidence_hash: &str) -> &'static str {
+    let Some(existing) = existing else {
+        return "first";
+    };
+    let phase = existing.status.as_ref().filter(|status| current(existing, status.observed_generation)).map(|status| status.phase);
+    match phase {
+        Some(StepPhase::Failed) => "previous-failed",
+        _ if existing.spec.evidence_hash != evidence_hash => "evidence-changed",
+        Some(StepPhase::Completed) => "evidence-unchanged",
+        _ => "in-progress",
+    }
+}
+
 struct Orchestrator<'a> {
     ctx: &'a Context,
     remediation: &'a Remediation,
@@ -134,14 +186,15 @@ impl<'a> Orchestrator<'a> {
         self.status.unobserved_since = None;
         let seed = seed(&findings, &self.status.rejected);
         let wait = match self.phase() {
-            Phase::Pending => self.research(&findings, &seed).await?,
+            Phase::Pending => self.research(&findings, &seed, Cause::Start).await?,
             Phase::Researching => self.researching(&policy, &findings, &seed).await?,
             Phase::Analyzing => self.analyzing(&policy, &findings).await?,
             Phase::Patching => self.patching(&policy, &findings).await?,
             Phase::Proposing | Phase::Proposed => self.proposing(&policy, &findings).await?,
             Phase::Verifying => self.verifying(&policy).await?,
             Phase::Reverting => self.reverting(&policy).await?,
-            _ if self.status.seed.as_deref() != Some(seed.as_str()) || self.due() => self.research(&findings, &seed).await?,
+            _ if self.status.seed.as_deref() != Some(seed.as_str()) => self.research(&findings, &seed, Cause::Changed).await?,
+            _ if self.due() => self.research(&findings, &seed, Cause::Due).await?,
             _ => self.revisit(&policy, &findings).await?,
         };
         self.save(Some(&policy), wait).await
@@ -226,16 +279,18 @@ impl<'a> Orchestrator<'a> {
         Ok(Some(SOON))
     }
 
-    async fn research(&mut self, findings: &[Finding], seed: &str) -> Result<Option<Duration>> {
+    async fn research(&mut self, findings: &[Finding], seed: &str, cause: Cause) -> Result<Option<Duration>> {
         let api = self.ctx.api::<Research>();
-        if let Some(existing) = api.get_opt(&self.name).await? {
+        let existing = api.get_opt(&self.name).await?;
+        if let Some(existing) = &existing {
             let finished = existing.status.as_ref().is_some_and(|status| {
-                matches!(status.phase, StepPhase::Completed | StepPhase::Failed) && current(&existing, status.observed_generation)
+                matches!(status.phase, StepPhase::Completed | StepPhase::Failed) && current(existing, status.observed_generation)
             });
             if finished && existing.spec.seed == seed {
                 api.delete(&self.name, &DeleteParams::default()).await?;
             }
         }
+        let trigger = trigger(cause, &self.before, existing.as_ref().map(|research| &research.spec), findings, &self.status.rejected);
         let research = Research {
             metadata: child_meta(self.remediation, &self.name),
             spec: ResearchSpec {
@@ -248,6 +303,8 @@ impl<'a> Orchestrator<'a> {
             status: None,
         };
         self.ctx.apply(&research).await?;
+        flow::research_requested(&self.name, &self.remediation.spec.target, &trigger, self.before.phase, findings, &self.status.rejected, seed);
+        self.ctx.metrics.research_requests.get_or_create(&ReasonLabel { reason: trigger.reason.into() }).inc();
         self.status.seed = Some(seed.to_string());
         self.status.research = Some(self.name.clone());
         self.status.decision = None;
@@ -259,10 +316,10 @@ impl<'a> Orchestrator<'a> {
 
     async fn researching(&mut self, policy: &RemediationPolicy, findings: &[Finding], seed: &str) -> Result<Option<Duration>> {
         let Some(research) = self.ctx.api::<Research>().get_opt(&self.name).await? else {
-            return self.research(findings, seed).await;
+            return self.research(findings, seed, Cause::Missing).await;
         };
         if research.spec.seed != seed {
-            return self.research(findings, seed).await;
+            return self.research(findings, seed, Cause::Changed).await;
         }
         let Some(status) = research.status.clone().filter(|status| current(&research, status.observed_generation)) else {
             return Ok(None);
@@ -298,7 +355,10 @@ impl<'a> Orchestrator<'a> {
         }
         if !policy.spec.analysts.is_empty() {
             let api = self.ctx.api::<Analysis>();
-            if let Some(existing) = api.get_opt(&self.name).await? {
+            let evidence_hash = status.evidence_hash.unwrap_or_default();
+            let existing = api.get_opt(&self.name).await?;
+            let reason = analysis_reason(existing.as_ref(), &evidence_hash);
+            if let Some(existing) = existing {
                 let failed = existing
                     .status
                     .as_ref()
@@ -309,14 +369,12 @@ impl<'a> Orchestrator<'a> {
             }
             let analysis = Analysis {
                 metadata: child_meta(self.remediation, &self.name),
-                spec: AnalysisSpec {
-                    remediation: self.name.clone(),
-                    research: self.name.clone(),
-                    evidence_hash: status.evidence_hash.unwrap_or_default(),
-                },
+                spec: AnalysisSpec { remediation: self.name.clone(), research: self.name.clone(), evidence_hash: evidence_hash.clone() },
                 status: None,
             };
             self.ctx.apply(&analysis).await?;
+            flow::analysis_requested(&self.name, &self.remediation.spec.target, reason, &options, &evidence_hash);
+            self.ctx.metrics.analysis_requests.get_or_create(&ReasonLabel { reason: reason.into() }).inc();
             self.status.analysis = Some(self.name.clone());
             self.transition(Phase::Analyzing, format!("Weighing {} options", options.len()));
             return Ok(());
@@ -376,6 +434,14 @@ impl<'a> Orchestrator<'a> {
             Choice::Fallback(why) => (None, None, why),
         };
         let action = option.action;
+        flow::decided(&self.name, &self.remediation.spec.target, &option, decision.as_ref(), analyst.as_deref(), why.as_deref());
+        let decided_by = if decision.is_some() { "analyst" } else { "ranking" };
+        let labels = DecisionLabels {
+            action: format!("{action:?}"),
+            risk: decision.as_ref().map(|decision| format!("{:?}", decision.risk)).unwrap_or_else(|| "None".into()),
+            decided_by: decided_by.into(),
+        };
+        self.ctx.metrics.decisions.get_or_create(&labels).inc();
         self.status.decision = Some(DecisionSummary {
             action,
             option: option.id.clone(),
@@ -799,6 +865,7 @@ impl<'a> Orchestrator<'a> {
             if self.before.phase != Some(phase) {
                 let warning = matches!(phase, Phase::Failed | Phase::Reverting | Phase::Reverted | Phase::Rejected);
                 let message = self.status.message.clone().unwrap_or_default();
+                flow::phase_changed(&self.name, &self.remediation.spec.target, self.before.phase, &self.status);
                 self.ctx.event(self.remediation, warning, &format!("{phase:?}"), &message).await;
                 let action = self.status.decision.as_ref().map(|decision| format!("{:?}", decision.action)).unwrap_or_default();
                 self.ctx.metrics.transitions.get_or_create(&TransitionLabels { phase: format!("{phase:?}"), action }).inc();
@@ -866,6 +933,52 @@ mod tests {
         assert_ne!(first, seed(&[finding("a", 2)], &[]));
         assert_ne!(first, seed(&[finding("a", 1)], &["bump:1.2.3".into()]));
         assert_eq!(first.len(), 16);
+    }
+
+    #[test]
+    fn research_triggers_explain_themselves() {
+        let findings = [finding("a", 1), finding("b", 2)];
+        let fresh = RemediationStatus::default();
+        let new = trigger(Cause::Start, &fresh, None, &findings, &[]);
+        assert_eq!((new.reason, new.detail.as_str()), ("new", "2 findings name this target"));
+        let restarted = RemediationStatus { phase: Some(Phase::Pending), message: Some("The change did not pass the checks: yaml".into()), seed: Some("s".into()), ..RemediationStatus::default() };
+        let retry = trigger(Cause::Start, &restarted, None, &findings, &[]);
+        assert_eq!((retry.reason, retry.detail.as_str()), ("retry", "The change did not pass the checks: yaml"));
+        let settled = RemediationStatus {
+            phase: Some(Phase::Waiting),
+            seed: Some("s".into()),
+            next_evaluation: Some("2026-12-12T10:00:00Z".into()),
+            ..RemediationStatus::default()
+        };
+        let moved = ResearchSpec { findings: vec!["a".into(), "c".into()], ..ResearchSpec::default() };
+        let changed = trigger(Cause::Changed, &settled, Some(&moved), &findings, &[]);
+        assert_eq!((changed.reason, changed.detail.as_str()), ("findings-changed", "1 findings added, 1 removed"));
+        assert_eq!((changed.added, changed.removed), (vec!["b".to_string()], vec!["c".to_string()]));
+        let same = ResearchSpec { findings: vec!["a".into(), "b".into()], ..ResearchSpec::default() };
+        assert_eq!(trigger(Cause::Changed, &settled, Some(&same), &findings, &[]).reason, "scan-changed");
+        let rejected = trigger(Cause::Changed, &settled, Some(&same), &findings, &["bump-1.1.0".into()]);
+        assert_eq!((rejected.reason, rejected.detail.as_str()), ("option-rejected", "rejected bump-1.1.0"));
+        let due = trigger(Cause::Due, &settled, Some(&same), &findings, &[]);
+        assert_eq!((due.reason, due.detail.as_str()), ("re-evaluation", "the evaluation planned for 2026-12-12T10:00:00Z is due"));
+        assert_eq!(trigger(Cause::Missing, &settled, None, &findings, &[]).reason, "research-missing");
+        let unseeded = RemediationStatus { phase: Some(Phase::Failed), ..RemediationStatus::default() };
+        assert_eq!(trigger(Cause::Changed, &unseeded, None, &findings, &[]).reason, "new");
+    }
+
+    #[test]
+    fn analyses_are_reused_only_for_unchanged_evidence() {
+        let analysis = |hash: &str, phase: Option<StepPhase>| {
+            let mut object = Analysis::new("app", AnalysisSpec { remediation: "app".into(), research: "app".into(), evidence_hash: hash.into() });
+            object.metadata.generation = Some(1);
+            object.status = phase.map(|phase| AnalysisStatus { observed_generation: Some(1), phase, ..AnalysisStatus::default() });
+            object
+        };
+        assert_eq!(analysis_reason(None, "h1"), "first");
+        assert_eq!(analysis_reason(Some(&analysis("h1", Some(StepPhase::Completed))), "h1"), "evidence-unchanged");
+        assert_eq!(analysis_reason(Some(&analysis("h1", Some(StepPhase::Completed))), "h2"), "evidence-changed");
+        assert_eq!(analysis_reason(Some(&analysis("h1", Some(StepPhase::Failed))), "h1"), "previous-failed");
+        assert_eq!(analysis_reason(Some(&analysis("h1", Some(StepPhase::Running))), "h1"), "in-progress");
+        assert_eq!(analysis_reason(Some(&analysis("h1", None)), "h1"), "in-progress");
     }
 
     #[test]

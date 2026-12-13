@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
@@ -12,8 +12,9 @@ use tracing::info;
 use super::{after, stamp};
 use crate::api::{Research, ResearchStatus, StepPhase};
 use crate::context::{Context, Error, current, now};
+use crate::flow;
 use crate::research;
-use crate::tools::scan::{Unavailable, unavailable};
+use crate::tools::scan::{Unavailable, WAITING, unavailable};
 
 const STARTED: &str = "Collecting evidence";
 const ATTEMPTS: u32 = 5;
@@ -66,22 +67,40 @@ async fn refresh(ctx: &Context, cached: &Research) -> anyhow::Result<Action> {
         return Ok(Action::requeue(wait));
     }
     let generation = object.metadata.generation;
-    let attempts = match resumed(&object) {
+    let previous = resumed(&object);
+    let attempts = match previous {
         Some(status) => status.attempts,
         None => {
             ctx.apply_status::<Research, _>(&name, &started(generation)).await?;
             0
         }
     };
-    let mut status = match research::investigate(ctx, &object).await {
+    let quiet = previous.is_some_and(waiting_for_database);
+    if !quiet {
+        flow::research_started(&object, attempts + 1);
+    }
+    let started_at = Instant::now();
+    let investigated = {
+        let _active = Active::new(ctx);
+        research::investigate(ctx, &object).await
+    };
+    let elapsed = started_at.elapsed();
+    let mut status = match investigated {
         Ok(status) => status,
         Err(error) => {
             if let Some(cause) = unavailable(&error) {
-                ctx.apply_status::<Research, _>(&name, &waiting(generation, attempts, cause, Utc::now())).await?;
+                let status = waiting(generation, attempts, cause, Utc::now());
+                ctx.apply_status::<Research, _>(&name, &status).await?;
+                if !quiet {
+                    flow::research_finished(&object, "waiting", attempts + 1, &status, elapsed);
+                }
                 return Ok(Action::requeue(DATABASE_WAIT));
             }
             let status = retried(generation, attempts + 1, &error, Utc::now());
             ctx.apply_status::<Research, _>(&name, &status).await?;
+            let outcome = if status.phase == StepPhase::Failed { "gave-up" } else { "retry" };
+            ctx.metrics.researched(outcome, elapsed);
+            flow::research_finished(&object, outcome, attempts + 1, &status, elapsed);
             if status.phase == StepPhase::Failed {
                 info!(research = %name, attempts = status.attempts, "research gave up");
                 return Ok(Action::await_change());
@@ -92,8 +111,30 @@ async fn refresh(ctx: &Context, cached: &Research) -> anyhow::Result<Action> {
     status.observed_generation = generation;
     status.completed_at = Some(now());
     ctx.apply_status::<Research, _>(&name, &status).await?;
+    let outcome = if status.phase == StepPhase::Failed { "failed" } else { "completed" };
+    ctx.metrics.researched(outcome, elapsed);
+    flow::research_finished(&object, outcome, attempts + 1, &status, elapsed);
     info!(research = %name, phase = ?status.phase, options = status.option_count, "research finished");
     Ok(Action::await_change())
+}
+
+struct Active<'a>(&'a Context);
+
+impl<'a> Active<'a> {
+    fn new(ctx: &'a Context) -> Active<'a> {
+        ctx.metrics.research_active.inc();
+        Active(ctx)
+    }
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.metrics.research_active.dec();
+    }
+}
+
+fn waiting_for_database(status: &ResearchStatus) -> bool {
+    status.message.as_deref().is_some_and(|message| message.starts_with(WAITING))
 }
 
 fn resumed(research: &Research) -> Option<&ResearchStatus> {
@@ -229,6 +270,8 @@ mod tests {
         assert_eq!(status.phase, StepPhase::Running);
         assert_eq!(status.attempts, 2);
         assert_eq!(status.message.as_deref(), Some("Waiting for the vulnerability database: unable to download db: connection reset by peer"));
+        assert!(waiting_for_database(&status));
+        assert!(!waiting_for_database(&retried(Some(4), 1, &anyhow::anyhow!("GitHub is unreachable"), at(0))));
         assert!(status.completed_at.is_none());
         assert_eq!(status.retry_at, Some(stamp(at(60))));
         assert_eq!(remaining(&research(Some(4), Some(status.clone())), at(45)), Some(Duration::from_secs(15)));

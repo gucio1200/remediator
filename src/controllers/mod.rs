@@ -17,6 +17,7 @@ use kube::ResourceExt;
 use kube::runtime::controller::Action;
 use tracing::{info, warn};
 
+use crate::api::Remediation;
 use crate::context::{Context, Error};
 
 pub const ALL: [&str; 8] = ["sources", "policy", "remediation", "research", "analysis", "patch", "proposal", "verification"];
@@ -60,6 +61,13 @@ fn record(failures: &mut HashMap<String, Failure>, key: String, now: Instant) ->
 
 fn error_backoff(count: u32) -> Duration {
     ERROR_RETRY.saturating_mul(2u32.saturating_pow(count.saturating_sub(1))).min(ERROR_RETRY_LIMIT)
+}
+
+pub async fn target_of(ctx: &Context, remediation: &str) -> String {
+    match ctx.api::<Remediation>().get_opt(remediation).await {
+        Ok(Some(found)) => found.spec.target.to_string(),
+        _ => String::new(),
+    }
 }
 
 pub fn after(now: DateTime<Utc>, wait: Duration) -> Option<String> {

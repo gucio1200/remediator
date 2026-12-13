@@ -10,6 +10,7 @@ use tracing::info;
 
 use crate::api::{Patch, PatchPhase, PatchStatus};
 use crate::context::{Context, Error, current, now};
+use crate::flow;
 use crate::modules::patchers;
 
 const POLL: Duration = Duration::from_secs(60);
@@ -72,9 +73,12 @@ async fn advance(ctx: &Context, patch: &Patch) -> anyhow::Result<Action> {
     if let Some(next) = scheduled(patch.status.as_ref(), next.clone(), Utc::now()) {
         let name = patch.name_any();
         ctx.apply_status::<Patch, _>(&name, &next).await?;
-        if patch.status.as_ref().map(|status| status.phase) != Some(next.phase) {
+        let from = patch.status.as_ref().map(|status| status.phase);
+        if from != Some(next.phase) {
             let message = next.message.clone().unwrap_or_default();
             info!(patch = %name, patcher, phase = ?next.phase, %message, "patch changed phase");
+            let target = super::target_of(ctx, &patch.spec.remediation).await;
+            flow::patch_phase(&target, patch, patcher, from, &next);
             ctx.event(patch, next.phase == PatchPhase::Failed, &format!("{:?}", next.phase), &message).await;
         }
     }

@@ -38,7 +38,7 @@ impl ActionModule for ChartBump {
         let Some(current) = running_images(input.target, input.findings, None).into_iter().next() else {
             return Ok(Vec::new());
         };
-        let baseline = input.ctx.scan(input.policy, &engine::reference(&current)).await?;
+        let baseline = input.scan("current", &engine::reference(&current), current.tag.as_deref()).await?;
         let available = chart_versions(&site.chart).await?;
         let mut candidates = Vec::new();
         for version in version::candidates(&site.chart.version, &available) {
@@ -256,7 +256,7 @@ async fn rendered_images(site: &ChartSite, version: &str, current: &ImageRef) ->
 async fn scan_all(input: &Input<'_>, images: Vec<ImageRef>) -> Result<Option<Vec<(ImageRef, Arc<Report>)>>> {
     let mut scanned = Vec::new();
     for image in images {
-        match input.ctx.scan(input.policy, &engine::reference(&image)).await {
+        match input.scan("chart", &engine::reference(&image), image.tag.as_deref()).await {
             Ok(report) => scanned.push((image, report)),
             Err(error) if unavailable(&error).is_some() => return Err(error),
             Err(error) => {

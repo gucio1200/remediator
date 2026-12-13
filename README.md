@@ -74,6 +74,20 @@ Metrics on `:8080/metrics` (OpenMetrics):
 | `remediator_findings` | `source`, `kind`, `severity` |
 | `remediator_transitions_total` | `phase`, `action` |
 | `remediator_reconciles_total` | `controller`, `result` |
+| `remediator_finding_changes_total` | `source`, `kind`, `change` |
+| `remediator_research_requests_total` | `reason` |
+| `remediator_research_duration_seconds` | `outcome` |
+| `remediator_research_active` | |
+| `remediator_scans_total` | `outcome` |
+| `remediator_scan_duration_seconds` | |
+| `remediator_analysis_requests_total` | `reason` |
+| `remediator_analyst_requests_total` | `analyst`, `outcome` |
+| `remediator_analyst_request_duration_seconds` | `analyst` |
+| `remediator_decisions_total` | `action`, `risk`, `decided_by` |
+| `remediator_proposal_transitions_total` | `phase`, `action` |
+| `remediator_gate_checks_total` | `check`, `result` |
+
+Each step also logs one JSON line at `info` whose `event` field names it, with the `remediation` and its `target`: `finding.observed`, `finding.resolved`, `research.requested` (its `reason` is `new`, `retry`, `research-missing`, `re-evaluation`, `option-rejected`, `findings-changed` or `scan-changed`), `research.started`, `research.scan`, `research.finished`, `analysis.requested`, `analysis.question` (the full prompt), `analysis.answer` (the decision, or the rejected answer), `remediation.decision`, `remediation.phase`, `proposal.phase`, `patch.phase` and `verification.phase`. Logged text passes the same secret redaction as tool output, and proposals log changed files and keys without values. The dashboard reads these lines from Loki; its collapsed LLM usage row reads LiteLLM metrics for the key aliases in `key_alias`.
 
 Metrics and `/healthz` have no authentication and listen on every pod address; `networkPolicy.enabled=true` limits who reaches them. `metrics.serviceMonitor.enabled=true` adds a ServiceMonitor; `dashboard.enabled=true` adds a Grafana dashboard ConfigMap labelled `grafana_dashboard: "1"` for the Grafana sidecar.
 

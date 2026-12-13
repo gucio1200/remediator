@@ -18,10 +18,24 @@ pub struct Answer {
     pub model: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Response {
+    pub text: String,
+    pub model: String,
+    pub usage: Usage,
+}
+
 #[async_trait]
 pub trait Analyst: Send + Sync {
     fn name(&self) -> &str;
-    async fn decide(&self, request: &Request) -> anyhow::Result<Answer>;
+    fn model(&self) -> String;
+    async fn ask(&self, request: &Request) -> anyhow::Result<Response>;
 }
 
 pub async fn build(ctx: &Context, spec: &AnalystSpec) -> anyhow::Result<Box<dyn Analyst>> {
