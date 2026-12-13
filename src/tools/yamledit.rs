@@ -3,26 +3,55 @@ use std::sync::LazyLock;
 
 use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
+use serde_json::{Map, Value};
+
+const STEPS: usize = 128;
+
+pub struct Edited {
+    pub text: String,
+    pub overrides: Vec<String>,
+}
 
 pub fn set(content: &str, document: Option<&str>, key: &str, value: &str) -> Result<String> {
+    edit(content, document, key, value).map(|edited| edited.text)
+}
+
+pub fn edit(content: &str, document: Option<&str>, key: &str, value: &str) -> Result<Edited> {
     let path = parse_path(key)?;
     let value = NewValue::parse(value).with_context(|| format!("value for {key}"))?;
     let mut text = content.to_string();
-    for _ in 0..=path.len() {
-        let plan = {
-            let parsed = select(&text, document)?;
-            parsed.plan(&path, &value, key)?
-        };
-        match plan {
-            Plan::Expand(edits) => text = apply(&text, edits),
+    let mut local = Vec::new();
+    for _ in 0..STEPS {
+        let plan = select(&text, document)?.plan(&path, &value)?;
+        let (edits, shared) = match plan {
+            Plan::Expand(edits) => (edits, None),
+            Plan::Local(edits, at) => (edits, Some(at)),
             Plan::Done(edits) => {
                 let updated = apply(&text, edits);
-                verify(&updated, document, key, &path, &value).with_context(|| format!("cannot set {key}"))?;
-                return Ok(updated);
+                verify(content, &updated, document, key, &path, &value, !local.is_empty()).with_context(|| format!("cannot set {key}"))?;
+                return Ok(Edited { text: updated, overrides: outermost(local) });
             }
+        };
+        let updated = apply(&text, edits);
+        if updated == text {
+            bail!("cannot set {key}: rewriting the values around it changed nothing");
         }
+        text = updated;
+        local.extend(shared);
     }
-    bail!("cannot set {key}: it sits in nested flow collections that could not be expanded")
+    bail!("cannot set {key}: it needs more rewrites of flow collections or shared values than allowed")
+}
+
+fn outermost(paths: Vec<Vec<Segment>>) -> Vec<String> {
+    let mut kept: Vec<Vec<Segment>> = Vec::new();
+    for path in paths {
+        if kept.iter().any(|other| path.starts_with(other)) {
+            continue;
+        }
+        kept.retain(|other| !other.starts_with(&path));
+        kept.push(path);
+    }
+    kept.iter().map(|path| display(path)).collect()
 }
 
 pub fn get(content: &str, document: Option<&str>, key: &str) -> Option<String> {
@@ -256,10 +285,11 @@ struct Item {
 #[derive(Debug)]
 struct Node {
     kind: Kind,
-    anchor: bool,
+    anchor: Option<(usize, usize)>,
     tagged: bool,
     flow: bool,
     props: usize,
+    props_end: Option<usize>,
     start: usize,
     end: usize,
     indent: usize,
@@ -274,7 +304,8 @@ enum Place {
 #[derive(Default)]
 struct Props {
     start: Option<usize>,
-    anchor: Option<String>,
+    end: usize,
+    anchor: Option<(String, usize, usize)>,
     tagged: bool,
 }
 
@@ -291,6 +322,14 @@ enum Holder {
     Root,
     Entry { colon_end: usize, column: usize },
     Item { dash_end: usize, column: usize },
+}
+
+#[derive(Clone)]
+struct Parent {
+    node: usize,
+    holder: Holder,
+    segment: Segment,
+    merge: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -315,6 +354,7 @@ enum NewValue {
 
 enum Plan {
     Expand(Vec<Edit>),
+    Local(Vec<Edit>, Vec<Segment>),
     Done(Vec<Edit>),
 }
 
@@ -339,7 +379,25 @@ fn apply(text: &str, mut edits: Vec<Edit>) -> String {
     updated
 }
 
-fn verify(text: &str, document: Option<&str>, key: &str, path: &[Segment], value: &NewValue) -> Result<()> {
+fn strip(text: &str, from: usize, to: usize, cuts: &[(usize, usize)]) -> String {
+    let mut kept = String::new();
+    let mut cursor = from;
+    for &(start, end) in cuts.iter().filter(|(start, end)| *start >= from && *end <= to) {
+        if start >= cursor {
+            kept.push_str(&text[cursor..start]);
+        }
+        cursor = cursor.max(end);
+    }
+    kept.push_str(&text[cursor..to]);
+    kept
+}
+
+fn indented(lines: &[String], indent: usize) -> Vec<String> {
+    let pad = " ".repeat(indent);
+    lines.iter().map(|line| if line.is_empty() { String::new() } else { format!("{pad}{line}") }).collect()
+}
+
+fn verify(original: &str, text: &str, document: Option<&str>, key: &str, path: &[Segment], value: &NewValue, shared: bool) -> Result<()> {
     if let Err(error) = serde_saphyr::from_multiple::<serde::de::IgnoredAny>(text) {
         let message = error.to_string();
         bail!("the edit would leave invalid YAML: {}", message.lines().next().unwrap_or_default());
@@ -353,7 +411,61 @@ fn verify(text: &str, document: Option<&str>, key: &str, path: &[Segment], value
             bail!("the edited file does not read back {wanted}");
         }
     }
-    Ok(())
+    contained(original, text, document, path, shared)
+}
+
+fn contained(before: &str, after: &str, document: Option<&str>, path: &[Segment], shared: bool) -> Result<()> {
+    let old = select(before, document)?;
+    let new = select(after, document)?;
+    let (old_start, old_end) = old.span();
+    let (new_start, new_end) = new.span();
+    if before[..old_start] != after[..new_start] || before[old_end..] != after[new_end..] {
+        bail!("the edit would change other documents in the file");
+    }
+    let Ok(old_value) = serde_saphyr::from_str::<Value>(&before[old_start..old_end]) else {
+        if shared {
+            bail!("the document does not parse, so the values shared through YAML anchors cannot be checked");
+        }
+        return Ok(());
+    };
+    let new_value = serde_saphyr::from_str::<Value>(&after[new_start..new_end])
+        .map_err(|error| anyhow!("the edited document does not parse: {}", error.to_string().lines().next().unwrap_or_default()))?;
+    match elsewhere(&old_value, &new_value, &old.concrete(path), &mut Vec::new()) {
+        Some(other) => bail!("the edit would also change {other}"),
+        None => Ok(()),
+    }
+}
+
+fn elsewhere(old: &Value, new: &Value, path: &[Segment], at: &mut Vec<Segment>) -> Option<String> {
+    let (segment, rest) = path.split_first()?;
+    let empty = Map::new();
+    match (segment, old, new) {
+        (Segment::Key(key), Value::Object(_) | Value::Null, Value::Object(after)) => {
+            let before = old.as_object().unwrap_or(&empty);
+            if let Some(other) = before.keys().chain(after.keys()).find(|name| *name != key && before.get(*name) != after.get(*name)) {
+                at.push(Segment::Key(other.clone()));
+                return Some(display(at));
+            }
+            at.push(segment.clone());
+            match (before.get(key), after.get(key)) {
+                (Some(old), Some(new)) => elsewhere(old, new, rest, at),
+                (Some(_), None) => Some(display(at)),
+                _ => None,
+            }
+        }
+        (Segment::Index(index), Value::Array(before), Value::Array(after)) if before.len() == after.len() && *index < before.len() => {
+            if let Some(other) = (0..before.len()).find(|position| position != index && before[*position] != after[*position]) {
+                at.push(Segment::Index(other));
+                return Some(display(at));
+            }
+            at.push(segment.clone());
+            elsewhere(&before[*index], &after[*index], rest, at)
+        }
+        (Segment::Append, Value::Array(before), Value::Array(after)) if after.len() == before.len() + 1 && after.starts_with(before) => None,
+        (Segment::Append, Value::Null, Value::Array(after)) if after.len() == 1 => None,
+        _ if old == new => None,
+        _ => Some(display(at)),
+    }
 }
 
 impl NewValue {
@@ -367,7 +479,7 @@ impl NewValue {
         }
         let parsed = Document::parse(value, lines, 0)?;
         let root = parsed.root.ok_or_else(|| anyhow!("the value is empty"))?;
-        if parsed.nodes.iter().any(|node| node.anchor || node.tagged || matches!(node.kind, Kind::Alias(_))) {
+        if parsed.nodes.iter().any(|node| node.anchor.is_some() || node.tagged || matches!(node.kind, Kind::Alias(_))) {
             bail!("anchors, aliases and tags are not supported in values");
         }
         let node = &parsed.nodes[root];
@@ -783,7 +895,7 @@ impl<'a> Document<'a> {
     }
 
     fn push(&mut self, kind: Kind, start: usize, end: usize, indent: usize, flow: bool) -> usize {
-        self.nodes.push(Node { kind, anchor: false, tagged: false, flow, props: start, start, end, indent });
+        self.nodes.push(Node { kind, anchor: None, tagged: false, flow, props: start, props_end: None, start, end, indent });
         self.nodes.len() - 1
     }
 
@@ -791,10 +903,11 @@ impl<'a> Document<'a> {
         let node = &mut self.nodes[id];
         if let Some(start) = props.start {
             node.props = node.props.min(start);
+            node.props_end = Some(props.end);
         }
         node.tagged |= props.tagged;
-        if let Some(name) = props.anchor {
-            node.anchor = true;
+        if let Some((name, start, end)) = props.anchor {
+            node.anchor = Some((start, end));
             self.anchors.insert(name, id);
         }
     }
@@ -807,13 +920,14 @@ impl<'a> Document<'a> {
             let rest = &self.text[cursor..end];
             let token = &rest[..rest.find([' ', '\t']).unwrap_or(rest.len())];
             if let Some(name) = token.strip_prefix('&').filter(|name| !name.is_empty()) {
-                props.anchor = Some(name.to_string());
+                props.anchor = Some((name.to_string(), cursor, cursor + token.len()));
             } else if token.starts_with('!') && token != "!!merge" {
                 props.tagged = true;
             } else {
                 break;
             }
             props.start.get_or_insert(cursor);
+            props.end = cursor + token.len();
             cursor = self.skip_blank(line, cursor + token.len());
         }
         (props, cursor)
@@ -1109,11 +1223,12 @@ impl<'a> Document<'a> {
             }
             let end = self.flow_token_end(offset);
             if byte == b'&' {
-                props.anchor = Some(self.text[offset + 1..end].to_string());
+                props.anchor = Some((self.text[offset + 1..end].to_string(), offset, end));
             } else {
                 props.tagged = true;
             }
             props.start.get_or_insert(offset);
+            props.end = end;
             offset = end;
         }
     }
@@ -1247,12 +1362,12 @@ impl<'a> Document<'a> {
         }
     }
 
-    fn lookup(&self, map: usize, key: &str, depth: usize) -> Option<usize> {
+    fn source(&self, map: usize, key: &str, depth: usize) -> Option<(usize, usize)> {
         let Kind::Map(entries) = &self.nodes[map].kind else {
             return None;
         };
-        if let Some(entry) = entries.iter().find(|entry| !entry.merge && entry.key == key) {
-            return Some(entry.value);
+        if let Some(index) = entries.iter().position(|entry| !entry.merge && entry.key == key) {
+            return Some((map, index));
         }
         if depth > 16 {
             return None;
@@ -1261,7 +1376,168 @@ impl<'a> Document<'a> {
             .iter()
             .filter(|entry| entry.merge)
             .flat_map(|entry| self.merge_sources(entry.value))
-            .find_map(|source| self.lookup(source, key, depth + 1))
+            .find_map(|source| self.source(source, key, depth + 1))
+    }
+
+    fn lookup(&self, map: usize, key: &str, depth: usize) -> Option<usize> {
+        let (map, index) = self.source(map, key, depth)?;
+        match &self.nodes[map].kind {
+            Kind::Map(entries) => Some(entries[index].value),
+            _ => None,
+        }
+    }
+
+    fn explicit(&self, map: usize, key: &str) -> bool {
+        matches!(&self.nodes[map].kind, Kind::Map(entries) if entries.iter().any(|entry| !entry.merge && entry.key == key))
+    }
+
+    fn merged(&self, map: usize) -> Vec<usize> {
+        match &self.nodes[map].kind {
+            Kind::Map(entries) => entries.iter().filter(|entry| entry.merge).flat_map(|entry| self.merge_sources(entry.value)).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn span(&self) -> (usize, usize) {
+        (self.lines.first().map_or(0, |line| line.0), self.lines.last().map_or(0, |line| line.1))
+    }
+
+    fn concrete(&self, path: &[Segment]) -> Vec<Segment> {
+        let mut node = self.root;
+        path.iter()
+            .map(|segment| {
+                let current = node.and_then(|id| self.resolve(id));
+                let items = match current.map(|id| &self.nodes[id].kind) {
+                    Some(Kind::Seq(items)) => Some(items),
+                    _ => None,
+                };
+                let (next, concrete) = match segment {
+                    Segment::Key(key) => (current.and_then(|id| self.lookup(id, key, 0)), segment.clone()),
+                    Segment::Index(index) => (items.and_then(|items| items.get(*index)).map(|item| item.value), segment.clone()),
+                    Segment::Select(field, wanted) => {
+                        match items.and_then(|items| items.iter().position(|item| self.field(item.value, field).as_deref() == Some(wanted.as_str()))) {
+                            Some(index) => (items.map(|items| items[index].value), Segment::Index(index)),
+                            None => (None, segment.clone()),
+                        }
+                    }
+                    Segment::Append => (None, segment.clone()),
+                };
+                node = next;
+                concrete
+            })
+            .collect()
+    }
+
+    fn parents(&self) -> Vec<Option<Parent>> {
+        let mut parents = vec![None; self.nodes.len()];
+        for (id, node) in self.nodes.iter().enumerate() {
+            match &node.kind {
+                Kind::Map(entries) => {
+                    for entry in entries {
+                        let holder = Holder::Entry { colon_end: entry.colon_end, column: entry.column };
+                        parents[entry.value] = Some(Parent { node: id, holder, segment: Segment::Key(entry.key.clone()), merge: entry.merge });
+                    }
+                }
+                Kind::Seq(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        let holder = Holder::Item { dash_end: item.dash_end, column: item.column };
+                        parents[item.value] = Some(Parent { node: id, holder, segment: Segment::Index(index), merge: false });
+                    }
+                }
+                _ => {}
+            }
+        }
+        parents
+    }
+
+    fn path_of(&self, mut id: usize, parents: &[Option<Parent>]) -> Vec<Segment> {
+        let mut path = Vec::new();
+        while let Some(parent) = &parents[id] {
+            path.push(parent.segment.clone());
+            id = parent.node;
+        }
+        path.reverse();
+        path
+    }
+
+    fn inside(&self, mut id: usize, root: usize, parents: &[Option<Parent>]) -> bool {
+        loop {
+            if id == root {
+                return true;
+            }
+            match &parents[id] {
+                Some(parent) => id = parent.node,
+                None => return false,
+            }
+        }
+    }
+
+    fn flow_root_of(&self, mut id: usize, parents: &[Option<Parent>]) -> Option<(usize, Holder)> {
+        let mut found = None;
+        loop {
+            let parent = parents[id].as_ref();
+            if self.nodes[id].flow {
+                found = Some((id, parent.map_or(Holder::Root, |parent| parent.holder)));
+            }
+            match parent {
+                Some(parent) => id = parent.node,
+                None => return found,
+            }
+        }
+    }
+
+    fn users(&self, anchor: usize) -> Vec<usize> {
+        self.nodes.iter().enumerate().filter(|(_, node)| matches!(node.kind, Kind::Alias(Some(target)) if target == anchor)).map(|(id, _)| id).collect()
+    }
+
+    fn subtree(&self, id: usize) -> Vec<usize> {
+        let mut found = vec![id];
+        let mut index = 0;
+        while index < found.len() {
+            found.extend(self.children(found[index]));
+            index += 1;
+        }
+        found
+    }
+
+    fn cuts(&self, id: usize) -> Vec<(usize, usize)> {
+        let mut cuts: Vec<(usize, usize)> = self.subtree(id).into_iter().filter_map(|node| self.nodes[node].anchor).map(|span| self.cut(span)).collect();
+        cuts.sort_unstable();
+        cuts
+    }
+
+    fn cut(&self, (start, end): (usize, usize)) -> (usize, usize) {
+        let (line_start, line_end) = self.lines[self.line_of(start)];
+        let bytes = self.text.as_bytes();
+        let blank = |offset: usize| matches!(bytes[offset], b' ' | b'\t');
+        let stop = (end..line_end).find(|&offset| !blank(offset)).unwrap_or(line_end);
+        if stop < line_end {
+            return (start, stop);
+        }
+        let begin = (line_start..start).rev().take_while(|&offset| blank(offset)).last().unwrap_or(start);
+        (begin, line_end)
+    }
+
+    fn relative_lines(&self, start: usize, end: usize, base: usize, cuts: &[(usize, usize)]) -> Vec<String> {
+        let first = self.line_of(start);
+        (first..=self.line_of(end))
+            .map(|index| {
+                let (line_start, line_end) = self.lines[index];
+                if index == first {
+                    return strip(self.text, start, line_end, cuts);
+                }
+                let line = strip(self.text, line_start, line_end, cuts);
+                let spaces = line.len() - line.trim_start_matches(' ').len();
+                format!("{}{}", " ".repeat(spaces.saturating_sub(base)), &line[spaces..])
+            })
+            .collect()
+    }
+
+    fn after_props(&self, id: usize, indicator: usize) -> usize {
+        match self.nodes[id].props_end {
+            Some(end) if end > indicator && self.line_of(end) == self.line_of(indicator) => end,
+            _ => indicator,
+        }
     }
 
     fn field(&self, item: usize, field: &str) -> Option<String> {
@@ -1361,21 +1637,12 @@ impl<'a> Document<'a> {
         }
     }
 
-    fn shared(&self, id: usize) -> bool {
-        let node = &self.nodes[id];
-        node.anchor || matches!(node.kind, Kind::Alias(_)) || matches!(&node.kind, Kind::Map(entries) if entries.iter().any(|entry| entry.merge))
-    }
-
     fn children(&self, id: usize) -> Vec<usize> {
         match &self.nodes[id].kind {
             Kind::Map(entries) => entries.iter().map(|entry| entry.value).collect(),
             Kind::Seq(items) => items.iter().map(|item| item.value).collect(),
             _ => Vec::new(),
         }
-    }
-
-    fn anchored_below(&self, id: usize) -> bool {
-        self.children(id).into_iter().any(|child| self.nodes[child].anchor || self.anchored_below(child))
     }
 
     fn layout(&self) -> Layout {
@@ -1399,17 +1666,20 @@ impl<'a> Document<'a> {
 
     fn block_of(&self, id: usize) -> Result<Block> {
         let node = &self.nodes[id];
-        if node.anchor {
-            bail!("a value inside is shared through a YAML anchor");
-        }
+        let member = |child: usize| -> Result<Block> {
+            if self.nodes[child].anchor.is_some() {
+                bail!("a value inside is shared through a YAML anchor");
+            }
+            self.block_of(child)
+        };
         Ok(match &node.kind {
             Kind::Map(entries) => Block::Map(
                 entries
                     .iter()
-                    .map(|entry| Ok((self.text[entry.key_start..entry.key_end].to_string(), self.block_of(entry.value)?)))
+                    .map(|entry| Ok((self.text[entry.key_start..entry.key_end].to_string(), member(entry.value)?)))
                     .collect::<Result<_>>()?,
             ),
-            Kind::Seq(items) => Block::Seq(items.iter().map(|item| self.block_of(item.value)).collect::<Result<_>>()?),
+            Kind::Seq(items) => Block::Seq(items.iter().map(|item| member(item.value)).collect::<Result<_>>()?),
             Kind::Empty => Block::Leaf(String::new()),
             Kind::Alias(_) => Block::Leaf(self.text[node.props..node.end].to_string()),
             Kind::Scalar(Style::Literal | Style::Folded) => bail!("block scalars (| or >) cannot be moved"),
@@ -1420,26 +1690,26 @@ impl<'a> Document<'a> {
         })
     }
 
-    fn plan(&self, path: &[Segment], value: &NewValue, key: &str) -> Result<Plan> {
+    fn plan(&self, path: &[Segment], value: &NewValue) -> Result<Plan> {
         let mut node = self.root.ok_or_else(|| anyhow!("the document is empty"))?;
         let layout = self.layout();
-        let shared = || anyhow!("{key} is shared through a YAML anchor, alias or merge key; edit it by hand");
         let mut holder = Holder::Root;
         let mut flow_root = None;
         let mut parent_flow = false;
         for (index, segment) in path.iter().enumerate() {
-            if self.shared(node) {
-                return Err(shared());
-            }
             let current = &self.nodes[node];
             if current.flow && flow_root.is_none() {
                 flow_root = Some((node, holder));
             }
             let here = Spot { node, holder, parent_flow, flow_root, layout };
             let remaining = &path[index..];
+            if let Some(plan) = self.unshare(here, &path[..index], remaining)? {
+                return Ok(plan);
+            }
             let next = match (segment, &current.kind) {
-                (Segment::Key(name), Kind::Map(entries)) => match entries.iter().find(|entry| entry.key == *name) {
+                (Segment::Key(name), Kind::Map(entries)) => match entries.iter().find(|entry| !entry.merge && entry.key == *name) {
                     Some(entry) => (entry.value, Holder::Entry { colon_end: entry.colon_end, column: entry.column }),
+                    None if self.lookup(node, name, 0).is_some() => return self.inherit(here, &path[..=index], name),
                     None => return self.extend(here, remaining, value),
                 },
                 (Segment::Index(position), Kind::Seq(items)) => {
@@ -1460,10 +1730,210 @@ impl<'a> Document<'a> {
             parent_flow = current.flow;
             (node, holder) = next;
         }
-        if self.shared(node) || self.anchored_below(node) {
-            return Err(shared());
+        let here = Spot { node, holder, parent_flow, flow_root, layout };
+        if let Some(plan) = self.unshare(here, path, &[])? {
+            return Ok(plan);
         }
-        self.replace(Spot { node, holder, parent_flow, flow_root, layout }, value)
+        self.replace(here, value)
+    }
+
+    fn unshare(&self, here: Spot, at: &[Segment], remaining: &[Segment]) -> Result<Option<Plan>> {
+        let shared = || format!("{} is shared through a YAML anchor", display(at));
+        if let Kind::Alias(target) = self.nodes[here.node].kind {
+            let target = target.ok_or_else(|| anyhow!("{} is an alias of an unknown anchor", display(at)))?;
+            return self.unalias(here, target, at).map(Some).with_context(shared);
+        }
+        let anchored: Vec<usize> = if remaining.is_empty() {
+            self.subtree(here.node).into_iter().filter(|&id| self.nodes[id].anchor.is_some()).collect()
+        } else {
+            self.nodes[here.node].anchor.map(|_| here.node).into_iter().collect()
+        };
+        if anchored.is_empty() {
+            return Ok(None);
+        }
+        let parents = self.parents();
+        for anchor in anchored {
+            for user in self.users(anchor) {
+                if remaining.is_empty() && self.inside(user, here.node, &parents) {
+                    continue;
+                }
+                if let Some(plan) = self.keep(user, anchor, remaining, &parents, here.layout).with_context(shared)? {
+                    return Ok(Some(plan));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn unalias(&self, here: Spot, target: usize, at: &[Segment]) -> Result<Plan> {
+        if here.parent_flow {
+            return self.expand(here);
+        }
+        let node = &self.nodes[here.node];
+        let edits = match self.nodes[target].kind {
+            Kind::Map(_) => self.replace_with_lines(here, &[format!("<<: {}", &self.text[node.start..node.end])], false),
+            _ => self.copy_into(here, target)?,
+        };
+        Ok(Plan::Local(edits, at.to_vec()))
+    }
+
+    fn keep(&self, user: usize, anchor: usize, remaining: &[Segment], parents: &[Option<Parent>], layout: Layout) -> Result<Option<Plan>> {
+        let Some(parent) = parents[user].clone() else {
+            return Ok(None);
+        };
+        if parent.merge {
+            return self.keep_merged(parent.node, anchor, remaining, parents, layout);
+        }
+        if let Some(grand) = parents[parent.node].as_ref().filter(|grand| grand.merge && matches!(self.nodes[parent.node].kind, Kind::Seq(_))) {
+            return self.keep_merged(grand.node, anchor, remaining, parents, layout);
+        }
+        let here = Spot { node: user, holder: parent.holder, parent_flow: self.nodes[parent.node].flow, flow_root: self.flow_root_of(parent.node, parents), layout };
+        if here.parent_flow {
+            return self.expand(here).map(Some);
+        }
+        let merge = matches!(self.nodes[anchor].kind, Kind::Map(_)) && matches!(remaining.first(), Some(Segment::Key(key)) if self.lookup(anchor, key, 0).is_some());
+        let edits = if merge {
+            let node = &self.nodes[user];
+            self.replace_with_lines(here, &[format!("<<: {}", &self.text[node.start..node.end])], false)
+        } else {
+            self.copy_into(here, anchor)?
+        };
+        Ok(Some(Plan::Local(edits, self.path_of(user, parents))))
+    }
+
+    fn keep_merged(&self, mapping: usize, anchor: usize, remaining: &[Segment], parents: &[Option<Parent>], layout: Layout) -> Result<Option<Plan>> {
+        let at = self.path_of(mapping, parents);
+        if let Some(Segment::Key(key)) = remaining.first() {
+            if self.explicit(mapping, key) {
+                return Ok(None);
+            }
+            let sources = self.merged(mapping);
+            if sources.iter().take_while(|&&source| source != anchor).any(|&source| self.lookup(source, key, 0).is_some()) {
+                return Ok(None);
+            }
+            if let Some((source, index)) = self.source(mapping, key, 0) {
+                if let Some(root) = self.flow_root_of(mapping, parents) {
+                    return self.expand(Spot { node: root.0, holder: root.1, parent_flow: false, flow_root: Some(root), layout }).map(Some);
+                }
+                let at = [at, vec![Segment::Key(key.clone())]].concat();
+                return Ok(Some(Plan::Local(vec![self.add_entry(mapping, source, index, layout)?], at)));
+            }
+        }
+        self.unmerge(mapping, anchor, &at, parents, layout).map(Some)
+    }
+
+    fn unmerge(&self, mapping: usize, anchor: usize, at: &[Segment], parents: &[Option<Parent>], layout: Layout) -> Result<Plan> {
+        let refused = |reason: &str| anyhow!("{} {reason}, so it cannot keep its current values; edit it by hand", display(at));
+        let Kind::Map(entries) = &self.nodes[mapping].kind else {
+            return Err(refused("is not a mapping"));
+        };
+        let merges: Vec<&Entry> = entries.iter().filter(|entry| entry.merge).collect();
+        let [merge] = merges.as_slice() else {
+            return Err(refused("has more than one merge key"));
+        };
+        if !matches!(self.nodes[merge.value].kind, Kind::Alias(Some(target)) if target == anchor) {
+            return Err(refused("merges a list of anchors"));
+        }
+        let Kind::Map(sources) = &self.nodes[anchor].kind else {
+            return Err(refused("merges a value that is not a mapping"));
+        };
+        if let Some(root) = self.flow_root_of(mapping, parents) {
+            return self.expand(Spot { node: root.0, holder: root.1, parent_flow: false, flow_root: Some(root), layout });
+        }
+        let column = self.nodes[mapping].indent;
+        let mut lines = Vec::new();
+        for (index, entry) in sources.iter().enumerate() {
+            if entry.merge || !self.explicit(mapping, &entry.key) {
+                lines.extend(self.entry_lines(anchor, index, column, layout)?);
+            }
+        }
+        let line = self.line_of(merge.key_start);
+        let start = self.lines[line].0 + merge.column;
+        let last = self.line_of(self.nodes[merge.value].end);
+        let Some(first) = lines.first_mut() else {
+            let whole = match (self.lines.get(last + 1), line.checked_sub(1)) {
+                (Some(next), _) => Some((self.lines[line].0, next.0)),
+                (None, Some(previous)) => Some((self.lines[previous].1, self.lines[last].1)),
+                _ => None,
+            };
+            return match whole {
+                Some((from, to)) if entries.len() > 1 && start == self.content_start(line) => Ok(Plan::Local(vec![Edit::new(from, to, String::new())], at.to_vec())),
+                _ => Err(refused("would be left without its merge key")),
+            };
+        };
+        *first = first.trim_start().to_string();
+        Ok(Plan::Local(vec![Edit::new(start, self.lines[last].1, lines.join(self.newline))], at.to_vec()))
+    }
+
+    fn inherit(&self, here: Spot, at: &[Segment], name: &str) -> Result<Plan> {
+        if self.nodes[here.node].flow {
+            return self.expand(here);
+        }
+        let (source, index) = self.source(here.node, name, 0).ok_or_else(|| anyhow!("{} has no value to copy", display(at)))?;
+        Ok(Plan::Local(vec![self.add_entry(here.node, source, index, here.layout)?], at.to_vec()))
+    }
+
+    fn add_entry(&self, mapping: usize, source: usize, index: usize, layout: Layout) -> Result<Edit> {
+        let node = &self.nodes[mapping];
+        let lines = self.entry_lines(source, index, node.indent, layout)?;
+        let end = self.lines[self.line_of(node.end)].1;
+        Ok(Edit::new(end, end, format!("{}{}", self.newline, lines.join(self.newline))))
+    }
+
+    fn entry_lines(&self, map: usize, index: usize, column: usize, layout: Layout) -> Result<Vec<String>> {
+        let Kind::Map(entries) = &self.nodes[map].kind else {
+            bail!("only mapping entries can be copied");
+        };
+        let entry = &entries[index];
+        let value = &self.nodes[entry.value];
+        let cuts = self.cuts(entry.value);
+        if !self.nodes[map].flow {
+            let start = self.lines[self.line_of(entry.key_start)].0 + entry.column;
+            let lines = self.relative_lines(start, value.end.max(entry.colon_end), entry.column, &cuts);
+            return Ok(indented(&lines, column));
+        }
+        let key = &self.text[entry.key_start..entry.key_end];
+        let text = strip(self.text, value.props, value.end, &cuts);
+        if text.trim().is_empty() {
+            return Ok(vec![format!("{}{key}:", " ".repeat(column))]);
+        }
+        if !text.contains('\n') {
+            return Ok(vec![format!("{}{key}: {}", " ".repeat(column), text.trim())]);
+        }
+        if value.tagged {
+            bail!("{key} has an explicit YAML tag; edit it by hand");
+        }
+        Ok(emit_lines(&Block::Map(vec![(key.to_string(), self.block_of(entry.value)?)]), column, layout))
+    }
+
+    fn copy_into(&self, here: Spot, source: usize) -> Result<Vec<Edit>> {
+        let node = &self.nodes[source];
+        if node.tagged {
+            bail!("the shared value has an explicit YAML tag; edit it by hand");
+        }
+        let cuts = self.cuts(source);
+        Ok(match &node.kind {
+            Kind::Map(_) | Kind::Seq(_) if !node.flow => {
+                let start = self.lines[self.line_of(node.start)].0 + node.indent;
+                let lines = self.relative_lines(start, node.end, node.indent, &cuts);
+                self.replace_with_lines(here, &lines, matches!(node.kind, Kind::Seq(_)))
+            }
+            Kind::Empty => {
+                let alias = &self.nodes[here.node];
+                vec![Edit::new(Self::indicator(here.holder).unwrap_or(alias.start), alias.end, String::new())]
+            }
+            _ => {
+                let text = strip(self.text, node.start, node.end, &cuts);
+                if !text.contains('\n') {
+                    self.replace_with_token(here, text)
+                } else if let Kind::Scalar(_) = node.kind {
+                    self.replace_with_token(here, double(&self.scalar(source).unwrap_or_default()))
+                } else {
+                    let block = self.block_of(source)?;
+                    self.replace_with_lines(here, &emit_lines(&block, 0, here.layout), matches!(block, Block::Seq(_)))
+                }
+            }
+        })
     }
 
     fn extend(&self, here: Spot, remaining: &[Segment], value: &NewValue) -> Result<Plan> {
@@ -1556,7 +2026,8 @@ impl<'a> Document<'a> {
         let node = &self.nodes[here.node];
         let block = !node.flow && matches!(node.kind, Kind::Map(_) | Kind::Seq(_));
         if matches!(node.kind, Kind::Empty) {
-            return vec![Edit::new(node.start, node.start, format!(" {token}"))];
+            let at = node.props_end.unwrap_or(node.start).max(node.start);
+            return vec![Edit::new(at, at, format!(" {token}"))];
         }
         if !block {
             return vec![Edit::new(node.start, node.end, token)];
@@ -1564,48 +2035,53 @@ impl<'a> Document<'a> {
         let first = self.line_of(node.start);
         let last = self.line_of(node.end);
         match Self::indicator(here.holder) {
-            Some(at) if self.line_of(at) < first => vec![
-                Edit::new(at, at, format!(" {token}")),
-                Edit::new(self.lines[first - 1].1, self.lines[last].1, String::new()),
-            ],
+            Some(at) if self.line_of(at) < first => {
+                let at = self.after_props(here.node, at);
+                vec![Edit::new(at, at, format!(" {token}")), Edit::new(self.lines[first - 1].1, self.lines[last].1, String::new())]
+            }
             _ => vec![Edit::new(node.start, self.lines[last].1, token)],
         }
     }
 
     fn replace_with_block(&self, here: Spot, replacement: &Block) -> Vec<Edit> {
+        self.replace_with_lines(here, &emit_lines(replacement, 0, here.layout), matches!(replacement, Block::Seq(_)))
+    }
+
+    fn replace_with_lines(&self, here: Spot, lines: &[String], seq: bool) -> Vec<Edit> {
         let node = &self.nodes[here.node];
         let block = !node.flow && matches!(node.kind, Kind::Map(_) | Kind::Seq(_));
         let first = self.line_of(node.start);
         let last = self.line_of(node.end);
+        let text = |indent: usize| indented(lines, indent).join(self.newline);
         match here.holder {
             Holder::Entry { colon_end, column } => {
-                let indent = match (&node.kind, replacement) {
-                    (Kind::Map(_), Block::Map(_)) | (Kind::Seq(_), Block::Seq(_)) if block => node.indent,
-                    (_, Block::Seq(_)) => column + here.layout.sequence,
+                let indent = match &node.kind {
+                    Kind::Map(_) if block && !seq => node.indent,
+                    Kind::Seq(_) if block && seq => node.indent,
+                    _ if seq => column + here.layout.sequence,
                     _ => column + here.layout.step,
                 };
-                let lines = emit_lines(replacement, indent, here.layout).join(self.newline);
                 if block {
-                    return vec![Edit::new(self.lines[first].0, self.lines[last].1, lines)];
+                    return vec![Edit::new(self.lines[first].0, self.lines[last].1, text(indent))];
                 }
                 let end = node.end.max(colon_end);
                 let line_end = self.lines[self.line_of(end)].1;
-                vec![Edit::new(colon_end, end, String::new()), Edit::new(line_end, line_end, format!("{}{lines}", self.newline))]
+                vec![Edit::new(self.after_props(here.node, colon_end), end, String::new()), Edit::new(line_end, line_end, format!("{}{}", self.newline, text(indent)))]
             }
             Holder::Item { dash_end, column } => {
-                let pad = " ".repeat(column + 2);
-                let compact: Vec<String> = emit_lines(replacement, 0, here.layout)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, line)| if index == 0 { line } else { format!("{pad}{line}") })
-                    .collect();
                 let end = if block { self.lines[last].1 } else { node.end.max(dash_end) };
+                let kept = self.after_props(here.node, dash_end);
+                if kept > dash_end {
+                    return vec![Edit::new(kept, end, format!("{}{}", self.newline, text(column + 2)))];
+                }
+                let pad = " ".repeat(column + 2);
+                let compact: Vec<String> =
+                    lines.iter().enumerate().map(|(index, line)| if index == 0 || line.is_empty() { line.clone() } else { format!("{pad}{line}") }).collect();
                 vec![Edit::new(dash_end, end, format!(" {}", compact.join(self.newline)))]
             }
             Holder::Root => {
                 let column = node.start - self.lines[first].0;
-                let lines = emit_lines(replacement, column, here.layout).join(self.newline);
-                vec![Edit::new(self.lines[first].0, self.lines[last].1, lines)]
+                vec![Edit::new(self.lines[first].0, self.lines[last].1, text(column))]
             }
         }
     }
@@ -1809,28 +2285,334 @@ spec:
         assert!(set("a: 1\n---#b\nc: 2\n", None, "a", "2").is_err());
     }
 
+    const TQM: &str = "---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: tqm
+spec:
+  interval: 30m
+  values:
+    defaultPodOptions:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 2000
+    controllers:
+      tqm:
+        type: cronjob
+        cronjob: &cronJobSpec
+          backoffLimit: 0
+          concurrencyPolicy: Forbid
+          schedule: \"@hourly\"
+          ttlSecondsAfterFinished: 3600
+        initContainers:
+          retag: &container
+            image:
+              repository: ghcr.io/home-operations/tqm
+              tag: 1.20.0
+            args:
+              - retag
+              - qb
+            resources:
+              limits:
+                memory: 64Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                  - ALL
+        containers:
+          clean:
+            <<: *container
+            args:
+              - clean
+              - qb
+      orphaned:
+        type: cronjob
+        cronjob:
+          <<: *cronJobSpec
+          schedule: 0 0 * * 0
+          suspend: true
+        containers:
+          app:
+            <<: *container
+            args:
+              - orphan
+              - qb
+    persistence:
+      config:
+        type: emptyDir
+        globalMounts:
+          - path: /.config/tqm
+";
+
+    const MERGED: &str = "base: &base\n  image: a\n  tag: '1'\nservice:\n  <<: *base\n  tag: '2'\nother:\n  !!merge <<: *base\n";
+
+    const FLOW: &str = "defaults: &defaults {image: a, tag: '1', ports: [80, 443]}
+probe: &probe
+  path: /health
+  port: &port 8080
+list:
+  - *defaults
+  - name: second
+    <<: *defaults
+    tag: '2'
+inline: {base: *defaults, size: 3, check: *probe}
+ports: [*port, 9090]
+scalars:
+  - &first one
+  - *first
+";
+
+    const COPIED: &str = "            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                  - ALL
+";
+
+    fn effective(text: &str) -> Value {
+        serde_saphyr::from_str(text).unwrap_or_else(|error| panic!("{error}\n{text}"))
+    }
+
+    fn only(text: &str, key: &str, value: &str, change: impl FnOnce(&mut Value)) -> Edited {
+        let mut wanted = effective(text);
+        change(&mut wanted);
+        let edited = edit(text, None, key, value).unwrap_or_else(|error| panic!("{key}: {error:#}\n{text}"));
+        assert_eq!(effective(&edited.text), wanted, "{key} changed more than its own value:\n{}", edited.text);
+        edited
+    }
+
+    fn walk(value: &Value, key: &str, pointer: &str, found: &mut Vec<(String, String, Value)>) {
+        let children: Vec<(String, String, &Value)> = match value {
+            Value::Object(map) => map
+                .iter()
+                .map(|(name, child)| {
+                    let plain = name.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'));
+                    let segment = if plain { name.clone() } else { format!("\"{name}\"") };
+                    let key = if key.is_empty() { segment } else { format!("{key}.{segment}") };
+                    (key, format!("{pointer}/{}", name.replace('~', "~0").replace('/', "~1")), child)
+                })
+                .collect(),
+            Value::Array(items) => items.iter().enumerate().map(|(index, child)| (format!("{key}[{index}]"), format!("{pointer}/{index}"), child)).collect(),
+            _ => Vec::new(),
+        };
+        for (key, pointer, child) in children {
+            found.push((key.clone(), pointer.clone(), child.clone()));
+            walk(child, &key, &pointer, found);
+        }
+    }
+
+    fn every_change_stays_on_its_target(text: &str) -> usize {
+        let mut found = Vec::new();
+        walk(&effective(text), "", "", &mut found);
+        only(text, "added-key", "added", |document| {
+            document.as_object_mut().unwrap().insert("added-key".into(), Value::String("added".into()));
+        });
+        for (key, pointer, value) in &found {
+            only(text, key, "changed-value", |document| *document.pointer_mut(pointer).unwrap() = Value::String("changed-value".into()));
+            match value {
+                Value::Object(_) => {
+                    only(text, &format!("{key}.added-key"), "added", |document| {
+                        document.pointer_mut(pointer).unwrap().as_object_mut().unwrap().insert("added-key".into(), Value::String("added".into()));
+                    });
+                }
+                Value::Array(_) => {
+                    only(text, &format!("{key}[+]"), "added", |document| document.pointer_mut(pointer).unwrap().as_array_mut().unwrap().push(Value::String("added".into())));
+                }
+                _ => {}
+            }
+        }
+        found.len()
+    }
+
     #[test]
-    fn refuses_values_shared_through_anchors() {
+    fn merged_values_get_a_local_override_and_keep_the_merge_key() {
+        let key = "spec.values.controllers.orphaned.containers.app.securityContext.seccompProfile.type";
+        let edited = only(TQM, key, "RuntimeDefault", |document| {
+            let app = document.pointer_mut("/spec/values/controllers/orphaned/containers/app/securityContext").unwrap();
+            app.as_object_mut().unwrap().insert("seccompProfile".into(), serde_json::json!({"type": "RuntimeDefault"}));
+        });
+        let expected = TQM.replace(
+            "              - orphan\n              - qb\n",
+            &format!("              - orphan\n              - qb\n{COPIED}              seccompProfile:\n                type: RuntimeDefault\n"),
+        );
+        assert_eq!(edited.text, expected);
+        assert_eq!(edited.overrides, vec!["spec.values.controllers.orphaned.containers.app.securityContext".to_string()]);
+        let before = effective(TQM);
+        let after = effective(&edited.text);
+        for user in ["/spec/values/controllers/tqm/initContainers/retag", "/spec/values/controllers/tqm/containers/clean"] {
+            assert_eq!(after.pointer(user), before.pointer(user), "{user}");
+        }
+        assert_eq!(after.pointer("/spec/values/controllers/orphaned/containers/app/args/0"), Some(&Value::String("orphan".into())));
+        assert_eq!(after.pointer("/spec/values/controllers/orphaned/containers/app/image"), before.pointer("/spec/values/controllers/tqm/initContainers/retag/image"));
+    }
+
+    #[test]
+    fn anchored_values_keep_what_every_alias_sees() {
+        let key = "spec.values.controllers.tqm.initContainers.retag.securityContext.seccompProfile.type";
+        let edited = only(TQM, key, "RuntimeDefault", |document| {
+            let retag = document.pointer_mut("/spec/values/controllers/tqm/initContainers/retag/securityContext").unwrap();
+            retag.as_object_mut().unwrap().insert("seccompProfile".into(), serde_json::json!({"type": "RuntimeDefault"}));
+        });
+        let expected = TQM
+            .replace(
+                "                  - ALL\n        containers:",
+                "                  - ALL\n              seccompProfile:\n                type: RuntimeDefault\n        containers:",
+            )
+            .replace("              - clean\n              - qb\n", &format!("              - clean\n              - qb\n{COPIED}"))
+            .replace("              - orphan\n              - qb\n", &format!("              - orphan\n              - qb\n{COPIED}"));
+        assert_eq!(edited.text, expected);
+        assert_eq!(
+            edited.overrides,
+            vec![
+                "spec.values.controllers.tqm.containers.clean.securityContext".to_string(),
+                "spec.values.controllers.orphaned.containers.app.securityContext".to_string(),
+            ]
+        );
+        let before = effective(TQM);
+        let after = effective(&edited.text);
+        for user in ["/spec/values/controllers/tqm/containers/clean", "/spec/values/controllers/orphaned/containers/app"] {
+            assert_eq!(after.pointer(user), before.pointer(user), "{user}");
+        }
+
+        let edited = only(TQM, "spec.values.controllers.tqm.cronjob.schedule", "\"@daily\"", |document| {
+            *document.pointer_mut("/spec/values/controllers/tqm/cronjob/schedule").unwrap() = Value::String("@daily".into());
+        });
+        assert_eq!(changed_lines(TQM, &edited.text), vec![("          schedule: \"@hourly\"".into(), "          schedule: \"@daily\"".into())]);
+        assert!(edited.overrides.is_empty());
+
+        let edited = only(TQM, "spec.values.controllers.tqm.cronjob.backoffLimit", "1", |document| {
+            *document.pointer_mut("/spec/values/controllers/tqm/cronjob/backoffLimit").unwrap() = serde_json::json!(1);
+        });
+        assert!(edited.text.contains("          <<: *cronJobSpec\n          schedule: 0 0 * * 0\n          suspend: true\n          backoffLimit: 0\n"), "{}", edited.text);
+        assert_eq!(edited.overrides, vec!["spec.values.controllers.orphaned.cronjob.backoffLimit".to_string()]);
+    }
+
+    #[test]
+    fn new_keys_in_an_anchor_stop_the_merge_where_they_do_not_belong() {
+        let edited = only(MERGED, "base.added", "x", |document| {
+            document["base"].as_object_mut().unwrap().insert("added".into(), Value::String("x".into()));
+        });
+        assert_eq!(edited.text, "base: &base\n  image: a\n  tag: '1'\n  added: x\nservice:\n  image: a\n  tag: '2'\nother:\n  image: a\n  tag: '1'\n");
+        assert_eq!(edited.overrides, vec!["service".to_string(), "other".to_string()]);
+
+        let edited = only(TQM, "spec.values.controllers.tqm.cronjob.timeZone", "Etc/UTC", |document| {
+            document.pointer_mut("/spec/values/controllers/tqm/cronjob").unwrap().as_object_mut().unwrap().insert("timeZone".into(), Value::String("Etc/UTC".into()));
+        });
+        assert!(
+            edited.text.contains(
+                "        cronjob:\n          backoffLimit: 0\n          concurrencyPolicy: Forbid\n          ttlSecondsAfterFinished: 3600\n          schedule: 0 0 * * 0\n          suspend: true\n"
+            ),
+            "{}",
+            edited.text
+        );
+        assert_eq!(edited.overrides, vec!["spec.values.controllers.orphaned.cronjob".to_string()]);
+    }
+
+    #[test]
+    fn aliases_become_local_values() {
         let base = "spec.values.controllers.kodi-mcp";
-        for key in [
-            format!("{base}.initContainers.download.securityContext.readOnlyRootFilesystem"),
-            format!("{base}.containers.app.securityContext"),
-            format!("{base}.containers.app.probes.liveness.spec.httpGet.port"),
-            format!("{base}.initContainers.download"),
-        ] {
-            let error = set(RELEASE, None, &key, "true").unwrap_err();
-            assert!(error.to_string().contains("shared through a YAML anchor"), "{key}: {error}");
-        }
-        let merged = "base: &base\n  image: a\n  tag: '1'\nservice:\n  <<: *base\n  tag: '2'\nother:\n  !!merge <<: *base\n";
-        for key in ["base.tag", "service.tag", "service.extra", "other.image"] {
-            let error = set(merged, None, key, "x").unwrap_err();
-            assert!(error.to_string().contains("shared through a YAML anchor"), "{key}: {error}");
-        }
-        assert_eq!(get(merged, None, "service.image").as_deref(), Some("a"));
-        assert_eq!(get(merged, None, "service.tag").as_deref(), Some("2"));
-        assert_eq!(get(merged, None, "other.tag").as_deref(), Some("1"));
-        assert_eq!(get(RELEASE, None, "spec.values.service.app.ports.http.port").as_deref(), Some("5720"));
-        assert!(set(RELEASE, None, &format!("{base}.containers.app.image.repository"), "ghcr.io/example/runtime").is_ok());
+        let alias = "            securityContext: *securityContext\n";
+        let edited = only(RELEASE, &format!("{base}.containers.app.securityContext.readOnlyRootFilesystem"), "true", |document| {
+            let app = document.pointer_mut("/spec/values/controllers/kodi-mcp/containers/app/securityContext").unwrap();
+            app.as_object_mut().unwrap().insert("readOnlyRootFilesystem".into(), Value::Bool(true));
+        });
+        assert_eq!(edited.text, RELEASE.replace(alias, "            securityContext:\n              <<: *securityContext\n              readOnlyRootFilesystem: true\n"));
+        assert_eq!(edited.overrides, vec![format!("{base}.containers.app.securityContext")]);
+
+        let edited = only(RELEASE, &format!("{base}.initContainers.download.securityContext.readOnlyRootFilesystem"), "true", |document| {
+            let download = document.pointer_mut("/spec/values/controllers/kodi-mcp/initContainers/download/securityContext").unwrap();
+            download.as_object_mut().unwrap().insert("readOnlyRootFilesystem".into(), Value::Bool(true));
+        });
+        let flow = "              capabilities: { drop: [\"ALL\"] }\n";
+        let expected = RELEASE
+            .replace(&format!("{flow}        containers:"), &format!("{flow}              readOnlyRootFilesystem: true\n        containers:"))
+            .replace(alias, &format!("            securityContext:\n              allowPrivilegeEscalation: false\n{flow}"));
+        assert_eq!(edited.text, expected);
+        assert_eq!(edited.overrides, vec![format!("{base}.containers.app.securityContext")]);
+
+        let edited = only(RELEASE, &format!("{base}.containers.app.probes.liveness.spec.httpGet.port"), "8080", |document| {
+            *document.pointer_mut("/spec/values/controllers/kodi-mcp/containers/app/probes/liveness/spec/httpGet/port").unwrap() = serde_json::json!(8080);
+        });
+        assert_eq!(
+            changed_lines(RELEASE, &edited.text),
+            vec![("                    port: &port 5720".into(), "                    port: &port 8080".into()), ("            port: *port".into(), "            port: 5720".into())]
+        );
+        assert_eq!(edited.overrides, vec!["spec.values.service.app.ports.http.port".to_string()]);
+
+        let edited = only(RELEASE, "spec.values.service.app.ports.http.port", "8080", |document| {
+            *document.pointer_mut("/spec/values/service/app/ports/http/port").unwrap() = serde_json::json!(8080);
+        });
+        assert_eq!(changed_lines(RELEASE, &edited.text), vec![("            port: *port".into(), "            port: 8080".into())]);
+
+        let edited = only(MERGED, "other.image", "b", |document| document["other"]["image"] = Value::String("b".into()));
+        assert_eq!(edited.text, format!("{MERGED}  image: b\n"));
+        assert_eq!(edited.overrides, vec!["other.image".to_string()]);
+        assert_eq!(get(MERGED, None, "service.image").as_deref(), Some("a"));
+        assert_eq!(get(MERGED, None, "service.tag").as_deref(), Some("2"));
+        assert_eq!(get(MERGED, None, "other.tag").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn aliases_inside_flow_collections_and_lists() {
+        let edited = only(FLOW, "defaults.tag", "'3'", |document| document["defaults"]["tag"] = Value::String("3".into()));
+        assert!(edited.text.starts_with("defaults: &defaults {image: a, tag: '3', ports: [80, 443]}\n"), "{}", edited.text);
+        assert!(edited.text.contains("list:\n  - <<: *defaults\n    tag: '1'\n  - name: second\n    <<: *defaults\n    tag: '2'\ninline:\n  base:\n    <<: *defaults\n    tag: '1'\n  size: 3\n  check: *probe\n"), "{}", edited.text);
+        assert_eq!(edited.overrides, vec!["list[0]".to_string(), "inline.base".to_string()]);
+
+        let edited = only(FLOW, "probe.port", "9000", |document| document["probe"]["port"] = serde_json::json!(9000));
+        assert!(edited.text.contains("  port: &port 9000\n"), "{}", edited.text);
+        assert!(edited.text.contains("ports:\n  - 8080\n  - 9090\n"), "{}", edited.text);
+
+        let edited = only(FLOW, "scalars[0]", "two", |document| document["scalars"][0] = Value::String("two".into()));
+        assert!(edited.text.ends_with("scalars:\n  - &first two\n  - one\n"), "{}", edited.text);
+    }
+
+    #[test]
+    fn crlf_files_keep_their_line_endings_when_a_value_is_copied() {
+        let text = "base: &base\r\n  image: a\r\nservice:\r\n  <<: *base\r\n";
+        let edited = only(text, "base.image", "b", |document| document["base"]["image"] = Value::String("b".into()));
+        assert_eq!(edited.text, "base: &base\r\n  image: b\r\nservice:\r\n  <<: *base\r\n  image: a\r\n");
+    }
+
+    #[test]
+    fn every_value_can_change_without_touching_the_others() {
+        assert!(every_change_stays_on_its_target(TQM) > 50);
+        assert!(every_change_stays_on_its_target(RELEASE) > 20);
+        assert!(every_change_stays_on_its_target(MERGED) > 5);
+        assert!(every_change_stays_on_its_target(FLOW) > 20);
+    }
+
+    #[test]
+    fn refuses_shared_values_it_cannot_keep_apart() {
+        let error = set("a: &x !custom value\nc: *x\n", None, "a", "other").unwrap_err();
+        assert!(format!("{error:#}").contains("the shared value has an explicit YAML tag"), "{error:#}");
+        let listed = "a: &x\n  b: 1\nc: &y\n  d: 2\ne:\n  <<: [*x, *y]\n";
+        let error = set(listed, None, "a.new", "1").unwrap_err();
+        assert!(format!("{error:#}").contains("a is shared through a YAML anchor: e merges a list of anchors"), "{error:#}");
+        let edited = only(listed, "a.b", "2", |document| document["a"]["b"] = serde_json::json!(2));
+        assert!(edited.text.ends_with("  <<: [*x, *y]\n  b: 1\n"), "{}", edited.text);
+        let redefined = "y0: &y 1\na: &x\n  k: *y\ny1: &y 2\nc: *x\n";
+        let error = set(redefined, None, "a.other", "v").unwrap_err();
+        assert!(format!("{error:#}").contains("the edit would also change c"), "{error:#}");
+    }
+
+    #[test]
+    fn verification_finds_changes_outside_the_target() {
+        let path = parse_path("a.b").unwrap();
+        assert!(contained("a:\n  b: 1\nc: 2\n", "a:\n  b: 3\nc: 2\n", None, &path, true).is_ok());
+        let error = contained("a:\n  b: 1\nc: 2\n", "a:\n  b: 3\nc: 4\n", None, &path, true).unwrap_err();
+        assert_eq!(error.to_string(), "the edit would also change c");
+        let error = contained("a:\n  b: 1\n  d: 2\n", "a:\n  b: 3\n", None, &path, true).unwrap_err();
+        assert_eq!(error.to_string(), "the edit would also change a.d");
+        let documents = "kind: A\nmetadata:\n  name: one\nv: 1\n---\nkind: A\nmetadata:\n  name: two\nv: 1\n";
+        let path = parse_path("v").unwrap();
+        assert!(contained(documents, &documents.replacen("v: 1", "v: 2", 1), Some("A/one"), &path, false).is_ok());
+        let error = contained(documents, &documents.replace("v: 1", "v: 2"), Some("A/one"), &path, false).unwrap_err();
+        assert_eq!(error.to_string(), "the edit would change other documents in the file");
     }
 
     #[test]
