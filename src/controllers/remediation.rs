@@ -3,11 +3,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use kube::api::{DeleteParams, ListParams};
 use kube::runtime::controller::{Action, Controller};
 use kube::runtime::reflector::ObjectRef;
-use kube::runtime::watcher;
+use kube::runtime::{PredicateConfig, WatchStreamExt, predicates, watcher};
 use kube::ResourceExt;
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
@@ -31,9 +31,30 @@ pub async fn run(ctx: Arc<Context>) {
         .owns(ctx.api::<Proposal>(), config.clone())
         .owns(ctx.api::<Verification>(), config.clone())
         .watches(ctx.api::<Finding>(), config, by_target)
+        .reconcile_all_on(policy_changes(&ctx))
         .run(reconcile, super::error_policy::<Remediation>, ctx)
         .for_each(|_| async {})
         .await;
+}
+
+fn policy_changes(ctx: &Context) -> impl Stream<Item = ()> + Send + 'static {
+    let config = watcher::Config::default().fields(&format!("metadata.name={}", ctx.settings.policy));
+    watcher(ctx.api::<RemediationPolicy>(), config)
+        .default_backoff()
+        .applied_objects()
+        .predicate_filter(predicates::generation, PredicateConfig::default().ttl(Duration::MAX))
+        .filter_map(|changed| async move {
+            match changed {
+                Ok(policy) => {
+                    info!(policy = %policy.name_any(), generation = policy.metadata.generation.unwrap_or_default(), "policy changed, checking every remediation");
+                    Some(())
+                }
+                Err(error) => {
+                    warn!(error = %error, "policy changes are not watched");
+                    None
+                }
+            }
+        })
 }
 
 fn by_target(finding: Finding) -> Option<ObjectRef<Remediation>> {
@@ -58,6 +79,16 @@ pub fn seed(findings: &[Finding], rejected: &[String]) -> String {
         hasher.update(option.as_bytes());
     }
     hex::encode(&hasher.finalize()[..8])
+}
+
+fn policy_note(action: ActionKind, mode: Mode) -> Option<String> {
+    let in_cluster = actions::find(action).is_some_and(|module| module.in_cluster());
+    match mode {
+        Mode::Propose if in_cluster => Some(format!("Policy now allows {action:?} in the cluster")),
+        Mode::Propose => Some(format!("Policy now allows {action:?} pull requests")),
+        Mode::DryRun => Some(format!("Policy now runs {action:?} as a dry run")),
+        Mode::Disabled => None,
+    }
 }
 
 enum Choice {
@@ -111,7 +142,7 @@ impl<'a> Orchestrator<'a> {
             Phase::Verifying => self.verifying(&policy).await?,
             Phase::Reverting => self.reverting(&policy).await?,
             _ if self.status.seed.as_deref() != Some(seed.as_str()) || self.due() => self.research(&findings, &seed).await?,
-            _ => None,
+            _ => self.revisit(&policy, &findings).await?,
         };
         self.save(Some(&policy), wait).await
     }
@@ -487,7 +518,10 @@ impl<'a> Orchestrator<'a> {
                 match (option, status.patched) {
                     (Some(mut option), Some(patched)) => {
                         option.target = Some(patched);
-                        self.propose(policy, &research, findings, option, decision, false).await?;
+                        match policy.spec.mode(ActionKind::ImagePatch) {
+                            Mode::Disabled => self.settle(policy, Phase::Waiting, format!("{:?} is disabled in the policy", ActionKind::ImagePatch)),
+                            mode => self.propose(policy, &research, findings, option, decision, mode == Mode::DryRun).await?,
+                        }
                     }
                     _ => {
                         self.reject(&chosen);
@@ -509,6 +543,9 @@ impl<'a> Orchestrator<'a> {
         let Some(proposal) = self.ctx.api::<Proposal>().get_opt(&self.name).await? else {
             return self.restart("The proposal disappeared, starting again".into()).await;
         };
+        if self.withheld(policy, &proposal).await? {
+            return Ok(None);
+        }
         let Some(status) = proposal.status.clone().filter(|status| current(&proposal, status.observed_generation)) else {
             return Ok(None);
         };
@@ -595,6 +632,87 @@ impl<'a> Orchestrator<'a> {
             }
         }
         Ok(())
+    }
+
+    async fn revisit(&mut self, policy: &RemediationPolicy, findings: &[Finding]) -> Result<Option<Duration>> {
+        let Some(decided) = self.status.decision.clone() else {
+            return Ok(None);
+        };
+        let settled = match self.phase() {
+            Phase::DryRun => Mode::DryRun,
+            Phase::Waiting if !matches!(decided.action, ActionKind::Wait | ActionKind::NoAction) => Mode::Disabled,
+            _ => return Ok(None),
+        };
+        let mode = policy.spec.mode(decided.action);
+        if mode == settled {
+            return Ok(None);
+        }
+        let Some((research, option, choice)) = self.stored(&decided).await? else {
+            return Ok(None);
+        };
+        let (phase, next) = (self.phase(), self.status.next_evaluation.clone());
+        self.act(policy, &research, findings, option, choice).await?;
+        if self.phase().settled() {
+            self.status.next_evaluation = next;
+        }
+        if let Some(note) = policy_note(decided.action, mode).filter(|_| self.phase() != phase) {
+            self.explain(&note);
+        }
+        Ok(None)
+    }
+
+    async fn stored(&self, decided: &DecisionSummary) -> Result<Option<(Research, RemediationOption, Choice)>> {
+        let Some(research) = self.ctx.api::<Research>().get_opt(&self.name).await? else {
+            return Ok(None);
+        };
+        let completed = research.status.as_ref().filter(|status| status.phase == StepPhase::Completed && current(&research, status.observed_generation));
+        let option = completed.and_then(|status| status.options.iter().find(|option| option.id == decided.option)).cloned();
+        let Some(option) = option.filter(|_| self.status.seed.as_deref() == Some(research.spec.seed.as_str())) else {
+            return Ok(None);
+        };
+        if decided.analyst.is_none() {
+            return Ok(Some((research, option, Choice::Fallback(None))));
+        }
+        let analysis = self.ctx.api::<Analysis>().get_opt(&self.name).await?;
+        let status = analysis.and_then(|analysis| {
+            analysis.status.clone().filter(|status| status.phase == StepPhase::Completed && current(&analysis, status.observed_generation))
+        });
+        Ok(status.and_then(|status| {
+            let decision = status.decision.filter(|decision| decision.option == decided.option && decision.action == decided.action)?;
+            Some((research, option, Choice::Analyst(Box::new(decision), status.analyst)))
+        }))
+    }
+
+    fn explain(&mut self, note: &str) {
+        let message = format!("{note}; {}", self.status.message.as_deref().unwrap_or_default());
+        if let Some(last) = self.status.history.last_mut() {
+            last.message = message.clone();
+        }
+        self.status.message = Some(message);
+    }
+
+    async fn withheld(&mut self, policy: &RemediationPolicy, proposal: &Proposal) -> Result<bool> {
+        let action = proposal.spec.action;
+        let mode = policy.spec.mode(action);
+        let waiting = match &proposal.status {
+            Some(status) if current(proposal, status.observed_generation) => matches!(status.phase, ProposalPhase::Pending | ProposalPhase::Gated),
+            Some(status) => !matches!(status.phase, ProposalPhase::Draft | ProposalPhase::Open),
+            None => true,
+        };
+        if self.phase() != Phase::Proposing || proposal.spec.dry_run || mode == Mode::Propose || !waiting {
+            return Ok(false);
+        }
+        let dry_run = Proposal {
+            metadata: child_meta(self.remediation, &self.name),
+            spec: ProposalSpec { dry_run: true, ..proposal.spec.clone() },
+            status: None,
+        };
+        self.ctx.apply(&dry_run).await?;
+        match mode {
+            Mode::Disabled => self.settle(policy, Phase::Waiting, format!("{action:?} is disabled in the policy")),
+            _ => self.settle(policy, Phase::DryRun, format!("Policy no longer allows {action:?} pull requests")),
+        }
+        Ok(true)
     }
 
     async fn verifying(&mut self, policy: &RemediationPolicy) -> Result<Option<Duration>> {
@@ -708,7 +826,32 @@ impl<'a> Orchestrator<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::net::Ipv4Addr;
+    use std::sync::Mutex;
+
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::http::{Method, StatusCode, Uri, header};
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+    use kube::{Client, Resource};
+    use serde::Serialize;
+    use serde::de::DeserializeOwned;
+    use serde_json::{Value, json};
+
     use super::*;
+    use crate::context::tests::{context, with_forge};
+    use crate::controllers::proposal::{Gate, submit};
+    use crate::modules::forges::{Draft, Forge, PullRequestState};
+    use crate::tools::repo::Files;
+
+    const NAMESPACE: &str = "remediator";
+    const HARDENING: &str = "harden:C-0016+C-0013";
+    const IMAGE: &str = "ghcr.io/home-operations/prowlarr";
+    const PATCHED: &str = "ghcr.io/gucio1200/patched";
+    const OLD: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
+    const NEW: &str = "sha256:736df3c558c88ead5bcb132e7325855c58434ff3254a9dbc514a3501788a7a3c";
 
     fn finding(name: &str, critical: u32) -> Finding {
         let mut finding = Finding::new(name, FindingSpec { source: "kubescape".into(), severities: Severities { critical, ..Severities::default() }, ..FindingSpec::default() });
@@ -745,5 +888,481 @@ mod tests {
         let slug = workload.slug();
         assert!(slug.starts_with("media-sonarr-app-"), "{slug}");
         assert!(slug.len() <= 63);
+    }
+
+    #[derive(Default)]
+    struct Cluster {
+        objects: Mutex<BTreeMap<String, Value>>,
+        requests: Mutex<Vec<String>>,
+    }
+
+    impl Cluster {
+        fn put<K: Resource<DynamicType = ()> + Serialize>(&self, object: &K) {
+            let path = format!("{}/{}", K::url_path(&(), object.meta().namespace.as_deref()), object.meta().name.clone().unwrap_or_default());
+            self.objects.lock().unwrap().insert(path, serde_json::to_value(object).unwrap());
+        }
+
+        fn get<K: Resource<DynamicType = ()> + DeserializeOwned>(&self, name: &str) -> K {
+            let path = format!("{}/{name}", K::url_path(&(), Some(NAMESPACE)));
+            let object = self.objects.lock().unwrap().get(&path).cloned().unwrap_or_else(|| panic!("{path} is missing"));
+            serde_json::from_value(object).unwrap()
+        }
+
+        fn raw(&self, path: &str) -> Option<Value> {
+            self.objects.lock().unwrap().get(path).cloned()
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn writes(&self) -> Vec<String> {
+            self.requests().into_iter().filter(|request| !request.starts_with("GET ")).collect()
+        }
+
+        fn answer(&self, method: &Method, path: &str, body: &[u8]) -> (StatusCode, Value) {
+            self.requests.lock().unwrap().push(format!("{method} {path}"));
+            let sent: Value = serde_json::from_slice(body).unwrap_or_default();
+            let mut objects = self.objects.lock().unwrap();
+            match *method {
+                Method::GET => match objects.get(path) {
+                    Some(object) => (StatusCode::OK, object.clone()),
+                    None => {
+                        let prefix = format!("{path}/");
+                        let items: Vec<Value> = objects
+                            .iter()
+                            .filter(|(key, _)| key.strip_prefix(&prefix).is_some_and(|rest| !rest.contains('/')))
+                            .map(|(_, object)| object.clone())
+                            .collect();
+                        if items.is_empty() { missing() } else { (StatusCode::OK, json!({"apiVersion": "v1", "kind": "List", "metadata": {"resourceVersion": "1"}, "items": items})) }
+                    }
+                },
+                Method::PATCH => match path.strip_suffix("/status") {
+                    Some(owner) => match objects.get_mut(owner) {
+                        Some(object) => {
+                            object["status"] = sent["status"].clone();
+                            (StatusCode::OK, object.clone())
+                        }
+                        None => missing(),
+                    },
+                    None => {
+                        let stored = objects.entry(path.to_string()).or_default();
+                        let generation = stored["metadata"]["generation"].as_i64().unwrap_or_default() + i64::from(stored["spec"] != sent["spec"]);
+                        let mut object = sent;
+                        object["metadata"]["generation"] = json!(generation);
+                        object["metadata"]["uid"] = stored["metadata"].get("uid").cloned().unwrap_or_else(|| json!(path));
+                        object["status"] = stored["status"].clone();
+                        *stored = object.clone();
+                        (StatusCode::OK, object)
+                    }
+                },
+                Method::POST => (StatusCode::CREATED, sent),
+                Method::DELETE => objects.remove(path).map_or_else(missing, |object| (StatusCode::OK, object)),
+                _ => (StatusCode::METHOD_NOT_ALLOWED, Value::Null),
+            }
+        }
+    }
+
+    fn missing() -> (StatusCode, Value) {
+        (StatusCode::NOT_FOUND, json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure", "reason": "NotFound", "code": 404}))
+    }
+
+    async fn handle(State(cluster): State<Arc<Cluster>>, method: Method, uri: Uri, body: Bytes) -> (StatusCode, [(header::HeaderName, &'static str); 1], Vec<u8>) {
+        let (status, value) = cluster.answer(&method, uri.path(), &body);
+        (status, [(header::CONTENT_TYPE, "application/json")], serde_json::to_vec(&value).unwrap())
+    }
+
+    async fn serve(cluster: Arc<Cluster>) -> Client {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().fallback(handle).with_state(cluster);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap()
+    }
+
+    #[derive(Default)]
+    struct Repository {
+        files: Files,
+        proposed: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Forge for Repository {
+        async fn head(&self) -> anyhow::Result<String> {
+            Ok("c0ffee".into())
+        }
+
+        async fn snapshot(&self, _sha: &str) -> anyhow::Result<Files> {
+            Ok(self.files.clone())
+        }
+
+        async fn open_pull_requests(&self) -> anyhow::Result<u32> {
+            Ok(0)
+        }
+
+        async fn propose(&self, draft: &Draft) -> anyhow::Result<PullRequestRef> {
+            self.proposed.lock().unwrap().push(draft.branch.clone());
+            Ok(PullRequestRef { number: 7, url: "https://github.com/example/gitops/pull/7".into(), ..PullRequestRef::default() })
+        }
+
+        async fn pull_request(&self, number: u64) -> anyhow::Result<PullRequestState> {
+            anyhow::bail!("pull request {number} is not known")
+        }
+
+        async fn ready(&self, _number: u64) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn revert(&self, number: u64, _title: &str, _body: &str) -> anyhow::Result<PullRequestRef> {
+            anyhow::bail!("pull request {number} cannot be reverted")
+        }
+    }
+
+    fn policy(dry_run: bool, adjust: impl FnOnce(&mut ActionsSpec)) -> RemediationPolicy {
+        let mut actions = ActionsSpec {
+            image_bump: Mode::DryRun,
+            image_patch: Mode::DryRun,
+            chart_bump: Mode::DryRun,
+            values_image_override: Mode::DryRun,
+            hardening: Mode::Propose,
+            network_policy: Mode::DryRun,
+            exception: Mode::DryRun,
+            apply_exceptions: false,
+        };
+        adjust(&mut actions);
+        let repository = RepositorySpec {
+            provider: "github".into(),
+            owner: "example".into(),
+            name: "gitops".into(),
+            base_branch: "main".into(),
+            path_prefix: "k8s/".into(),
+            branch_prefix: "remediation/".into(),
+            credentials_secret: String::new(),
+        };
+        let mut policy = RemediationPolicy::new("default", RemediationPolicySpec { dry_run, repository, actions, ..RemediationPolicySpec::default() });
+        policy.metadata.namespace = Some(NAMESPACE.into());
+        policy.metadata.uid = Some("policy-uid".into());
+        policy.metadata.generation = Some(3);
+        policy
+    }
+
+    fn meta(name: &str, generation: i64) -> ObjectMeta {
+        ObjectMeta { name: Some(name.into()), namespace: Some(NAMESPACE.into()), generation: Some(generation), ..ObjectMeta::default() }
+    }
+
+    fn change(field: &str, value: &str) -> ValueChange {
+        ValueChange {
+            file: "k8s/apps/media/sonarr/app/helmrelease.yaml".into(),
+            document: Some("HelmRelease/sonarr".into()),
+            key: format!("spec.values.controllers.sonarr.containers.app.securityContext.{field}"),
+            value: value.into(),
+            reason: String::new(),
+        }
+    }
+
+    struct Case {
+        cluster: Arc<Cluster>,
+        name: String,
+        decision: Decision,
+        files: Files,
+    }
+
+    impl Case {
+        fn new(target: Target, option: RemediationOption, decision: Decision, evidence: Evidence) -> Case {
+            Case::found(target, FindingSpec { source: "kubescape".into(), ..FindingSpec::default() }, option, decision, evidence)
+        }
+
+        fn found(target: Target, spec: FindingSpec, option: RemediationOption, decision: Decision, evidence: Evidence) -> Case {
+            let cluster = Arc::new(Cluster::default());
+            let name = target.slug();
+            let mut found = Finding::new(&format!("{name}-kubescape"), spec);
+            found.metadata.namespace = Some(NAMESPACE.into());
+            found.metadata.labels = Some([(LABEL_TARGET.to_string(), name.clone())].into());
+            let seeded = seed(std::slice::from_ref(&found), &[]);
+            let research = Research {
+                metadata: meta(&name, 1),
+                spec: ResearchSpec { remediation: name.clone(), target: target.clone(), findings: vec![found.name_any()], seed: seeded.clone(), rejected: Vec::new() },
+                status: Some(ResearchStatus { observed_generation: Some(1), phase: StepPhase::Completed, options: vec![option.clone()], option_count: 1, evidence, ..ResearchStatus::default() }),
+            };
+            let analysis = Analysis {
+                metadata: meta(&name, 1),
+                spec: AnalysisSpec { remediation: name.clone(), research: name.clone(), evidence_hash: "0123456789abcdef".into() },
+                status: Some(AnalysisStatus {
+                    observed_generation: Some(1),
+                    phase: StepPhase::Completed,
+                    analyst: Some("litellm".into()),
+                    decision: Some(decision.clone()),
+                    attempts: 1,
+                    ..AnalysisStatus::default()
+                }),
+            };
+            let status = RemediationStatus {
+                seed: Some(seeded),
+                research: Some(name.clone()),
+                analysis: Some(name.clone()),
+                decision: Some(DecisionSummary { action: option.action, option: option.id.clone(), risk: decision.risk, target: None, analyst: Some("litellm".into()) }),
+                next_evaluation: Some((Utc::now() + chrono::Duration::hours(20)).to_rfc3339_opts(SecondsFormat::Secs, true)),
+                ..RemediationStatus::default()
+            };
+            let mut remediation = Remediation::new(&name, RemediationSpec { target, suspend: false });
+            remediation.metadata = ObjectMeta { uid: Some(format!("{name}-uid")), ..meta(&name, 1) };
+            remediation.status = Some(status);
+            cluster.put(&found);
+            cluster.put(&research);
+            cluster.put(&analysis);
+            cluster.put(&remediation);
+            Case { cluster, name, decision, files: Files::new() }
+        }
+
+        fn hardening() -> Case {
+            let target = Target::workload(WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "media".into(), name: "sonarr".into(), container: None });
+            let option = RemediationOption { id: HARDENING.into(), action: ActionKind::Hardening, requires_analyst: true, rank: 40, ..RemediationOption::default() };
+            let decision = Decision {
+                option: HARDENING.into(),
+                action: ActionKind::Hardening,
+                risk: Risk::Medium,
+                changes: vec![change("allowPrivilegeEscalation", "false"), change("runAsUser", "568")],
+                rationale: "The container runs as a fixed user and never escalates".into(),
+                summary: "Tighten the security context".into(),
+                ..Decision::default()
+            };
+            Case::new(target, option, decision, Evidence::default())
+        }
+
+        fn exception() -> Case {
+            let option = RemediationOption { id: format!("exception:{IMAGE}"), action: ActionKind::Exception, requires_analyst: true, rank: 90, ..RemediationOption::default() };
+            let decision = Decision {
+                option: option.id.clone(),
+                action: ActionKind::Exception,
+                exception_days: Some(14),
+                justification: Some("vulnerable_code_not_in_execute_path".into()),
+                rationale: "The vulnerable package is never loaded".into(),
+                ..Decision::default()
+            };
+            let advisory = Advisory { id: "VULN-1".into(), severity: "High".into(), package: "busybox".into(), package_type: "apk".into(), ..Advisory::default() };
+            Case::new(Target::image(IMAGE), option, decision, Evidence { advisories: vec![advisory], ..Evidence::default() })
+        }
+
+        fn patched() -> Case {
+            let running = ImageTarget { name: IMAGE.into(), tag: Some("1.0.0".into()), digest: Some(OLD.into()) };
+            let option = RemediationOption {
+                id: "patch:1.0.0".into(),
+                action: ActionKind::ImagePatch,
+                base: Some(running.clone()),
+                target: Some(ImageTarget { name: format!("{PATCHED}/{IMAGE}"), tag: Some("1.0.0-patched".into()), digest: None }),
+                rank: 30,
+                ..RemediationOption::default()
+            };
+            let decision = Decision { option: option.id.clone(), action: ActionKind::ImagePatch, ..Decision::default() };
+            let spec = FindingSpec { source: "kubescape".into(), image: Some(running.clone()), ..FindingSpec::default() };
+            let mut case = Case::found(Target::image(IMAGE), spec, option, decision, Evidence::default());
+            case.files = [("k8s/apps/default/prowlarr/app/helmrelease.yaml".to_string(), format!("image: {IMAGE}:1.0.0@{OLD}\n"))].into();
+            let built = ImageTarget { name: format!("{PATCHED}/{IMAGE}"), tag: Some("1.0.0-patched".into()), digest: Some(NEW.into()) };
+            let status = PatchStatus { observed_generation: Some(1), phase: PatchPhase::Succeeded, patched: Some(built), ..PatchStatus::default() };
+            let spec = PatchSpec { remediation: case.name.clone(), base: running, target: format!("{PATCHED}/{IMAGE}:1.0.0-patched") };
+            case.cluster.put(&Patch { metadata: meta(&case.name, 1), spec, status: Some(status) });
+            case
+        }
+
+        fn settle(&self, phase: Phase, message: &str) {
+            let mut remediation = self.remediation();
+            let status = remediation.status.get_or_insert_default();
+            status.phase = Some(phase);
+            status.message = Some(message.into());
+            status.history = vec![Transition { at: now(), phase: format!("{phase:?}"), message: message.into() }];
+            self.cluster.put(&remediation);
+        }
+
+        fn propose(&self, dry_run: bool, generation: i64, status: ProposalStatus) {
+            let spec = ProposalSpec {
+                remediation: self.name.clone(),
+                action: self.decision.action,
+                title: "Set the security context of sonarr".into(),
+                body: "Issue:\n- sonarr has security context settings to update\n".into(),
+                branch: format!("remediation/{}", self.name),
+                changes: self.decision.changes.clone(),
+                dry_run,
+                ..ProposalSpec::default()
+            };
+            let observed = status.observed_generation.or(Some(generation));
+            self.cluster.put(&Proposal { metadata: meta(&self.name, generation), spec, status: Some(ProposalStatus { observed_generation: observed, ..status }) });
+        }
+
+        fn remediation(&self) -> Remediation {
+            self.cluster.get(&self.name)
+        }
+
+        fn proposal(&self) -> Proposal {
+            self.cluster.get(&self.name)
+        }
+
+        async fn reconcile(&self, policy: &RemediationPolicy) -> (RemediationStatus, Arc<Repository>) {
+            self.cluster.put(policy);
+            let root = tempfile::tempdir().unwrap();
+            let base = context(root.path(), "exit 0");
+            let ctx = Context::new(serve(self.cluster.clone()).await, base.settings.clone(), base.metrics.clone());
+            let forge = Arc::new(Repository { files: self.files.clone(), ..Repository::default() });
+            with_forge(&ctx, policy, forge.clone()).await;
+            let remediation = self.remediation();
+            Orchestrator::new(&ctx, &remediation).step().await.unwrap();
+            (self.remediation().status.unwrap_or_default(), forge)
+        }
+
+        fn touched(&self, plural: &str) -> Vec<String> {
+            self.cluster.requests().into_iter().filter(|request| request.contains(&format!("/{plural}/"))).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_opens_its_pull_request_once_the_policy_allows_it() {
+        let case = Case::hardening();
+        case.settle(Phase::DryRun, "Would open: Set the security context of sonarr");
+        case.propose(true, 1, ProposalStatus { phase: ProposalPhase::DryRun, ..ProposalStatus::default() });
+        let before = case.remediation().status.unwrap_or_default();
+        let (status, forge) = case.reconcile(&policy(false, |_| {})).await;
+        let proposal = case.proposal();
+        assert!(!proposal.spec.dry_run);
+        assert_eq!(proposal.spec.changes, case.decision.changes);
+        assert_eq!(proposal.spec.title, "Set the security context of sonarr");
+        assert_eq!(proposal.spec.branch, format!("remediation/{}", case.name));
+        assert_eq!(proposal.metadata.generation, Some(2));
+        let message = "Policy now allows Hardening pull requests; Checking the change before opening a pull request";
+        assert_eq!(status.phase, Some(Phase::Proposing));
+        assert_eq!(status.message.as_deref(), Some(message));
+        assert_eq!(status.history.last().map(|last| (last.phase.as_str(), last.message.as_str())), Some(("Proposing", message)));
+        assert_eq!(status.decision, before.decision);
+        assert_eq!(status.next_evaluation, before.next_evaluation);
+        let writes = case.cluster.writes();
+        let researches = format!("{}/{}", Research::url_path(&(), Some(NAMESPACE)), case.name);
+        let analyses = format!("{}/{}", Analysis::url_path(&(), Some(NAMESPACE)), case.name);
+        assert_eq!(case.cluster.requests().iter().filter(|request| request.ends_with(&researches) || request.ends_with(&analyses)).count(), 2);
+        assert!(writes.iter().all(|write| !write.contains("/researches") && !write.contains("/analyses") && !write.contains("/patches")), "{writes:?}");
+        assert_eq!(writes.iter().filter(|write| write.starts_with("PATCH ") && write.contains("/proposals/")).count(), 1, "{writes:?}");
+        assert!(forge.proposed.lock().unwrap().is_empty());
+
+        let (again, _) = case.reconcile(&policy(false, |_| {})).await;
+        assert_eq!(again, status);
+        assert_eq!(case.cluster.writes(), writes);
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_mode_makes_no_writes() {
+        let dry_runs = [policy(true, |_| {}), policy(false, |actions| actions.hardening = Mode::DryRun)];
+        for policy in &dry_runs {
+            let case = Case::hardening();
+            case.settle(Phase::DryRun, "Would open: Set the security context of sonarr");
+            case.propose(true, 1, ProposalStatus { phase: ProposalPhase::DryRun, ..ProposalStatus::default() });
+            let before = case.remediation().status;
+            case.reconcile(policy).await;
+            assert!(case.cluster.writes().is_empty(), "{:?}", case.cluster.writes());
+            assert!(case.touched("researches").is_empty() && case.touched("analyses").is_empty(), "{:?}", case.cluster.requests());
+            assert_eq!(case.remediation().status, before);
+        }
+
+        let disabled = Case::hardening();
+        disabled.settle(Phase::Waiting, "Hardening is disabled in the policy");
+        disabled.reconcile(&policy(false, |actions| actions.hardening = Mode::Disabled)).await;
+        assert!(disabled.cluster.writes().is_empty(), "{:?}", disabled.cluster.writes());
+
+        let exception = Case::exception();
+        exception.settle(Phase::DryRun, "Would apply Exception in the cluster; set actions.applyExceptions to apply it");
+        exception.reconcile(&policy(false, |actions| actions.exception = Mode::Propose)).await;
+        assert!(exception.cluster.writes().is_empty(), "{:?}", exception.cluster.writes());
+    }
+
+    #[tokio::test]
+    async fn a_waiting_proposal_turns_into_a_dry_run_when_the_policy_no_longer_allows_it() {
+        let cases = [
+            (policy(true, |_| {}), Phase::DryRun, "Policy no longer allows Hardening pull requests"),
+            (policy(false, |actions| actions.hardening = Mode::Disabled), Phase::Waiting, "Hardening is disabled in the policy"),
+        ];
+        for (policy, phase, message) in cases {
+            let case = Case::hardening();
+            case.settle(Phase::Proposing, "Waiting for a free pull request slot");
+            case.propose(false, 2, ProposalStatus { phase: ProposalPhase::Gated, message: Some("Waiting for a free pull request slot".into()), ..ProposalStatus::default() });
+            let waiting = case.proposal();
+            let (status, forge) = case.reconcile(&policy).await;
+            assert_eq!(status.phase, Some(phase));
+            assert_eq!(status.message.as_deref(), Some(message));
+            let proposal = case.proposal();
+            assert!(proposal.spec.dry_run);
+            assert_eq!(proposal.metadata.generation, Some(3));
+            assert_eq!(serde_json::to_value(ProposalSpec { dry_run: false, ..proposal.spec.clone() }).unwrap(), serde_json::to_value(&waiting.spec).unwrap());
+            let gate = Gate { checks: Vec::new(), changed: Files::new(), diff: None };
+            let mut evaluated = ProposalStatus::default();
+            submit(&proposal.spec, &gate, "c0ffee", 5, forge.as_ref(), &mut evaluated).await.unwrap();
+            assert_eq!(evaluated.phase, ProposalPhase::DryRun);
+            assert!(forge.proposed.lock().unwrap().is_empty());
+            submit(&waiting.spec, &gate, "c0ffee", 5, forge.as_ref(), &mut ProposalStatus::default()).await.unwrap();
+            assert_eq!(forge.proposed.lock().unwrap().len(), 1);
+            let (again, _) = case.reconcile(&policy).await;
+            assert_eq!(again, status);
+            assert_eq!(case.touched("proposals").iter().filter(|request| request.starts_with("PATCH ")).count(), 1);
+        }
+
+        let open = Case::hardening();
+        open.settle(Phase::Proposing, "Checking the change before opening a pull request");
+        let pull = PullRequestRef { number: 7, url: "https://github.com/example/gitops/pull/7".into(), checks: "pending".into(), ..PullRequestRef::default() };
+        open.propose(false, 2, ProposalStatus { phase: ProposalPhase::Draft, pull_request: Some(pull.clone()), ..ProposalStatus::default() });
+        let (status, _) = open.reconcile(&policy(true, |_| {})).await;
+        assert_eq!(status.phase, Some(Phase::Proposed));
+        assert_eq!(status.pull_request, Some(7));
+        assert!(!open.proposal().spec.dry_run);
+        assert!(open.touched("proposals").iter().all(|request| request.starts_with("GET ")), "{:?}", open.cluster.requests());
+
+        let opening = Case::hardening();
+        opening.settle(Phase::Proposing, "Checking the change before opening a pull request");
+        opening.propose(false, 3, ProposalStatus { observed_generation: Some(2), phase: ProposalPhase::Draft, pull_request: Some(pull), ..ProposalStatus::default() });
+        let (status, _) = opening.reconcile(&policy(true, |_| {})).await;
+        assert_eq!(status.phase, Some(Phase::Proposing));
+        assert!(!opening.proposal().spec.dry_run);
+        assert!(opening.cluster.writes().is_empty(), "{:?}", opening.cluster.writes());
+    }
+
+    #[tokio::test]
+    async fn an_exception_in_dry_run_is_applied_once_the_policy_allows_it() {
+        let case = Case::exception();
+        case.settle(Phase::DryRun, "Would apply Exception in the cluster; set actions.applyExceptions to apply it");
+        let before = case.remediation().status.unwrap_or_default();
+        let (status, _) = case
+            .reconcile(&policy(false, |actions| {
+                actions.exception = Mode::Propose;
+                actions.apply_exceptions = true;
+            }))
+            .await;
+        let path = format!("/apis/kubescape.io/v1beta1/clustersecurityexceptions/remediator-{}", case.name);
+        let exception = case.cluster.raw(&path).unwrap_or_else(|| panic!("{path} was not applied: {:?}", case.cluster.requests()));
+        assert_eq!(exception["spec"]["vulnerabilities"][0]["vulnerability"]["id"], "VULN-1");
+        assert_eq!(exception["spec"]["vulnerabilities"][0]["justification"], "vulnerable_code_not_in_execute_path");
+        assert_eq!(exception["metadata"]["labels"][LABEL_REMEDIATION], case.name.as_str());
+        assert_eq!(status.phase, Some(Phase::Excepted));
+        let message = status.message.clone().unwrap_or_default();
+        assert!(message.starts_with("Policy now allows Exception in the cluster; Exception until "), "{message}");
+        assert!(message.ends_with(" for prowlarr"), "{message}");
+        assert_eq!(status.history.last().map(|last| last.phase.as_str()), Some("Excepted"));
+        assert_eq!(status.next_evaluation, before.next_evaluation);
+        let writes = case.cluster.writes();
+        assert!(writes.iter().all(|write| !write.contains("/researches") && !write.contains("/analyses") && !write.contains("/proposals")), "{writes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_built_patch_opens_its_pull_request_only_when_the_policy_allows_it() {
+        for (mode, dry_run) in [(Mode::Propose, Some(false)), (Mode::DryRun, Some(true)), (Mode::Disabled, None)] {
+            let case = Case::patched();
+            case.settle(Phase::Patching, "Building the patched image");
+            let mut policy = policy(false, |actions| actions.image_patch = mode);
+            policy.spec.patching = Some(serde_json::from_value(json!({"registryPrefix": PATCHED})).unwrap());
+            let (status, forge) = case.reconcile(&policy).await;
+            let proposal = case.cluster.raw(&format!("{}/{}", Proposal::url_path(&(), Some(NAMESPACE)), case.name));
+            assert_eq!(proposal.and_then(|proposal| proposal["spec"]["dryRun"].as_bool()), dry_run, "{mode:?}: {:?}", status.message);
+            assert!(forge.proposed.lock().unwrap().is_empty());
+            if dry_run.is_some() {
+                assert_eq!(status.phase, Some(Phase::Proposing));
+                assert_eq!(case.proposal().spec.title, "Update prowlarr 1.0.0 OS packages");
+            } else {
+                assert_eq!(status.phase, Some(Phase::Waiting));
+                assert_eq!(status.message.as_deref(), Some("ImagePatch is disabled in the policy"));
+            }
+        }
     }
 }

@@ -29,6 +29,8 @@ rules:
       - remediationpolicies
     verbs:
       - get
+      - list
+      - watch
   - apiGroups:
       - remediation.gucio1200.github.io
     resources:
