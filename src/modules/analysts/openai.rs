@@ -37,7 +37,6 @@ impl OpenAi {
                 {"role": "system", "content": request.system},
                 {"role": "user", "content": request.prompt},
             ],
-            "temperature": 0,
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {"name": SCHEMA_NAME, "strict": true, "schema": request.schema},
@@ -201,7 +200,7 @@ mod tests {
         assert_eq!(built.timeout(), Some(&Duration::from_secs(120)));
         let body = body(&built);
         assert_eq!(body["model"], "ha-assist");
-        assert_eq!(body["temperature"], 0);
+        assert!(body.get("temperature").is_none());
         assert_eq!(body["messages"][0], json!({"role": "system", "content": "system rules"}));
         assert_eq!(body["messages"][1]["role"], "user");
         assert_eq!(body["messages"][1]["content"], r#"{"options":[]}"#);
