@@ -415,6 +415,12 @@ exit 1"#;
         std::fs::read_to_string(root.join("calls")).unwrap_or_default().lines().map(String::from).collect()
     }
 
+    pub async fn with_forge(ctx: &Context, policy: &RemediationPolicy, forge: Arc<dyn Forge>) {
+        assert!(policy.spec.repository.credentials_secret.is_empty(), "a test forge stands in only for a policy without credentials");
+        let key = format!("{}/{}/", policy.metadata.uid.clone().unwrap_or_default(), policy.metadata.generation.unwrap_or_default());
+        *ctx.forge.lock().await = Some((key, forge));
+    }
+
     #[tokio::test]
     async fn scans_wait_while_no_database_is_installed() {
         let root = tempfile::tempdir().unwrap();

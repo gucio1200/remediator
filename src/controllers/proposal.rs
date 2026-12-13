@@ -31,6 +31,7 @@ const CONTEXT_LINES: usize = 3;
 const MESSAGE_LIMIT: usize = 600;
 const RENDER_TAIL: usize = 400;
 const KUSTOMIZATIONS: [&str; 2] = ["kustomization.yaml", "kustomization.yml"];
+const NOTED_PATHS: usize = 3;
 
 pub async fn run(ctx: Arc<Context>) {
     Controller::new(ctx.api::<Proposal>(), watcher::Config::default())
@@ -272,6 +273,7 @@ pub struct Gate {
     pub checks: Vec<GateCheck>,
     pub changed: Files,
     pub diff: Option<String>,
+    pub note: Option<String>,
 }
 
 impl Gate {
@@ -288,7 +290,7 @@ impl Gate {
             branch: spec.branch.clone(),
             base: base.to_string(),
             title: spec.title.clone(),
-            body: spec.body.clone(),
+            body: noted(&spec.body, self.note.as_deref()),
             files: self.changed.iter().map(|(path, content)| (path.clone(), Some(content.clone()))).collect(),
             labels: spec.labels.clone(),
         }
@@ -308,10 +310,11 @@ pub trait Render: Send + Sync {
 
 pub async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec, renderer: &dyn Render) -> Result<Gate> {
     let mut files = base.clone();
+    let mut overrides = Vec::new();
     let mut checks = vec![
         verdict("paths", path_problems(spec, &repository.path_prefix), within(&repository.path_prefix)),
         verdict("replacements", replace(&mut files, &spec.replacements), count(spec.replacements.len(), "replacement matched", "replacements matched")),
-        verdict("values", set_values(&mut files, &spec.changes), count(spec.changes.len(), "value set", "values set")),
+        verdict("values", set_values(&mut files, &spec.changes, &mut overrides), set_message(spec.changes.len(), &overrides)),
         verdict("new-files", create(&mut files, &spec.files), count(spec.files.len(), "new file", "new files")),
     ];
     let changed: Files = files.iter().filter(|(path, content)| base.get(*path) != Some(*content)).map(|(path, content)| (path.clone(), content.clone())).collect();
@@ -328,7 +331,7 @@ pub async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec
         checks.push(render_check(renderer, base, &files, &changed).await?);
     }
     let diff = (!leaks).then(|| diff(base, &changed));
-    Ok(Gate { checks, changed, diff })
+    Ok(Gate { checks, changed, diff, note: shared_note(&overrides) })
 }
 
 pub fn screen(spec: &ProposalSpec) -> GateCheck {
@@ -430,7 +433,7 @@ fn replace(files: &mut Files, replacements: &[Replacement]) -> Vec<String> {
     problems
 }
 
-fn set_values(files: &mut Files, changes: &[ValueChange]) -> Vec<String> {
+fn set_values(files: &mut Files, changes: &[ValueChange], overrides: &mut Vec<String>) -> Vec<String> {
     let mut problems = Vec::new();
     for change in changes {
         let label = format!("{} in {}", change.key, change.file);
@@ -438,12 +441,56 @@ fn set_values(files: &mut Files, changes: &[ValueChange]) -> Vec<String> {
             problems.push(format!("{label}: the file does not exist"));
             continue;
         };
-        match yamledit::set(content, change.document.as_deref(), &change.key, &change.value) {
-            Ok(updated) => *content = updated,
+        match yamledit::edit(content, change.document.as_deref(), &change.key, &change.value) {
+            Ok(edited) => {
+                *content = edited.text;
+                for path in edited.overrides {
+                    if !overrides.contains(&path) {
+                        overrides.push(path);
+                    }
+                }
+            }
             Err(error) => problems.push(format!("{label}: {error:#}")),
         }
     }
     problems
+}
+
+fn set_message(changes: usize, overrides: &[String]) -> String {
+    let set = count(changes, "value set", "values set");
+    match shared_note(overrides) {
+        Some(note) => format!("{set}; {note}"),
+        None => set,
+    }
+}
+
+fn shared_note(paths: &[String]) -> Option<String> {
+    let named: Vec<String> = paths.iter().take(NOTED_PATHS).map(|path| sanitize::code(path)).collect();
+    let subject = match (named.as_slice(), paths.len().saturating_sub(NOTED_PATHS)) {
+        ([], _) => return None,
+        ([only], 0) => only.clone(),
+        ([rest @ .., last], 0) => format!("{} and {last}", rest.join(", ")),
+        (named, more) => format!("{} and {}", named.join(", "), count(more, "other value", "other values")),
+    };
+    let note = if paths.len() == 1 {
+        format!("{subject} was shared through a YAML anchor and is now overridden locally")
+    } else {
+        format!("{subject} were shared through a YAML anchor and are now overridden locally")
+    };
+    if paths.iter().all(|path| sanitize::key(path)) && sanitize::public_text(&note).is_empty() {
+        return Some(note);
+    }
+    Some(if paths.len() == 1 { "a value shared through a YAML anchor is now overridden locally" } else { "values shared through a YAML anchor are now overridden locally" }.into())
+}
+
+fn noted(body: &str, note: Option<&str>) -> String {
+    let Some(note) = note else {
+        return body.to_string();
+    };
+    let mut characters = note.chars();
+    let capitalized: String = characters.next().map(|first| first.to_uppercase().chain(characters).collect()).unwrap_or_default();
+    let ending = if body.ends_with('\n') { "\n" } else { "" };
+    format!("{}\n- {capitalized}{ending}", body.trim_end())
 }
 
 fn create(files: &mut Files, created: &[FileChange]) -> Vec<String> {
@@ -1049,6 +1096,54 @@ mod tests {
         let values = check(&gate, "values");
         assert!(!values.passed);
         assert_eq!(values.message, format!("image.tag in {APP}/values.yaml: the file does not exist"));
+    }
+
+    #[tokio::test]
+    async fn shared_values_are_overridden_locally_and_named_in_the_body() {
+        let release = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: sonarr\nspec:\n  values:\n    controllers:\n      sonarr:\n        containers:\n          app: &container\n            image:\n              repository: ghcr.io/home-operations/sonarr\n            securityContext:\n              readOnlyRootFilesystem: true\n      cleanup:\n        containers:\n          app:\n            <<: *container\n            args: [clean]\n";
+        let mut snapshot = base();
+        snapshot.insert(format!("{APP}/helmrelease.yaml"), release.into());
+        let mut spec = bump();
+        spec.replacements.clear();
+        spec.changes = vec![ValueChange {
+            file: format!("{APP}/helmrelease.yaml"),
+            key: "spec.values.controllers.cleanup.containers.app.securityContext.seccompProfile.type".into(),
+            value: "RuntimeDefault".into(),
+            ..ValueChange::default()
+        }];
+        let gate = gate(&spec, &snapshot, &repository("k8s/"), &FakeRender::default()).await.unwrap();
+        assert!(gate.passed(), "{}", gate.problems());
+        let note = "`spec.values.controllers.cleanup.containers.app.securityContext` was shared through a YAML anchor and is now overridden locally";
+        assert_eq!(check(&gate, "values").message, format!("1 value set; {note}"));
+        let content = &gate.changed[&format!("{APP}/helmrelease.yaml")];
+        let local = "            <<: *container\n            args: [clean]\n            securityContext:\n              readOnlyRootFilesystem: true\n              seccompProfile:\n                type: RuntimeDefault\n";
+        assert!(content.ends_with(local), "{content}");
+        let forge = FakeForge { head: "base".into(), ..FakeForge::default() };
+        let mut status = ProposalStatus::default();
+        submit(&spec, &gate, "base", 5, &forge, &mut status).await.unwrap();
+        let body = forge.proposed.lock().unwrap()[0].body.clone();
+        assert_eq!(body, format!("Issue:\n- The image is out of date\n\nSolution:\n- Use the newer release\n- {note}\n"));
+        assert!(sanitize::public_text(&body).is_empty());
+
+        let plain = run_gate(&bump()).await;
+        assert_eq!(check(&plain, "values").message, "0 values set");
+        assert_eq!(plain.draft(&bump(), "base").body, bump().body);
+    }
+
+    #[test]
+    fn notes_name_the_overridden_values_only_when_they_are_safe_to_publish() {
+        let paths = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
+        assert_eq!(shared_note(&[]), None);
+        assert_eq!(shared_note(&paths(&["a.b"])).as_deref(), Some("`a.b` was shared through a YAML anchor and is now overridden locally"));
+        assert_eq!(shared_note(&paths(&["a.b", "c[0]"])).as_deref(), Some("`a.b` and `c[0]` were shared through a YAML anchor and are now overridden locally"));
+        assert_eq!(
+            shared_note(&paths(&["a", "b", "c", "d", "e"])).as_deref(),
+            Some("`a`, `b`, `c` and 2 other values were shared through a YAML anchor and are now overridden locally")
+        );
+        assert_eq!(shared_note(&paths(&["spec.values.app.internal"])).as_deref(), Some("a value shared through a YAML anchor is now overridden locally"));
+        assert_eq!(shared_note(&paths(&["a", "\"b.c/d\""])).as_deref(), Some("values shared through a YAML anchor are now overridden locally"));
+        assert_eq!(noted("Solution:\n- Set it", Some("a value shared through a YAML anchor is now overridden locally")), "Solution:\n- Set it\n- A value shared through a YAML anchor is now overridden locally");
+        assert_eq!(noted("Solution:\n- Set it\n", None), "Solution:\n- Set it\n");
     }
 
     #[tokio::test]

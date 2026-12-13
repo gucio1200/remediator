@@ -161,6 +161,8 @@ One `RemediationPolicy` per operator, named by the `POLICY` setting (chart value
 | `limits.patchTimeoutMinutes` | `60` | One patch build. |
 | `notifications[]` | `[]` | `type: Discord` with `secret.name` and `secret.key` of the webhook URL. |
 
+Changes of `dryRun`, `actions` or `patching` apply within seconds, also to targets that already settled. When the mode of its chosen action changes, a target in `DryRun`, or in `Waiting` because that action was disabled, acts again on its stored research and decision, without new research or analysis: with `Propose` it opens its pull request or applies its exception. A proposal still waiting to open its pull request becomes a dry run once its action is no longer `Propose`. Open pull requests are never touched.
+
 ### Patch Jobs
 
 Each Patch generation gets one Job in the patch namespace (chart value `patchJobs.namespace`, default `remediator-patch`). BuildKit runs rootless in a native sidecar (an init container with `restartPolicy: Always`): its startup probe holds the patch container until the daemon answers, and the kubelet stops it once Copa is done, so the Job completes. The patch container runs the operator image with `remediator patch-image`:
