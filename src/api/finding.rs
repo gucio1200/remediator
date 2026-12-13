@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::common::{ImageTarget, ObjectRef, Severities, WorkloadRef};
 
-#[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[kube(
     group = "remediation.gucio1200.github.io",
     version = "v1alpha1",
