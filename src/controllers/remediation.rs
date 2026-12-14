@@ -667,9 +667,10 @@ impl<'a> Orchestrator<'a> {
                 }
                 self.transition(Phase::Proposed, format!("{pull} {state}"));
             }
-            ProposalPhase::Merged if status.earlier_change => {
+            ProposalPhase::Merged | ProposalPhase::Closed if status.earlier_change => {
                 let pull = number.map(|number| format!("PR #{number}")).unwrap_or_else(|| "PR".into());
-                return self.restart(format!("{pull} merged with an earlier change, checking the findings again")).await;
+                let ended = if status.phase == ProposalPhase::Merged { format!("{pull} merged with an earlier change") } else { format!("{pull} with an earlier change was closed") };
+                return self.restart(format!("{ended}, checking the findings again")).await;
             }
             ProposalPhase::Merged => {
                 let chosen = self.chosen();
@@ -1170,7 +1171,7 @@ mod tests {
     struct Repository {
         files: Files,
         own: Option<PullRequestRef>,
-        merged: bool,
+        state: Option<PullState>,
         proposed: Mutex<Vec<Draft>>,
     }
 
@@ -1196,8 +1197,9 @@ mod tests {
         async fn pull_request(&self, number: u64) -> anyhow::Result<PullRequestState> {
             anyhow::ensure!(number == 7, "pull request {number} is not known");
             let url = "https://github.com/example/gitops/pull/7".into();
-            let state = if self.merged { PullState::Merged } else { PullState::Open };
-            Ok(PullRequestState { number, url, state, draft: true, head_sha: "c0ffee".into(), merged_sha: self.merged.then(|| "c0ffee".into()), checks: Checks::Pending })
+            let state = self.state.unwrap_or(PullState::Open);
+            let merged_sha = (state == PullState::Merged).then(|| "c0ffee".into());
+            Ok(PullRequestState { number, url, state, draft: true, head_sha: "c0ffee".into(), merged_sha, checks: Checks::Pending })
         }
 
         async fn ready(&self, _number: u64) -> anyhow::Result<()> {
@@ -1720,23 +1722,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_merged_pull_request_with_an_earlier_change_checks_the_findings_again() {
-        let case = Case::hardening();
-        let forge = superseded(&case, followed(ProposalPhase::Draft, false));
+    async fn a_pull_request_with_an_earlier_change_checks_the_findings_again_once_merged_or_closed() {
         let allowed = policy(false, |_| {});
-        case.evaluate(&allowed, forge).await;
-        let (kept, _) = case.reconcile(&allowed).await;
-        assert_eq!(kept.phase, Some(Phase::Proposed));
+        let ends = [
+            (PullState::Merged, ProposalPhase::Merged, "PR #7 merged with an earlier change, checking the findings again"),
+            (PullState::Closed, ProposalPhase::Closed, "PR #7 with an earlier change was closed, checking the findings again"),
+        ];
+        for (state, phase, message) in ends {
+            let case = Case::hardening();
+            let forge = superseded(&case, followed(ProposalPhase::Draft, false));
+            case.evaluate(&allowed, forge).await;
+            let (kept, _) = case.reconcile(&allowed).await;
+            assert_eq!(kept.phase, Some(Phase::Proposed));
 
-        case.evaluate(&allowed, Arc::new(Repository { merged: true, ..Repository::default() })).await;
+            case.evaluate(&allowed, Arc::new(Repository { state: Some(state), ..Repository::default() })).await;
+            let status = case.proposal().status.unwrap_or_default();
+            assert_eq!((status.phase, status.earlier_change), (phase, true));
+            let (restarted, _) = case.reconcile(&allowed).await;
+            assert_eq!(restarted.phase, Some(Phase::Pending));
+            assert_eq!(restarted.message.as_deref(), Some(message));
+            assert!(restarted.rejected.is_empty(), "{:?}", restarted.rejected);
+            assert_eq!(restarted.verification, None);
+            assert!(case.touched("verifications").is_empty(), "{:?}", case.cluster.requests());
+        }
+
+        let case = Case::hardening();
+        case.settle(Phase::Proposed, "PR #7 waits for checks");
+        case.propose(false, 2, ProposalStatus { phase: ProposalPhase::Draft, pull_request: Some(opened()), ..ProposalStatus::default() });
+        case.evaluate(&allowed, Arc::new(Repository { state: Some(PullState::Closed), ..Repository::default() })).await;
         let status = case.proposal().status.unwrap_or_default();
-        assert_eq!((status.phase, status.earlier_change), (ProposalPhase::Merged, true));
-        let (restarted, _) = case.reconcile(&allowed).await;
-        assert_eq!(restarted.phase, Some(Phase::Pending));
-        assert_eq!(restarted.message.as_deref(), Some("PR #7 merged with an earlier change, checking the findings again"));
-        assert!(restarted.rejected.is_empty(), "{:?}", restarted.rejected);
-        assert_eq!(restarted.verification, None);
-        assert!(case.touched("verifications").is_empty(), "{:?}", case.cluster.requests());
+        assert_eq!((status.phase, status.earlier_change), (ProposalPhase::Closed, false));
+        let (rejected, _) = case.reconcile(&allowed).await;
+        assert_eq!(rejected.phase, Some(Phase::Rejected));
+        assert_eq!(rejected.message, Some(format!("PR #7 was closed, option {HARDENING} will not be proposed again")));
+        assert_eq!(rejected.rejected, vec![HARDENING.to_string()]);
+        assert_eq!(rejected.verification, None);
     }
 
     #[tokio::test]
