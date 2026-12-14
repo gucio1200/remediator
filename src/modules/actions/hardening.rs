@@ -9,11 +9,19 @@ use serde_json::Value;
 use serde_saphyr::granit_parser::{Event, Parser};
 
 use super::{ActionModule, Input, Rendered};
-use crate::api::{ActionKind, Decision, Evidence, FailedControl, Finding, FindingType, FixPath, Location, LocationForm, RemediationOption, RuntimeFacts, ValueChange, WorkloadRef};
+use crate::api::{
+    ActionKind, Decision, Evidence, FailedControl, Finding, FindingType, FixPath, Location, LocationForm, ObjectRef, RemediationOption, RuntimeFacts, TargetType, ValueChange,
+    WorkloadRef,
+};
 use crate::context::Context;
 use crate::modules::analysts::prompt;
+use crate::modules::platforms::flux;
+use crate::research::runtime;
+use crate::tools::posture::Check;
 use crate::tools::repo::Files;
-use crate::tools::sanitize;
+use crate::tools::{sanitize, yamledit};
+
+pub mod audit;
 
 const APP_TEMPLATE: &str = "app-template";
 const PLACEHOLDER: &str = "YOUR_VALUE";
@@ -42,6 +50,9 @@ const API_MARKERS: [&str; 5] = ["kubernetes.default", "default/kubernetes", "kub
 const API_ENTITIES: [&str; 2] = ["host", "remote-node"];
 const EVIDENCE_LIMIT: usize = 30;
 const MAX_BULLETS: usize = 3;
+const NOTE_LIMIT: usize = 12;
+const RELEASE_GUIDANCE: &str = "allowedKeys lists the values keys that a render of the chart showed to change the pod or container securityContext, the service account token, the persistence or the network policy of this release; change only fields under those keys";
+const REFUSED_PATCHES: &str = "the live HelmRelease has post-renderers that its Git file does not have, so a new post-renderer could replace them";
 
 pub struct Hardening;
 
@@ -52,6 +63,9 @@ impl ActionModule for Hardening {
     }
 
     async fn options(&self, input: &Input<'_>) -> anyhow::Result<Vec<RemediationOption>> {
+        if input.target.kind == TargetType::Release {
+            return release_options(input).await;
+        }
         let Some(workload) = input.target.workload.as_ref() else {
             return Ok(Vec::new());
         };
@@ -59,13 +73,23 @@ impl ActionModule for Hardening {
         if controls.is_empty() {
             return Ok(Vec::new());
         }
+        if let Some(owner) = helm_owner(input.locations) {
+            if input.policy.spec.sources.values_audit.enabled {
+                return Ok(Vec::new());
+            }
+            if let Ok(options) = scoped_options(input, owner, workload).await
+                && !options.is_empty()
+            {
+                return Ok(options);
+            }
+        }
         let mut live = None;
         if needs_container_names(&controls) {
             live = live_workload(input.ctx, workload).await.ok().flatten().map(|object| object.data);
         }
         let mut api_addresses = None;
         if touches_service_account(&controls) {
-            api_addresses = api_server_addresses(input.ctx).await.ok();
+            api_addresses = api_server_addresses(&input.ctx.client).await.ok();
         }
         let facts = Facts {
             workload,
@@ -79,9 +103,209 @@ impl ActionModule for Hardening {
     }
 
     async fn render(&self, input: &Input<'_>, option: &RemediationOption, decision: Option<&Decision>) -> anyhow::Result<Rendered> {
+        if let Some(release) = input.target.release.as_ref() {
+            return release_rendered(&release.name, option, decision);
+        }
         let workload = input.target.workload.as_ref().ok_or_else(|| anyhow!("the remediation has no workload target"))?;
+        if !option.allowed_keys.is_empty() || option.changes.iter().any(|change| change.key == audit::POST_RENDERERS) {
+            return release_rendered(&workload.name, option, decision);
+        }
         rendered(&workload.name, option, decision)
     }
+}
+
+fn helm_owner(locations: &[Location]) -> Option<&ObjectRef> {
+    locations.iter().filter(|location| location.platform == "flux").find_map(|location| location.owner.as_ref().filter(|owner| owner.kind == "HelmRelease"))
+}
+
+async fn release_options(input: &Input<'_>) -> anyhow::Result<Vec<RemediationOption>> {
+    let Some(reference) = input.target.release.as_ref().filter(|release| release.kind == "HelmRelease") else {
+        return Ok(Vec::new());
+    };
+    if input.findings.iter().all(|finding| finding.spec.controls.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let key = flux::Key::new(reference.namespace.as_deref().unwrap_or_default(), &reference.name);
+    let Some(resolved) = flux::resolve(&input.ctx.client, &input.snapshot.files, &key).await? else {
+        return Ok(Vec::new());
+    };
+    let workloads: BTreeSet<WorkloadRef> = input.findings.iter().flat_map(|finding| finding.spec.workloads.iter().cloned()).collect();
+    let evidence = collect_evidence(&input.ctx.client, workloads.iter()).await;
+    let addresses = api_server_addresses(&input.ctx.client).await.ok();
+    let found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), None, input.policy.spec.sources.values_audit.seccomp_default).await?;
+    Ok(audit_options(&reference.name, &found))
+}
+
+async fn scoped_options(input: &Input<'_>, owner: &ObjectRef, workload: &WorkloadRef) -> anyhow::Result<Vec<RemediationOption>> {
+    let key = flux::Key::new(owner.namespace.as_deref().unwrap_or(&workload.namespace), &owner.name);
+    let resolved = flux::resolve(&input.ctx.client, &input.snapshot.files, &key).await?.with_context(|| format!("HelmRelease {} is not in the repository", owner.name))?;
+    let evidence = collect_evidence(&input.ctx.client, std::iter::once(workload)).await;
+    let addresses = api_server_addresses(&input.ctx.client).await.ok();
+    let scope = format!("{}/{}", workload.kind, workload.name);
+    let found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), Some(&scope), input.policy.spec.sources.values_audit.seccomp_default).await?;
+    ensure!(!found.workloads.is_empty(), "the chart renders no {scope}");
+    Ok(audit_options(&workload.name, &found))
+}
+
+pub async fn collect_evidence<'w>(client: &kube::Client, workloads: impl Iterator<Item = &'w WorkloadRef>) -> audit::RuntimeEvidence {
+    let mut evidence = audit::RuntimeEvidence::new();
+    for workload in workloads {
+        let reference = WorkloadRef { container: None, ..workload.clone() };
+        if let Ok(found) = runtime::container_evidence(client, &reference).await {
+            evidence.entry(format!("{}/{}", reference.kind, reference.name)).or_default().extend(found);
+        }
+    }
+    evidence
+}
+
+pub async fn audit_release(
+    resolved: &flux::Resolved,
+    files: &Files,
+    evidence: &audit::RuntimeEvidence,
+    addresses: Option<&[String]>,
+    scope: Option<&str>,
+    seccomp_default: bool,
+) -> anyhow::Result<audit::Audit> {
+    let release = &resolved.found.release;
+    let chart = release.chart.as_ref().with_context(|| format!("the chart of HelmRelease {} is not known", release.owner.name))?;
+    let helm = audit::HelmChart::pull(chart, &release.name, &resolved.namespace).await?;
+    let git = flux::git_document(files, release).map(|document| flux::renderers(&document)).unwrap_or_default();
+    let live = resolved.live_renderers();
+    let patching = if live == git { audit::Patching::Allowed } else { audit::Patching::Refused(REFUSED_PATCHES.into()) };
+    let reload = |files: &Files| {
+        resolved.reload(files).map(|found| {
+            let renderers = flux::git_document(files, &found.release).map(|document| flux::renderers(&document)).unwrap_or_default();
+            audit::Loaded { values: found.release.merged(), renderers }
+        })
+    };
+    let subject = audit::Subject {
+        files,
+        release,
+        document: document_selector(files, release),
+        reload: &reload,
+        live_renderers: Some(&live),
+        patching,
+        evidence,
+        api_addresses: addresses,
+        scope,
+        seccomp_default,
+    };
+    audit::audit(&helm, &subject).await
+}
+
+fn document_selector(files: &Files, release: &flux::Release) -> Option<String> {
+    let content = files.get(&release.overrides)?;
+    (yamledit::documents(content).len() > 1).then(|| format!("HelmRelease/{}", release.owner.name))
+}
+
+fn check_ids(checks: impl IntoIterator<Item = Check>) -> String {
+    let ids: BTreeSet<&str> = checks.into_iter().map(Check::id).collect();
+    ids.into_iter().collect::<Vec<_>>().join("+")
+}
+
+fn describe_fixed(fixed: &audit::Fixed) -> String {
+    let field = fixed.check.field().unwrap_or_default();
+    match &fixed.container {
+        Some(container) => format!("{field} for {container} in {}", fixed.workload),
+        None => format!("{field} for {}", fixed.workload),
+    }
+}
+
+pub fn audit_options(name: &str, found: &audit::Audit) -> Vec<RemediationOption> {
+    let fixed: BTreeSet<(&str, Option<&str>, Check)> = found.fixed.iter().map(|fixed| (fixed.workload.as_str(), fixed.container.as_deref(), fixed.check)).collect();
+    let open: Vec<&audit::Found> = found
+        .gaps
+        .iter()
+        .filter(|item| item.gap.check != Check::Resources && !fixed.contains(&(item.workload.as_str(), item.gap.container.as_deref(), item.gap.check)))
+        .collect();
+    let mut options = Vec::new();
+    if !found.changes.is_empty() {
+        let checks = found.checks();
+        let fields: Vec<&str> = checks.iter().filter_map(|check| check.field()).collect();
+        let mut notes = vec![format!("Sets {} for {name} without an analyst; a render of the chart with the new values confirmed every setting", fields.join(", "))];
+        notes.extend(found.fixed.iter().take(NOTE_LIMIT).map(describe_fixed));
+        options.push(RemediationOption {
+            id: format!("harden:{}", check_ids(checks)),
+            action: ActionKind::Hardening,
+            changes: found.changes.clone(),
+            notes,
+            rank: 10,
+            ..RemediationOption::default()
+        });
+    }
+    if !open.is_empty() && !found.allowed.is_empty() {
+        let mut notes = vec![RELEASE_GUIDANCE.to_string()];
+        notes.extend(found.concerns.iter().take(NOTE_LIMIT).cloned());
+        notes.extend(open.iter().take(NOTE_LIMIT).map(|item| format!("{}: {}", item.workload, item.gap.detail)));
+        if found.waiting {
+            notes.push("Some runtime profiles are not complete yet; waiting lets the research decide more settings without an analyst".into());
+        }
+        notes.extend(found.notes.iter().cloned());
+        let checks: BTreeSet<Check> = open.iter().map(|item| item.gap.check).chain(found.checks()).collect();
+        options.push(RemediationOption {
+            id: format!("harden-review:{}", check_ids(checks)),
+            action: ActionKind::Hardening,
+            requires_analyst: true,
+            changes: found.changes.clone(),
+            notes,
+            rank: 15,
+            allowed_keys: found.allowed.clone(),
+            ..RemediationOption::default()
+        });
+    }
+    options
+}
+
+pub fn preview(name: &str, option: &RemediationOption) -> anyhow::Result<(String, String)> {
+    let rendered = release_rendered(name, option, None)?;
+    Ok((rendered.title, rendered.body))
+}
+
+fn release_rendered(name: &str, option: &RemediationOption, decision: Option<&Decision>) -> anyhow::Result<Rendered> {
+    let changes = if option.requires_analyst {
+        decision.ok_or_else(|| anyhow!("option {} needs an analyst decision", option.id))?.changes.clone()
+    } else {
+        option.changes.clone()
+    };
+    ensure!(!changes.is_empty(), "option {} has no changes to propose", option.id);
+    if let Some(change) = changes.iter().find(|change| change.value.contains(PLACEHOLDER)) {
+        anyhow::bail!("the value for {} is a placeholder", change.key);
+    }
+    for change in &changes {
+        prompt::check_change(change, option)?;
+    }
+    ensure!(sanitize::name(name), "the name {} cannot be published", prompt::clip(name, 80));
+    Ok(Rendered { title: format!("Harden the Helm values of {name}"), body: release_body(name, &changes)?, changes, ..Rendered::default() })
+}
+
+fn release_body(name: &str, changes: &[ValueChange]) -> anyhow::Result<String> {
+    let mut items: Vec<String> = Vec::new();
+    for change in changes {
+        let item = if change.key == audit::POST_RENDERERS {
+            let (kind, workload, settings) = audit::describe_patch(&change.value).with_context(|| format!("the post-renderer for {} cannot be described", change.file))?;
+            ensure!(sanitize::name(&workload) && sanitize::name(&kind.to_ascii_lowercase()), "the post-renderer target cannot be published");
+            ensure!(!settings.is_empty(), "the post-renderer for {workload} sets nothing");
+            for setting in &settings {
+                let safe = setting.split_whitespace().all(|word| sanitize::value(word) || sanitize::key(word));
+                ensure!(safe, "the post-renderer setting {} cannot be published", prompt::clip(setting, 80));
+            }
+            format!("patch {kind} {} with a post-renderer that sets {}", sanitize::code(&workload), listed(&settings))
+        } else {
+            let key = change.key.strip_prefix("spec.values.").unwrap_or(&change.key);
+            let value = change.value.trim();
+            ensure!(sanitize::key(key) && sanitize::value(value), "the change of {key} cannot be published");
+            match key.strip_suffix("[+]") {
+                Some(list) => format!("add {} to {}", sanitize::code(value), sanitize::code(list)),
+                None => format!("set {} to {}", sanitize::code(key), sanitize::code(value)),
+            }
+        };
+        if !items.contains(&item) {
+            items.push(item);
+        }
+    }
+    let per_bullet = items.len().div_ceil(MAX_BULLETS).max(1);
+    let bullets: Vec<String> = items.chunks(per_bullet).map(|chunk| format!("- {}", capitalized(&listed(chunk)))).collect();
+    Ok(format!("Issue:\n- {name} leaves pod and container settings unset that its chart can tighten\n\nSolution:\n{}", bullets.join("\n")))
 }
 
 pub(super) async fn live_workload(ctx: &Context, workload: &WorkloadRef) -> anyhow::Result<Option<DynamicObject>> {
@@ -93,11 +317,11 @@ pub(super) async fn live_workload(ctx: &Context, workload: &WorkloadRef) -> anyh
         .with_context(|| format!("reading {} {}/{}", workload.kind, workload.namespace, workload.name))
 }
 
-async fn api_server_addresses(ctx: &Context) -> anyhow::Result<Vec<String>> {
-    let services: Api<Service> = Api::namespaced(ctx.client.clone(), "default");
+pub async fn api_server_addresses(client: &kube::Client) -> anyhow::Result<Vec<String>> {
+    let services: Api<Service> = Api::namespaced(client.clone(), "default");
     let service = services.get("kubernetes").await.context("reading the kubernetes service")?;
     let mut addresses: Vec<String> = service.spec.and_then(|spec| spec.cluster_ips).unwrap_or_default();
-    let slices: Api<EndpointSlice> = Api::namespaced(ctx.client.clone(), "default");
+    let slices: Api<EndpointSlice> = Api::namespaced(client.clone(), "default");
     let params = ListParams::default().labels("kubernetes.io/service-name=kubernetes");
     for slice in slices.list(&params).await.context("listing the kubernetes endpoints")? {
         addresses.extend(slice.endpoints.into_iter().flatten().flat_map(|endpoint| endpoint.addresses));
@@ -542,10 +766,6 @@ impl<'a> Site<'a> {
         self.root.at(key)
     }
 
-    fn shared(&self, key: &str) -> bool {
-        self.root.shared_along(key)
-    }
-
     fn change(&self, key: String, value: &str, reason: &str) -> ValueChange {
         ValueChange { file: self.file.to_string(), document: self.document.clone(), key, value: value.to_string(), reason: reason.to_string() }
     }
@@ -735,10 +955,6 @@ impl Reviewer<'_> {
                 Outcome::Analyst(concern) => review.concern(concern),
             }
         }
-        if let Some(change) = review.changes.iter().find(|change| self.site.shared(&change.key)) {
-            let concern = format!("{} is shared through a YAML anchor, alias or merge key", short_key(&change.key));
-            review.concern(concern);
-        }
         review
     }
 
@@ -760,9 +976,6 @@ impl Reviewer<'_> {
             return Outcome::Analyst(format!("container {name} is not in {}", self.site.file));
         };
         let container = ContainerSite { name, key };
-        if self.site.shared(&format!("{}.securityContext", container.key)) {
-            return Outcome::Analyst(format!("the settings of {} are shared through a YAML anchor, alias or merge key", container.name));
-        }
         if self.privileged || flag(self.site.get(&container.field("privileged"))) == Some(true) {
             return Outcome::Analyst(format!("{} runs privileged", container.name));
         }
@@ -1472,22 +1685,26 @@ spec:
     }
 
     #[test]
-    fn shared_yaml_nodes_need_an_analyst() {
-        let anchored = RELEASE.replace("            securityContext:\n              allowPrivilegeEscalation: true\n", "            securityContext: &security\n              allowPrivilegeEscalation: true\n");
-        let options = Case::release(&anchored, Evidence::default()).options(vec![escalation("helper", 1)]);
-        assert!(options.iter().all(|option| option.requires_analyst));
-        assert!(options[0].notes.iter().any(|note| note.contains("YAML anchor")));
+    fn shared_yaml_values_get_local_overrides() {
         for container in ["app", "worker", "merged"] {
             let options = Case::release(SHARED, Evidence::default()).options(vec![escalation(container, 0)]);
-            assert_eq!(options.len(), 1, "{container}");
-            assert!(options[0].requires_analyst, "{container}");
-            assert!(options[0].changes.is_empty(), "{container}");
+            let option = options.iter().find(|option| !option.requires_analyst).unwrap_or_else(|| panic!("{container}: {options:?}"));
+            assert!(option.notes.iter().all(|note| !note.contains("YAML anchor")), "{container}: {:?}", option.notes);
+            let mut content = SHARED.to_string();
+            for change in &option.changes {
+                content = yamledit::set(&content, change.document.as_deref(), &change.key, &change.value).unwrap_or_else(|error| panic!("{container}: {error:#}"));
+                assert_eq!(yamledit::get(&content, change.document.as_deref(), &change.key).as_deref(), Some(change.value.as_str()), "{container}: {content}");
+            }
+            assert!(content.contains("*container"), "{container}: {content}");
+            for other in ["app", "worker", "merged"].into_iter().filter(|other| *other != container) {
+                let key = format!("spec.values.controllers.web.containers.{other}.securityContext.allowPrivilegeEscalation");
+                assert_eq!(yamledit::get(&content, Some("HelmRelease/web"), &key), None, "{container} changed {other}: {content}");
+            }
         }
         let volumes = RELEASE.replace("    persistence:\n      config:", "    persistence: &volumes\n      config:");
         let options = Case::release(&volumes, runtime(&["/tmp/upload"], &[], &[])).options(vec![immutable("app", 0)]);
-        assert_eq!(options.len(), 1);
-        assert!(options[0].requires_analyst);
-        assert!(options[0].notes.iter().any(|note| note.contains("persistence.tmp is shared")));
+        let option = options.iter().find(|option| !option.requires_analyst).unwrap_or_else(|| panic!("{options:?}"));
+        assert!(option.changes.iter().any(|change| change.key == "spec.values.persistence.tmp"), "{:?}", option.changes);
     }
 
     #[test]

@@ -1,4 +1,7 @@
 mod kubescape;
+mod values_audit;
+
+pub use values_audit::inventory;
 
 use async_trait::async_trait;
 
@@ -19,5 +22,5 @@ pub trait Source: Send + Sync {
 }
 
 pub fn all() -> Vec<Box<dyn Source>> {
-    vec![Box::new(kubescape::Kubescape)]
+    vec![Box::new(kubescape::Kubescape), Box::new(values_audit::ValuesAudit)]
 }

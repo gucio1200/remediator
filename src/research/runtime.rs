@@ -8,6 +8,7 @@ use serde::Deserialize;
 use super::{limited, optional};
 use crate::api::{RuntimeFacts, WorkloadRef};
 use crate::context::Context;
+use crate::tools::posture::ContainerEvidence;
 
 const KIND_LABEL: &str = "kubescape.io/workload-kind";
 const NAME_LABEL: &str = "kubescape.io/workload-name";
@@ -18,15 +19,17 @@ const COMPLETION_ANNOTATION: &str = "kubescape.io/completion";
 const WRITE_FLAGS: [&str; 5] = ["O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"];
 const NAMESPACE_NAME_LABEL: &str = "kubernetes.io/metadata.name";
 const MAX_PROFILE_BYTES: usize = 5 << 20;
+const TOKEN_PATHS: [&str; 2] = ["/var/run/secrets/kubernetes.io/serviceaccount", "/run/secrets/kubernetes.io/serviceaccount"];
 
 pub struct Profile {
     complete: bool,
+    container: String,
     spec: ProfileSpec,
 }
 
 impl From<&DynamicObject> for Profile {
     fn from(profile: &DynamicObject) -> Profile {
-        Profile { complete: complete(profile), spec: spec(profile) }
+        Profile { complete: complete(profile), container: label(profile, CONTAINER_LABEL).to_string(), spec: spec(profile) }
     }
 }
 
@@ -36,6 +39,7 @@ struct ProfileSpec {
     capabilities: Option<Vec<String>>,
     execs: Option<Vec<Exec>>,
     opens: Option<Vec<Open>>,
+    syscalls: Option<Vec<String>>,
     ingress: Option<Vec<Neighbor>>,
     egress: Option<Vec<Neighbor>>,
 }
@@ -88,19 +92,48 @@ fn container_profiles() -> ApiResource {
 }
 
 pub async fn profiles(ctx: &Context, workload: &WorkloadRef, containers: Option<&BTreeSet<String>>) -> Result<Vec<Profile>> {
+    profiles_with(&ctx.client, workload, containers).await
+}
+
+pub async fn profiles_with(client: &kube::Client, workload: &WorkloadRef, containers: Option<&BTreeSet<String>>) -> Result<Vec<Profile>> {
     if workload.name.is_empty() || workload.name.len() > 63 {
         return Ok(Vec::new());
     }
-    let api = Api::<DynamicObject>::namespaced_with(ctx.client.clone(), &workload.namespace, &container_profiles());
+    let api = Api::<DynamicObject>::namespaced_with(client.clone(), &workload.namespace, &container_profiles());
     let params = ListParams::default().labels(&format!("{NAME_LABEL}={}", workload.name));
     let listed = optional(api.list(&params).await.map(|list| list.items)).with_context(|| format!("list container profiles of {}/{}", workload.namespace, workload.name))?;
     let mut found = Vec::new();
     for name in chosen(workload, containers, &listed) {
-        if let Some(profile) = read(ctx, &api, name).await? {
+        if let Some(profile) = read(client, &api, name).await? {
             found.push(Profile::from(&profile));
         }
     }
     Ok(found)
+}
+
+pub async fn container_evidence(client: &kube::Client, workload: &WorkloadRef) -> Result<BTreeMap<String, ContainerEvidence>> {
+    Ok(evidence(&profiles_with(client, workload, None).await?))
+}
+
+pub fn evidence(profiles: &[Profile]) -> BTreeMap<String, ContainerEvidence> {
+    profiles
+        .iter()
+        .filter(|profile| !profile.container.is_empty())
+        .map(|profile| {
+            let spec = &profile.spec;
+            let opens = || spec.opens.iter().flatten();
+            let found = ContainerEvidence {
+                complete: profile.complete,
+                capabilities: spec.capabilities.iter().flatten().map(|capability| crate::tools::posture::normalize_capability(capability)).collect(),
+                execs: spec.execs.iter().flatten().map(|exec| exec.path.clone()).filter(|path| !path.is_empty()).collect(),
+                writes: opens().filter(|open| writes(open)).map(|open| open.path.clone()).collect(),
+                syscalls: spec.syscalls.iter().flatten().cloned().collect(),
+                egress: spec.egress.iter().flatten().map(peer).collect(),
+                token: opens().any(|open| TOKEN_PATHS.iter().any(|token| open.path.starts_with(token))),
+            };
+            (profile.container.clone(), found)
+        })
+        .collect()
 }
 
 fn chosen<'a>(workload: &WorkloadRef, containers: Option<&BTreeSet<String>>, profiles: &'a [DynamicObject]) -> Vec<&'a str> {
@@ -118,9 +151,9 @@ fn chosen<'a>(workload: &WorkloadRef, containers: Option<&BTreeSet<String>>, pro
     newest.into_values().filter_map(|profile| profile.metadata.name.as_deref()).collect()
 }
 
-async fn read(ctx: &Context, api: &Api<DynamicObject>, name: &str) -> Result<Option<DynamicObject>> {
+async fn read(client: &kube::Client, api: &Api<DynamicObject>, name: &str) -> Result<Option<DynamicObject>> {
     let request = kube::core::Request::new(api.resource_url()).get(name, &GetParams::default()).with_context(|| format!("request the container profile {name}"))?;
-    let body = match ctx.client.request_stream(request).await {
+    let body = match client.request_stream(request).await {
         Ok(body) => body,
         Err(kube::Error::Api(status)) if status.is_not_found() => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("read the container profile {name}")),
@@ -311,6 +344,28 @@ mod tests {
         let wanted = BTreeSet::from(["app".to_string()]);
         assert_eq!(chosen(&workload("Deployment", "sonarr"), Some(&wanted), &profiles), vec!["replicaset-sonarr-bbb-app-2222"]);
         assert!(facts(&[Profile::from(&profiles[1])]).unwrap().profile_complete);
+    }
+
+    #[test]
+    fn evidence_stays_per_container_and_untruncated() {
+        let mut spec = app_spec();
+        spec["opens"].as_array_mut().unwrap().push(json!({"path": "/var/run/secrets/kubernetes.io/serviceaccount/token", "flags": ["O_RDONLY"]}));
+        spec["syscalls"] = json!((0..40).map(|number| format!("call{number}")).collect::<Vec<_>>());
+        let profiles = [
+            Profile::from(&profile("replicaset-sonarr-bbb-app-2222", "sonarr", "app", "2026-12-01T10:00:00Z", "complete", spec)),
+            Profile::from(&profile("replicaset-sonarr-bbb-exporter-3333", "sonarr", "exporter", "2026-12-01T10:00:00Z", "partial", json!({"capabilities": ["cap_net_raw"]}))),
+        ];
+        let found = evidence(&profiles);
+        let app = &found["app"];
+        assert!(app.complete && app.token);
+        assert_eq!(app.syscalls.len(), 40);
+        assert_eq!(app.capabilities, BTreeSet::from(["CHOWN".to_string(), "NET_BIND_SERVICE".to_string()]));
+        assert_eq!(app.writes, BTreeSet::from(["/config/sonarr.db".to_string()]));
+        assert!(app.execs.contains("/app/bin/Sonarr"));
+        assert_eq!(app.egress.len(), 3);
+        let exporter = &found["exporter"];
+        assert!(!exporter.complete && !exporter.token);
+        assert_eq!(exporter.capabilities, BTreeSet::from(["NET_RAW".to_string()]));
     }
 
     #[test]

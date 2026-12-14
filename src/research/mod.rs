@@ -2,7 +2,7 @@ mod exposure;
 mod locations;
 mod options;
 mod releases;
-mod runtime;
+pub(crate) mod runtime;
 mod workload;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,6 +46,8 @@ pub async fn investigate(ctx: &Context, research: &Research) -> Result<ResearchS
         }
         TargetType::Workload if workloads.is_empty() => return Ok(failed("The target names no workload")),
         TargetType::Workload => Vec::new(),
+        TargetType::Release if target.release.is_none() => return Ok(failed("The target names no release")),
+        TargetType::Release => Vec::new(),
     };
     let snapshot = ctx.snapshot(&policy).await?;
     let occurrences: Vec<(ImageRef, Vec<repo::Occurrence>)> = images
@@ -75,7 +77,7 @@ pub async fn investigate(ctx: &Context, research: &Research) -> Result<ResearchS
     evidence.runtime = observed.runtime;
     let clean = match target.kind {
         TargetType::Image => !patched && evidence.baseline.as_ref().is_some_and(|baseline| baseline.serious == 0),
-        TargetType::Workload => findings.iter().all(|finding| finding.spec.controls.is_empty()),
+        TargetType::Workload | TargetType::Release => findings.iter().all(|finding| finding.spec.controls.is_empty()),
     };
     let options = if clean {
         Vec::new()
@@ -124,7 +126,7 @@ async fn findings(ctx: &Context, names: &[String]) -> Result<Vec<Finding>> {
 fn workloads(target: &Target, findings: &[Finding]) -> Vec<WorkloadRef> {
     let found: BTreeSet<WorkloadRef> = match target.kind {
         TargetType::Workload => target.workload.iter().cloned().collect(),
-        TargetType::Image => findings.iter().flat_map(|finding| finding.spec.workloads.iter().cloned()).collect(),
+        TargetType::Image | TargetType::Release => findings.iter().flat_map(|finding| finding.spec.workloads.iter().cloned()).collect(),
     };
     found.into_iter().collect()
 }
@@ -240,7 +242,7 @@ fn plural(value: usize, word: &str) -> String {
 fn message(kind: TargetType, clean: bool, options: usize, locations: usize, notes: &[String]) -> String {
     let headline = match (clean, kind) {
         (true, TargetType::Image) => "No serious findings remain".to_string(),
-        (true, TargetType::Workload) => "No failed controls remain".to_string(),
+        (true, TargetType::Workload | TargetType::Release) => "No failed controls remain".to_string(),
         (false, _) if locations == 0 => format!("{}, the target was not found in the repository", plural(options, "option")),
         (false, _) => format!("{} for {}", plural(options, "option"), plural(locations, "location")),
     };
@@ -351,6 +353,7 @@ mod tests {
     fn messages_stay_short_and_readable() {
         assert_eq!(message(TargetType::Image, true, 0, 2, &[]), "No serious findings remain");
         assert_eq!(message(TargetType::Workload, true, 0, 1, &[]), "No failed controls remain");
+        assert_eq!(message(TargetType::Release, true, 0, 1, &[]), "No failed controls remain");
         assert_eq!(message(TargetType::Image, false, 1, 1, &[]), "1 option for 1 location");
         assert_eq!(message(TargetType::Image, false, 3, 0, &[]), "3 options, the target was not found in the repository");
         let repeated = "Runtime profiles are not readable: storage is down".to_string();

@@ -36,6 +36,7 @@ rules:
       - ""
     resources:
       - replicationcontrollers
+      - serviceaccounts
     verbs:
       - get
   - apiGroups:
@@ -90,6 +91,7 @@ rules:
       - helmreleases
     verbs:
       - get
+      - list
   - apiGroups:
       - source.toolkit.fluxcd.io
     resources:

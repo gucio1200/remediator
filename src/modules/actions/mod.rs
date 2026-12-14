@@ -1,6 +1,6 @@
 mod chart_bump;
 mod exception;
-mod hardening;
+pub mod hardening;
 mod image_bump;
 mod image_patch;
 mod network_policy;

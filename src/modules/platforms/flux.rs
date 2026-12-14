@@ -23,6 +23,7 @@ use crate::tools::yamledit;
 const PLATFORM: &str = "flux";
 const KUSTOMIZE_LABELS: (&str, &str) = ("kustomize.toolkit.fluxcd.io/name", "kustomize.toolkit.fluxcd.io/namespace");
 const HELM_LABELS: (&str, &str) = ("helm.toolkit.fluxcd.io/name", "helm.toolkit.fluxcd.io/namespace");
+const HELM_ANNOTATIONS: (&str, &str) = ("meta.helm.sh/release-name", "meta.helm.sh/release-namespace");
 const CONTROLLER_LABEL: &str = "app.kubernetes.io/controller";
 const CHART_LABEL: &str = "helm.sh/chart";
 const APP_TEMPLATE: &str = "app-template";
@@ -50,15 +51,21 @@ impl Platform for Flux {
     }
 
     async fn locate(&self, ctx: &Context, snapshot: &Snapshot, target: &Target, workloads: &[WorkloadRef]) -> Result<Vec<Location>> {
+        if let Some(release) = target.release.as_ref().filter(|release| release.kind == "HelmRelease") {
+            let key = Key::new(release.namespace.as_deref().unwrap_or_default(), &release.name);
+            return Ok(resolve(&ctx.client, &snapshot.files, &key).await?.map(|resolved| resolved.found.release.source_locations()).unwrap_or_default());
+        }
         let image = target_image(target);
         let mut defaults = Defaults::new();
         let mut locations = Vec::new();
+        let mut releases = Releases::default();
         for workload in unique(workloads) {
             let Some(meta) = workload_meta(ctx, workload).await? else {
                 continue;
             };
             let labels = meta.labels.unwrap_or_default();
-            let found = if let Some(release) = owner_key(&labels, HELM_LABELS) {
+            let annotations = meta.annotations.unwrap_or_default();
+            let found = if let Some(release) = releases.owner(&ctx.client, &labels, &annotations).await? {
                 helm_locations(ctx, snapshot, &release, workload, &labels, image.as_ref(), &mut defaults).await?
             } else if let Some(kustomization) = owner_key(&labels, KUSTOMIZE_LABELS) {
                 let directory = kustomization_directory(ctx, &kustomization).await?;
@@ -114,6 +121,65 @@ fn owner_key(labels: &Labels, (name, namespace): (&str, &str)) -> Option<Key> {
     Some(Key::new(labels.get(namespace)?, labels.get(name)?))
 }
 
+pub fn helm_owner(labels: &Labels, annotations: &Labels, releases: &[Value]) -> Option<Key> {
+    if let Some(key) = owner_key(labels, HELM_LABELS) {
+        return Some(key);
+    }
+    let (name, namespace) = (annotations.get(HELM_ANNOTATIONS.0)?, annotations.get(HELM_ANNOTATIONS.1)?);
+    let release = releases.iter().find(|release| released_as(release, name, namespace))?;
+    Some(Key::new(text(release, "/metadata/namespace")?, text(release, "/metadata/name")?))
+}
+
+pub fn helm_annotated(annotations: &Labels) -> bool {
+    annotations.contains_key(HELM_ANNOTATIONS.0) && annotations.contains_key(HELM_ANNOTATIONS.1)
+}
+
+fn released_as(release: &Value, name: &str, namespace: &str) -> bool {
+    if let (Some(found), Some(found_namespace)) = (text(release, "/status/history/0/name"), text(release, "/status/history/0/namespace")) {
+        return found == name && found_namespace == namespace;
+    }
+    let Some(own) = text(release, "/metadata/name") else {
+        return false;
+    };
+    let target = text(release, "/spec/targetNamespace");
+    let release_name = match (text(release, "/spec/releaseName"), target) {
+        (Some(explicit), _) => explicit.to_string(),
+        (None, Some(target)) => format!("{target}-{own}"),
+        (None, None) => own.to_string(),
+    };
+    release_name == name && target.or_else(|| text(release, "/metadata/namespace")) == Some(namespace)
+}
+
+#[derive(Default)]
+struct Releases {
+    listed: Option<Vec<Value>>,
+}
+
+impl Releases {
+    async fn owner(&mut self, client: &kube::Client, labels: &Labels, annotations: &Labels) -> Result<Option<Key>> {
+        if let Some(key) = owner_key(labels, HELM_LABELS) {
+            return Ok(Some(key));
+        }
+        if !helm_annotated(annotations) {
+            return Ok(None);
+        }
+        if self.listed.is_none() {
+            self.listed = Some(list_helm_releases(client).await?);
+        }
+        Ok(helm_owner(labels, annotations, self.listed.as_deref().unwrap_or_default()))
+    }
+}
+
+pub async fn list_helm_releases(client: &kube::Client) -> Result<Vec<Value>> {
+    let api: Api<DynamicObject> = Api::all_with(client.clone(), &helm_releases());
+    let listed = match api.list(&kube::api::ListParams::default()).await {
+        Ok(list) => list.items,
+        Err(kube::Error::Api(status)) if status.is_not_found() => Vec::new(),
+        Err(error) => return Err(error).context("could not list HelmReleases"),
+    };
+    listed.into_iter().map(|object| serde_json::to_value(object).context("could not read a HelmRelease")).collect()
+}
+
 pub fn target_image(target: &Target) -> Option<ImageRef> {
     target.image.as_ref().and_then(|image| ImageRef::parse(&image.name))
 }
@@ -159,7 +225,7 @@ fn kustomizations() -> ApiResource {
     resource("kustomize.toolkit.fluxcd.io", "v1", "Kustomization", "kustomizations")
 }
 
-fn helm_releases() -> ApiResource {
+pub fn helm_releases() -> ApiResource {
     resource("helm.toolkit.fluxcd.io", "v2", "HelmRelease", "helmreleases")
 }
 
@@ -192,7 +258,11 @@ pub async fn workload_meta(ctx: &Context, workload: &WorkloadRef) -> Result<Opti
 }
 
 pub async fn fetch(ctx: &Context, resource: &ApiResource, key: &Key) -> Result<Option<Value>> {
-    let api: Api<DynamicObject> = Api::namespaced_with(ctx.client.clone(), &key.namespace, resource);
+    fetch_with(&ctx.client, resource, key).await
+}
+
+pub async fn fetch_with(client: &kube::Client, resource: &ApiResource, key: &Key) -> Result<Option<Value>> {
+    let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), &key.namespace, resource);
     let found = api.get_opt(&key.name).await.with_context(|| format!("could not read {} {}/{}", resource.kind, key.namespace, key.name))?;
     found.map(|object| serde_json::to_value(object).with_context(|| format!("could not read {} {}/{}", resource.kind, key.namespace, key.name))).transpose()
 }
@@ -286,7 +356,7 @@ pub struct Release {
 }
 
 impl Release {
-    fn merged(&self) -> Value {
+    pub fn merged(&self) -> Value {
         let mut merged = Value::Object(serde_json::Map::new());
         for source in &self.sources {
             merge(&mut merged, &source.values);
@@ -294,12 +364,21 @@ impl Release {
         merged
     }
 
-    fn defining(&self, pointer: &str) -> Option<&str> {
+    pub fn defining(&self, pointer: &str) -> Option<&str> {
         self.sources.iter().rev().find(|source| source.values.pointer(pointer).is_some_and(|value| !value.is_null())).map(|source| source.path.as_str())
     }
 
     fn location(&self, form: LocationForm, path: &str, values_path: Option<String>) -> Location {
         Location { platform: self.platform.into(), form, path: path.into(), owner: Some(self.owner.clone()), values_path, chart: self.chart.clone() }
+    }
+
+    pub fn source_locations(&self) -> Vec<Location> {
+        let mut locations = Vec::new();
+        let paths = self.sources.iter().map(|source| source.path.as_str()).chain([self.fallback.as_str(), self.overrides.as_str()]);
+        for path in paths {
+            extend_unique(&mut locations, vec![self.location(LocationForm::HelmValues, path, None)]);
+        }
+        locations
     }
 
     fn app_template(&self, labels: &Labels) -> bool {
@@ -374,6 +453,9 @@ struct Container {
 fn app_template_locations(release: &Release, workload: &WorkloadRef, labels: &Labels, image: Option<&ImageRef>) -> Vec<Location> {
     let merged = release.merged();
     let Some(controller) = controller_of(&merged, &release.name, workload, labels) else {
+        if workload.container.is_none() && image.is_none() {
+            return vec![release.location(LocationForm::HelmValues, &release.fallback, None)];
+        }
         return Vec::new();
     };
     let base = vec!["controllers".to_string(), controller.clone()];
@@ -682,9 +764,9 @@ pub fn flux_release(files: &Files, directory: Option<&str>, live: &Value) -> Opt
     Some(FluxRelease { release: Release { platform: PLATFORM, name: release_name, owner, chart, sources, fallback, overrides: path }, chart_source })
 }
 
-async fn live_chart(ctx: &Context, source: &ChartSource) -> Option<ChartRef> {
+async fn live_chart_with(client: &kube::Client, source: &ChartSource) -> Option<ChartRef> {
     let resource = source_resource(&source.kind)?;
-    match fetch(ctx, &resource, &source.key).await {
+    match fetch_with(client, &resource, &source.key).await {
         Ok(found) => found.and_then(|document| chart_from(source, &document, None)),
         Err(error) => {
             warn!(source = %source.key.name, error = %format!("{error:#}"), "chart source could not be read");
@@ -702,23 +784,64 @@ async fn helm_locations(
     image: Option<&ImageRef>,
     defaults: &mut Defaults,
 ) -> Result<Vec<Location>> {
-    let Some(live) = fetch(ctx, &helm_releases(), key).await? else {
+    let Some(resolved) = resolve(&ctx.client, &snapshot.files, key).await? else {
         return Ok(Vec::new());
+    };
+    Ok(release_locations(&resolved.found.release, workload, labels, image, defaults).await)
+}
+
+pub struct Resolved {
+    pub live: Value,
+    pub directory: Option<String>,
+    pub found: FluxRelease,
+    pub namespace: String,
+}
+
+impl Resolved {
+    pub fn reload(&self, files: &Files) -> Option<FluxRelease> {
+        flux_release(files, self.directory.as_deref(), &self.live)
+    }
+
+    pub fn live_renderers(&self) -> Vec<Value> {
+        renderers(&self.live)
+    }
+}
+
+pub fn renderers(release: &Value) -> Vec<Value> {
+    release.pointer("/spec/postRenderers").and_then(Value::as_array).cloned().unwrap_or_default()
+}
+
+pub fn git_document(files: &Files, release: &Release) -> Option<Value> {
+    let namespace = release.owner.namespace.as_deref();
+    find_document(files, Some(parent(&release.overrides)), "HelmRelease", &release.owner.name, namespace).map(|(_, document)| document)
+}
+
+pub fn release_namespace(live: &Value) -> String {
+    ["/status/history/0/namespace", "/spec/targetNamespace", "/metadata/namespace"]
+        .iter()
+        .find_map(|pointer| text(live, pointer).filter(|namespace| !namespace.is_empty()))
+        .unwrap_or("default")
+        .to_string()
+}
+
+pub async fn resolve(client: &kube::Client, files: &Files, key: &Key) -> Result<Option<Resolved>> {
+    let Some(live) = fetch_with(client, &helm_releases(), key).await? else {
+        return Ok(None);
     };
     let directory = match owner_key(&labels_of(&live), KUSTOMIZE_LABELS) {
-        Some(kustomization) => kustomization_directory(ctx, &kustomization).await?,
+        Some(kustomization) => fetch_with(client, &kustomizations(), &kustomization).await?.and_then(|found| normalize(text(&found, "/spec/path").unwrap_or_default())),
         None => None,
     };
-    let Some(found) = flux_release(&snapshot.files, directory.as_deref(), &live) else {
-        return Ok(Vec::new());
+    let Some(mut found) = flux_release(files, directory.as_deref(), &live) else {
+        return Ok(None);
     };
-    let mut release = found.release;
-    if release.chart.is_none()
+    if found.release.chart.is_none()
         && let Some(source) = &found.chart_source
     {
-        release.chart = live_chart(ctx, source).await;
+        found.release.chart = live_chart_with(client, source).await;
     }
-    Ok(release_locations(&release, workload, labels, image, defaults).await)
+    let namespace = release_namespace(&live);
+    Ok(Some(Resolved { live, directory, found, namespace }))
 }
 
 pub struct Wanted {
@@ -853,12 +976,14 @@ struct Owners {
 
 async fn owners(ctx: &Context, workloads: &[WorkloadRef]) -> Result<Owners> {
     let mut owners = Owners::default();
+    let mut releases = Releases::default();
     for workload in unique(workloads) {
         let Some(meta) = workload_meta(ctx, workload).await? else {
             continue;
         };
         let labels = meta.labels.unwrap_or_default();
-        if let Some(release) = owner_key(&labels, HELM_LABELS) {
+        let annotations = meta.annotations.unwrap_or_default();
+        if let Some(release) = releases.owner(&ctx.client, &labels, &annotations).await? {
             if !owners.releases.contains(&release)
                 && let Some(live) = fetch(ctx, &helm_releases(), &release).await?
                 && let Some(kustomization) = owner_key(&labels_of(&live), KUSTOMIZE_LABELS)
@@ -1549,5 +1674,46 @@ spec:
         assert_eq!(source_resource("ExternalArtifact").map(|resource| resource.plural), Some("externalartifacts".into()));
         assert_eq!(source_resource("ArtifactGenerator").map(|resource| resource.api_version), Some("source.extensions.fluxcd.io/v1beta1".into()));
         assert!(source_resource("Unknown").is_none());
+    }
+
+    #[test]
+    fn helm_workloads_map_to_their_release_by_labels_or_annotations() {
+        let flux_labels = labels(&[("helm.toolkit.fluxcd.io/name", "loki"), ("helm.toolkit.fluxcd.io/namespace", "monitoring")]);
+        assert_eq!(helm_owner(&flux_labels, &Labels::new(), &[]), Some(Key::new("monitoring", "loki")));
+        let annotated = labels(&[(HELM_ANNOTATIONS.0, "operator"), (HELM_ANNOTATIONS.1, "observability")]);
+        assert!(helm_annotated(&annotated));
+        assert!(!helm_annotated(&labels(&[(HELM_ANNOTATIONS.0, "operator")])));
+        let tracked = json!({"metadata": {"name": "operator-release", "namespace": "flux-apps"}, "status": {"history": [{"name": "operator", "namespace": "observability"}]}});
+        let renamed = json!({"metadata": {"name": "other", "namespace": "observability"}, "spec": {"releaseName": "operator"}});
+        let targeted = json!({"metadata": {"name": "operator", "namespace": "flux-apps"}, "spec": {"targetNamespace": "observability"}});
+        let plain = json!({"metadata": {"name": "operator", "namespace": "observability"}});
+        assert_eq!(helm_owner(&Labels::new(), &annotated, &[tracked.clone(), plain.clone()]), Some(Key::new("flux-apps", "operator-release")));
+        assert_eq!(helm_owner(&Labels::new(), &annotated, &[renamed]), Some(Key::new("observability", "other")));
+        assert_eq!(helm_owner(&Labels::new(), &annotated, &[targeted.clone()]), None);
+        let prefixed = labels(&[(HELM_ANNOTATIONS.0, "observability-operator"), (HELM_ANNOTATIONS.1, "observability")]);
+        assert_eq!(helm_owner(&Labels::new(), &prefixed, &[targeted]), Some(Key::new("flux-apps", "operator")));
+        assert_eq!(helm_owner(&Labels::new(), &annotated, &[plain]), Some(Key::new("observability", "operator")));
+        let stale = json!({"metadata": {"name": "operator", "namespace": "observability"}, "status": {"history": [{"name": "operator", "namespace": "elsewhere"}]}});
+        assert_eq!(helm_owner(&Labels::new(), &annotated, &[stale]), None);
+        assert_eq!(helm_owner(&Labels::new(), &annotated, &[]), None);
+        assert_eq!(helm_owner(&Labels::new(), &Labels::new(), &[tracked]), None);
+    }
+
+    #[test]
+    fn chart_default_names_still_resolve_to_the_release() {
+        let release = kodi();
+        let defaulted = workload("Deployment", "ai", "kodi-mcp-chart-default", None);
+        let found = app_template_locations(&release, &defaulted, &Labels::new(), None);
+        let helmrelease = format!("{APP}/helmrelease.yaml");
+        assert_eq!(values_paths(&found), [(helmrelease.as_str(), "")]);
+        assert!(app_template_locations(&release, &defaulted, &Labels::new(), Some(&image("ghcr.io/example/exporter"))).is_empty());
+        let sources = release.source_locations();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].path, helmrelease);
+        assert_eq!(sources[0].owner.as_ref().map(|owner| owner.name.as_str()), Some("kodi-mcp"));
+        assert_eq!(release_namespace(&live_release("ai", "kodi-mcp")), "ai");
+        assert_eq!(release_namespace(&json!({"metadata": {"namespace": "flux-apps"}, "spec": {"targetNamespace": "media"}})), "media");
+        assert_eq!(renderers(&json!({"spec": {"postRenderers": [{"kustomize": {}}]}})).len(), 1);
+        assert!(git_document(&kodi_files(), &release).is_some());
     }
 }

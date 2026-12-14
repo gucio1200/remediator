@@ -1,5 +1,5 @@
 mod argocd;
-mod flux;
+pub mod flux;
 
 use async_trait::async_trait;
 

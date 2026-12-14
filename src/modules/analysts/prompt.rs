@@ -4,7 +4,7 @@ use anyhow::{Context as _, bail, ensure};
 use serde_json::{Value, json};
 
 use super::Request;
-use crate::api::{ActionKind, Advisory, Decision, Evidence, Location, RemediationOption, RemediationPolicy, Research, Risk, RuntimeFacts, ValueChange};
+use crate::api::{ActionKind, Advisory, AllowedKey, Decision, Evidence, KeyScope, Location, RemediationOption, RemediationPolicy, Research, Risk, RuntimeFacts, ValueChange};
 use crate::tools::sanitize;
 
 pub const PROMPT_LIMIT: usize = 24_000;
@@ -129,6 +129,12 @@ pub fn check_change(change: &ValueChange, option: &RemediationOption) -> anyhow:
     ensure!(found.is_empty(), "{key} is not safe to publish: it has {}", found.join(", "));
     let found = sanitize::public_text(&change.value);
     ensure!(found.is_empty(), "the value for {key} is not safe to publish: it has {}", found.join(", "));
+    if option.changes.iter().any(|own| same_place(own, change) && own.value.trim() == change.value.trim()) {
+        return Ok(());
+    }
+    if !option.allowed_keys.is_empty() {
+        return within(change, &option.allowed_keys);
+    }
     if !option.changes.is_empty() {
         return offered(change, option);
     }
@@ -136,6 +142,75 @@ pub fn check_change(change: &ValueChange, option: &RemediationOption) -> anyhow:
     let allowed = setting(&change.key).with_context(|| format!("{key} is not a security context or persistence setting the analyst may change"))?;
     ensure!(allowed.accepts(value), "{key} accepts only {}, not {}", allowed.describe(), clip(value, NAME_LIMIT));
     Ok(())
+}
+
+fn same_place(own: &ValueChange, change: &ValueChange) -> bool {
+    own.file == change.file && own.document == change.document && own.key == change.key
+}
+
+fn within(change: &ValueChange, allowed_keys: &[AllowedKey]) -> anyhow::Result<()> {
+    let key = clip(&change.key, NAME_LIMIT);
+    let value = change.value.trim();
+    let mut refusal = None;
+    for allowed in allowed_keys.iter().filter(|allowed| allowed.file == change.file && allowed.document == change.document) {
+        let rest = if change.key == allowed.key {
+            ""
+        } else {
+            match change.key.strip_prefix(allowed.key.as_str()).and_then(|rest| rest.strip_prefix('.')) {
+                Some(rest) => rest,
+                None => continue,
+            }
+        };
+        let Some(rule) = scoped(allowed.scope, rest) else {
+            continue;
+        };
+        if rule.accepts(value) {
+            return Ok(());
+        }
+        refusal = Some(format!("{key} accepts only {}, not {}", rule.describe(), clip(value, NAME_LIMIT)));
+    }
+    bail!(refusal.unwrap_or_else(|| format!("{key} is not a security context or persistence setting the analyst may change")))
+}
+
+fn scoped(scope: KeyScope, rest: &str) -> Option<Allowed> {
+    let parts: Vec<(&str, &str)> = if rest.is_empty() { Vec::new() } else { rest.split('.').map(|part| part.find('[').map_or((part, ""), |at| part.split_at(at))).collect() };
+    let names: Vec<&str> = parts.iter().map(|(name, _)| *name).collect();
+    let last = parts.last().map_or("", |(_, brackets)| *brackets);
+    let plain = parts.iter().all(|(_, brackets)| brackets.is_empty());
+    match scope {
+        KeyScope::PodField => rest.is_empty().then_some(Allowed::Exactly("false")),
+        KeyScope::NetworkPolicy => (plain && names == ["enabled"]).then_some(Allowed::Exactly("true")),
+        KeyScope::Persistence => persistence(&parts),
+        KeyScope::PodSecurityContext | KeyScope::CommonSecurityContext if plain => match names.as_slice() {
+            ["runAsNonRoot"] | ["enabled"] => Some(Allowed::Exactly("true")),
+            ["runAsUser" | "runAsGroup"] => Some(Allowed::Id),
+            ["fsGroup"] if scope == KeyScope::PodSecurityContext => Some(Allowed::Id),
+            ["seccompProfile", "type"] => Some(Allowed::Exactly("RuntimeDefault")),
+            _ => None,
+        },
+        KeyScope::ContainerSecurityContext => {
+            if let ["capabilities", "drop"] = names.as_slice() {
+                return match last {
+                    "" => Some(Allowed::DropList),
+                    "[+]" => Some(Allowed::Capability),
+                    index if position(index) => Some(Allowed::Exactly("ALL")),
+                    _ => None,
+                };
+            }
+            if !plain {
+                return None;
+            }
+            match names.as_slice() {
+                ["allowPrivilegeEscalation" | "privileged"] => Some(Allowed::Exactly("false")),
+                ["readOnlyRootFilesystem" | "runAsNonRoot"] | ["enabled"] => Some(Allowed::Exactly("true")),
+                ["runAsUser" | "runAsGroup"] => Some(Allowed::Id),
+                ["seccompProfile", "type"] => Some(Allowed::Exactly("RuntimeDefault")),
+                ["capabilities", "add"] => Some(Allowed::Exactly("[]")),
+                _ => None,
+            }
+        }
+        KeyScope::PodSecurityContext | KeyScope::CommonSecurityContext => None,
+    }
 }
 
 fn key_findings(key: &str) -> Vec<String> {
@@ -292,7 +367,8 @@ fn system(policy: &RemediationPolicy) -> String {
         "- Choose Wait when the fix is not released yet or the change is too risky now.".to_string(),
         format!("- Choose Exception only when no fix exists and runtime evidence shows the vulnerable packages are not loaded; then set exceptionDays to at most {days} and write a justification."),
         format!("- Only an option with requiresAnalyst takes changes: propose concrete changes limited to that option's files, which must be location paths, at most {MAX_CHANGES} of them. key is a dot path such as spec.values.securityContext.runAsNonRoot, with [N] for a list item by position, [name=x] for the list item named x and a trailing [+] to append to a list. value is the new YAML value as text, at most {MAX_VALUE} characters. document is null unless the option's own changes name one. Every other option gets an empty changes list."),
-        "- When the chosen option lists its own changes, use only those changes and copy each one you keep with its file, document, key and value unchanged.".to_string(),
+        "- When the chosen option lists its own changes and no allowedKeys, use only those changes and copy each one you keep with its file, document, key and value unchanged.".to_string(),
+        "- When the chosen option lists allowedKeys, a render of the chart proved that each of those keys controls a setting. Keep any of the option's own changes unchanged and add changes only below an allowed key, in its file and document: below a ContainerSecurityContext key allowPrivilegeEscalation false, privileged false, readOnlyRootFilesystem true, runAsNonRoot true, runAsUser and runAsGroup a numeric id from 1, seccompProfile.type RuntimeDefault, capabilities.drop a list that contains ALL, capabilities.add [] and enabled true; below a PodSecurityContext key runAsNonRoot true, runAsUser, runAsGroup and fsGroup a numeric id from 1, seccompProfile.type RuntimeDefault and enabled true; below a CommonSecurityContext key, which the chart copies into both the pod and its containers, the same without fsGroup; a PodField key itself false; below a Persistence key <name>.type emptyDir and the mount fields below; below a NetworkPolicy key enabled true. Set readOnlyRootFilesystem, capabilities and seccompProfile only where the runtime facts and the notes show the workload does not need what they take away.".to_string(),
         "- Otherwise change only these settings and only to these values: securityContext allowPrivilegeEscalation false, privileged false, readOnlyRootFilesystem true, runAsNonRoot true, runAsUser and runAsGroup a numeric id from 1, capabilities.drop a list that contains ALL or one capability name appended with [+], capabilities.add [], seccompProfile.type RuntimeDefault; automountServiceAccountToken, hostNetwork, hostPID and hostIPC false; persistence.<name>.type emptyDir and, for globalMounts[N] or advancedMounts.<controller>.<container>[N] of a persistence entry, path an absolute path and readOnly true. Never set a whole mapping.".to_string(),
         "- risk is how likely the change is to break the workload: Low, Medium or High.".to_string(),
         "- breakingChanges lists the breaking changes from the release notes that affect this target.".to_string(),
@@ -381,6 +457,12 @@ fn option_facts(option: &RemediationOption, budget: &Budget) -> Value {
             "key": change.key,
             "value": clip(&change.value, budget.text),
             "reason": clip(&change.reason, budget.text),
+        })).collect::<Vec<_>>(),
+        "allowedKeys": option.allowed_keys.iter().take(budget.items).map(|allowed| json!({
+            "file": allowed.file,
+            "document": allowed.document,
+            "key": allowed.key,
+            "scope": allowed.scope,
         })).collect::<Vec<_>>(),
     })
 }
@@ -845,6 +927,89 @@ mod tests {
         assert!(address.is_some_and(|text| text.contains("the IP address 192.0.2.10")));
         let unsafe_key = error("spec.values.persistence.CVE-2099-0001.type", "emptyDir");
         assert!(unsafe_key.is_some_and(|text| text.contains("is not safe to publish: it has CVE id CVE-2099-0001")));
+    }
+
+    #[test]
+    fn chart_proven_keys_open_upstream_layouts() {
+        let allowed = |key: &str, scope: KeyScope| AllowedKey { file: VALUES.into(), document: Some("HelmRelease/loki".into()), key: key.into(), scope };
+        let mut offering = option("harden-review:seccomp", ActionKind::Hardening, true, 15);
+        offering.changes = vec![ValueChange { document: Some("HelmRelease/loki".into()), value: "RuntimeDefault".into(), ..change("spec.values.loki.podSecurityContext.seccompProfile.type") }];
+        offering.allowed_keys = vec![
+            allowed("spec.values.loki.containerSecurityContext", KeyScope::ContainerSecurityContext),
+            allowed("spec.values.gateway.containerSecurityContext", KeyScope::ContainerSecurityContext),
+            allowed("spec.values.loki.podSecurityContext", KeyScope::PodSecurityContext),
+            allowed("spec.values.containerSecurityContext", KeyScope::ContainerSecurityContext),
+            allowed("spec.values.serviceAccount.automountServiceAccountToken", KeyScope::PodField),
+            allowed("spec.values.networkPolicy", KeyScope::NetworkPolicy),
+            allowed("spec.values.persistence", KeyScope::Persistence),
+        ];
+        let research = research(vec![offering]);
+        let policy = policy();
+        let check = |key: &str, value: &str| {
+            let answer = Decision {
+                changes: vec![ValueChange { document: Some("HelmRelease/loki".into()), value: value.into(), ..change(key) }],
+                ..decision("harden-review:seccomp", ActionKind::Hardening)
+            };
+            validate(answer, &research, &policy).err().map(|error| format!("{error:#}"))
+        };
+        for (key, value) in [
+            ("spec.values.loki.podSecurityContext.seccompProfile.type", "RuntimeDefault"),
+            ("spec.values.loki.containerSecurityContext.seccompProfile.type", "RuntimeDefault"),
+            ("spec.values.gateway.containerSecurityContext.seccompProfile.type", "RuntimeDefault"),
+            ("spec.values.containerSecurityContext.seccompProfile.type", "RuntimeDefault"),
+            ("spec.values.containerSecurityContext.allowPrivilegeEscalation", "false"),
+            ("spec.values.containerSecurityContext.readOnlyRootFilesystem", "true"),
+            ("spec.values.containerSecurityContext.capabilities.drop", "[ALL]"),
+            ("spec.values.containerSecurityContext.capabilities.drop[+]", "ALL"),
+            ("spec.values.containerSecurityContext.enabled", "true"),
+            ("spec.values.loki.podSecurityContext.runAsNonRoot", "true"),
+            ("spec.values.loki.podSecurityContext.fsGroup", "10001"),
+            ("spec.values.serviceAccount.automountServiceAccountToken", "false"),
+            ("spec.values.networkPolicy.enabled", "true"),
+            ("spec.values.persistence.tmp.type", "emptyDir"),
+        ] {
+            assert_eq!(check(key, value), None, "{key} = {value}");
+        }
+        for (key, value) in [
+            ("spec.values.loki.containerSecurityContext.allowPrivilegeEscalation", "true"),
+            ("spec.values.loki.containerSecurityContext.capabilities.add", "[NET_ADMIN]"),
+            ("spec.values.loki.podSecurityContext.runAsUser", "0"),
+            ("spec.values.loki.podSecurityContext.fsGroup", "root"),
+            ("spec.values.serviceAccount.automountServiceAccountToken", "true"),
+            ("spec.values.networkPolicy.enabled", "false"),
+            ("spec.values.loki.podSecurityContext.seccompProfile.type", "Unconfined"),
+        ] {
+            assert!(check(key, value).is_some_and(|text| text.contains(" accepts only ")), "{key} = {value}");
+        }
+        for key in [
+            "spec.values.loki.containerSecurityContext",
+            "spec.values.loki.containerSecurityContextExtra.privileged",
+            "spec.values.loki.podSecurityContext.allowPrivilegeEscalation",
+            "spec.values.loki.podSecurityContext.sysctls[0].name",
+            "spec.values.loki.containerSecurityContext.seLinuxOptions.type",
+            "spec.values.sidecar.securityContext.seccompProfile.type",
+            "spec.values.networkPolicy.egress.enabled",
+            "spec.values.serviceAccount.automountServiceAccountToken.extra",
+            "spec.values.persistence.host.hostPath",
+            "spec.values.loki.image.tag",
+        ] {
+            assert!(check(key, "false").is_some_and(|text| text.contains("is not a security context or persistence setting")), "{key}");
+        }
+        let other_file = Decision {
+            changes: vec![ValueChange { file: "k8s/apps/other/values.yaml".into(), document: Some("HelmRelease/loki".into()), value: "RuntimeDefault".into(), ..change("spec.values.containerSecurityContext.seccompProfile.type") }],
+            ..decision("harden-review:seccomp", ActionKind::Hardening)
+        };
+        assert!(validate(other_file, &research, &policy).is_err());
+        let other_document = Decision {
+            changes: vec![ValueChange { document: None, value: "RuntimeDefault".into(), ..change("spec.values.containerSecurityContext.seccompProfile.type") }],
+            ..decision("harden-review:seccomp", ActionKind::Hardening)
+        };
+        assert!(format!("{:#}", validate(other_document, &research, &policy).unwrap_err()).contains("is not a security context or persistence setting"));
+        let request = request(&research, &policy);
+        let prompt: Value = serde_json::from_str(&request.prompt).unwrap();
+        assert_eq!(prompt["options"][0]["allowedKeys"][0]["key"], "spec.values.loki.containerSecurityContext");
+        assert_eq!(prompt["options"][0]["allowedKeys"][0]["scope"], "ContainerSecurityContext");
+        assert!(request.system.contains("allowedKeys"));
     }
 
     #[test]

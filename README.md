@@ -12,8 +12,8 @@ Finding -> Remediation -> Research -> Analysis -> Patch -> Proposal -> Verificat
 
 | Step | What happens |
 |------|--------------|
-| Finding | A source module reports vulnerable images or failed posture controls, with the workloads that run them. |
-| Remediation | One per image repository or workload. It drives the steps below and keeps the phase history. |
+| Finding | A source module reports vulnerable images, failed posture controls or settings a Helm release leaves open, with the workloads that run them. |
+| Remediation | One per image repository, workload or Helm release. It drives the steps below and keeps the phase history. |
 | Research | Evidence (scans, locations in the repository) and ranked options from the action modules. |
 | Analysis | Optional. An LLM analyst picks one researched option; without analysts the best-ranked option that needs no judgment is used. |
 | Patch | Only for an image patch: a Kubernetes Job runs Copa against a rootless BuildKit, pushes and signs the patched image, and the operator scans it before and after. |
@@ -83,7 +83,7 @@ Every capability sits behind a trait in `src/modules/<kind>/mod.rs`.
 
 | Kind | Modules | Trait | Registered in |
 |------|---------|-------|---------------|
-| Sources | Kubescape | `Source` | `sources/mod.rs` `all()` |
+| Sources | Kubescape, values audit | `Source` | `sources/mod.rs` `all()` |
 | Platforms | Flux, Argo CD | `Platform` | `platforms/mod.rs` `all()`; `select()` picks by `platform` |
 | Actions | image bump, image patch, values override, chart bump, hardening, network policy, exception, wait | `ActionModule` | `actions/mod.rs` `all()` |
 | Analysts | OpenAI-compatible, kagent A2A | `Analyst` | `analysts/mod.rs` `build()` |
@@ -94,6 +94,15 @@ Every capability sits behind a trait in `src/modules/<kind>/mod.rs`.
 The network policy action builds the policy from the workload's Kubescape container profiles with a Rust port of the Kubescape storage generator, so it also works when the storage serves no `GeneratedNetworkPolicy` (`storage.disableVirtualCRDs`). It reads each profile by name in the workload's namespace and proposes nothing when a profile is larger than 5 MiB or the profiles record more than 1,000 neighbors, 10,000 ports or 10,000 addresses. The port and its fixtures are under the Apache License 2.0; see `src/modules/actions/network_policy/NOTICE`.
 
 Research takes its runtime evidence from the same profiles: it lists them by the workload label, which returns metadata only, and reads the newest profile of each container by name, at most 5 MiB. When a profile is larger or cannot be read, the research records no runtime facts and says why in its message.
+
+The values audit source reads every Flux HelmRelease and the workloads in its inventory, and reports one finding per workload whose pod or containers miss a setting of the Pod Security restricted profile or common hardening: `seccompProfile.type: RuntimeDefault`, `runAsNonRoot`, a non-zero `runAsUser` and `runAsGroup`, `allowPrivilegeEscalation: false`, not privileged, `capabilities.drop: [ALL]`, `readOnlyRootFilesystem`, no service account token, no host namespaces, host paths or host ports, and resource requests with a memory limit. The finding targets the release, so all workloads of a release share one Remediation, and the hardening action, which then leaves Helm-released workloads to it, researches them together:
+
+- It pulls the chart, renders it with its `values.yaml` and the release values from the repository, the way Flux merges them, and runs the live post-renderers.
+- It finds candidate keys in `values.yaml`, `values.schema.json` and the release values: security context maps (`securityContext`, `podSecurityContext`, `<component>.containerSecurityContext` and per-component maps below them), pod fields such as `automountServiceAccountToken`, `networkPolicy.enabled` switches and `persistence`. It renders each candidate with test values and keeps only keys that change the rendered security settings of the release's workloads and nothing else.
+- It changes a setting only where the container profile is complete and shows the workload does not need what the setting takes away: no syscall RuntimeDefault blocks, no setuid helper, only default capabilities (the ones it uses are added back), writes only to volumes or `/tmp` (then with an emptyDir on `/tmp`), and no API server traffic or token reads before the token goes. A container that runs as a non-zero user without privilege escalation can never use a capability, so it loses all of them, including its `capabilities.add` entries, whatever the profile shows. Other workloads wait for their profile or go to an analyst with the reason.
+- It prefers pod-level keys for `seccompProfile` and `runAsNonRoot`, keys outside YAML anchors and merge keys, and keys the release already sets. Every change is written to the repository copy, rendered again and kept only when the new render shows exactly the intended settings on the intended containers.
+- A setting no values key controls becomes one `spec.postRenderers` Kustomize patch per workload in the HelmRelease, unless the live HelmRelease has post-renderers its file does not have.
+- The research offers the verified changes as one option without an analyst, and an analyst option that may also set the keys the renders proved, each limited to its scope: container or pod security context fields, pod fields, network policy switches or `persistence` emptyDirs.
 
 To add a module:
 
@@ -119,6 +128,8 @@ One `RemediationPolicy` per operator, named by the `POLICY` setting (chart value
 | `sources.kubescape.vulnerabilities` | `true` | Image vulnerability findings. |
 | `sources.kubescape.posture` | `true` | Failed posture controls. |
 | `sources.kubescape.postureMinimumSeverity` | `Medium` | Lowest control severity that counts. |
+| `sources.valuesAudit.enabled` | `true` | Audit the security settings of every Flux HelmRelease; workloads of these releases get no hardening of their own. |
+| `sources.valuesAudit.seccompDefault` | `false` | The nodes run the kubelet with `seccompDefault`, so a container without a seccomp profile already gets RuntimeDefault; the audit then neither reports nor sets seccomp profiles. |
 | `sources.excludeNamespaces` | `[]` | Workloads in these namespaces are ignored. |
 | `actions.imageBump`, `imagePatch`, `chartBump`, `valuesImageOverride`, `hardening`, `networkPolicy`, `exception` | `Propose` | `Disabled`, `DryRun` or `Propose`. `dryRun: true` turns every `Propose` into `DryRun`; `imagePatch` stays off without `patching`; `exception` stays `DryRun` without `applyExceptions`. |
 | `actions.applyExceptions` | `false` | Opt-in to apply exceptions in the cluster without a review; until then an exception the analyst picks only shows in the Remediation status. |
@@ -181,7 +192,7 @@ Operator settings are environment variables; the chart sets `POLICY`, `CONTROLLE
 - Dry run by default: nothing reaches the repository until `dryRun: false`.
 - Gate checks: every proposal is re-applied on the latest base branch and each check lands in `status.gate`; a failed check blocks the pull request.
 - Public repositories: pull request titles and bodies say only what changes, built from image and chart names, versions, workload names, setting keys and release-note links. Image bumps, patches, overrides and hardening check each field against a grammar, and hardening shows settings and values as inline code, so they cannot mention people or add links. A sanitizer that strips invisible characters and normalizes Unicode then screens titles, bodies, branch names and added lines for advisory ids, severity words and counts, IP addresses and internal hostnames, which stay in the in-cluster status.
-- Analyst changes only tighten: a change an option offers comes back with its offered value, and other hardening changes must match an allow-list per setting, such as `privileged: false`, `allowPrivilegeEscalation: false`, `runAsUser` from 1, `capabilities.drop` with `ALL`, `seccompProfile.type: RuntimeDefault` or `persistence.<name>.type: emptyDir`; mappings and other keys are refused.
+- Analyst changes only tighten: a change an option offers comes back with its offered value, and other hardening changes must sit under a key the chart renders proved for that scope (or, without such keys, match a setting name) and match an allow-list per setting, such as `privileged: false`, `allowPrivilegeEscalation: false`, `runAsUser` from 1, `capabilities.drop` with `ALL`, `seccompProfile.type: RuntimeDefault` or `persistence.<name>.type: emptyDir`; mappings and other keys are refused.
 - Nothing merges by itself: the operator opens pull requests and a person merges them; a failed rollout gets a revert pull request, which also waits for review.
 - Exceptions stay in the cluster: the exception action applies a Kubescape `ClusterSecurityException` labelled `remediation.gucio1200.github.io/remediation=<name>`, with an expiry of at most `limits.exceptionMaxDays`, and never commits it. The chart grants that only with `exceptions.enabled=true`, and the operator applies one only with `actions.applyExceptions: true`. An exception also needs Kubescape relevancy data with no relevant critical or high findings, and a complete runtime profile in which no serious OS package is loaded; packages outside the OS always count as loaded.
 - Least privilege: read-only access to workloads, network objects, GitOps objects and Kubescape results; writes only to its own resources and events in its namespace; Secrets only by name.
@@ -228,7 +239,10 @@ helm show crds oci://ghcr.io/gucio1200/charts/remediator --version <version> | k
 docker build -t remediator .
 docker run --rm remediator crds
 docker run --rm -v "<gitops checkout>:/repo:ro" remediator plan --image ghcr.io/example/app:1.0.0@sha256:<digest> --repo /repo
+docker run --rm -v "<gitops checkout>:/repo:ro" remediator audit --repo /repo --release <namespace>/<helmrelease>
 ```
+
+`audit` prints what the values audit finds and proposes for each release; `--cluster` reads the live HelmRelease and the container profiles with the current kubeconfig, otherwise it assumes no runtime evidence.
 
 `.github/workflows/ci.yaml` runs `cargo test` and the CRD drift check on pull requests. Pushes to `main` publish `ghcr.io/<owner>/remediator:<short sha>` and `:main`, signed keyless with cosign, and the chart to `oci://ghcr.io/<owner>/charts/remediator` with the image digest pinned. Each build publishes the chart as `Chart.yaml`'s major and minor plus the workflow run number, so every version is new and Renovate can follow it.
 
