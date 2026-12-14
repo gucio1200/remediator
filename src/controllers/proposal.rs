@@ -126,6 +126,7 @@ fn keep(status: &mut ProposalStatus, pull: PullRequestRef, wait: Option<Duration
     let reason = status.message.take().unwrap_or_default();
     status.message = Some(short(&format!("PR #{} keeps the previous change: {reason}", pull.number)));
     status.pull_request = Some(pull);
+    status.earlier_change = true;
     wait.or(Some(POLL))
 }
 

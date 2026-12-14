@@ -84,6 +84,8 @@ pub struct ProposalStatus {
     pub diff: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<PullRequestRef>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub earlier_change: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

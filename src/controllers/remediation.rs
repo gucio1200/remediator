@@ -667,6 +667,10 @@ impl<'a> Orchestrator<'a> {
                 }
                 self.transition(Phase::Proposed, format!("{pull} {state}"));
             }
+            ProposalPhase::Merged if status.earlier_change => {
+                let pull = number.map(|number| format!("PR #{number}")).unwrap_or_else(|| "PR".into());
+                return self.restart(format!("{pull} merged with an earlier change, checking the findings again")).await;
+            }
             ProposalPhase::Merged => {
                 let chosen = self.chosen();
                 let planned = self
@@ -1166,6 +1170,7 @@ mod tests {
     struct Repository {
         files: Files,
         own: Option<PullRequestRef>,
+        merged: bool,
         proposed: Mutex<Vec<Draft>>,
     }
 
@@ -1191,7 +1196,8 @@ mod tests {
         async fn pull_request(&self, number: u64) -> anyhow::Result<PullRequestState> {
             anyhow::ensure!(number == 7, "pull request {number} is not known");
             let url = "https://github.com/example/gitops/pull/7".into();
-            Ok(PullRequestState { number, url, state: PullState::Open, draft: true, head_sha: "c0ffee".into(), merged_sha: None, checks: Checks::Pending })
+            let state = if self.merged { PullState::Merged } else { PullState::Open };
+            Ok(PullRequestState { number, url, state, draft: true, head_sha: "c0ffee".into(), merged_sha: self.merged.then(|| "c0ffee".into()), checks: Checks::Pending })
         }
 
         async fn ready(&self, _number: u64) -> anyhow::Result<()> {
@@ -1634,35 +1640,42 @@ mod tests {
         PullRequestRef { number: 7, url: "https://github.com/example/gitops/pull/7".into(), checks: "pending".into(), ..PullRequestRef::default() }
     }
 
-    fn superseded(case: &Case) -> Arc<Repository> {
+    fn followed(phase: ProposalPhase, earlier_change: bool) -> ProposalStatus {
+        let message = Some("PR #7 waits for checks".into());
+        ProposalStatus { observed_generation: Some(2), phase, message, pull_request: Some(opened()), earlier_change, ..ProposalStatus::default() }
+    }
+
+    fn superseded(case: &Case, status: ProposalStatus) -> Arc<Repository> {
         case.settle(Phase::Proposing, "Checking the change before opening a pull request");
-        let status = ProposalStatus { observed_generation: Some(2), phase: ProposalPhase::Draft, message: Some("PR #7 waits for checks".into()), pull_request: Some(opened()), ..ProposalStatus::default() };
         case.propose(false, 3, status);
         Arc::new(Repository { files: case.files.clone(), own: Some(opened()), ..Repository::default() })
     }
 
     #[tokio::test]
     async fn an_open_pull_request_gets_the_new_change_of_its_proposal() {
-        let mut case = Case::hardening();
-        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
-        let forge = superseded(&case);
-        let allowed = policy(false, |_| {});
-        case.evaluate(&allowed, forge.clone()).await;
-        let proposal = case.proposal();
-        let status = proposal.status.clone().unwrap_or_default();
-        assert_eq!((status.observed_generation, status.phase), (Some(3), ProposalPhase::Draft));
-        assert_eq!(status.pull_request.as_ref().map(|pull| pull.number), Some(7));
-        assert!(status.gate.iter().all(|check| check.passed), "{:?}", status.gate);
-        let drafts = forge.proposed.lock().unwrap().clone();
-        assert_eq!(drafts.len(), 1);
-        assert_eq!((drafts[0].branch.as_str(), drafts[0].title.as_str()), (proposal.spec.branch.as_str(), proposal.spec.title.as_str()));
-        let release = drafts[0].files.get(SONARR).cloned().flatten().unwrap_or_default();
-        assert!(release.contains("runAsUser: 568") && release.contains("allowPrivilegeEscalation: false"), "{release}");
+        for before in [followed(ProposalPhase::Draft, false), followed(ProposalPhase::Blocked, true)] {
+            let mut case = Case::hardening();
+            case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+            let forge = superseded(&case, before);
+            let allowed = policy(false, |_| {});
+            case.evaluate(&allowed, forge.clone()).await;
+            let proposal = case.proposal();
+            let status = proposal.status.clone().unwrap_or_default();
+            assert_eq!((status.observed_generation, status.phase), (Some(3), ProposalPhase::Draft));
+            assert_eq!(status.pull_request.as_ref().map(|pull| pull.number), Some(7));
+            assert!(!status.earlier_change);
+            assert!(status.gate.iter().all(|check| check.passed), "{:?}", status.gate);
+            let drafts = forge.proposed.lock().unwrap().clone();
+            assert_eq!(drafts.len(), 1);
+            assert_eq!((drafts[0].branch.as_str(), drafts[0].title.as_str()), (proposal.spec.branch.as_str(), proposal.spec.title.as_str()));
+            let release = drafts[0].files.get(SONARR).cloned().flatten().unwrap_or_default();
+            assert!(release.contains("runAsUser: 568") && release.contains("allowPrivilegeEscalation: false"), "{release}");
 
-        let (remediation, _) = case.reconcile(&allowed).await;
-        assert_eq!(remediation.phase, Some(Phase::Proposed));
-        assert_eq!(remediation.pull_request, Some(7));
-        assert_eq!(remediation.message.as_deref(), Some("PR #7 waits for checks"));
+            let (remediation, _) = case.reconcile(&allowed).await;
+            assert_eq!(remediation.phase, Some(Phase::Proposed));
+            assert_eq!(remediation.pull_request, Some(7));
+            assert_eq!(remediation.message.as_deref(), Some("PR #7 waits for checks"));
+        }
     }
 
     #[tokio::test]
@@ -1679,11 +1692,12 @@ mod tests {
         for (files, policy, phase, kept) in cases {
             let mut case = Case::hardening();
             case.files = files;
-            let forge = superseded(&case);
+            let forge = superseded(&case, followed(ProposalPhase::Draft, false));
             case.evaluate(&policy, forge.clone()).await;
             let status = case.proposal().status.unwrap_or_default();
             assert_eq!((status.observed_generation, status.phase), (Some(3), phase));
             assert_eq!(status.pull_request.as_ref().map(|pull| pull.number), Some(7));
+            assert!(status.earlier_change);
             let message = status.message.clone().unwrap_or_default();
             assert!(message.starts_with(kept), "{message}");
 
@@ -1696,13 +1710,33 @@ mod tests {
 
             case.evaluate(&policy, forge.clone()).await;
             let watched = case.proposal().status.unwrap_or_default();
-            assert_eq!((watched.phase, watched.message.as_deref()), (phase, Some(message.as_str())));
+            assert_eq!((watched.phase, watched.message.as_deref(), watched.earlier_change), (phase, Some(message.as_str()), true));
             assert_eq!(watched.pull_request.as_ref().map(|pull| (pull.number, pull.head_sha.as_str())), Some((7, "c0ffee")));
             let (ctx, _root) = case.connect(&policy, forge.clone()).await;
             Orchestrator::new(&ctx, &case.remediation()).clear_stale_proposal(&case.name).await.unwrap();
             assert_eq!(case.proposal().status.and_then(|status| status.pull_request).map(|pull| pull.number), Some(7));
             assert!(forge.proposed.lock().unwrap().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn a_merged_pull_request_with_an_earlier_change_checks_the_findings_again() {
+        let case = Case::hardening();
+        let forge = superseded(&case, followed(ProposalPhase::Draft, false));
+        let allowed = policy(false, |_| {});
+        case.evaluate(&allowed, forge).await;
+        let (kept, _) = case.reconcile(&allowed).await;
+        assert_eq!(kept.phase, Some(Phase::Proposed));
+
+        case.evaluate(&allowed, Arc::new(Repository { merged: true, ..Repository::default() })).await;
+        let status = case.proposal().status.unwrap_or_default();
+        assert_eq!((status.phase, status.earlier_change), (ProposalPhase::Merged, true));
+        let (restarted, _) = case.reconcile(&allowed).await;
+        assert_eq!(restarted.phase, Some(Phase::Pending));
+        assert_eq!(restarted.message.as_deref(), Some("PR #7 merged with an earlier change, checking the findings again"));
+        assert!(restarted.rejected.is_empty(), "{:?}", restarted.rejected);
+        assert_eq!(restarted.verification, None);
+        assert!(case.touched("verifications").is_empty(), "{:?}", case.cluster.requests());
     }
 
     #[tokio::test]
