@@ -1889,6 +1889,8 @@ spec:
               diff:
                 nullable: true
                 type: string
+              earlierChange:
+                type: boolean
               gate:
                 default: []
                 items:

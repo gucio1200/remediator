@@ -12,7 +12,10 @@ use kube::runtime::controller::{Action, Config as ControllerConfig, Controller};
 use kube::runtime::watcher;
 use serde_json::Value;
 
-use crate::api::{FileChange, GateCheck, Proposal, ProposalPhase, ProposalSpec, ProposalStatus, PullRequestRef, Replacement, RepositorySpec, ValueChange};
+use crate::api::{
+    FileChange, GateCheck, Mode, Proposal, ProposalPhase, ProposalSpec, ProposalStatus, PullRequestRef, RemediationPolicySpec, Replacement, RepositorySpec,
+    ValueChange,
+};
 use crate::context::{Context, Error, current};
 use crate::flow;
 use crate::metrics::{CheckLabels, TransitionLabels};
@@ -70,23 +73,31 @@ fn idle(proposal: &Proposal, now: DateTime<Utc>) -> Option<Action> {
         return Some(Action::await_change());
     }
     let status = proposal.status.as_ref().filter(|status| current(proposal, status.observed_generation))?;
-    if settled(status.phase) {
+    if settled(status) {
         return Some(Action::await_change());
     }
     super::remaining(status.retry_at.as_deref(), now).map(Action::requeue)
 }
 
-fn settled(phase: ProposalPhase) -> bool {
-    matches!(phase, ProposalPhase::Blocked | ProposalPhase::DryRun | ProposalPhase::Merged | ProposalPhase::Closed | ProposalPhase::Failed)
+fn settled(status: &ProposalStatus) -> bool {
+    match status.phase {
+        ProposalPhase::Merged | ProposalPhase::Closed => true,
+        ProposalPhase::Blocked | ProposalPhase::DryRun | ProposalPhase::Failed => status.pull_request.is_none(),
+        _ => false,
+    }
 }
 
-async fn step(ctx: &Context, proposal: &Proposal) -> Result<Action> {
+pub(super) async fn step(ctx: &Context, proposal: &Proposal) -> Result<Action> {
     let before = proposal.status.clone().unwrap_or_default();
     let fresh = current(proposal, before.observed_generation);
     let mut status = before.clone();
     let wait = match (before.phase, &before.pull_request) {
-        (ProposalPhase::Draft | ProposalPhase::Open, Some(pull)) if fresh => follow(ctx, pull, &mut status).await,
-        (phase, _) if fresh && settled(phase) => None,
+        (ProposalPhase::Draft | ProposalPhase::Open, Some(pull)) if fresh || proposal.spec.dry_run => {
+            status.observed_generation = proposal.metadata.generation;
+            follow(ctx, pull, &mut status).await
+        }
+        (ProposalPhase::Blocked | ProposalPhase::DryRun | ProposalPhase::Failed, Some(pull)) if fresh => watch(ctx, pull, &mut status).await?,
+        _ if fresh && settled(&before) => None,
         _ => evaluate(ctx, proposal, &mut status).await,
     };
     if let Some(status) = changed(&before, status, wait, Utc::now()) {
@@ -96,11 +107,27 @@ async fn step(ctx: &Context, proposal: &Proposal) -> Result<Action> {
 }
 
 async fn evaluate(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatus) -> Option<Duration> {
+    let followed = match status.phase {
+        ProposalPhase::Merged | ProposalPhase::Closed => None,
+        _ => status.pull_request.clone(),
+    };
     *status = ProposalStatus { observed_generation: proposal.metadata.generation, ..ProposalStatus::default() };
-    match attempt(ctx, &proposal.spec, status).await {
+    let wait = match attempt(ctx, &proposal.spec, status).await {
         Ok(wait) => wait,
         Err(error) => setback(status, &error),
+    };
+    match followed {
+        Some(pull) if status.pull_request.is_none() => keep(status, pull, wait),
+        _ => wait,
     }
+}
+
+fn keep(status: &mut ProposalStatus, pull: PullRequestRef, wait: Option<Duration>) -> Option<Duration> {
+    let reason = status.message.take().unwrap_or_default();
+    status.message = Some(short(&format!("PR #{} keeps the previous change: {reason}", pull.number)));
+    status.pull_request = Some(pull);
+    status.earlier_change = true;
+    wait.or(Some(POLL))
 }
 
 fn setback(status: &mut ProposalStatus, error: &anyhow::Error) -> Option<Duration> {
@@ -121,6 +148,8 @@ async fn attempt(ctx: &Context, spec: &ProposalSpec, status: &mut ProposalStatus
     if misconfigured(&spec.branch, &policy.spec.repository, status) {
         return Ok(None);
     }
+    let held = held_back(spec, &policy.spec);
+    let spec = held.as_ref().unwrap_or(spec);
     let snapshot = ctx.snapshot(&policy).await?;
     let renderer = Kustomize { workdir: ctx.settings.workdir.join("proposals") };
     let gate = gate(spec, &snapshot.files, &policy.spec.repository, &renderer).await?;
@@ -128,7 +157,16 @@ async fn attempt(ctx: &Context, spec: &ProposalSpec, status: &mut ProposalStatus
         let result = if check.passed { "passed" } else { "failed" };
         ctx.metrics.gate_checks.get_or_create(&CheckLabels { check: check.name.clone(), result: result.into() }).inc();
     }
-    submit(spec, &gate, &snapshot.sha, policy.spec.limits.max_open_pull_requests, forge.as_ref(), status).await
+    let wait = submit(spec, &gate, &snapshot.sha, policy.spec.limits.max_open_pull_requests, forge.as_ref(), status).await?;
+    if held.is_some() && status.phase == ProposalPhase::DryRun {
+        settle(status, ProposalPhase::DryRun, format!("Dry run: the policy does not allow {:?} pull requests, the change passed every check", spec.action));
+    }
+    Ok(wait)
+}
+
+fn held_back(spec: &ProposalSpec, policy: &RemediationPolicySpec) -> Option<ProposalSpec> {
+    let allowed = spec.dry_run || spec.revert_of.is_some() || policy.mode(spec.action) == Mode::Propose;
+    (!allowed).then(|| ProposalSpec { dry_run: true, ..spec.clone() })
 }
 
 fn misconfigured(branch: &str, repository: &RepositorySpec, status: &mut ProposalStatus) -> bool {
@@ -148,6 +186,16 @@ async fn follow(ctx: &Context, pull: &PullRequestRef, status: &mut ProposalStatu
             Some(POLL)
         }
     }
+}
+
+async fn watch(ctx: &Context, pull: &PullRequestRef, status: &mut ProposalStatus) -> Result<Option<Duration>> {
+    let mut latest = ProposalStatus { phase: ProposalPhase::Open, ..status.clone() };
+    let wait = track(ctx, pull, &mut latest).await?;
+    match wait {
+        Some(_) => status.pull_request = latest.pull_request,
+        None => *status = latest,
+    }
+    Ok(wait)
 }
 
 async fn track(ctx: &Context, pull: &PullRequestRef, status: &mut ProposalStatus) -> Result<Option<Duration>> {
@@ -830,7 +878,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::api::ActionKind;
+    use crate::api::{ActionKind, ActionsSpec};
     use crate::modules::forges::PullRequestState;
 
     const APP: &str = "k8s/apps/media/sonarr/app";
@@ -1280,7 +1328,12 @@ mod tests {
         proposal.metadata.generation = Some(4);
         assert_eq!(idle(&proposal, later(60)), None);
         proposal.metadata.generation = Some(3);
-        proposal.status = Some(ProposalStatus { phase: ProposalPhase::Merged, ..pending });
+        let kept = ProposalStatus { phase: ProposalPhase::Blocked, pull_request: Some(pull_ref()), ..pending.clone() };
+        proposal.status = Some(kept.clone());
+        assert_eq!(idle(&proposal, later(60)), Some(Action::requeue(Duration::from_secs(240))));
+        proposal.status = Some(ProposalStatus { pull_request: None, ..kept });
+        assert_eq!(idle(&proposal, later(60)), Some(Action::await_change()));
+        proposal.status = Some(ProposalStatus { phase: ProposalPhase::Merged, pull_request: Some(pull_ref()), ..pending });
         assert_eq!(idle(&proposal, later(0)), Some(Action::await_change()));
         proposal.status = None;
         assert_eq!(idle(&proposal, later(0)), None);
@@ -1445,6 +1498,26 @@ mod tests {
         assert_eq!(status.phase, ProposalPhase::DryRun);
         assert!(status.diff.as_deref().unwrap_or_default().contains("+      tag: 4.0.12"));
         assert!(forge.proposed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pull_requests_the_policy_does_not_allow_are_dry_runs() {
+        let spec = bump();
+        assert!(held_back(&spec, &RemediationPolicySpec::default()).is_none());
+        let dry_run = RemediationPolicySpec { dry_run: true, ..RemediationPolicySpec::default() };
+        let disabled = RemediationPolicySpec { actions: ActionsSpec { image_bump: Mode::Disabled, ..ActionsSpec::default() }, ..RemediationPolicySpec::default() };
+        for policy in [&dry_run, &disabled] {
+            let held = held_back(&spec, policy).unwrap();
+            assert!(held.dry_run);
+            assert_eq!(serde_json::to_value(ProposalSpec { dry_run: false, ..held.clone() }).unwrap(), serde_json::to_value(&spec).unwrap());
+            let forge = FakeForge { head: "base".into(), ..FakeForge::default() };
+            let mut status = ProposalStatus::default();
+            assert_eq!(submit(&held, &run_gate(&held).await, "base", 5, &forge, &mut status).await.unwrap(), None);
+            assert_eq!(status.phase, ProposalPhase::DryRun);
+            assert!(forge.proposed.lock().unwrap().is_empty());
+        }
+        assert!(held_back(&ProposalSpec { dry_run: true, ..bump() }, &dry_run).is_none());
+        assert!(held_back(&ProposalSpec { revert_of: Some(7), ..bump() }, &disabled).is_none());
     }
 
     #[tokio::test]

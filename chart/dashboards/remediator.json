@@ -1260,7 +1260,7 @@
       "id": 10,
       "type": "bargauge",
       "title": "Flow in the time range",
-      "description": "Counts of flow events from the operator logs: findings, research, analyst questions and answers, decisions and remediation phases.",
+      "description": "Counts of flow events from the operator logs: findings, research, analyst questions and answers, decisions, stored decisions replayed after a policy change and remediation phases.",
       "gridPos": {
         "h": 10,
         "w": 8,
@@ -1331,6 +1331,16 @@
           "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.decision\"` | json event=\"fields.event\", remediation=\"fields.remediation\", to=\"fields.to\", outcome=\"fields.outcome\" | __error__=\"\" | event=\"remediation.decision\" | remediation=~\"$remediation\" [$__range])) or vector(0)",
           "queryType": "instant",
           "legendFormat": "Decisions"
+        },
+        {
+          "refId": "K",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.replayed\"` | json event=\"fields.event\", remediation=\"fields.remediation\", to=\"fields.to\", outcome=\"fields.outcome\" | __error__=\"\" | event=\"remediation.replayed\" | remediation=~\"$remediation\" [$__range])) or vector(0)",
+          "queryType": "instant",
+          "legendFormat": "Policy replays"
         },
         {
           "refId": "G",
@@ -1453,6 +1463,18 @@
               {
                 "id": "displayName",
                 "value": "Decisions"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "K"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Policy replays"
               }
             ]
           },
