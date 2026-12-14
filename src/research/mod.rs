@@ -15,6 +15,7 @@ use crate::api::{
     WorkloadRef,
 };
 use crate::context::Context;
+use crate::flow;
 use crate::modules::actions::Input;
 use crate::tools::engine::{PATCHED_SUFFIX, upstream_of};
 use crate::tools::image::ImageRef;
@@ -64,7 +65,7 @@ pub async fn investigate(ctx: &Context, research: &Research) -> Result<ResearchS
     let patched = current.as_ref().is_some_and(|image| patched_image(&policy, image));
     if let Some(image) = current {
         let reference = image.to_string();
-        let report = ctx.scan(&policy, &reference).await?;
+        let report = flow::scan(ctx, &policy, &research.spec.remediation, target, "current", &reference, image.tag.as_deref()).await?;
         evidence.baseline = Some(report.summary());
         evidence.advisories = report.advisories(ADVISORIES);
         let upstream = releases::collect(ctx, &policy, &image, &mut notes).await;

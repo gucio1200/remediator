@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -7,9 +7,10 @@ use kube::{Resource, ResourceExt};
 use serde_json::json;
 use tracing::{info, warn};
 
-use crate::api::{Finding, FindingStatus, LABEL_SOURCE, LABEL_TARGET, MANAGER, Remediation, RemediationPolicy, Target};
+use crate::api::{Finding, FindingSpec, FindingStatus, LABEL_SOURCE, LABEL_TARGET, MANAGER, Remediation, RemediationPolicy, Target};
 use crate::context::{Context, now};
-use crate::metrics::FindingLabels;
+use crate::flow;
+use crate::metrics::{ChangeLabels, FindingLabels};
 use crate::modules::sources::{self, Observed, Source};
 
 pub async fn run(ctx: Arc<Context>) {
@@ -46,6 +47,8 @@ async fn sync(ctx: &Context, policy: &RemediationPolicy, source: &dyn Source) ->
     let stamp = now();
     let findings = ctx.api::<Finding>();
     let remediations = ctx.api::<Remediation>();
+    let selector = format!("{LABEL_SOURCE}={}", source.name());
+    let known: BTreeMap<String, Finding> = findings.list(&ListParams::default().labels(&selector)).await?.items.into_iter().map(|finding| (finding.name_any(), finding)).collect();
     let mut targets: BTreeMap<String, Target> = BTreeMap::new();
     for item in &observed {
         let target = item.target.slug();
@@ -59,6 +62,11 @@ async fn sync(ctx: &Context, policy: &RemediationPolicy, source: &dyn Source) ->
         findings.patch(&item.name, &PatchParams::apply(MANAGER).force(), &Patch::Apply(&body)).await?;
         let status = FindingStatus { failed_controls: item.spec.controls.len() as u32, observed_at: Some(stamp.clone()) };
         ctx.apply_status::<Finding, _>(&item.name, &status).await?;
+        let previous = known.get(&item.name).map(|finding| &finding.spec);
+        if let Some(change) = change(previous, &item.spec) {
+            flow::finding_observed(&target, &item.target, &item.name, &item.spec, previous);
+            counted(ctx, source.name(), &item.spec, change);
+        }
         targets.insert(target, item.target.clone());
     }
     for (name, target) in &targets {
@@ -71,21 +79,33 @@ async fn sync(ctx: &Context, policy: &RemediationPolicy, source: &dyn Source) ->
         remediations.patch(name, &PatchParams::apply(MANAGER).force(), &Patch::Apply(&body)).await?;
     }
     let horizon = Utc::now() - chrono::Duration::from_std(ctx.settings.resync * 3)?;
-    let selector = format!("{LABEL_SOURCE}={}", source.name());
-    for finding in findings.list(&ListParams::default().labels(&selector)).await? {
-        let seen = finding
-            .status
-            .as_ref()
-            .and_then(|status| status.observed_at.as_deref())
-            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-            .map(|at| at.with_timezone(&Utc));
+    let current: BTreeSet<&str> = observed.iter().map(|item| item.name.as_str()).collect();
+    for (name, finding) in known.iter().filter(|(name, _)| !current.contains(name.as_str())) {
+        let last_seen = finding.status.as_ref().and_then(|status| status.observed_at.as_deref());
+        let seen = last_seen.and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.with_timezone(&Utc));
         if seen.is_none_or(|at| at < horizon) {
-            info!(finding = %finding.name_any(), "finding no longer observed");
-            findings.delete(&finding.name_any(), &DeleteParams::default()).await?;
+            info!(finding = %name, "finding no longer observed");
+            let remediation = finding.labels().get(LABEL_TARGET).cloned().unwrap_or_default();
+            flow::finding_resolved(&remediation, name, &finding.spec, last_seen);
+            counted(ctx, source.name(), &finding.spec, "resolved");
+            findings.delete(name, &DeleteParams::default()).await?;
         }
     }
     record(ctx, source.name(), &observed);
     Ok(())
+}
+
+fn change(previous: Option<&FindingSpec>, current: &FindingSpec) -> Option<&'static str> {
+    match previous {
+        None => Some("new"),
+        Some(previous) if previous != current => Some("changed"),
+        Some(_) => None,
+    }
+}
+
+fn counted(ctx: &Context, source: &str, spec: &FindingSpec, change: &str) {
+    let labels = ChangeLabels { source: source.into(), kind: format!("{:?}", spec.kind), change: change.into() };
+    ctx.metrics.finding_changes.get_or_create(&labels).inc();
 }
 
 fn record(ctx: &Context, source: &str, observed: &[Observed]) {
@@ -112,6 +132,15 @@ mod tests {
 
     fn workload(namespace: &str) -> WorkloadRef {
         WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: namespace.into(), name: "app".into(), container: None }
+    }
+
+    #[test]
+    fn only_new_or_changed_findings_are_reported() {
+        let spec = FindingSpec { source: "kubescape".into(), workloads: vec![workload("media")], ..FindingSpec::default() };
+        assert_eq!(change(None, &spec), Some("new"));
+        assert_eq!(change(Some(&spec.clone()), &spec), None);
+        let moved = FindingSpec { workloads: vec![workload("media"), workload("tools")], ..spec.clone() };
+        assert_eq!(change(Some(&spec), &moved), Some("changed"));
     }
 
     #[test]

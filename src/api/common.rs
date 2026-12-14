@@ -161,6 +161,26 @@ impl std::fmt::Display for ImageTarget {
     }
 }
 
+impl std::fmt::Display for WorkloadRef {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} {}/{}", self.kind, self.namespace, self.name)?;
+        if let Some(container) = &self.container {
+            write!(formatter, " ({container})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.image, &self.workload) {
+            (Some(image), _) => write!(formatter, "{image}"),
+            (None, Some(workload)) => write!(formatter, "{workload}"),
+            (None, None) => formatter.write_str("unknown target"),
+        }
+    }
+}
+
 pub fn slug(base: &str, key: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut clean = String::new();

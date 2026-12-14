@@ -6,7 +6,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Analyst, Answer, Request, prompt};
+use super::{Analyst, Request, Response, Usage, prompt};
 use crate::api::AnalystSpec;
 use crate::tools::endpoint;
 
@@ -59,7 +59,11 @@ impl Analyst for OpenAi {
         &self.spec.name
     }
 
-    async fn decide(&self, request: &Request) -> anyhow::Result<Answer> {
+    fn model(&self) -> String {
+        self.model.clone()
+    }
+
+    async fn ask(&self, request: &Request) -> anyhow::Result<Response> {
         let body = fetch(&self.http, self.http_request(request)?).await?;
         answer(&body, &self.model)
     }
@@ -71,6 +75,8 @@ struct Completion {
     model: String,
     #[serde(default)]
     choices: Vec<Choice>,
+    #[serde(default)]
+    usage: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -89,8 +95,9 @@ struct Reply {
     refusal: Option<String>,
 }
 
-fn answer(body: &str, model: &str) -> anyhow::Result<Answer> {
+fn answer(body: &str, model: &str) -> anyhow::Result<Response> {
     let completion: Completion = serde_json::from_str(body).context("the analyst endpoint returned no chat completion")?;
+    let usage = tokens(completion.usage.as_ref());
     let choice = completion.choices.into_iter().next().context("the analyst answer has no choices")?;
     if choice.finish_reason.as_deref() == Some("length") {
         bail!("the analyst answer was cut off at the token limit");
@@ -99,9 +106,13 @@ fn answer(body: &str, model: &str) -> anyhow::Result<Answer> {
     if let Some(refusal) = reply.refusal.filter(|refusal| !refusal.trim().is_empty()) {
         bail!("the model refused: {}", prompt::clip(&refusal, EXCERPT));
     }
-    let decision = prompt::parse(reply.content.as_deref().unwrap_or_default())?;
     let model = if completion.model.trim().is_empty() { model.to_string() } else { completion.model };
-    Ok(Answer { decision, model })
+    Ok(Response { text: reply.content.unwrap_or_default(), model, usage })
+}
+
+fn tokens(usage: Option<&Value>) -> Usage {
+    let count = |key: &str| usage.and_then(|usage| usage.get(key)).and_then(Value::as_u64);
+    Usage { input: count("prompt_tokens"), output: count("completion_tokens") }
 }
 
 pub(super) fn client() -> anyhow::Result<reqwest::Client> {
@@ -249,22 +260,39 @@ mod tests {
         assert_eq!(format!("{:#}", fetch(&http, request).await.unwrap_err()), "the endpoint answered HTTP 502 Bad Gateway: upstream down");
     }
 
+    fn decision(body: &str) -> anyhow::Result<crate::api::Decision> {
+        answer(body, "ha-assist").and_then(|reply| prompt::parse(&reply.text))
+    }
+
     #[test]
     fn completion_fixture_gives_the_decision_and_model() {
         let parsed = answer(&completion(json!(DECISION), "stop"), "ha-assist").unwrap();
-        assert_eq!(parsed.decision.option, "bump-1.2.3");
-        assert_eq!(parsed.decision.action, ActionKind::ImageBump);
-        assert_eq!(parsed.decision.upgrade_notes, ["No config changes"]);
+        assert_eq!(parsed.text, DECISION);
         assert_eq!(parsed.model, "claude-sonnet-5");
+        assert_eq!(parsed.usage, Usage { input: Some(900), output: Some(120) });
+        let chosen = decision(&completion(json!(DECISION), "stop")).unwrap();
+        assert_eq!(chosen.option, "bump-1.2.3");
+        assert_eq!(chosen.action, ActionKind::ImageBump);
+        assert_eq!(chosen.upgrade_notes, ["No config changes"]);
         let fenced = completion(json!(format!("```json\n{DECISION}\n```")), "stop");
-        assert_eq!(answer(&fenced, "ha-assist").unwrap().decision.option, "bump-1.2.3");
+        assert_eq!(decision(&fenced).unwrap().option, "bump-1.2.3");
         let unnamed = completion(json!(DECISION), "stop").replace("claude-sonnet-5", "");
         assert_eq!(answer(&unnamed, "ha-assist").unwrap().model, "ha-assist");
     }
 
     #[test]
+    fn token_counts_are_optional() {
+        let plain = json!({"model": "m", "choices": [{"message": {"content": DECISION}}]}).to_string();
+        assert_eq!(answer(&plain, "m").unwrap().usage, Usage::default());
+        let odd = json!({"choices": [{"message": {"content": DECISION}}], "usage": {"prompt_tokens": null, "completion_tokens": "many"}}).to_string();
+        assert_eq!(answer(&odd, "m").unwrap().usage, Usage::default());
+        let partial = json!({"choices": [{"message": {"content": DECISION}}], "usage": {"prompt_tokens": 12}}).to_string();
+        assert_eq!(answer(&partial, "m").unwrap().usage, Usage { input: Some(12), output: None });
+    }
+
+    #[test]
     fn bad_completions_give_clear_errors() {
-        let error = |body: String| format!("{:#}", answer(&body, "m").err().unwrap());
+        let error = |body: String| format!("{:#}", decision(&body).err().unwrap());
         assert!(error(completion(Value::Null, "stop")).contains("empty answer"));
         assert!(error(completion(json!("I think you should bump."), "stop")).contains("no JSON object"));
         assert!(error(completion(json!(r#"{"option":"x"}"#), "stop")).contains("not a valid decision"));

@@ -229,9 +229,11 @@ const DATABASE_FILE: &str = "vulnerability.db";
 #[derive(Debug)]
 pub struct Unavailable(pub String);
 
+pub const WAITING: &str = "Waiting for the vulnerability database";
+
 impl std::fmt::Display for Unavailable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "Waiting for the vulnerability database: {}", self.0)
+        write!(formatter, "{WAITING}: {}", self.0)
     }
 }
 

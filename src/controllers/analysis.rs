@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use futures::StreamExt;
@@ -8,8 +8,9 @@ use kube::runtime::controller::{self, Action, Controller};
 use kube::runtime::watcher;
 use tracing::{info, warn};
 
-use crate::api::{Analysis, AnalysisStatus, AnalystSpec, RemediationOption, RemediationPolicy, Research, StepPhase};
+use crate::api::{Analysis, AnalysisStatus, AnalystSpec, Decision, RemediationOption, RemediationPolicy, Research, StepPhase};
 use crate::context::{Context, Error, current, now};
+use crate::flow::{self, Asked};
 use crate::modules::analysts::{self, Answer, Request, prompt};
 
 const CONCURRENCY: u16 = 2;
@@ -85,7 +86,8 @@ async fn analyze(ctx: &Context, analysis: &Analysis) -> anyhow::Result<Action> {
     if options.is_empty() {
         return finish(ctx, analysis, failure("The research offers no option to choose from")).await;
     }
-    let Some(first) = policy.spec.analyst(deep(&options)) else {
+    let route = route(&options);
+    let Some(first) = policy.spec.analyst(route.deep) else {
         let message = if policy.spec.analysts.is_empty() { "The policy defines no analyst" } else { "The policy routes to an analyst that is not defined" };
         return finish(ctx, analysis, failure(message)).await;
     };
@@ -93,12 +95,22 @@ async fn analyze(ctx: &Context, analysis: &Analysis) -> anyhow::Result<Action> {
     chain.extend(policy.spec.fallback_analyst(&first.name));
     ctx.apply_status::<Analysis, _>(&analysis.name_any(), &running(first)).await?;
     let request = prompt::request(&research, &policy);
-    let status = consult(ctx, analysis, &chain, &request, &research, &policy).await;
+    let status = consult(ctx, analysis, &chain, &request, &research, &policy, &route).await;
     finish(ctx, analysis, status).await
 }
 
-fn deep(options: &[&RemediationOption]) -> bool {
-    options.iter().any(|option| option.requires_analyst || option.notes.iter().any(|note| mentions_major(note)))
+struct Route {
+    deep: bool,
+    reason: String,
+}
+
+fn route(options: &[&RemediationOption]) -> Route {
+    let judged = options.iter().find(|option| option.requires_analyst).map(|option| format!("option {} needs judgment", option.id));
+    let major = || options.iter().find(|option| option.notes.iter().any(|note| mentions_major(note))).map(|option| format!("option {} is a major update", option.id));
+    match judged.or_else(major) {
+        Some(reason) => Route { deep: true, reason },
+        None => Route { deep: false, reason: "every option is routine".into() },
+    }
 }
 
 fn mentions_major(note: &str) -> bool {
@@ -112,12 +124,29 @@ async fn consult(
     request: &Request,
     research: &Research,
     policy: &RemediationPolicy,
+    route: &Route,
 ) -> AnalysisStatus {
     let name = analysis.name_any();
-    let mut failures = Vec::new();
+    let options = prompt::options(research);
+    let mut failures: Vec<String> = Vec::new();
     for (index, spec) in chain.iter().enumerate() {
         let attempts = index as u32 + 1;
-        match ask(ctx, spec, request, research, policy).await {
+        let (path, why) = match failures.last() {
+            None if route.deep => ("deep", route.reason.clone()),
+            None => ("default", route.reason.clone()),
+            Some(failure) => ("fallback", format!("after {failure}")),
+        };
+        let asked = Asked {
+            remediation: &analysis.spec.remediation,
+            target: &research.spec.target,
+            analyst: spec,
+            route: path,
+            why: &why,
+            attempt: attempts,
+            options: &options,
+            evidence_hash: &analysis.spec.evidence_hash,
+        };
+        match ask(ctx, &asked, request, research, policy).await {
             Ok(answer) => {
                 info!(analysis = %name, analyst = %spec.name, option = %answer.decision.option, attempts, "analysis completed");
                 return completed(spec, answer, attempts, &failures);
@@ -135,12 +164,30 @@ async fn consult(
     }
 }
 
-async fn ask(ctx: &Context, spec: &AnalystSpec, request: &Request, research: &Research, policy: &RemediationPolicy) -> anyhow::Result<Answer> {
-    let analyst = analysts::build(ctx, spec).await?;
-    info!(analyst = analyst.name(), "asking the analyst");
-    let answer = analyst.decide(request).await?;
-    let decision = prompt::validate(answer.decision, research, policy)?;
-    Ok(Answer { decision, model: answer.model })
+async fn ask(ctx: &Context, asked: &Asked<'_>, request: &Request, research: &Research, policy: &RemediationPolicy) -> anyhow::Result<Answer> {
+    let (model, reply, elapsed) = match analysts::build(ctx, asked.analyst).await {
+        Ok(analyst) => {
+            info!(analyst = analyst.name(), "asking the analyst");
+            let model = analyst.model();
+            flow::question(asked, &model, request);
+            let started = Instant::now();
+            let reply = analyst.ask(request).await;
+            (model, reply, Some(started.elapsed()))
+        }
+        Err(error) => (asked.analyst.model.clone().unwrap_or_default(), Err(error), None),
+    };
+    let (reply, result) = match reply {
+        Ok(reply) => {
+            let result: anyhow::Result<Decision> = prompt::parse(&reply.text).and_then(|decision| prompt::validate(decision, research, policy));
+            (Some(reply), result)
+        }
+        Err(error) => (None, Err(error)),
+    };
+    let outcome = flow::answer(asked, &model, reply.as_ref(), &result, elapsed);
+    ctx.metrics.answered(&asked.analyst.name, outcome, elapsed);
+    let decision = result?;
+    let model = reply.map(|reply| reply.model).filter(|model| !model.is_empty()).unwrap_or(model);
+    Ok(Answer { decision, model })
 }
 
 fn running(spec: &AnalystSpec) -> AnalysisStatus {
@@ -219,12 +266,21 @@ mod tests {
 
     #[test]
     fn deep_analysis_for_analyst_options_and_major_updates() {
+        let deep = |options: &[&RemediationOption]| route(options).deep;
         assert!(!deep(&[&option(false, "Patch release")]));
         assert!(deep(&[&option(false, "Patch release"), &option(true, "Adds a securityContext")]));
         assert!(deep(&[&option(false, "Major update from 1.x to 2.x")]));
         assert!(deep(&[&option(false, "MAJOR version bump")]));
         assert!(!deep(&[&option(false, "The majority of findings are fixed")]));
         assert!(!deep(&[]));
+    }
+
+    #[test]
+    fn routes_name_the_option_behind_them() {
+        let judged = RemediationOption { id: "harden".into(), ..option(true, "Adds a securityContext") };
+        assert_eq!(route(&[&option(false, "Major update from 1.x to 2.x"), &judged]).reason, "option harden needs judgment");
+        assert_eq!(route(&[&option(false, "Major update from 1.x to 2.x")]).reason, "option bump-2.0.0 is a major update");
+        assert_eq!(route(&[&option(false, "Patch release")]).reason, "every option is routine");
     }
 
     #[test]

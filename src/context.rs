@@ -167,13 +167,18 @@ impl Context {
     }
 
     pub async fn scan(&self, policy: &RemediationPolicy, reference: &str) -> anyhow::Result<Arc<Report>> {
+        self.lookup(policy, reference).await.map(|(report, _)| report)
+    }
+
+    pub async fn lookup(&self, policy: &RemediationPolicy, reference: &str) -> anyhow::Result<(Arc<Report>, bool)> {
         let key = ImageRef::parse(reference)
             .and_then(|image| image.digest.as_ref().map(|digest| format!("{}@{digest}", image.name())))
             .unwrap_or_else(|| reference.to_string());
         if let Some((at, report)) = self.scans.lock().await.get(&key)
             && at.elapsed() < SCAN_TTL
         {
-            return Ok(report.clone());
+            self.metrics.scanned("cached", None);
+            return Ok((report.clone(), true));
         }
         let _slot = self.scan_slots.acquire().await?;
         let _database = self.database().await?;
@@ -182,11 +187,14 @@ impl Context {
             timeout: Duration::from_secs(u64::from(policy.spec.limits.scan_timeout_seconds)),
             scratch: self.scratch(),
         };
-        let report = Arc::new(scanner.scan(reference).await?);
+        let started = Instant::now();
+        let scanned = scanner.scan(reference).await;
+        self.metrics.scanned(if scanned.is_ok() { "scanned" } else { "failed" }, Some(started.elapsed()));
+        let report = Arc::new(scanned?);
         let mut scans = self.scans.lock().await;
         scans.retain(|_, (at, _)| at.elapsed() < SCAN_TTL);
         scans.insert(key, (Instant::now(), report.clone()));
-        Ok(report)
+        Ok((report, false))
     }
 
     pub fn scratch(&self) -> PathBuf {
@@ -440,6 +448,23 @@ exit 1"#;
         ctx.ready_to_scan().await.unwrap();
         assert!(ctx.database.try_write().is_ok());
         assert_eq!(calls(old.path()), vec!["db update"]);
+    }
+
+    #[tokio::test]
+    async fn repeated_scans_come_from_the_cache_and_are_counted() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = context(root.path(), r#"printf '{"matches":[]}'"#);
+        let policy = RemediationPolicy::new("default", Default::default());
+        let reference = "ghcr.io/example/app@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
+        let (report, cached) = ctx.lookup(&policy, reference).await.unwrap();
+        assert!(!cached && report.findings.is_empty());
+        let (_, cached) = ctx.lookup(&policy, reference).await.unwrap();
+        assert!(cached);
+        let text = ctx.metrics.render();
+        assert!(text.contains("remediator_scans_total{outcome=\"scanned\"} 1"), "{text}");
+        assert!(text.contains("remediator_scans_total{outcome=\"cached\"} 1"), "{text}");
+        assert!(text.contains("remediator_scan_duration_seconds_count 1"), "{text}");
+        assert_eq!(calls(root.path()).iter().filter(|call| call.starts_with("registry:")).count(), 1);
     }
 
     fn settings(pairs: &[(&str, &str)]) -> anyhow::Result<Settings> {

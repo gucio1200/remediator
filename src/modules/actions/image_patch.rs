@@ -33,7 +33,7 @@ impl ActionModule for ImagePatch {
         let Some(base) = base.filter(|base| !input.rejected.contains(&patch_id(base))) else {
             return Ok(Vec::new());
         };
-        let report = input.ctx.scan(input.policy, &engine::reference(&base)).await?;
+        let report = input.scan("patch-base", &engine::reference(&base), base.tag.as_deref()).await?;
         Ok(patch_option(prefix, &current, &base, &report).into_iter().collect())
     }
 

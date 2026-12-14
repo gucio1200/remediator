@@ -33,7 +33,7 @@ impl ActionModule for ImageBump {
         let Some((current, _)) = pinned_current(input.target, input.findings, &input.snapshot.files, patched_prefix(input.policy))? else {
             return Ok(Vec::new());
         };
-        let baseline = input.ctx.scan(input.policy, &engine::reference(&current.image)).await?;
+        let baseline = input.scan("current", &engine::reference(&current.image), current.image.tag.as_deref()).await?;
         let scanned = scan_candidates(input, &current, |candidate| !input.rejected.contains(&bump_id(&candidate.tag))).await?;
         Ok(bump_options(&current, plan::preferred(&baseline, scanned, current.patched)))
     }
@@ -177,7 +177,10 @@ pub(super) fn pinned_current(target: &Target, findings: &[Finding], files: &File
 }
 
 pub(super) async fn scan_candidates(input: &Input<'_>, current: &Current, wanted: impl Fn(&Candidate) -> bool) -> Result<Vec<Scanned>> {
-    let scan = |reference: String| async move { input.ctx.scan(input.policy, &reference).await };
+    let scan = |candidate: &Candidate, reference: String| {
+        let tag = candidate.tag.clone();
+        async move { input.scan("candidate", &reference, Some(&tag)).await }
+    };
     engine::scan_candidates(&Registry::new(), current, wanted, scan).await
 }
 

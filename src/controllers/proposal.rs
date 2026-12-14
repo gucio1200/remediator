@@ -14,6 +14,8 @@ use serde_json::Value;
 
 use crate::api::{FileChange, GateCheck, Proposal, ProposalPhase, ProposalSpec, ProposalStatus, PullRequestRef, Replacement, RepositorySpec, ValueChange};
 use crate::context::{Context, Error, current};
+use crate::flow;
+use crate::metrics::{CheckLabels, TransitionLabels};
 use crate::modules::forges::{Checks, Draft, Forge, PullState, Refused};
 use crate::tools::repo::Files;
 use crate::tools::{render, sanitize, yamledit};
@@ -122,6 +124,10 @@ async fn attempt(ctx: &Context, spec: &ProposalSpec, status: &mut ProposalStatus
     let snapshot = ctx.snapshot(&policy).await?;
     let renderer = Kustomize { workdir: ctx.settings.workdir.join("proposals") };
     let gate = gate(spec, &snapshot.files, &policy.spec.repository, &renderer).await?;
+    for check in &gate.checks {
+        let result = if check.passed { "passed" } else { "failed" };
+        ctx.metrics.gate_checks.get_or_create(&CheckLabels { check: check.name.clone(), result: result.into() }).inc();
+    }
     submit(spec, &gate, &snapshot.sha, policy.spec.limits.max_open_pull_requests, forge.as_ref(), status).await
 }
 
@@ -161,6 +167,10 @@ fn changed(before: &ProposalStatus, status: ProposalStatus, wait: Option<Duratio
 async fn save(ctx: &Context, proposal: &Proposal, before: &ProposalStatus, status: &ProposalStatus) -> Result<()> {
     ctx.apply_status::<Proposal, _>(&proposal.name_any(), status).await?;
     if status.phase != before.phase {
+        let target = super::target_of(ctx, &proposal.spec.remediation).await;
+        flow::proposal_phase(&target, proposal, before.phase, status);
+        let labels = TransitionLabels { phase: format!("{:?}", status.phase), action: format!("{:?}", proposal.spec.action) };
+        ctx.metrics.proposal_transitions.get_or_create(&labels).inc();
         let warning = matches!(status.phase, ProposalPhase::Blocked | ProposalPhase::Closed | ProposalPhase::Failed);
         ctx.event(proposal, warning, &format!("{:?}", status.phase), status.message.as_deref().unwrap_or_default()).await;
     }

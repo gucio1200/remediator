@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use secrecy::{ExposeSecret, SecretString};
 
 use super::openai::{client, credential, endpoint_url, fetch, timeout};
-use super::{Analyst, Answer, Request, prompt};
+use super::{Analyst, Request, Response, Usage, prompt};
 use crate::api::AnalystSpec;
 
 pub const A2A_VERSION: &str = "0.3";
@@ -36,10 +36,6 @@ impl Kagent {
         builder.build().context("building the kagent request")
     }
 
-    fn model(&self) -> String {
-        let agent = self.url.path_segments().and_then(|mut segments| segments.rfind(|segment| !segment.is_empty())).unwrap_or("kagent");
-        self.spec.model.clone().filter(|model| !model.trim().is_empty()).unwrap_or_else(|| agent.to_string())
-    }
 }
 
 #[async_trait]
@@ -48,10 +44,14 @@ impl Analyst for Kagent {
         &self.spec.name
     }
 
-    async fn decide(&self, request: &Request) -> anyhow::Result<Answer> {
+    fn model(&self) -> String {
+        let agent = self.url.path_segments().and_then(|mut segments| segments.rfind(|segment| !segment.is_empty())).unwrap_or("kagent");
+        self.spec.model.clone().filter(|model| !model.trim().is_empty()).unwrap_or_else(|| agent.to_string())
+    }
+
+    async fn ask(&self, request: &Request) -> anyhow::Result<Response> {
         let body = fetch(&self.http, self.http_request(request)?).await?;
-        let decision = prompt::parse(&reply_text(&body)?)?;
-        Ok(Answer { decision, model: self.model() })
+        Ok(Response { text: reply_text(&body)?, model: self.model(), usage: Usage::default() })
     }
 }
 

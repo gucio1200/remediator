@@ -1,7 +1,7 @@
 {
   "uid": "remediator",
   "title": "Remediator",
-  "description": "Remediations, pull requests, findings and reconcile errors of the remediator operator",
+  "description": "Flow, triggers, analyst questions and answers, proposals, LLM usage and health of the remediator operator",
   "tags": [
     "remediator",
     "kubescape"
@@ -37,6 +37,19 @@
         "regex": ""
       },
       {
+        "name": "loki",
+        "label": "Logs",
+        "type": "datasource",
+        "query": "loki",
+        "current": {},
+        "hide": 0,
+        "includeAll": false,
+        "multi": false,
+        "options": [],
+        "refresh": 1,
+        "regex": ""
+      },
+      {
         "name": "namespace",
         "label": "Namespace",
         "type": "query",
@@ -58,10 +71,61 @@
         "refresh": 2,
         "regex": "",
         "sort": 1
+      },
+      {
+        "name": "remediation",
+        "label": "Remediation (regex)",
+        "type": "textbox",
+        "query": ".*",
+        "current": {
+          "selected": false,
+          "text": ".*",
+          "value": ".*"
+        },
+        "hide": 0,
+        "options": [
+          {
+            "selected": true,
+            "text": ".*",
+            "value": ".*"
+          }
+        ]
+      },
+      {
+        "name": "key_alias",
+        "label": "LiteLLM key alias (regex)",
+        "type": "textbox",
+        "query": "remediator|kagent",
+        "current": {
+          "selected": false,
+          "text": "remediator|kagent",
+          "value": "remediator|kagent"
+        },
+        "hide": 0,
+        "options": [
+          {
+            "selected": true,
+            "text": "remediator|kagent",
+            "value": "remediator|kagent"
+          }
+        ]
       }
     ]
   },
   "panels": [
+    {
+      "id": 100,
+      "type": "row",
+      "title": "Overview",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
     {
       "id": 1,
       "type": "stat",
@@ -70,7 +134,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 0
+        "y": 1
       },
       "datasource": {
         "type": "prometheus",
@@ -134,7 +198,7 @@
         "h": 4,
         "w": 6,
         "x": 6,
-        "y": 0
+        "y": 1
       },
       "datasource": {
         "type": "prometheus",
@@ -198,7 +262,7 @@
         "h": 4,
         "w": 6,
         "x": 12,
-        "y": 0
+        "y": 1
       },
       "datasource": {
         "type": "prometheus",
@@ -266,7 +330,7 @@
         "h": 4,
         "w": 6,
         "x": 18,
-        "y": 0
+        "y": 1
       },
       "datasource": {
         "type": "prometheus",
@@ -334,7 +398,7 @@
         "h": 4,
         "w": 24,
         "x": 0,
-        "y": 4
+        "y": 5
       },
       "datasource": {
         "type": "prometheus",
@@ -522,7 +586,7 @@
         "h": 9,
         "w": 16,
         "x": 0,
-        "y": 8
+        "y": 9
       },
       "datasource": {
         "type": "prometheus",
@@ -737,7 +801,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 8
+        "y": 9
       },
       "datasource": {
         "type": "prometheus",
@@ -795,7 +859,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 17
+        "y": 18
       },
       "datasource": {
         "type": "prometheus",
@@ -1011,7 +1075,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 17
+        "y": 18
       },
       "datasource": {
         "type": "prometheus",
@@ -1169,6 +1233,4184 @@
           "showLegend": true,
           "calcs": [
             "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1h",
+      "maxDataPoints": 2200
+    },
+    {
+      "id": 101,
+      "type": "row",
+      "title": "Flow",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 26
+      },
+      "panels": []
+    },
+    {
+      "id": 10,
+      "type": "bargauge",
+      "title": "Flow in the time range",
+      "description": "Counts of flow events from the operator logs: findings, research, analyst questions and answers, decisions and remediation phases.",
+      "gridPos": {
+        "h": 10,
+        "w": 8,
+        "x": 0,
+        "y": 27
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"finding.observed\"` | json event=\"fields.event\", remediation=\"fields.remediation\", to=\"fields.to\", outcome=\"fields.outcome\" | __error__=\"\" | event=\"finding.observed\" | remediation=~\"$remediation\" [$__range])) or vector(0)",
+          "queryType": "instant",
+          "legendFormat": "Findings new or changed"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"research.requested\"` | json event=\"fields.event\", remediation=\"fields.remediation\", to=\"fields.to\", outcome=\"fields.outcome\" | __error__=\"\" | event=\"research.requested\" | remediation=~\"$remediation\" [$__range])) or vector(0)",
+          "queryType": "instant",
+          "legendFormat": "Research requested"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"research.finished\"` | json event=\"fields.event\", remediation=\"fields.remediation\", to=\"fields.to\", outcome=\"fields.outcome\" | __error__=\"\" | event=\"research.finished\" | outcome=\"completed\" | remediation=~\"$remediation\" [$__range])) or vector(0)",
+          "queryType": "instant",
+          "legendFormat": "Research completed"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"analysis.question\"` | json event=\"fields.event\", remediation=\"fields.remediation\", to=\"fields.to\", outcome=\"fields.outcome\" | __error__=\"\" | event=\"analysis.question\" | remediation=~\"$remediation\" [$__range])) or vector(0)",
+          "queryType": "instant",
+          "legendFormat": "Questions asked"
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"analysis.answer\"` | json event=\"fields.event\", remediation=\"fields.remediation\", to=\"fields.to\", outcome=\"fields.outcome\" | __error__=\"\" | event=\"analysis.answer\" | outcome=\"accepted\" | remediation=~\"$remediation\" [$__range])) or vector(0)",
+          "queryType": "instant",
+          "legendFormat": "Answers accepted"
+        },
+        {
+          "refId": "F",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.decision\"` | json event=\"fields.event\", remediation=\"fields.remediation\", to=\"fields.to\", outcome=\"fields.outcome\" | __error__=\"\" | event=\"remediation.decision\" | remediation=~\"$remediation\" [$__range])) or vector(0)",
+          "queryType": "instant",
+          "legendFormat": "Decisions"
+        },
+        {
+          "refId": "G",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.phase\"` | json event=\"fields.event\", remediation=\"fields.remediation\", to=\"fields.to\", outcome=\"fields.outcome\" | __error__=\"\" | event=\"remediation.phase\" | to=\"Proposing\" | remediation=~\"$remediation\" [$__range])) or vector(0)",
+          "queryType": "instant",
+          "legendFormat": "Proposing"
+        },
+        {
+          "refId": "H",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.phase\"` | json event=\"fields.event\", remediation=\"fields.remediation\", to=\"fields.to\", outcome=\"fields.outcome\" | __error__=\"\" | event=\"remediation.phase\" | to=\"DryRun\" | remediation=~\"$remediation\" [$__range])) or vector(0)",
+          "queryType": "instant",
+          "legendFormat": "Dry runs"
+        },
+        {
+          "refId": "I",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.phase\"` | json event=\"fields.event\", remediation=\"fields.remediation\", to=\"fields.to\", outcome=\"fields.outcome\" | __error__=\"\" | event=\"remediation.phase\" | to=\"Proposed\" | remediation=~\"$remediation\" [$__range])) or vector(0)",
+          "queryType": "instant",
+          "legendFormat": "Pull requests opened"
+        },
+        {
+          "refId": "J",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.phase\"` | json event=\"fields.event\", remediation=\"fields.remediation\", to=\"fields.to\", outcome=\"fields.outcome\" | __error__=\"\" | event=\"remediation.phase\" | to=\"Verified\" | remediation=~\"$remediation\" [$__range])) or vector(0)",
+          "queryType": "instant",
+          "legendFormat": "Verified"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#338ced"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "A"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Findings new or changed"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "B"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Research requested"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "C"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Research completed"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "D"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Questions asked"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "E"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Answers accepted"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "F"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Decisions"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "G"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Proposing"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "H"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Dry runs"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "I"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Pull requests opened"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "J"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Verified"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "valueMode": "text",
+        "namePlacement": "left",
+        "showUnfilled": true,
+        "sizing": "auto",
+        "minVizHeight": 16,
+        "minVizWidth": 8,
+        "maxVizHeight": 300
+      }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Flow events per hour",
+      "gridPos": {
+        "h": 10,
+        "w": 16,
+        "x": 8,
+        "y": 27
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "sum by (event) (count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"` | json event=\"fields.event\", remediation=\"fields.remediation\" | __error__=\"\" | event!=\"\" | remediation=~\"$remediation\" [$__interval]))",
+          "queryType": "range",
+          "legendFormat": "{{event}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 1,
+            "fillOpacity": 90,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "barAlignment": -1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "axisSoftMin": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1h",
+      "maxDataPoints": 2200
+    },
+    {
+      "id": 12,
+      "type": "logs",
+      "title": "Flow events",
+      "gridPos": {
+        "h": 12,
+        "w": 24,
+        "x": 0,
+        "y": 37
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"` | json event=\"fields.event\", remediation=\"fields.remediation\", target=\"fields.target\", message=\"fields.message\" | __error__=\"\" | event!=\"\" | remediation=~\"$remediation\" | line_format \"{{.event}}  {{.message}}\" | drop message",
+          "queryType": "range",
+          "maxLines": 1000
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": false,
+        "enableLogDetails": true,
+        "enableInfiniteScrolling": false,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      }
+    },
+    {
+      "id": 102,
+      "type": "row",
+      "title": "Why",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 49
+      },
+      "panels": []
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Research requests by reason",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 50
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (reason) (increase(remediator_research_requests_total{namespace=~\"$namespace\"}[$__interval]))",
+          "legendFormat": "{{reason}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 1,
+            "fillOpacity": 90,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "barAlignment": -1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "axisSoftMin": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1h",
+      "maxDataPoints": 2200
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Finding changes per hour",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 50
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (kind, change) (increase(remediator_finding_changes_total{namespace=~\"$namespace\"}[$__interval]))",
+          "legendFormat": "{{kind}} {{change}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 1,
+            "fillOpacity": 90,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "barAlignment": -1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "axisSoftMin": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1h",
+      "maxDataPoints": 2200
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "Scans by outcome",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 50
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (outcome) (increase(remediator_scans_total{namespace=~\"$namespace\"}[$__interval]))",
+          "legendFormat": "{{outcome}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 1,
+            "fillOpacity": 90,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "barAlignment": -1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "axisSoftMin": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1h",
+      "maxDataPoints": 2200
+    },
+    {
+      "id": 13,
+      "type": "table",
+      "title": "Why research ran",
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 58
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"research.requested\"` | json event=\"fields.event\", remediation=\"fields.remediation\", target=\"fields.target\", reason=\"fields.reason\", detail=\"fields.detail\", previous_phase=\"fields.previous_phase\", findings=\"fields.findings\", added=\"fields.added\", removed=\"fields.removed\", rejected=\"fields.rejected\", critical=\"fields.critical\", high=\"fields.high\", failed_controls=\"fields.failed_controls\" | __error__=\"\" | event=\"research.requested\" | remediation=~\"$remediation\"",
+          "queryType": "range",
+          "maxLines": 500
+        }
+      ],
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "format": "auto",
+            "replace": true,
+            "keepTime": true
+          }
+        },
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "pattern": "^(Time|timestamp|target|reason|detail|previous_phase|findings|added|removed|rejected|critical|high|failed_controls|remediation)$"
+            }
+          }
+        },
+        {
+          "id": "convertFieldType",
+          "options": {
+            "fields": {},
+            "conversions": [
+              {
+                "targetField": "findings",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "critical",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "high",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "failed_controls",
+                "destinationType": "number"
+              }
+            ]
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {},
+            "includeByName": {},
+            "indexByName": {
+              "Time": 0,
+              "timestamp": 0,
+              "target": 1,
+              "reason": 2,
+              "detail": 3,
+              "previous_phase": 4,
+              "findings": 5,
+              "added": 6,
+              "removed": 7,
+              "rejected": 8,
+              "critical": 9,
+              "high": 10,
+              "failed_controls": 11,
+              "remediation": 12
+            },
+            "renameByName": {
+              "timestamp": "Time",
+              "target": "Target",
+              "reason": "Reason",
+              "detail": "Detail",
+              "previous_phase": "Previous phase",
+              "findings": "Findings",
+              "added": "Added",
+              "removed": "Removed",
+              "rejected": "Rejected options",
+              "critical": "Critical",
+              "high": "High",
+              "failed_controls": "Failed controls",
+              "remediation": "Remediation"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "inspect": true,
+            "minWidth": 80,
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Time"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 160
+              },
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Reason"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 120
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Previous phase"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 110
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Findings"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 75
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Critical"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 70
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "High"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 60
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Failed controls"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 110
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Remediation"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Show this remediation",
+                    "url": "/d/remediator?${__url_time_range}&${datasource:queryparam}&${loki:queryparam}&${namespace:queryparam}&${key_alias:queryparam}&var-remediation=${__data.fields.remediation}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "fields": ""
+        },
+        "sortBy": [
+          {
+            "displayName": "Time",
+            "desc": true
+          }
+        ]
+      }
+    },
+    {
+      "id": 15,
+      "type": "table",
+      "title": "Findings picked up",
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 67
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} |~ `\"event\":\"(finding\\.observed|finding\\.resolved)\"` | json event=\"fields.event\", remediation=\"fields.remediation\", target=\"fields.target\", finding=\"fields.finding\", source=\"fields.source\", kind=\"fields.kind\", change=\"fields.change\", critical=\"fields.critical\", high=\"fields.high\", medium=\"fields.medium\", low=\"fields.low\", failed_controls=\"fields.failed_controls\", controls=\"fields.controls\", before=\"fields.before\" | __error__=\"\" | event=~\"finding\\\\.observed|finding\\\\.resolved\" | remediation=~\"$remediation\"",
+          "queryType": "range",
+          "maxLines": 500
+        }
+      ],
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "format": "auto",
+            "replace": true,
+            "keepTime": true
+          }
+        },
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "pattern": "^(Time|timestamp|event|target|change|kind|source|critical|high|medium|low|failed_controls|controls|before|finding|remediation)$"
+            }
+          }
+        },
+        {
+          "id": "convertFieldType",
+          "options": {
+            "fields": {},
+            "conversions": [
+              {
+                "targetField": "critical",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "high",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "medium",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "low",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "failed_controls",
+                "destinationType": "number"
+              }
+            ]
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {},
+            "includeByName": {},
+            "indexByName": {
+              "Time": 0,
+              "timestamp": 0,
+              "event": 1,
+              "target": 2,
+              "change": 3,
+              "kind": 4,
+              "source": 5,
+              "critical": 6,
+              "high": 7,
+              "medium": 8,
+              "low": 9,
+              "failed_controls": 10,
+              "controls": 11,
+              "before": 12,
+              "finding": 13,
+              "remediation": 14
+            },
+            "renameByName": {
+              "timestamp": "Time",
+              "event": "Event",
+              "target": "Target",
+              "change": "Change",
+              "kind": "Type",
+              "source": "Source",
+              "critical": "Critical",
+              "high": "High",
+              "medium": "Medium",
+              "low": "Low",
+              "failed_controls": "Failed controls",
+              "controls": "Controls",
+              "before": "Before",
+              "finding": "Finding",
+              "remediation": "Remediation"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "inspect": true,
+            "minWidth": 80,
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Time"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 160
+              },
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Event"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 130
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Change"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Type"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Source"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Critical"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 70
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "High"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 60
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Medium"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 75
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Low"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 55
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Failed controls"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 110
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Remediation"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Show this remediation",
+                    "url": "/d/remediator?${__url_time_range}&${datasource:queryparam}&${loki:queryparam}&${namespace:queryparam}&${key_alias:queryparam}&var-remediation=${__data.fields.remediation}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "fields": ""
+        },
+        "sortBy": [
+          {
+            "displayName": "Time",
+            "desc": true
+          }
+        ]
+      }
+    },
+    {
+      "id": 17,
+      "type": "table",
+      "title": "Image scans",
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 76
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"research.scan\"` | json event=\"fields.event\", remediation=\"fields.remediation\", target=\"fields.target\", role=\"fields.role\", image=\"fields.image\", tag=\"fields.tag\", outcome=\"fields.outcome\", duration_ms=\"fields.duration_ms\", serious=\"fields.serious\", fixable=\"fields.fixable\", os_fixable=\"fields.os_fixable\", kev=\"fields.kev\", max_epss=\"fields.max_epss\", error=\"fields.error\" | __error__=\"\" | event=\"research.scan\" | remediation=~\"$remediation\"",
+          "queryType": "range",
+          "maxLines": 500
+        }
+      ],
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "format": "auto",
+            "replace": true,
+            "keepTime": true
+          }
+        },
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "pattern": "^(Time|timestamp|target|role|tag|outcome|duration_ms|serious|fixable|os_fixable|kev|max_epss|error|image|remediation)$"
+            }
+          }
+        },
+        {
+          "id": "convertFieldType",
+          "options": {
+            "fields": {},
+            "conversions": [
+              {
+                "targetField": "duration_ms",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "serious",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "fixable",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "os_fixable",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "kev",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "max_epss",
+                "destinationType": "number"
+              }
+            ]
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {},
+            "includeByName": {},
+            "indexByName": {
+              "Time": 0,
+              "timestamp": 0,
+              "target": 1,
+              "role": 2,
+              "tag": 3,
+              "outcome": 4,
+              "duration_ms": 5,
+              "serious": 6,
+              "fixable": 7,
+              "os_fixable": 8,
+              "kev": 9,
+              "max_epss": 10,
+              "error": 11,
+              "image": 12,
+              "remediation": 13
+            },
+            "renameByName": {
+              "timestamp": "Time",
+              "target": "Target",
+              "role": "Role",
+              "tag": "Tag",
+              "outcome": "Outcome",
+              "duration_ms": "Duration",
+              "serious": "Serious",
+              "fixable": "Fixable",
+              "os_fixable": "OS fixable",
+              "kev": "Known exploited",
+              "max_epss": "Max EPSS",
+              "error": "Error",
+              "image": "Image",
+              "remediation": "Remediation"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "inspect": true,
+            "minWidth": 80,
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Time"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 160
+              },
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Role"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Tag"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Outcome"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Duration"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              },
+              {
+                "id": "unit",
+                "value": "ms"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Serious"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 70
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Fixable"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 70
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "OS fixable"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Known exploited"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 115
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Max EPSS"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Remediation"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Show this remediation",
+                    "url": "/d/remediator?${__url_time_range}&${datasource:queryparam}&${loki:queryparam}&${namespace:queryparam}&${key_alias:queryparam}&var-remediation=${__data.fields.remediation}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "fields": ""
+        },
+        "sortBy": [
+          {
+            "displayName": "Time",
+            "desc": true
+          }
+        ]
+      }
+    },
+    {
+      "id": 19,
+      "type": "table",
+      "title": "Research results",
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 85
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"research.finished\"` | json event=\"fields.event\", remediation=\"fields.remediation\", target=\"fields.target\", outcome=\"fields.outcome\", attempt=\"fields.attempt\", duration_ms=\"fields.duration_ms\", options=\"fields.options\", option_list=\"fields.option_list\", locations=\"fields.locations\", serious=\"fields.serious\", fixable=\"fields.fixable\", kev=\"fields.kev\", advisories=\"fields.advisories\", packages=\"fields.packages\", detail=\"fields.detail\" | __error__=\"\" | event=\"research.finished\" | remediation=~\"$remediation\"",
+          "queryType": "range",
+          "maxLines": 500
+        }
+      ],
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "format": "auto",
+            "replace": true,
+            "keepTime": true
+          }
+        },
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "pattern": "^(Time|timestamp|target|outcome|attempt|duration_ms|options|option_list|locations|serious|fixable|kev|packages|advisories|detail|remediation)$"
+            }
+          }
+        },
+        {
+          "id": "convertFieldType",
+          "options": {
+            "fields": {},
+            "conversions": [
+              {
+                "targetField": "attempt",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "duration_ms",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "options",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "locations",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "serious",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "fixable",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "kev",
+                "destinationType": "number"
+              }
+            ]
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {},
+            "includeByName": {},
+            "indexByName": {
+              "Time": 0,
+              "timestamp": 0,
+              "target": 1,
+              "outcome": 2,
+              "attempt": 3,
+              "duration_ms": 4,
+              "options": 5,
+              "option_list": 6,
+              "locations": 7,
+              "serious": 8,
+              "fixable": 9,
+              "kev": 10,
+              "packages": 11,
+              "advisories": 12,
+              "detail": 13,
+              "remediation": 14
+            },
+            "renameByName": {
+              "timestamp": "Time",
+              "target": "Target",
+              "outcome": "Outcome",
+              "attempt": "Attempt",
+              "duration_ms": "Duration",
+              "options": "Options",
+              "option_list": "Options found",
+              "locations": "Locations",
+              "serious": "Serious",
+              "fixable": "Fixable",
+              "kev": "Known exploited",
+              "packages": "Packages",
+              "advisories": "Advisories",
+              "detail": "Detail",
+              "remediation": "Remediation"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "inspect": true,
+            "minWidth": 80,
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Time"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 160
+              },
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Outcome"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Attempt"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 70
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Duration"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              },
+              {
+                "id": "unit",
+                "value": "ms"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Options"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 75
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Locations"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Serious"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 70
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Fixable"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 70
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Known exploited"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 115
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Remediation"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Show this remediation",
+                    "url": "/d/remediator?${__url_time_range}&${datasource:queryparam}&${loki:queryparam}&${namespace:queryparam}&${key_alias:queryparam}&var-remediation=${__data.fields.remediation}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "fields": ""
+        },
+        "sortBy": [
+          {
+            "displayName": "Time",
+            "desc": true
+          }
+        ]
+      }
+    },
+    {
+      "id": 103,
+      "type": "row",
+      "title": "Questions and answers",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 94
+      },
+      "panels": []
+    },
+    {
+      "id": 20,
+      "type": "table",
+      "title": "Answers",
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 95
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"analysis.answer\"` | json event=\"fields.event\", remediation=\"fields.remediation\", target=\"fields.target\", analyst=\"fields.analyst\", model=\"fields.model\", outcome=\"fields.outcome\", option_list=\"fields.option_list\", option=\"fields.option\", action=\"fields.action\", risk=\"fields.risk\", summary=\"fields.summary\", rationale=\"fields.rationale\", duration_ms=\"fields.duration_ms\", error=\"fields.error\" | __error__=\"\" | event=\"analysis.answer\" | remediation=~\"$remediation\"",
+          "queryType": "range",
+          "maxLines": 500
+        }
+      ],
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "format": "auto",
+            "replace": true,
+            "keepTime": true
+          }
+        },
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "pattern": "^(Time|timestamp|target|analyst|model|outcome|option_list|option|action|risk|summary|rationale|duration_ms|error|remediation)$"
+            }
+          }
+        },
+        {
+          "id": "convertFieldType",
+          "options": {
+            "fields": {},
+            "conversions": [
+              {
+                "targetField": "duration_ms",
+                "destinationType": "number"
+              }
+            ]
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {},
+            "includeByName": {},
+            "indexByName": {
+              "Time": 0,
+              "timestamp": 0,
+              "target": 1,
+              "analyst": 2,
+              "model": 3,
+              "outcome": 4,
+              "option_list": 5,
+              "option": 6,
+              "action": 7,
+              "risk": 8,
+              "summary": 9,
+              "rationale": 10,
+              "duration_ms": 11,
+              "error": 12,
+              "remediation": 13
+            },
+            "renameByName": {
+              "timestamp": "Time",
+              "target": "Target",
+              "analyst": "Analyst",
+              "model": "Model",
+              "outcome": "Outcome",
+              "option_list": "Options offered",
+              "option": "Chosen",
+              "action": "Action",
+              "risk": "Risk",
+              "summary": "Summary",
+              "rationale": "Rationale",
+              "duration_ms": "Duration",
+              "error": "Error",
+              "remediation": "Remediation"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "inspect": true,
+            "minWidth": 80,
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Time"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 160
+              },
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Analyst"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Outcome"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Risk"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 65
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Duration"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              },
+              {
+                "id": "unit",
+                "value": "ms"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Remediation"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Show this remediation",
+                    "url": "/d/remediator?${__url_time_range}&${datasource:queryparam}&${loki:queryparam}&${namespace:queryparam}&${key_alias:queryparam}&var-remediation=${__data.fields.remediation}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "fields": ""
+        },
+        "sortBy": [
+          {
+            "displayName": "Time",
+            "desc": true
+          }
+        ]
+      },
+      "description": "Click a remediation to show its full question and answer below."
+    },
+    {
+      "id": 21,
+      "type": "logs",
+      "title": "Question",
+      "gridPos": {
+        "h": 16,
+        "w": 12,
+        "x": 0,
+        "y": 105
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"analysis.question\"` | json event=\"fields.event\", remediation=\"fields.remediation\", target=\"fields.target\", analyst=\"fields.analyst\", analyst_type=\"fields.analyst_type\", model=\"fields.model\", route=\"fields.route\", route_reason=\"fields.route_reason\", attempt=\"fields.attempt\", option_list=\"fields.option_list\", evidence_hash=\"fields.evidence_hash\", system_sha256=\"fields.system_sha256\", prompt_chars=\"fields.prompt_chars\", prompt=\"fields.prompt\" | __error__=\"\" | event=\"analysis.question\" | remediation=~\"$remediation\" | line_format \"{{.prompt}}\" | drop prompt",
+          "queryType": "range",
+          "maxLines": 50
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": true,
+        "enableLogDetails": true,
+        "enableInfiniteScrolling": false,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      },
+      "description": "The full prompt sent to the analyst for the remediations matching the Remediation variable; open a line for the analyst, model, route and why it was chosen."
+    },
+    {
+      "id": 22,
+      "type": "logs",
+      "title": "Answer",
+      "gridPos": {
+        "h": 16,
+        "w": 12,
+        "x": 12,
+        "y": 105
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"analysis.answer\"` | json event=\"fields.event\", remediation=\"fields.remediation\", target=\"fields.target\", analyst=\"fields.analyst\", model=\"fields.model\", route=\"fields.route\", attempt=\"fields.attempt\", outcome=\"fields.outcome\", duration_ms=\"fields.duration_ms\", input_tokens=\"fields.input_tokens\", output_tokens=\"fields.output_tokens\", option_list=\"fields.option_list\", option=\"fields.option\", action=\"fields.action\", risk=\"fields.risk\", summary=\"fields.summary\", rationale=\"fields.rationale\", breaking_changes=\"fields.breaking_changes\", upgrade_notes=\"fields.upgrade_notes\", evidence=\"fields.evidence\", changes=\"fields.changes\", exception_days=\"fields.exception_days\", justification=\"fields.justification\", error=\"fields.error\", answer=\"fields.answer\" | __error__=\"\" | event=\"analysis.answer\" | remediation=~\"$remediation\" | line_format \"{{.target}}: {{.analyst}} ({{.model}}), {{.route}} route, attempt {{.attempt}}: {{.outcome}}{{if .duration_ms}} in {{.duration_ms}} ms{{end}}{{if .input_tokens}}, {{.input_tokens}} tokens in, {{.output_tokens}} out{{end}}\\nOptions offered: {{.option_list}}{{if .option}}\\nChosen: {{.option}} ({{.action}}, {{.risk}} risk){{end}}{{if .summary}}\\nSummary: {{.summary}}{{end}}{{if .rationale}}\\nRationale: {{.rationale}}{{end}}{{if .breaking_changes}}\\nBreaking changes: {{.breaking_changes}}{{end}}{{if .upgrade_notes}}\\nUpgrade notes: {{.upgrade_notes}}{{end}}{{if .evidence}}\\nEvidence: {{.evidence}}{{end}}{{if .changes}}\\nChanges: {{.changes}}{{end}}{{if .exception_days}}\\nException: {{.exception_days}} days, {{.justification}}{{end}}{{if .error}}\\nError: {{.error}}{{end}}{{if .answer}}\\nRaw answer: {{.answer}}{{end}}\" | drop summary, rationale, breaking_changes, upgrade_notes, evidence, changes, justification, error, answer",
+          "queryType": "range",
+          "maxLines": 50
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": false,
+        "enableLogDetails": true,
+        "enableInfiniteScrolling": false,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      },
+      "description": "The analyst answers for the remediations matching the Remediation variable: the full decision, or the error and the rejected raw answer."
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "Analyses requested by reason",
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 0,
+        "y": 121
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (reason) (increase(remediator_analysis_requests_total{namespace=~\"$namespace\"}[$__interval]))",
+          "legendFormat": "{{reason}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 1,
+            "fillOpacity": 90,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "barAlignment": -1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "axisSoftMin": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1h",
+      "maxDataPoints": 2200,
+      "description": "evidence-unchanged and in-progress reuse an earlier answer instead of asking again."
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "Answers by analyst and outcome",
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 6,
+        "y": 121
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (analyst, outcome) (increase(remediator_analyst_requests_total{namespace=~\"$namespace\"}[$__interval]))",
+          "legendFormat": "{{analyst}} {{outcome}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 1,
+            "fillOpacity": 90,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "barAlignment": -1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "axisSoftMin": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1h",
+      "maxDataPoints": 2200
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "Analyst answer time",
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 12,
+        "y": 121
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, analyst) (increase(remediator_analyst_request_duration_seconds_bucket{namespace=~\"$namespace\"}[$__interval])))",
+          "legendFormat": "{{analyst}} p50",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, analyst) (increase(remediator_analyst_request_duration_seconds_bucket{namespace=~\"$namespace\"}[$__interval])))",
+          "legendFormat": "{{analyst}} p95",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisSoftMin": 0,
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1h",
+      "maxDataPoints": 2200
+    },
+    {
+      "id": 27,
+      "type": "bargauge",
+      "title": "Decisions by action and risk",
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 121
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sort_desc(sum by (action, risk, decided_by) (increase(remediator_decisions_total{namespace=~\"$namespace\"}[$__range])))",
+          "legendFormat": "{{action}} {{risk}} by {{decided_by}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#338ced"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "valueMode": "text",
+        "namePlacement": "left",
+        "showUnfilled": true,
+        "sizing": "auto",
+        "minVizHeight": 16,
+        "minVizWidth": 8,
+        "maxVizHeight": 300
+      }
+    },
+    {
+      "id": 26,
+      "type": "table",
+      "title": "Decisions",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 129
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.decision\"` | json event=\"fields.event\", remediation=\"fields.remediation\", target=\"fields.target\", decided_by=\"fields.decided_by\", option=\"fields.option\", action=\"fields.action\", risk=\"fields.risk\", analyst=\"fields.analyst\", planned=\"fields.planned\", summary=\"fields.summary\", detail=\"fields.detail\" | __error__=\"\" | event=\"remediation.decision\" | remediation=~\"$remediation\"",
+          "queryType": "range",
+          "maxLines": 500
+        }
+      ],
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "format": "auto",
+            "replace": true,
+            "keepTime": true
+          }
+        },
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "pattern": "^(Time|timestamp|target|decided_by|option|action|risk|analyst|planned|summary|detail|remediation)$"
+            }
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {},
+            "includeByName": {},
+            "indexByName": {
+              "Time": 0,
+              "timestamp": 0,
+              "target": 1,
+              "decided_by": 2,
+              "option": 3,
+              "action": 4,
+              "risk": 5,
+              "analyst": 6,
+              "planned": 7,
+              "summary": 8,
+              "detail": 9,
+              "remediation": 10
+            },
+            "renameByName": {
+              "timestamp": "Time",
+              "target": "Target",
+              "decided_by": "Decided by",
+              "option": "Option",
+              "action": "Action",
+              "risk": "Risk",
+              "analyst": "Analyst",
+              "planned": "Planned image",
+              "summary": "Summary",
+              "detail": "Why not the analyst",
+              "remediation": "Remediation"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "inspect": true,
+            "minWidth": 80,
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Time"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 160
+              },
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Decided by"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Risk"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 65
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Analyst"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Remediation"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Show this remediation",
+                    "url": "/d/remediator?${__url_time_range}&${datasource:queryparam}&${loki:queryparam}&${namespace:queryparam}&${key_alias:queryparam}&var-remediation=${__data.fields.remediation}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "fields": ""
+        },
+        "sortBy": [
+          {
+            "displayName": "Time",
+            "desc": true
+          }
+        ]
+      }
+    },
+    {
+      "id": 104,
+      "type": "row",
+      "title": "Proposals",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 137
+      },
+      "panels": []
+    },
+    {
+      "id": 28,
+      "type": "table",
+      "title": "Proposals",
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 138
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"proposal.phase\"` | json event=\"fields.event\", remediation=\"fields.remediation\", target=\"fields.target\", proposal=\"fields.proposal\", from=\"fields.from\", to=\"fields.to\", action=\"fields.action\", title=\"fields.title\", dry_run=\"fields.dry_run\", files=\"fields.files\", keys=\"fields.keys\", blocked=\"fields.blocked\", pull_request=\"fields.pull_request\", checks=\"fields.checks\", detail=\"fields.detail\" | __error__=\"\" | event=\"proposal.phase\" | remediation=~\"$remediation\"",
+          "queryType": "range",
+          "maxLines": 500
+        }
+      ],
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "format": "auto",
+            "replace": true,
+            "keepTime": true
+          }
+        },
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "pattern": "^(Time|timestamp|target|from|to|action|title|dry_run|blocked|files|keys|pull_request|checks|detail|remediation)$"
+            }
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {},
+            "includeByName": {},
+            "indexByName": {
+              "Time": 0,
+              "timestamp": 0,
+              "target": 1,
+              "from": 2,
+              "to": 3,
+              "action": 4,
+              "title": 5,
+              "dry_run": 6,
+              "blocked": 7,
+              "files": 8,
+              "keys": 9,
+              "pull_request": 10,
+              "checks": 11,
+              "detail": 12,
+              "remediation": 13
+            },
+            "renameByName": {
+              "timestamp": "Time",
+              "target": "Target",
+              "from": "From",
+              "to": "To",
+              "action": "Action",
+              "title": "Title",
+              "dry_run": "Dry run",
+              "blocked": "Blocked by",
+              "files": "Files",
+              "keys": "Keys",
+              "pull_request": "Pull request",
+              "checks": "Checks",
+              "detail": "Detail",
+              "remediation": "Remediation"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "inspect": true,
+            "minWidth": 80,
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Time"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 160
+              },
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "From"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "To"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Dry run"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 70
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Checks"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 75
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Remediation"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Show this remediation",
+                    "url": "/d/remediator?${__url_time_range}&${datasource:queryparam}&${loki:queryparam}&${namespace:queryparam}&${key_alias:queryparam}&var-remediation=${__data.fields.remediation}"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Pull request"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open the pull request",
+                    "url": "${__value.raw}",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "fields": ""
+        },
+        "sortBy": [
+          {
+            "displayName": "Time",
+            "desc": true
+          }
+        ]
+      }
+    },
+    {
+      "id": 29,
+      "type": "timeseries",
+      "title": "Proposal phases per hour",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 147
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (phase) (increase(remediator_proposal_transitions_total{namespace=~\"$namespace\"}[$__interval]))",
+          "legendFormat": "{{phase}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 1,
+            "fillOpacity": 90,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "barAlignment": -1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "axisSoftMin": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1h",
+      "maxDataPoints": 2200
+    },
+    {
+      "id": 30,
+      "type": "timeseries",
+      "title": "Failed gate checks per hour",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 147
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (check) (increase(remediator_gate_checks_total{namespace=~\"$namespace\", result=\"failed\"}[$__interval]))",
+          "legendFormat": "{{check}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 1,
+            "fillOpacity": 90,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "barAlignment": -1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "axisSoftMin": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1h",
+      "maxDataPoints": 2200
+    },
+    {
+      "id": 31,
+      "type": "table",
+      "title": "Remediation phase changes",
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 155
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.phase\"` | json event=\"fields.event\", remediation=\"fields.remediation\", target=\"fields.target\", from=\"fields.from\", to=\"fields.to\", detail=\"fields.detail\", action=\"fields.action\", option=\"fields.option\", risk=\"fields.risk\", analyst=\"fields.analyst\", planned=\"fields.planned\", pull_request=\"fields.pull_request\", next_evaluation=\"fields.next_evaluation\" | __error__=\"\" | event=\"remediation.phase\" | remediation=~\"$remediation\"",
+          "queryType": "range",
+          "maxLines": 500
+        }
+      ],
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "format": "auto",
+            "replace": true,
+            "keepTime": true
+          }
+        },
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "pattern": "^(Time|timestamp|target|from|to|detail|action|option|risk|analyst|planned|pull_request|next_evaluation|remediation)$"
+            }
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {},
+            "includeByName": {},
+            "indexByName": {
+              "Time": 0,
+              "timestamp": 0,
+              "target": 1,
+              "from": 2,
+              "to": 3,
+              "detail": 4,
+              "action": 5,
+              "option": 6,
+              "risk": 7,
+              "analyst": 8,
+              "planned": 9,
+              "pull_request": 10,
+              "next_evaluation": 11,
+              "remediation": 12
+            },
+            "renameByName": {
+              "timestamp": "Time",
+              "target": "Target",
+              "from": "From",
+              "to": "To",
+              "detail": "Detail",
+              "action": "Action",
+              "option": "Option",
+              "risk": "Risk",
+              "analyst": "Analyst",
+              "planned": "Planned",
+              "pull_request": "Pull request",
+              "next_evaluation": "Next evaluation",
+              "remediation": "Remediation"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "inspect": true,
+            "minWidth": 80,
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Time"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 160
+              },
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "From"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "To"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Risk"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 65
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Analyst"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Remediation"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Show this remediation",
+                    "url": "/d/remediator?${__url_time_range}&${datasource:queryparam}&${loki:queryparam}&${namespace:queryparam}&${key_alias:queryparam}&var-remediation=${__data.fields.remediation}"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Pull request"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open the pull request",
+                    "url": "${__value.raw}",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "fields": ""
+        },
+        "sortBy": [
+          {
+            "displayName": "Time",
+            "desc": true
+          }
+        ]
+      }
+    },
+    {
+      "id": 32,
+      "type": "table",
+      "title": "Patches and verifications",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 164
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} |~ `\"event\":\"(patch\\.phase|verification\\.phase)\"` | json event=\"fields.event\", remediation=\"fields.remediation\", target=\"fields.target\", from=\"fields.from\", to=\"fields.to\", patcher=\"fields.patcher\", base=\"fields.base\", image=\"fields.image\", patch_job=\"fields.job\", pushed=\"fields.pushed\", signed=\"fields.signed\", merged_sha=\"fields.merged_sha\", workloads=\"fields.workloads\", checks=\"fields.checks\", detail=\"fields.detail\" | __error__=\"\" | event=~\"patch\\\\.phase|verification\\\\.phase\" | remediation=~\"$remediation\"",
+          "queryType": "range",
+          "maxLines": 500
+        }
+      ],
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "format": "auto",
+            "replace": true,
+            "keepTime": true
+          }
+        },
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "pattern": "^(Time|timestamp|event|target|from|to|detail|patcher|base|image|pushed|signed|patch_job|merged_sha|workloads|checks|remediation)$"
+            }
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {},
+            "includeByName": {},
+            "indexByName": {
+              "Time": 0,
+              "timestamp": 0,
+              "event": 1,
+              "target": 2,
+              "from": 3,
+              "to": 4,
+              "detail": 5,
+              "patcher": 6,
+              "base": 7,
+              "image": 8,
+              "pushed": 9,
+              "signed": 10,
+              "patch_job": 11,
+              "merged_sha": 12,
+              "workloads": 13,
+              "checks": 14,
+              "remediation": 15
+            },
+            "renameByName": {
+              "timestamp": "Time",
+              "event": "Event",
+              "target": "Target",
+              "from": "From",
+              "to": "To",
+              "detail": "Detail",
+              "patcher": "Patcher",
+              "base": "Base",
+              "image": "Patched image",
+              "pushed": "Pushed",
+              "signed": "Signed",
+              "patch_job": "Job",
+              "merged_sha": "Merged commit",
+              "workloads": "Workloads",
+              "checks": "Checks",
+              "remediation": "Remediation"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "inspect": true,
+            "minWidth": 80,
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Time"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 160
+              },
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Event"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 130
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "From"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "To"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Patcher"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 75
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Signed"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 65
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Checks"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 75
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Remediation"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Show this remediation",
+                    "url": "/d/remediator?${__url_time_range}&${datasource:queryparam}&${loki:queryparam}&${namespace:queryparam}&${key_alias:queryparam}&var-remediation=${__data.fields.remediation}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "fields": ""
+        },
+        "sortBy": [
+          {
+            "displayName": "Time",
+            "desc": true
+          }
+        ]
+      }
+    },
+    {
+      "id": 105,
+      "type": "row",
+      "title": "LLM usage",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 172
+      },
+      "panels": [
+        {
+          "id": 33,
+          "type": "timeseries",
+          "title": "LiteLLM requests per hour",
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 0,
+            "y": 173
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (api_key_alias, status_code) (increase(litellm_proxy_total_requests_metric_total{api_key_alias=~\"$key_alias\"}[$__interval]))",
+              "legendFormat": "{{api_key_alias}} {{status_code}}",
+              "instant": false,
+              "range": true
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "decimals": 0,
+              "min": 0,
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "bars",
+                "lineInterpolation": "stepAfter",
+                "lineWidth": 1,
+                "fillOpacity": 90,
+                "gradientMode": "none",
+                "showPoints": "never",
+                "barAlignment": -1,
+                "stacking": {
+                  "mode": "normal",
+                  "group": "A"
+                },
+                "axisSoftMin": 0,
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true,
+              "calcs": [
+                "sum"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "interval": "1h",
+          "maxDataPoints": 2200
+        },
+        {
+          "id": 34,
+          "type": "timeseries",
+          "title": "LiteLLM failures per hour",
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 8,
+            "y": 173
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (api_key_alias, exception_class) (increase(litellm_proxy_failed_requests_metric_total{api_key_alias=~\"$key_alias\"}[$__interval]))",
+              "legendFormat": "{{api_key_alias}} {{exception_class}}",
+              "instant": false,
+              "range": true
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "decimals": 0,
+              "min": 0,
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "bars",
+                "lineInterpolation": "stepAfter",
+                "lineWidth": 1,
+                "fillOpacity": 90,
+                "gradientMode": "none",
+                "showPoints": "never",
+                "barAlignment": -1,
+                "stacking": {
+                  "mode": "normal",
+                  "group": "A"
+                },
+                "axisSoftMin": 0,
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true,
+              "calcs": [
+                "sum"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "interval": "1h",
+          "maxDataPoints": 2200
+        },
+        {
+          "id": 35,
+          "type": "timeseries",
+          "title": "LiteLLM request latency",
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 16,
+            "y": 173
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "histogram_quantile(0.5, sum by (le, api_key_alias) (increase(litellm_request_total_latency_metric_bucket{api_key_alias=~\"$key_alias\"}[$__interval])))",
+              "legendFormat": "{{api_key_alias}} p50",
+              "instant": false,
+              "range": true
+            },
+            {
+              "refId": "B",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "histogram_quantile(0.95, sum by (le, api_key_alias) (increase(litellm_request_total_latency_metric_bucket{api_key_alias=~\"$key_alias\"}[$__interval])))",
+              "legendFormat": "{{api_key_alias}} p95",
+              "instant": false,
+              "range": true
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "min": 0,
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "linear",
+                "lineWidth": 2,
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "showPoints": "auto",
+                "pointSize": 5,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "axisSoftMin": 0,
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true,
+              "calcs": [
+                "lastNotNull",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "interval": "1h",
+          "maxDataPoints": 2200
+        },
+        {
+          "id": 36,
+          "type": "timeseries",
+          "title": "LiteLLM tokens per hour",
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 0,
+            "y": 181
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (api_key_alias) (increase(litellm_input_tokens_metric_total{api_key_alias=~\"$key_alias\"}[$__interval]))",
+              "legendFormat": "{{api_key_alias}} input",
+              "instant": false,
+              "range": true
+            },
+            {
+              "refId": "B",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (api_key_alias) (increase(litellm_output_tokens_metric_total{api_key_alias=~\"$key_alias\"}[$__interval]))",
+              "legendFormat": "{{api_key_alias}} output",
+              "instant": false,
+              "range": true
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "decimals": 0,
+              "min": 0,
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "bars",
+                "lineInterpolation": "stepAfter",
+                "lineWidth": 1,
+                "fillOpacity": 90,
+                "gradientMode": "none",
+                "showPoints": "never",
+                "barAlignment": -1,
+                "stacking": {
+                  "mode": "normal",
+                  "group": "A"
+                },
+                "axisSoftMin": 0,
+                "spanNulls": false
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true,
+              "calcs": [
+                "sum"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "interval": "1h",
+          "maxDataPoints": 2200
+        },
+        {
+          "id": 37,
+          "type": "timeseries",
+          "title": "LiteLLM spend and budget",
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 8,
+            "y": 181
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "max by (api_key_alias) (litellm_api_key_max_budget_metric{api_key_alias=~\"$key_alias\"}) - max by (api_key_alias) (litellm_remaining_api_key_budget_metric{api_key_alias=~\"$key_alias\"})",
+              "legendFormat": "{{api_key_alias}} spent",
+              "instant": false,
+              "range": true
+            },
+            {
+              "refId": "B",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "max by (api_key_alias) (litellm_api_key_max_budget_metric{api_key_alias=~\"$key_alias\"})",
+              "legendFormat": "{{api_key_alias}} budget",
+              "instant": false,
+              "range": true
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "currencyUSD",
+              "min": 0,
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "linear",
+                "lineWidth": 2,
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "showPoints": "auto",
+                "pointSize": 5,
+                "stacking": {
+                  "mode": "none",
+                  "group": "A"
+                },
+                "axisSoftMin": 0,
+                "spanNulls": true
+              },
+              "decimals": 2
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true,
+              "calcs": [
+                "lastNotNull",
+                "max"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          }
+        },
+        {
+          "id": 38,
+          "type": "gauge",
+          "title": "LiteLLM budget used",
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 16,
+            "y": 181
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "100 * (1 - max by (api_key_alias) (litellm_remaining_api_key_budget_metric{api_key_alias=~\"$key_alias\"}) / max by (api_key_alias) (litellm_api_key_max_budget_metric{api_key_alias=~\"$key_alias\"}))",
+              "legendFormat": "{{api_key_alias}}",
+              "instant": true,
+              "range": false
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "decimals": 0,
+              "min": 0,
+              "max": 100,
+              "color": {
+                "mode": "thresholds"
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "#0aac23",
+                    "value": null
+                  },
+                  {
+                    "color": "#f18a59",
+                    "value": 80
+                  },
+                  {
+                    "color": "#dc3c3d",
+                    "value": 95
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "orientation": "auto",
+            "showThresholdLabels": false,
+            "showThresholdMarkers": true,
+            "sizing": "auto",
+            "minVizHeight": 75,
+            "minVizWidth": 75
+          }
+        }
+      ]
+    },
+    {
+      "id": 106,
+      "type": "row",
+      "title": "Health",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 173
+      },
+      "panels": []
+    },
+    {
+      "id": 39,
+      "type": "timeseries",
+      "title": "Reconciles per hour",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 174
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (controller, result) (increase(remediator_reconciles_total{namespace=~\"$namespace\"}[$__interval]))",
+          "legendFormat": "{{controller}} {{result}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 1,
+            "fillOpacity": 90,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "barAlignment": -1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "axisSoftMin": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1h",
+      "maxDataPoints": 2200
+    },
+    {
+      "id": 40,
+      "type": "timeseries",
+      "title": "Warnings and errors per hour",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 174
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "sum by (level) (count_over_time({namespace=~\"$namespace\", container=\"remediator\"} | json level=\"level\" | __error__=\"\" | level=~\"WARN|ERROR\" [$__interval]))",
+          "queryType": "range",
+          "legendFormat": "{{level}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\", stream=\"stderr\"} [$__interval]))",
+          "queryType": "range",
+          "legendFormat": "stderr"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 1,
+            "fillOpacity": 90,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "barAlignment": -1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "axisSoftMin": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1h",
+      "maxDataPoints": 2200
+    },
+    {
+      "id": 41,
+      "type": "logs",
+      "title": "Warnings and errors",
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 182
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} | json level=\"level\", message=\"fields.message\", name=\"fields.name\", analysis=\"fields.analysis\", analyst=\"fields.analyst\", error=\"fields.error\" | __error__=\"\" | level=~\"WARN|ERROR\" | line_format \"{{.message}}{{if .name}} {{.name}}{{end}}{{if .analysis}} {{.analysis}}{{end}}{{if .analyst}} {{.analyst}}{{end}}{{if .error}}: {{.error}}{{end}}\" | drop message, error",
+          "queryType": "range",
+          "maxLines": 500
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\", stream=\"stderr\"}",
+          "queryType": "range",
+          "maxLines": 500
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": false,
+        "enableLogDetails": true,
+        "enableInfiniteScrolling": false,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      }
+    },
+    {
+      "id": 42,
+      "type": "timeseries",
+      "title": "Research and analysis backlog",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 192
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(remediator_remediations{namespace=~\"$namespace\", phase=\"Researching\"}) or vector(0)",
+          "legendFormat": "Researching",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(remediator_research_active{namespace=~\"$namespace\"}) or vector(0)",
+          "legendFormat": "Research running",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(remediator_remediations{namespace=~\"$namespace\", phase=\"Analyzing\"}) or vector(0)",
+          "legendFormat": "Analyzing",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisSoftMin": 0,
+            "spanNulls": true
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 43,
+      "type": "timeseries",
+      "title": "Research and scan time",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 192
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, outcome) (increase(remediator_research_duration_seconds_bucket{namespace=~\"$namespace\"}[$__interval])))",
+          "legendFormat": "research {{outcome}} p95",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (increase(remediator_scan_duration_seconds_bucket{namespace=~\"$namespace\"}[$__interval])))",
+          "legendFormat": "scan p95",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "showPoints": "auto",
+            "pointSize": 5,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisSoftMin": 0,
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "lastNotNull",
+            "max"
           ]
         },
         "tooltip": {

@@ -7,6 +7,8 @@ mod network_policy;
 mod values_image_override;
 mod wait;
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
 pub use exception::withdraw as withdraw_exception;
@@ -14,6 +16,8 @@ pub use exception::withdraw as withdraw_exception;
 use super::Snapshot;
 use crate::api::{ActionKind, Decision, Evidence, FileChange, Finding, Location, RemediationOption, RemediationPolicy, Replacement, Target, ValueChange};
 use crate::context::Context;
+use crate::flow;
+use crate::tools::scan::Report;
 
 pub struct Input<'a> {
     pub ctx: &'a Context,
@@ -25,6 +29,12 @@ pub struct Input<'a> {
     pub locations: &'a [Location],
     pub evidence: &'a Evidence,
     pub rejected: &'a [String],
+}
+
+impl Input<'_> {
+    pub async fn scan(&self, role: &str, reference: &str, tag: Option<&str>) -> anyhow::Result<Arc<Report>> {
+        flow::scan(self.ctx, self.policy, self.name, self.target, role, reference, tag).await
+    }
 }
 
 #[derive(Clone, Debug, Default)]

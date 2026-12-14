@@ -17,6 +17,7 @@ use tracing::info;
 
 use crate::api::{GateCheck, ImageTarget, RemediationPolicy, Verification, VerificationPhase, VerificationSpec, VerificationStatus, WorkloadRef};
 use crate::context::{Context, Error, current};
+use crate::flow;
 use crate::modules::platforms::{self, Rollout};
 use crate::tools::image::ImageRef;
 
@@ -60,9 +61,12 @@ async fn verify(ctx: &Context, verification: &Verification) -> anyhow::Result<Ac
     if let Some(status) = scheduled(verification.status.as_ref(), status.clone(), now) {
         let name = verification.name_any();
         ctx.apply_status::<Verification, _>(&name, &status).await?;
-        if verification.status.as_ref().map(|status| status.phase) != Some(status.phase) {
+        let from = verification.status.as_ref().map(|status| status.phase);
+        if from != Some(status.phase) {
             let message = status.message.clone().unwrap_or_default();
             info!(verification = %name, phase = ?status.phase, %message, "verification changed phase");
+            let target = super::target_of(ctx, &verification.spec.remediation).await;
+            flow::verification_phase(&target, verification, from, &status);
             ctx.event(verification, status.phase == VerificationPhase::Failed, &format!("{:?}", status.phase), &message).await;
         }
     }
