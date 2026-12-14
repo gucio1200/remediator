@@ -143,8 +143,8 @@ One `RemediationPolicy` per operator, named by the `POLICY` setting (chart value
 | `sources.kubescape.posture` | `true` | Failed posture controls. |
 | `sources.kubescape.postureMinimumSeverity` | `Medium` | Lowest control severity that counts. |
 | `sources.valuesAudit.enabled` | `true` | Audit the security settings of every Flux HelmRelease; workloads of these releases get no hardening of their own. |
-| `sources.valuesAudit.seccompDefault` | `false` | The nodes run the kubelet with `seccompDefault`, so a container without a seccomp profile already gets RuntimeDefault; the audit then neither reports nor sets seccomp profiles. |
 | `sources.excludeNamespaces` | `[]` | Workloads in these namespaces are ignored. |
+| `sources.seccompDefault` | `false` | The nodes run the kubelet with `seccompDefault`, so a container without a seccomp profile already gets RuntimeDefault; the values audit then neither reports nor sets seccomp profiles, and Kubescape controls that only set one are ignored. |
 | `actions.imageBump`, `imagePatch`, `chartBump`, `valuesImageOverride`, `hardening`, `networkPolicy`, `exception` | `Propose` | `Disabled`, `DryRun` or `Propose`. `dryRun: true` turns every `Propose` into `DryRun`; `imagePatch` stays off without `patching`; `exception` stays `DryRun` without `applyExceptions`. |
 | `actions.applyExceptions` | `false` | Opt-in to apply exceptions in the cluster without a review; until then an exception the analyst picks only shows in the Remediation status. |
 | `patching.type` | `CopaJob` | Patcher module. |
@@ -256,7 +256,7 @@ docker run --rm -v "<gitops checkout>:/repo:ro" remediator plan --image ghcr.io/
 docker run --rm -v "<gitops checkout>:/repo:ro" remediator audit --repo /repo --release <namespace>/<helmrelease>
 ```
 
-`audit` prints what the values audit finds and proposes for each release; `--cluster` reads the live HelmRelease and the container profiles with the current kubeconfig, otherwise it assumes no runtime evidence.
+`audit` prints what the values audit finds and proposes for each release; `--cluster` reads the live HelmRelease and the container profiles with the current kubeconfig, otherwise it assumes no runtime evidence; `--seccomp-default` does what `sources.seccompDefault` does.
 
 `.github/workflows/ci.yaml` runs `cargo test` and the CRD drift check on pull requests. Pushes to `main` publish `ghcr.io/<owner>/remediator:<short sha>` and `:main`, signed keyless with cosign, and the chart to `oci://ghcr.io/<owner>/charts/remediator` with the image digest pinned. Each build publishes the chart as `Chart.yaml`'s major and minor plus the workflow run number, so every version is new and Renovate can follow it.
 

@@ -1088,7 +1088,7 @@ fn stray(old: &Workload, new: &Workload, old_leaves: &BTreeMap<String, String>, 
     names
         .into_iter()
         .filter(|leaf| before.get(*leaf) != after.get(*leaf))
-        .filter(|leaf| !(before.get(*leaf).is_none() && addition(leaf).is_some_and(|signed| benign(&signed, old_leaves.get(&signed), new_leaves.get(&signed), new_leaves))))
+        .filter(|leaf| before.contains_key(*leaf) || !addition(leaf).is_some_and(|signed| benign(&signed, old_leaves.get(&signed), new_leaves.get(&signed), new_leaves)))
         .cloned()
         .collect()
 }
@@ -1527,7 +1527,8 @@ async fn verify(renderer: &Renderer<'_>, context: &Context<'_>, bundle: &Bundle)
             let slot = (key.clone(), Some(container.name.clone()));
             for check in CONTAINER_CHECKS {
                 let moved = check_value(check, &previous) != check_value(check, &changed);
-                if moved && !(plan.accepts(check, &slot) && changed.compliant(check)) {
+                let kept = check == Check::AddedCapabilities && previous.added.iter().all(|capability| changed.added.contains(capability));
+                if moved && !kept && !(plan.accepts(check, &slot) && changed.compliant(check)) {
                     violations.push(format!("the proposed change also changes {} of {} in {key}", check.field().unwrap_or_default(), container.name));
                 }
             }
@@ -2048,7 +2049,7 @@ mod tests {
         let option = super::super::audit_options("plain", &found).into_iter().find(|option| !option.requires_analyst).expect("a deterministic option");
         let (title, body) = super::super::preview("plain", &option).expect("the proposal renders");
         assert_eq!(title, "Harden the Helm values of plain");
-        assert!(body.contains("patch Deployment `plain` with a post-renderer that sets"), "{body}");
+        assert!(body.contains("- Patch Deployment `plain` with a post-renderer that sets"), "{body}");
         assert!(!body.contains("postRenderers"), "{body}");
     }
 

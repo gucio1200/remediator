@@ -44,7 +44,7 @@ impl Source for ValuesAudit {
     }
 
     async fn collect(&self, ctx: &Context, policy: &RemediationPolicy) -> anyhow::Result<Vec<Observed>> {
-        let seccomp_default = policy.spec.sources.values_audit.seccomp_default;
+        let seccomp_default = policy.spec.sources.seccomp_default;
         let releases = flux::list_helm_releases(&ctx.client).await?;
         let mut automount: BTreeMap<(String, String), Option<bool>> = BTreeMap::new();
         let mut observed = Vec::new();

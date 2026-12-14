@@ -132,7 +132,7 @@ async fn release_options(input: &Input<'_>) -> anyhow::Result<Vec<RemediationOpt
     let workloads: BTreeSet<WorkloadRef> = input.findings.iter().flat_map(|finding| finding.spec.workloads.iter().cloned()).collect();
     let evidence = collect_evidence(&input.ctx.client, workloads.iter()).await;
     let addresses = api_server_addresses(&input.ctx.client).await.ok();
-    let found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), None, input.policy.spec.sources.values_audit.seccomp_default).await?;
+    let found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), None, input.policy.spec.sources.seccomp_default).await?;
     Ok(audit_options(&reference.name, &found))
 }
 
@@ -142,7 +142,7 @@ async fn scoped_options(input: &Input<'_>, owner: &ObjectRef, workload: &Workloa
     let evidence = collect_evidence(&input.ctx.client, std::iter::once(workload)).await;
     let addresses = api_server_addresses(&input.ctx.client).await.ok();
     let scope = format!("{}/{}", workload.kind, workload.name);
-    let found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), Some(&scope), input.policy.spec.sources.values_audit.seccomp_default).await?;
+    let found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), Some(&scope), input.policy.spec.sources.seccomp_default).await?;
     ensure!(!found.workloads.is_empty(), "the chart renders no {scope}");
     Ok(audit_options(&workload.name, &found))
 }
@@ -1695,10 +1695,12 @@ spec:
                 content = yamledit::set(&content, change.document.as_deref(), &change.key, &change.value).unwrap_or_else(|error| panic!("{container}: {error:#}"));
                 assert_eq!(yamledit::get(&content, change.document.as_deref(), &change.key).as_deref(), Some(change.value.as_str()), "{container}: {content}");
             }
-            assert!(content.contains("*container"), "{container}: {content}");
+            let before: Value = serde_saphyr::from_str(SHARED).unwrap();
+            let after: Value = serde_saphyr::from_str(&content).unwrap_or_else(|error| panic!("{container}: {error}\n{content}"));
+            let path = |name: &str| format!("/spec/values/controllers/web/containers/{name}");
+            assert_eq!(after.pointer(&format!("{}/securityContext/allowPrivilegeEscalation", path(container))), Some(&Value::Bool(false)), "{container}: {content}");
             for other in ["app", "worker", "merged"].into_iter().filter(|other| *other != container) {
-                let key = format!("spec.values.controllers.web.containers.{other}.securityContext.allowPrivilegeEscalation");
-                assert_eq!(yamledit::get(&content, Some("HelmRelease/web"), &key), None, "{container} changed {other}: {content}");
+                assert_eq!(after.pointer(&path(other)), before.pointer(&path(other)), "{container} changed {other}: {content}");
             }
         }
         let volumes = RELEASE.replace("    persistence:\n      config:", "    persistence: &volumes\n      config:");

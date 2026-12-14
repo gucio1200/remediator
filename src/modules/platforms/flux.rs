@@ -1689,7 +1689,7 @@ spec:
         let plain = json!({"metadata": {"name": "operator", "namespace": "observability"}});
         assert_eq!(helm_owner(&Labels::new(), &annotated, &[tracked.clone(), plain.clone()]), Some(Key::new("flux-apps", "operator-release")));
         assert_eq!(helm_owner(&Labels::new(), &annotated, &[renamed]), Some(Key::new("observability", "other")));
-        assert_eq!(helm_owner(&Labels::new(), &annotated, &[targeted.clone()]), None);
+        assert_eq!(helm_owner(&Labels::new(), &annotated, std::slice::from_ref(&targeted)), None);
         let prefixed = labels(&[(HELM_ANNOTATIONS.0, "observability-operator"), (HELM_ANNOTATIONS.1, "observability")]);
         assert_eq!(helm_owner(&Labels::new(), &prefixed, &[targeted]), Some(Key::new("flux-apps", "operator")));
         assert_eq!(helm_owner(&Labels::new(), &annotated, &[plain]), Some(Key::new("observability", "operator")));
