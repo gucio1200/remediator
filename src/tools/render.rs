@@ -32,12 +32,6 @@ pub async fn helm_template(chart: &ChartRef, values: &str, release: &str, namesp
     run(&binary("HELM_PATH", "helm"), &args, &helm_env(home.path()), HELM_TIMEOUT, "helm template").await
 }
 
-pub async fn helm_default_values(chart: &ChartRef) -> Result<String> {
-    let home = tempfile::tempdir().context("creating a temporary directory for helm")?;
-    let args = helm_args(&["show", "values"], chart, &[])?;
-    run(&binary("HELM_PATH", "helm"), &args, &helm_env(home.path()), HELM_TIMEOUT, "helm show values").await
-}
-
 pub struct LocalChart {
     _home: tempfile::TempDir,
     pub directory: PathBuf,
@@ -155,6 +149,42 @@ pub fn image_paths(values: &Value, image: &ImageRef) -> Vec<ValuesPath> {
     let mut found = Vec::new();
     search(values, &mut Vec::new(), image, &mut found);
     found
+}
+
+pub fn image_candidates(values: &Value, image: &ImageRef) -> Vec<ValuesPath> {
+    let mut found = Vec::new();
+    let mut pending = vec![(Vec::new(), values)];
+    while let Some((steps, value)) = pending.pop() {
+        let Value::Object(map) = value else {
+            continue;
+        };
+        if names_image(map, image) {
+            continue;
+        }
+        if image_settings(map) && ends_with_repository(map, image) {
+            found.extend(values_path(&steps));
+            continue;
+        }
+        for (key, child) in map {
+            let mut next = steps.clone();
+            next.push(Step::Key(key.clone()));
+            pending.push((next, child));
+        }
+    }
+    found.sort_by(|left, right| left.key.cmp(&right.key));
+    found
+}
+
+fn image_settings(map: &serde_json::Map<String, Value>) -> bool {
+    ["repository", "registry", "tag", "digest", "pullPolicy"].iter().any(|key| map.contains_key(*key))
+}
+
+fn ends_with_repository(map: &serde_json::Map<String, Value>, image: &ImageRef) -> bool {
+    ["repository", "name", "image"].iter().filter_map(|key| map.get(*key).and_then(Value::as_str)).map(|text| text.trim().trim_matches('/')).any(|text| {
+        !text.is_empty()
+            && !text.contains([':', '@', '{', ' '])
+            && (image.repository == text || image.repository.ends_with(&format!("/{text}")))
+    })
 }
 
 #[derive(Clone)]
@@ -561,5 +591,35 @@ data:
         let bitnami = json!({"image": {"registry": "docker.io", "repository": "bitnami/redis", "tag": "7"}});
         assert_eq!(image_paths(&bitnami, &docker), vec![ValuesPath { pointer: "/image".into(), key: "image".into() }]);
         assert!(image_paths(&json!({"image": "{{ .Values.x }}"}), &image).is_empty());
+    }
+
+    #[test]
+    fn image_settings_named_apart_from_their_registry_are_candidates() {
+        let kyverno = ImageRef::parse("reg.kyverno.io/kyverno/kyverno").unwrap();
+        let values = json!({
+            "global": {"image": {"registry": null}},
+            "admissionController": {
+                "initContainer": {"image": {"registry": null, "defaultRegistry": "reg.kyverno.io", "repository": "kyverno/kyvernopre", "tag": "v1.20.0", "pullPolicy": null}},
+                "container": {"image": {"registry": null, "defaultRegistry": "reg.kyverno.io", "repository": "kyverno/kyverno", "tag": "v1.20.0", "pullPolicy": "IfNotPresent"}}
+            },
+            "serviceMonitor": {"name": "kyverno"},
+            "exact": {"image": {"repository": "reg.kyverno.io/kyverno/kyverno"}}
+        });
+        assert_eq!(image_paths(&values, &kyverno).into_iter().map(|path| path.key).collect::<Vec<_>>(), ["exact.image"]);
+        assert_eq!(image_candidates(&values, &kyverno).into_iter().map(|path| path.key).collect::<Vec<_>>(), ["admissionController.container.image"]);
+        let controller = ImageRef::parse("quay.io/jetstack/cert-manager-controller").unwrap();
+        let cert_manager = json!({
+            "imageRegistry": "quay.io",
+            "imageNamespace": "jetstack",
+            "image": {"name": "cert-manager-controller", "repository": "", "pullPolicy": "IfNotPresent"},
+            "webhook": {"image": {"name": "cert-manager-webhook", "repository": "", "pullPolicy": "IfNotPresent"}},
+            "plain": {"image": {"name": "controller", "pullPolicy": "IfNotPresent"}},
+            "templated": {"image": {"name": "{{ .Values.name }}", "pullPolicy": "IfNotPresent"}}
+        });
+        assert!(image_paths(&cert_manager, &controller).is_empty());
+        assert_eq!(image_candidates(&cert_manager, &controller), vec![ValuesPath { pointer: "/image".into(), key: "image".into() }]);
+        let nginx = ImageRef::parse("registry.k8s.io/ingress-nginx/controller").unwrap();
+        let ingress = json!({"controller": {"image": {"registry": "registry.k8s.io", "image": "ingress-nginx/controller", "tag": "v1.13.0"}}});
+        assert_eq!(image_candidates(&ingress, &nginx).into_iter().map(|path| path.key).collect::<Vec<_>>(), ["controller.image"]);
     }
 }
