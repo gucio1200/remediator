@@ -42,13 +42,30 @@ impl ChartDefaults {
         Ok(ChartDefaults { values, chart: local })
     }
 
+    pub fn values(&self) -> &Value {
+        &self.values
+    }
+
     pub async fn image_paths(&self, values: &Value, release: &str, namespace: &str, image: &ImageRef) -> Vec<ValuesPath> {
         image_paths(&self.values, &self.chart, values, release, namespace, image).await
     }
 }
 
+#[async_trait]
+impl ImageTemplates for ChartDefaults {
+    async fn images(&self, values: &Value, release: &str, namespace: &str) -> Result<Vec<String>> {
+        self.chart.images(values, release, namespace).await
+    }
+}
+
 pub fn default_values(directory: &Path) -> Option<Value> {
     defaults_of(&ChartFiles::directory(directory), 0)
+}
+
+pub fn coalesce(values: &Value, defaults: &Value) -> Value {
+    let mut merged = values.clone();
+    fill(&mut merged, defaults.clone());
+    merged
 }
 
 async fn image_paths(defaults: &Value, templates: &dyn ImageTemplates, values: &Value, release: &str, namespace: &str, image: &ImageRef) -> Vec<ValuesPath> {
@@ -249,12 +266,12 @@ fn wanted(path: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
 
-    struct Rendered(fn(&Value) -> Vec<String>, Value);
+    pub(crate) struct Rendered(pub(crate) fn(&Value) -> Vec<String>, pub(crate) Value);
 
     #[async_trait]
     impl ImageTemplates for Rendered {
@@ -265,7 +282,7 @@ mod tests {
         }
     }
 
-    struct Broken;
+    pub(crate) struct Broken;
 
     #[async_trait]
     impl ImageTemplates for Broken {
@@ -286,7 +303,7 @@ mod tests {
         image.get(key).and_then(Value::as_str).filter(|text| !text.is_empty())
     }
 
-    fn cert_manager(values: &Value) -> Vec<String> {
+    pub(crate) fn cert_manager(values: &Value) -> Vec<String> {
         ["/image", "/webhook/image", "/cainjector/image", "/startupapicheck/image"]
             .iter()
             .filter_map(|pointer| values.pointer(pointer))
@@ -308,7 +325,7 @@ mod tests {
             .collect()
     }
 
-    fn kyverno(values: &Value) -> Vec<String> {
+    pub(crate) fn kyverno(values: &Value) -> Vec<String> {
         let global = values.pointer("/global/image").and_then(|image| text(image, "registry"));
         ["/admissionController/initContainer/image", "/admissionController/container/image", "/backgroundController/image"]
             .iter()
