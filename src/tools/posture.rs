@@ -318,7 +318,7 @@ pub fn posture(pod: &Value, container: &Value) -> Posture {
     };
     let resource = |pointer: &str| container.pointer(pointer).is_some_and(|value| !value.is_null());
     let mut missing = Vec::new();
-    for (pointer, label) in [("/resources/requests/cpu", "a CPU request"), ("/resources/requests/memory", "a memory request"), ("/resources/limits/memory", "a memory limit")] {
+    for (pointer, label) in [("/resources/requests/cpu", "CPU request"), ("/resources/requests/memory", "memory request"), ("/resources/limits/memory", "memory limit")] {
         if !resource(pointer) {
             missing.push(label);
         }
@@ -403,7 +403,11 @@ fn container_gaps(name: &str, posture: &Posture) -> Vec<Gap> {
     gap(Check::ReadOnlyRoot, format!("{name} has a writable root filesystem"));
     let ports: Vec<String> = posture.host_ports.iter().map(ToString::to_string).collect();
     gap(Check::HostPort, format!("{name} binds the host ports {}", ports.join(", ")));
-    gap(Check::Resources, format!("{name} sets no {}", posture.missing_resources.join(", ")));
+    let resources = match posture.missing_resources.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => posture.missing_resources.join(""),
+    };
+    gap(Check::Resources, format!("{name} sets no {resources}"));
     gaps
 }
 
@@ -562,6 +566,8 @@ spec:
             ]
         );
         assert_eq!(checks(&gaps, None), vec![Check::HostPath]);
+        let resources = gaps.iter().find(|gap| gap.check == Check::Resources).unwrap();
+        assert_eq!(resources.detail, "helper sets no CPU request, memory request or memory limit");
         let cron = workloads[1].gaps(&accounts);
         assert_eq!(checks(&cron, None), vec![Check::ServiceAccountToken, Check::HostNamespaces]);
         assert!(checks(&cron, Some("prepare")).contains(&Check::Seccomp));
