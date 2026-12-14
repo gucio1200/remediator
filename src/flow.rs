@@ -501,7 +501,7 @@ pub fn verification_phase(target: &str, verification: &Verification, from: Optio
 #[cfg(test)]
 mod tests {
     use std::io;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, Once};
 
     use serde_json::{Value, json};
 
@@ -528,6 +528,10 @@ mod tests {
     }
 
     fn capture(emit: impl FnOnce()) -> Vec<Value> {
+        static GLOBAL: Once = Once::new();
+        GLOBAL.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+        });
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let sink = buffer.clone();
         let subscriber = tracing_subscriber::fmt().json().with_writer(move || Sink(sink.clone())).finish();
