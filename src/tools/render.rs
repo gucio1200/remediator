@@ -38,6 +38,79 @@ pub async fn helm_default_values(chart: &ChartRef) -> Result<String> {
     run(&binary("HELM_PATH", "helm"), &args, &helm_env(home.path()), HELM_TIMEOUT, "helm show values").await
 }
 
+pub struct LocalChart {
+    _home: tempfile::TempDir,
+    pub directory: PathBuf,
+}
+
+pub async fn helm_pull(chart: &ChartRef) -> Result<LocalChart> {
+    let home = tempfile::tempdir().context("creating a temporary directory for helm")?;
+    let into = home.path().join("chart");
+    tokio::fs::create_dir_all(&into).await.context("creating the chart directory")?;
+    let into_text = into.to_string_lossy().into_owned();
+    let args = helm_args(&["pull"], chart, &["--untar", "--untardir", &into_text])?;
+    run(&binary("HELM_PATH", "helm"), &args, &helm_env(home.path()), HELM_TIMEOUT, "helm pull").await?;
+    let directory = unpacked(&into).with_context(|| format!("helm pull did not unpack the chart {}", chart.name))?;
+    Ok(LocalChart { _home: home, directory })
+}
+
+fn unpacked(into: &Path) -> Option<PathBuf> {
+    let mut found = std::fs::read_dir(into).ok()?.filter_map(|entry| entry.ok()).map(|entry| entry.path()).filter(|path| path.join("Chart.yaml").is_file());
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
+impl LocalChart {
+    pub fn file(&self, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.directory.join(name)).ok()
+    }
+
+    pub async fn template(&self, values: &str, release: &str, namespace: &str) -> Result<String> {
+        let release = option_value(release, "release name")?;
+        let namespace = option_value(namespace, "namespace")?;
+        if release.is_empty() || namespace.is_empty() {
+            bail!("helm template needs a release name and a namespace");
+        }
+        let home = tempfile::tempdir().context("creating a temporary directory for helm")?;
+        let values_file = home.path().join("values.yaml");
+        tokio::fs::write(&values_file, values).await.context("writing the values file for helm")?;
+        let args = local_template_args(&release, &self.directory, &namespace, &values_file);
+        run(&binary("HELM_PATH", "helm"), &args, &helm_env(home.path()), HELM_TIMEOUT, "helm template").await
+    }
+}
+
+fn local_template_args(release: &str, directory: &Path, namespace: &str, values: &Path) -> Vec<String> {
+    let mut args: Vec<String> = vec!["template".into(), release.into(), directory.to_string_lossy().into_owned()];
+    args.extend(["--namespace".into(), namespace.into(), "--values".into(), values.to_string_lossy().into_owned(), "--skip-tests".into()]);
+    args
+}
+
+pub async fn post_render(manifests: &str, renderers: &[Value]) -> Result<String> {
+    let mut current = manifests.to_string();
+    for kustomize in renderers.iter().filter_map(|renderer| renderer.get("kustomize")) {
+        let directory = tempfile::tempdir().context("creating a temporary directory for kustomize")?;
+        tokio::fs::write(directory.path().join("resources.yaml"), &current).await.context("writing the rendered manifests")?;
+        let kustomization = post_render_kustomization(kustomize)?;
+        tokio::fs::write(directory.path().join("kustomization.yaml"), kustomization).await.context("writing the post-render kustomization")?;
+        let env = vec![("HOME", directory.path().to_path_buf()), ("XDG_CONFIG_HOME", directory.path().to_path_buf())];
+        current = run(&binary("KUSTOMIZE_PATH", "kustomize"), &kustomize_args(directory.path()), &env, KUSTOMIZE_TIMEOUT, "kustomize build").await?;
+    }
+    Ok(current)
+}
+
+fn post_render_kustomization(kustomize: &Value) -> Result<String> {
+    let mut kustomization = serde_json::Map::new();
+    kustomization.insert("apiVersion".into(), Value::String("kustomize.config.k8s.io/v1beta1".into()));
+    kustomization.insert("kind".into(), Value::String("Kustomization".into()));
+    kustomization.insert("resources".into(), Value::Array(vec![Value::String("resources.yaml".into())]));
+    for field in ["patches", "patchesStrategicMerge", "patchesJson6902", "images"] {
+        if let Some(value) = kustomize.get(field).filter(|value| !value.is_null()) {
+            kustomization.insert(field.into(), value.clone());
+        }
+    }
+    serde_json::to_string(&Value::Object(kustomization)).context("writing the post-render kustomization")
+}
+
 pub async fn kustomize_build(root: &Path, path: &str) -> Result<String> {
     let directory = root.join(inside_repository(path)?);
     let home = tempfile::tempdir().context("creating a temporary directory for kustomize")?;
@@ -395,6 +468,28 @@ data:
         assert!(show(&chart("app", "1.0", "./charts/app")).is_err());
         assert!(show(&chart("app", "--set=x", "oci://ghcr.io/example")).is_err());
         assert!(show(&chart("--debug", "1.0", "oci://ghcr.io/example")).is_err());
+    }
+
+    #[test]
+    fn builds_local_chart_arguments_and_post_render_kustomizations() {
+        let args = local_template_args("loki", Path::new("/tmp/chart/loki"), "monitoring", Path::new("/tmp/values.yaml"));
+        assert_eq!(args, ["template", "loki", "/tmp/chart/loki", "--namespace", "monitoring", "--values", "/tmp/values.yaml", "--skip-tests"]);
+        let kustomize = json!({"patches": [{"target": {"kind": "Deployment", "name": "web"}, "patch": "{}"}], "images": null, "unknown": 1});
+        let written: Value = serde_json::from_str(&post_render_kustomization(&kustomize).unwrap()).unwrap();
+        assert_eq!(written["resources"], json!(["resources.yaml"]));
+        assert_eq!(written["patches"][0]["target"]["name"], "web");
+        assert!(written.get("images").is_none() && written.get("unknown").is_none());
+        let directory = tempfile::tempdir().unwrap();
+        assert!(unpacked(directory.path()).is_none());
+        std::fs::create_dir_all(directory.path().join("app")).unwrap();
+        std::fs::write(directory.path().join("app/Chart.yaml"), "name: app\n").unwrap();
+        assert_eq!(unpacked(directory.path()), Some(directory.path().join("app")));
+    }
+
+    #[tokio::test]
+    async fn post_render_without_kustomize_keeps_the_manifests() {
+        assert_eq!(post_render("kind: Pod\n", &[]).await.unwrap(), "kind: Pod\n");
+        assert_eq!(post_render("kind: Pod\n", &[json!({"other": {}})]).await.unwrap(), "kind: Pod\n");
     }
 
     #[tokio::test]

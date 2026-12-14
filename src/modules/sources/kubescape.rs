@@ -69,7 +69,7 @@ impl Source for Kubescape {
         }
         if let Some(minimum) = minimum {
             let scans = list(ctx, SCAN_KIND, "workloadconfigurationscans", Some(&workload_selector())).await?;
-            observed.extend(posture(ctx, &scans, minimum).await);
+            observed.extend(posture(ctx, &scans, minimum, policy.spec.sources.seccomp_default).await);
         }
         Ok(observed)
     }
@@ -406,9 +406,9 @@ struct Scan {
     reference: ObjectRef,
 }
 
-async fn posture(ctx: &Context, objects: &[DynamicObject], minimum: Level) -> Vec<Observed> {
+async fn posture(ctx: &Context, objects: &[DynamicObject], minimum: Level, seccomp_default: bool) -> Vec<Observed> {
     let mut observed = Vec::new();
-    for scan in objects.iter().filter_map(|object| scan_of(object, minimum)) {
+    for scan in objects.iter().filter_map(|object| scan_of(object, minimum)).filter_map(|scan| node_defaults(scan, seccomp_default)) {
         let live = if names_containers(&scan.controls) { live_workload(ctx, &scan.workload).await } else { None };
         observed.push(posture_finding(scan, live.as_ref()));
     }
@@ -456,6 +456,17 @@ fn fix(path: &RulePath) -> Option<FixPath> {
         return Some(FixPath { path: path.fix_path.clone(), value: path.fix_path_value.clone() });
     }
     (!path.failed_path.is_empty()).then(|| FixPath { path: path.failed_path.clone(), value: String::new() })
+}
+
+fn node_defaults(mut scan: Scan, seccomp_default: bool) -> Option<Scan> {
+    if seccomp_default {
+        scan.controls.retain(|control| !seccomp_control(&control.fixes));
+    }
+    (!scan.controls.is_empty()).then_some(scan)
+}
+
+fn seccomp_control(fixes: &[FixPath]) -> bool {
+    !fixes.is_empty() && fixes.iter().all(|fix| fix.path.contains(".seccompProfile"))
 }
 
 fn resource_control(id: &str, fixes: &[FixPath]) -> bool {
@@ -637,6 +648,25 @@ mod tests {
             },
             "spec": {"controls": controls, "relatedObjects": null}
         }))
+    }
+
+    #[test]
+    fn node_seccomp_default_ignores_seccomp_only_controls() {
+        let controls = json!({
+            "C-0210": control("C-0210", "Set seccomp profile RuntimeDefault", "Medium", 4.0, "failed", json!([
+                fix_path("spec.template.spec.containers[0].securityContext.seccompProfile.type", "RuntimeDefault")
+            ])),
+            "C-0055": control("C-0055", "Linux hardening", "Medium", 4.0, "failed", json!([
+                fix_path("spec.template.spec.containers[0].securityContext.seccompProfile.type", "RuntimeDefault"),
+                fix_path("spec.template.spec.containers[0].securityContext.capabilities.drop[0]", "ALL")
+            ]))
+        });
+        let found = |controls: &Value| scan_of(&scan("Deployment", "web", controls.clone()), Level::Low).unwrap();
+        assert_eq!(ids(&node_defaults(found(&controls), false).unwrap().controls), ["C-0055", "C-0210"]);
+        assert_eq!(ids(&node_defaults(found(&controls), true).unwrap().controls), ["C-0055"]);
+        let seccomp = json!({"C-0210": controls["C-0210"].clone()});
+        assert!(node_defaults(found(&seccomp), true).is_none());
+        assert!(node_defaults(found(&seccomp), false).is_some());
     }
 
     #[test]

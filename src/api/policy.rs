@@ -92,7 +92,24 @@ pub struct SourcesSpec {
     #[serde(default)]
     pub kubescape: KubescapeSourceSpec,
     #[serde(default)]
+    pub values_audit: ValuesAuditSourceSpec,
+    #[serde(default)]
     pub exclude_namespaces: Vec<String>,
+    #[serde(default)]
+    pub seccomp_default: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ValuesAuditSourceSpec {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+impl Default for ValuesAuditSourceSpec {
+    fn default() -> Self {
+        ValuesAuditSourceSpec { enabled: true }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]

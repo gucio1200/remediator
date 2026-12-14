@@ -19,8 +19,11 @@ spec:
       vulnerabilities: true
       posture: true
       postureMinimumSeverity: High
+    valuesAudit:
+      enabled: true
     excludeNamespaces:
       - kube-system
+    seccompDefault: false
   actions:
     imageBump: Propose
     imagePatch: Propose

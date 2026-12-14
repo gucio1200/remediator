@@ -115,6 +115,29 @@ pub struct RemediationOption {
     pub notes: Vec<String>,
     #[serde(default)]
     pub rank: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_keys: Vec<AllowedKey>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum KeyScope {
+    #[default]
+    ContainerSecurityContext,
+    PodSecurityContext,
+    CommonSecurityContext,
+    PodField,
+    Persistence,
+    NetworkPolicy,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub struct AllowedKey {
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<String>,
+    pub key: String,
+    pub scope: KeyScope,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]

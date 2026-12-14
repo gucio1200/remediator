@@ -38,6 +38,7 @@ pub enum TargetType {
     #[default]
     Image,
     Workload,
+    Release,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash)]
@@ -49,6 +50,8 @@ pub struct Target {
     pub image: Option<ImageTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload: Option<WorkloadRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<ObjectRef>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -118,21 +121,29 @@ pub enum StepPhase {
 
 impl Target {
     pub fn image(name: &str) -> Target {
-        Target { kind: TargetType::Image, image: Some(ImageTarget { name: name.into(), tag: None, digest: None }), workload: None }
+        Target { kind: TargetType::Image, image: Some(ImageTarget { name: name.into(), tag: None, digest: None }), workload: None, release: None }
     }
 
     pub fn workload(workload: WorkloadRef) -> Target {
-        Target { kind: TargetType::Workload, image: None, workload: Some(WorkloadRef { container: None, ..workload }) }
+        Target { kind: TargetType::Workload, image: None, workload: Some(WorkloadRef { container: None, ..workload }), release: None }
+    }
+
+    pub fn release(release: ObjectRef) -> Target {
+        Target { kind: TargetType::Release, image: None, workload: None, release: Some(release) }
     }
 
     pub fn slug(&self) -> String {
-        match (&self.image, &self.workload) {
-            (Some(image), _) => slug(image.name.rsplit('/').next().unwrap_or(&image.name), &image.name),
-            (None, Some(workload)) => slug(
+        match (&self.image, &self.workload, &self.release) {
+            (Some(image), _, _) => slug(image.name.rsplit('/').next().unwrap_or(&image.name), &image.name),
+            (None, Some(workload), _) => slug(
                 &format!("{}-{}", workload.namespace, workload.name),
                 &format!("{}/{}/{}/{}", workload.api_version, workload.kind, workload.namespace, workload.name),
             ),
-            (None, None) => slug("target", ""),
+            (None, None, Some(release)) => {
+                let namespace = release.namespace.as_deref().unwrap_or_default();
+                slug(&format!("{namespace}-{}-release", release.name), &format!("{}/{}/{namespace}/{}", release.api_version, release.kind, release.name))
+            }
+            (None, None, None) => slug("target", ""),
         }
     }
 }

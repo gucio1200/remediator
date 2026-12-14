@@ -322,6 +322,9 @@ spec:
                     posture: true
                     postureMinimumSeverity: Medium
                     vulnerabilities: true
+                  seccompDefault: false
+                  valuesAudit:
+                    enabled: true
                 properties:
                   excludeNamespaces:
                     default: []
@@ -345,6 +348,17 @@ spec:
                         default: Medium
                         type: string
                       vulnerabilities:
+                        default: true
+                        type: boolean
+                    type: object
+                  seccompDefault:
+                    default: false
+                    type: boolean
+                  valuesAudit:
+                    default:
+                      enabled: true
+                    properties:
+                      enabled:
                         default: true
                         type: boolean
                     type: object
@@ -617,6 +631,9 @@ spec:
     - jsonPath: .spec.target.workload.name
       name: Workload
       type: string
+    - jsonPath: .spec.target.release.name
+      name: Release
+      type: string
     - jsonPath: .status.phase
       name: Phase
       type: string
@@ -665,10 +682,27 @@ spec:
                     required:
                     - name
                     type: object
+                  release:
+                    nullable: true
+                    properties:
+                      apiVersion:
+                        type: string
+                      kind:
+                        type: string
+                      name:
+                        type: string
+                      namespace:
+                        nullable: true
+                        type: string
+                    required:
+                    - kind
+                    - name
+                    type: object
                   type:
                     enum:
                     - Image
                     - Workload
+                    - Release
                     type: string
                   workload:
                     nullable: true
@@ -895,10 +929,27 @@ spec:
                     required:
                     - name
                     type: object
+                  release:
+                    nullable: true
+                    properties:
+                      apiVersion:
+                        type: string
+                      kind:
+                        type: string
+                      name:
+                        type: string
+                      namespace:
+                        nullable: true
+                        type: string
+                    required:
+                    - kind
+                    - name
+                    type: object
                   type:
                     enum:
                     - Image
                     - Workload
+                    - Release
                     type: string
                   workload:
                     nullable: true
@@ -1208,6 +1259,31 @@ spec:
                       - Wait
                       - NoAction
                       type: string
+                    allowedKeys:
+                      items:
+                        properties:
+                          document:
+                            nullable: true
+                            type: string
+                          file:
+                            type: string
+                          key:
+                            type: string
+                          scope:
+                            enum:
+                            - ContainerSecurityContext
+                            - PodSecurityContext
+                            - CommonSecurityContext
+                            - PodField
+                            - Persistence
+                            - NetworkPolicy
+                            type: string
+                        required:
+                        - file
+                        - key
+                        - scope
+                        type: object
+                      type: array
                     base:
                       nullable: true
                       properties:

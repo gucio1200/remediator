@@ -15,6 +15,7 @@ use super::common::{ActionKind, Risk, Target, Transition};
     status = "RemediationStatus",
     printcolumn = r#"{"name":"Image","type":"string","jsonPath":".spec.target.image.name"}"#,
     printcolumn = r#"{"name":"Workload","type":"string","jsonPath":".spec.target.workload.name"}"#,
+    printcolumn = r#"{"name":"Release","type":"string","jsonPath":".spec.target.release.name"}"#,
     printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#,
     printcolumn = r#"{"name":"Action","type":"string","jsonPath":".status.decision.action"}"#,
     printcolumn = r#"{"name":"PR","type":"integer","jsonPath":".status.pullRequest"}"#,
