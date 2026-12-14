@@ -650,6 +650,7 @@ impl<'a> Orchestrator<'a> {
         }
         let reason = status.message.clone().unwrap_or_default();
         match status.phase {
+            ProposalPhase::Blocked | ProposalPhase::DryRun | ProposalPhase::Failed if number.is_some() => self.transition(Phase::Proposed, reason),
             ProposalPhase::Blocked => {
                 self.reject(&self.chosen());
                 return self.restart(format!("The change did not pass the checks: {reason}")).await;
@@ -723,7 +724,11 @@ impl<'a> Orchestrator<'a> {
     async fn clear_stale_proposal(&self, name: &str) -> Result<()> {
         let api = self.ctx.api::<Proposal>();
         if let Some(existing) = api.get_opt(name).await? {
-            let phase = existing.status.as_ref().filter(|status| current(&existing, status.observed_generation)).map(|status| status.phase);
+            let phase = existing
+                .status
+                .as_ref()
+                .filter(|status| current(&existing, status.observed_generation) && status.pull_request.is_none())
+                .map(|status| status.phase);
             let stale = match phase {
                 Some(ProposalPhase::Failed) => true,
                 Some(ProposalPhase::DryRun) => !existing.spec.dry_run,
@@ -1160,7 +1165,8 @@ mod tests {
     #[derive(Default)]
     struct Repository {
         files: Files,
-        proposed: Mutex<Vec<String>>,
+        own: Option<PullRequestRef>,
+        proposed: Mutex<Vec<Draft>>,
     }
 
     #[async_trait::async_trait]
@@ -1178,7 +1184,7 @@ mod tests {
         }
 
         async fn propose(&self, draft: &Draft) -> anyhow::Result<PullRequestRef> {
-            self.proposed.lock().unwrap().push(draft.branch.clone());
+            self.proposed.lock().unwrap().push(draft.clone());
             Ok(PullRequestRef { number: 7, url: "https://github.com/example/gitops/pull/7".into(), ..PullRequestRef::default() })
         }
 
@@ -1194,6 +1200,10 @@ mod tests {
 
         async fn revert(&self, number: u64, _title: &str, _body: &str) -> anyhow::Result<PullRequestRef> {
             anyhow::bail!("pull request {number} cannot be reverted")
+        }
+
+        async fn open_pull_request(&self, _branch: &str) -> anyhow::Result<Option<PullRequestRef>> {
+            Ok(self.own.clone())
         }
     }
 
@@ -1606,6 +1616,7 @@ mod tests {
         assert_eq!(status.message.as_deref(), Some("PR #7 waits for checks"));
 
         let mut changed = case.proposal();
+        assert!(changed.spec.dry_run);
         changed.spec.title = "Set the security context of sonarr again".into();
         changed.metadata.generation = Some(4);
         case.cluster.put(&changed);
@@ -1614,6 +1625,84 @@ mod tests {
         assert_eq!((kept.observed_generation, kept.phase), (Some(4), ProposalPhase::Draft));
         assert_eq!(kept.pull_request.as_ref().map(|pull| pull.number), Some(7));
         assert_eq!(forge.proposed.lock().unwrap().len(), 1);
+    }
+
+    const SONARR: &str = "k8s/apps/media/sonarr/app/helmrelease.yaml";
+    const SONARR_RELEASE: &str = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: sonarr\nspec:\n  values:\n    controllers:\n      sonarr:\n        containers:\n          app:\n            securityContext:\n              readOnlyRootFilesystem: true\n";
+
+    fn opened() -> PullRequestRef {
+        PullRequestRef { number: 7, url: "https://github.com/example/gitops/pull/7".into(), checks: "pending".into(), ..PullRequestRef::default() }
+    }
+
+    fn superseded(case: &Case) -> Arc<Repository> {
+        case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+        let status = ProposalStatus { observed_generation: Some(2), phase: ProposalPhase::Draft, message: Some("PR #7 waits for checks".into()), pull_request: Some(opened()), ..ProposalStatus::default() };
+        case.propose(false, 3, status);
+        Arc::new(Repository { files: case.files.clone(), own: Some(opened()), ..Repository::default() })
+    }
+
+    #[tokio::test]
+    async fn an_open_pull_request_gets_the_new_change_of_its_proposal() {
+        let mut case = Case::hardening();
+        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+        let forge = superseded(&case);
+        let allowed = policy(false, |_| {});
+        case.evaluate(&allowed, forge.clone()).await;
+        let proposal = case.proposal();
+        let status = proposal.status.clone().unwrap_or_default();
+        assert_eq!((status.observed_generation, status.phase), (Some(3), ProposalPhase::Draft));
+        assert_eq!(status.pull_request.as_ref().map(|pull| pull.number), Some(7));
+        assert!(status.gate.iter().all(|check| check.passed), "{:?}", status.gate);
+        let drafts = forge.proposed.lock().unwrap().clone();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!((drafts[0].branch.as_str(), drafts[0].title.as_str()), (proposal.spec.branch.as_str(), proposal.spec.title.as_str()));
+        let release = drafts[0].files.get(SONARR).cloned().flatten().unwrap_or_default();
+        assert!(release.contains("runAsUser: 568") && release.contains("allowPrivilegeEscalation: false"), "{release}");
+
+        let (remediation, _) = case.reconcile(&allowed).await;
+        assert_eq!(remediation.phase, Some(Phase::Proposed));
+        assert_eq!(remediation.pull_request, Some(7));
+        assert_eq!(remediation.message.as_deref(), Some("PR #7 waits for checks"));
+    }
+
+    #[tokio::test]
+    async fn an_open_pull_request_stays_tracked_when_its_new_change_cannot_go_out() {
+        let cases = [
+            (Files::new(), policy(false, |_| {}), ProposalPhase::Blocked, "PR #7 keeps the previous change: values: "),
+            (
+                [(SONARR.to_string(), SONARR_RELEASE.to_string())].into(),
+                policy(true, |_| {}),
+                ProposalPhase::DryRun,
+                "PR #7 keeps the previous change: Dry run: the policy does not allow Hardening pull requests",
+            ),
+        ];
+        for (files, policy, phase, kept) in cases {
+            let mut case = Case::hardening();
+            case.files = files;
+            let forge = superseded(&case);
+            case.evaluate(&policy, forge.clone()).await;
+            let status = case.proposal().status.unwrap_or_default();
+            assert_eq!((status.observed_generation, status.phase), (Some(3), phase));
+            assert_eq!(status.pull_request.as_ref().map(|pull| pull.number), Some(7));
+            let message = status.message.clone().unwrap_or_default();
+            assert!(message.starts_with(kept), "{message}");
+
+            let (remediation, _) = case.reconcile(&policy).await;
+            assert_eq!(remediation.phase, Some(Phase::Proposed), "{:?}", remediation.message);
+            assert_eq!(remediation.pull_request, Some(7));
+            assert_eq!(remediation.message.as_deref(), Some(message.as_str()));
+            assert!(remediation.rejected.is_empty(), "{:?}", remediation.rejected);
+            assert!(case.cluster.writes().iter().all(|write| !write.contains("/proposals/") || write.ends_with("/status")), "{:?}", case.cluster.writes());
+
+            case.evaluate(&policy, forge.clone()).await;
+            let watched = case.proposal().status.unwrap_or_default();
+            assert_eq!((watched.phase, watched.message.as_deref()), (phase, Some(message.as_str())));
+            assert_eq!(watched.pull_request.as_ref().map(|pull| (pull.number, pull.head_sha.as_str())), Some((7, "c0ffee")));
+            let (ctx, _root) = case.connect(&policy, forge.clone()).await;
+            Orchestrator::new(&ctx, &case.remediation()).clear_stale_proposal(&case.name).await.unwrap();
+            assert_eq!(case.proposal().status.and_then(|status| status.pull_request).map(|pull| pull.number), Some(7));
+            assert!(forge.proposed.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]

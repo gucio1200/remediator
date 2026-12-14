@@ -73,14 +73,18 @@ fn idle(proposal: &Proposal, now: DateTime<Utc>) -> Option<Action> {
         return Some(Action::await_change());
     }
     let status = proposal.status.as_ref().filter(|status| current(proposal, status.observed_generation))?;
-    if settled(status.phase) {
+    if settled(status) {
         return Some(Action::await_change());
     }
     super::remaining(status.retry_at.as_deref(), now).map(Action::requeue)
 }
 
-fn settled(phase: ProposalPhase) -> bool {
-    matches!(phase, ProposalPhase::Blocked | ProposalPhase::DryRun | ProposalPhase::Merged | ProposalPhase::Closed | ProposalPhase::Failed)
+fn settled(status: &ProposalStatus) -> bool {
+    match status.phase {
+        ProposalPhase::Merged | ProposalPhase::Closed => true,
+        ProposalPhase::Blocked | ProposalPhase::DryRun | ProposalPhase::Failed => status.pull_request.is_none(),
+        _ => false,
+    }
 }
 
 pub(super) async fn step(ctx: &Context, proposal: &Proposal) -> Result<Action> {
@@ -88,11 +92,12 @@ pub(super) async fn step(ctx: &Context, proposal: &Proposal) -> Result<Action> {
     let fresh = current(proposal, before.observed_generation);
     let mut status = before.clone();
     let wait = match (before.phase, &before.pull_request) {
-        (ProposalPhase::Draft | ProposalPhase::Open, Some(pull)) => {
+        (ProposalPhase::Draft | ProposalPhase::Open, Some(pull)) if fresh || proposal.spec.dry_run => {
             status.observed_generation = proposal.metadata.generation;
             follow(ctx, pull, &mut status).await
         }
-        (phase, _) if fresh && settled(phase) => None,
+        (ProposalPhase::Blocked | ProposalPhase::DryRun | ProposalPhase::Failed, Some(pull)) if fresh => watch(ctx, pull, &mut status).await?,
+        _ if fresh && settled(&before) => None,
         _ => evaluate(ctx, proposal, &mut status).await,
     };
     if let Some(status) = changed(&before, status, wait, Utc::now()) {
@@ -102,11 +107,26 @@ pub(super) async fn step(ctx: &Context, proposal: &Proposal) -> Result<Action> {
 }
 
 async fn evaluate(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatus) -> Option<Duration> {
+    let followed = match status.phase {
+        ProposalPhase::Merged | ProposalPhase::Closed => None,
+        _ => status.pull_request.clone(),
+    };
     *status = ProposalStatus { observed_generation: proposal.metadata.generation, ..ProposalStatus::default() };
-    match attempt(ctx, &proposal.spec, status).await {
+    let wait = match attempt(ctx, &proposal.spec, status).await {
         Ok(wait) => wait,
         Err(error) => setback(status, &error),
+    };
+    match followed {
+        Some(pull) if status.pull_request.is_none() => keep(status, pull, wait),
+        _ => wait,
     }
+}
+
+fn keep(status: &mut ProposalStatus, pull: PullRequestRef, wait: Option<Duration>) -> Option<Duration> {
+    let reason = status.message.take().unwrap_or_default();
+    status.message = Some(short(&format!("PR #{} keeps the previous change: {reason}", pull.number)));
+    status.pull_request = Some(pull);
+    wait.or(Some(POLL))
 }
 
 fn setback(status: &mut ProposalStatus, error: &anyhow::Error) -> Option<Duration> {
@@ -165,6 +185,16 @@ async fn follow(ctx: &Context, pull: &PullRequestRef, status: &mut ProposalStatu
             Some(POLL)
         }
     }
+}
+
+async fn watch(ctx: &Context, pull: &PullRequestRef, status: &mut ProposalStatus) -> Result<Option<Duration>> {
+    let mut latest = ProposalStatus { phase: ProposalPhase::Open, ..status.clone() };
+    let wait = track(ctx, pull, &mut latest).await?;
+    match wait {
+        Some(_) => status.pull_request = latest.pull_request,
+        None => *status = latest,
+    }
+    Ok(wait)
 }
 
 async fn track(ctx: &Context, pull: &PullRequestRef, status: &mut ProposalStatus) -> Result<Option<Duration>> {
@@ -1297,7 +1327,12 @@ mod tests {
         proposal.metadata.generation = Some(4);
         assert_eq!(idle(&proposal, later(60)), None);
         proposal.metadata.generation = Some(3);
-        proposal.status = Some(ProposalStatus { phase: ProposalPhase::Merged, ..pending });
+        let kept = ProposalStatus { phase: ProposalPhase::Blocked, pull_request: Some(pull_ref()), ..pending.clone() };
+        proposal.status = Some(kept.clone());
+        assert_eq!(idle(&proposal, later(60)), Some(Action::requeue(Duration::from_secs(240))));
+        proposal.status = Some(ProposalStatus { pull_request: None, ..kept });
+        assert_eq!(idle(&proposal, later(60)), Some(Action::await_change()));
+        proposal.status = Some(ProposalStatus { phase: ProposalPhase::Merged, pull_request: Some(pull_ref()), ..pending });
         assert_eq!(idle(&proposal, later(0)), Some(Action::await_change()));
         proposal.status = None;
         assert_eq!(idle(&proposal, later(0)), None);
