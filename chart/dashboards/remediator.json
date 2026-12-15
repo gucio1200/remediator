@@ -643,7 +643,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(remediator_remediations{namespace=~\"$namespace\", phase=~\"Waiting|DryRun|Rejected|Unmanaged\"})",
+          "expr": "sum(remediator_remediations{namespace=~\"$namespace\", phase=~\"Waiting|DryRun|Rejected|Unmanaged|Unverified\"})",
           "legendFormat": "On hold",
           "instant": false,
           "range": true
@@ -916,7 +916,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(increase(remediator_transitions_total{namespace=~\"$namespace\", phase=~\"Waiting|DryRun|Rejected|Unmanaged\"}[$__interval]))",
+          "expr": "sum(increase(remediator_transitions_total{namespace=~\"$namespace\", phase=~\"Waiting|DryRun|Rejected|Unmanaged|Unverified\"}[$__interval]))",
           "legendFormat": "On hold",
           "instant": false,
           "range": true
@@ -4614,6 +4614,461 @@
       }
     },
     {
+      "id": 46,
+      "type": "timeseries",
+      "title": "Verifications per hour",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 172
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (result) (increase(remediator_verifications_total{namespace=~\"$namespace\"}[$__interval]))",
+          "legendFormat": "{{result}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 1,
+            "fillOpacity": 90,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "barAlignment": -1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "axisSoftMin": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Passed"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0aac23"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Inconclusive"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9887ef"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Failed"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#dc3c3d"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1h",
+      "maxDataPoints": 2200,
+      "description": "Finished rollout verifications by result. Failed opens a revert; Inconclusive means the failure was not caused by the change, so nothing is reverted or rejected."
+    },
+    {
+      "id": 47,
+      "type": "table",
+      "title": "Verification verdicts",
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 8,
+        "y": 172
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"verification.verdict\"` | json event=\"fields.event\", remediation=\"fields.remediation\", target=\"fields.target\", verdict=\"fields.verdict\", pull_request=\"fields.pull_request\", merged_sha=\"fields.merged_sha\", baseline_before_change=\"fields.baseline_before_change\", baseline_at=\"fields.baseline_at\", applied_at=\"fields.applied_at\", live_since=\"fields.live_since\", failed_checks=\"fields.failed_checks\", detail=\"fields.detail\", evidence=\"fields.evidence\" | __error__=\"\" | event=\"verification.verdict\" | remediation=~\"$remediation\"",
+          "queryType": "range",
+          "maxLines": 500
+        }
+      ],
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "format": "auto",
+            "replace": true,
+            "keepTime": true
+          }
+        },
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "pattern": "^(Time|timestamp|target|verdict|pull_request|merged_sha|baseline_before_change|baseline_at|applied_at|live_since|failed_checks|detail|evidence|remediation)$"
+            }
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {},
+            "includeByName": {},
+            "indexByName": {
+              "Time": 0,
+              "timestamp": 0,
+              "target": 1,
+              "verdict": 2,
+              "pull_request": 3,
+              "merged_sha": 4,
+              "baseline_before_change": 5,
+              "baseline_at": 6,
+              "applied_at": 7,
+              "live_since": 8,
+              "failed_checks": 9,
+              "detail": 10,
+              "evidence": 11,
+              "remediation": 12
+            },
+            "renameByName": {
+              "timestamp": "Time",
+              "target": "Target",
+              "remediation": "Remediation",
+              "verdict": "Verdict",
+              "pull_request": "PR",
+              "merged_sha": "Merged commit",
+              "baseline_before_change": "Baseline before",
+              "baseline_at": "Baseline at",
+              "applied_at": "Applied at",
+              "live_since": "Live since",
+              "failed_checks": "Failed checks",
+              "detail": "Detail",
+              "evidence": "Evidence"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "inspect": true,
+            "minWidth": 80,
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Time"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 160
+              },
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Verdict"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "PR"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 60
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Baseline before"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Remediation"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Show this remediation",
+                    "url": "/d/remediator?${__url_time_range}&${datasource:queryparam}&${loki:queryparam}&${namespace:queryparam}&${key_alias:queryparam}&var-remediation=${__data.fields.remediation}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "fields": ""
+        },
+        "sortBy": [
+          {
+            "displayName": "Time",
+            "desc": true
+          }
+        ]
+      },
+      "description": "One line per finished verification: the baseline taken before the merge, when the owner applied the change, since when the new pods carry it, the failed checks and the evidence behind the verdict."
+    },
+    {
+      "id": 48,
+      "type": "table",
+      "title": "Verification checks",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 180
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"verification.check\"` | json event=\"fields.event\", remediation=\"fields.remediation\", target=\"fields.target\", check=\"fields.check\", result=\"fields.result\", detail=\"fields.detail\" | __error__=\"\" | event=\"verification.check\" | remediation=~\"$remediation\"",
+          "queryType": "range",
+          "maxLines": 500
+        }
+      ],
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "format": "auto",
+            "replace": true,
+            "keepTime": true
+          }
+        },
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "pattern": "^(Time|timestamp|target|check|result|detail|remediation)$"
+            }
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {},
+            "includeByName": {},
+            "indexByName": {
+              "Time": 0,
+              "timestamp": 0,
+              "target": 1,
+              "check": 2,
+              "result": 3,
+              "detail": 4,
+              "remediation": 5
+            },
+            "renameByName": {
+              "timestamp": "Time",
+              "target": "Target",
+              "remediation": "Remediation",
+              "check": "Check",
+              "result": "Result",
+              "detail": "Detail"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "inspect": true,
+            "minWidth": 80,
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Time"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 160
+              },
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Result"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Remediation"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Show this remediation",
+                    "url": "/d/remediator?${__url_time_range}&${datasource:queryparam}&${loki:queryparam}&${namespace:queryparam}&${key_alias:queryparam}&var-remediation=${__data.fields.remediation}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "fields": ""
+        },
+        "sortBy": [
+          {
+            "displayName": "Time",
+            "desc": true
+          }
+        ]
+      },
+      "description": "Every change of a verification check while a rollout is watched: the owner, the new pods, Jobs, dependents, webhooks and permission errors compared with the baseline."
+    },
+    {
       "id": 44,
       "type": "timeseries",
       "title": "Trials per hour",
@@ -4621,7 +5076,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 172
+        "y": 188
       },
       "datasource": {
         "type": "prometheus",
@@ -4692,7 +5147,7 @@
         "h": 8,
         "w": 16,
         "x": 8,
-        "y": 172
+        "y": 188
       },
       "datasource": {
         "type": "loki",
@@ -4896,7 +5351,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 180
+        "y": 196
       },
       "panels": [
         {
@@ -4907,7 +5362,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 181
+            "y": 197
           },
           "datasource": {
             "type": "prometheus",
@@ -4977,7 +5432,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 181
+            "y": 197
           },
           "datasource": {
             "type": "prometheus",
@@ -5047,7 +5502,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 181
+            "y": 197
           },
           "datasource": {
             "type": "prometheus",
@@ -5128,7 +5583,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 189
+            "y": 205
           },
           "datasource": {
             "type": "prometheus",
@@ -5209,7 +5664,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 189
+            "y": 205
           },
           "datasource": {
             "type": "prometheus",
@@ -5289,7 +5744,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 189
+            "y": 205
           },
           "datasource": {
             "type": "prometheus",
@@ -5364,7 +5819,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 181
+        "y": 197
       },
       "panels": []
     },
@@ -5376,7 +5831,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 182
+        "y": 198
       },
       "datasource": {
         "type": "prometheus",
@@ -5446,7 +5901,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 182
+        "y": 198
       },
       "datasource": {
         "type": "loki",
@@ -5525,7 +5980,7 @@
         "h": 10,
         "w": 24,
         "x": 0,
-        "y": 190
+        "y": 206
       },
       "datasource": {
         "type": "loki",
@@ -5573,7 +6028,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 200
+        "y": 216
       },
       "datasource": {
         "type": "prometheus",
@@ -5664,7 +6119,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 200
+        "y": 216
       },
       "datasource": {
         "type": "prometheus",

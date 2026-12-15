@@ -159,6 +159,7 @@ spec:
                   patchTimeoutMinutes: 60
                   scanTimeoutSeconds: 900
                   verificationMinutes: 30
+                  verificationSoakMinutes: 10
                 properties:
                   evaluationIntervalHours:
                     default: 24
@@ -182,6 +183,10 @@ spec:
                     type: integer
                   verificationMinutes:
                     default: 30
+                    minimum: 0.0
+                    type: integer
+                  verificationSoakMinutes:
+                    default: 10
                     minimum: 0.0
                     type: integer
                 type: object
@@ -832,6 +837,7 @@ spec:
                 - Verifying
                 - Reverting
                 - Verified
+                - Unverified
                 - Reverted
                 - Rejected
                 - Excepted
@@ -2384,8 +2390,16 @@ spec:
                 type: string
               proposal:
                 type: string
+              pullRequest:
+                minimum: 0.0
+                nullable: true
+                type: integer
               remediation:
                 type: string
+              soakMinutes:
+                default: 0
+                minimum: 0.0
+                type: integer
               workloads:
                 default: []
                 items:
@@ -2416,6 +2430,107 @@ spec:
           status:
             nullable: true
             properties:
+              appliedAt:
+                nullable: true
+                type: string
+              baseline:
+                nullable: true
+                properties:
+                  at:
+                    type: string
+                  before:
+                    default: false
+                    type: boolean
+                  change:
+                    type: string
+                  events:
+                    items:
+                      type: string
+                    type: array
+                  excerpts:
+                    items:
+                      type: string
+                    type: array
+                  fields:
+                    items:
+                      properties:
+                        path:
+                          type: string
+                        value:
+                          type: string
+                        workload:
+                          type: string
+                      required:
+                      - path
+                      - value
+                      - workload
+                      type: object
+                    type: array
+                  jobs:
+                    items:
+                      type: string
+                    type: array
+                  logs:
+                    default: false
+                    type: boolean
+                  owners:
+                    items:
+                      type: string
+                    type: array
+                  permissionErrors:
+                    items:
+                      type: string
+                    type: array
+                  pods:
+                    items:
+                      type: string
+                    type: array
+                  problems:
+                    items:
+                      type: string
+                    type: array
+                  pullRequest:
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  ready:
+                    items:
+                      type: string
+                    type: array
+                  rendered:
+                    type: string
+                  templates:
+                    items:
+                      type: string
+                    type: array
+                  webhooks:
+                    items:
+                      type: string
+                    type: array
+                  workloads:
+                    items:
+                      properties:
+                        apiVersion:
+                          type: string
+                        container:
+                          nullable: true
+                          type: string
+                        kind:
+                          type: string
+                        name:
+                          type: string
+                        namespace:
+                          type: string
+                      required:
+                      - apiVersion
+                      - kind
+                      - name
+                      - namespace
+                      type: object
+                    type: array
+                required:
+                - at
+                type: object
               checks:
                 default: []
                 items:
@@ -2434,6 +2549,13 @@ spec:
               completedAt:
                 nullable: true
                 type: string
+              evidence:
+                items:
+                  type: string
+                type: array
+              liveSince:
+                nullable: true
+                type: string
               message:
                 nullable: true
                 type: string
@@ -2448,7 +2570,13 @@ spec:
                 - Running
                 - Passed
                 - Failed
+                - Inconclusive
                 type: string
+              restarts:
+                additionalProperties:
+                  format: int32
+                  type: integer
+                type: object
               retryAt:
                 nullable: true
                 type: string

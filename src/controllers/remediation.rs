@@ -1662,6 +1662,8 @@ mod tests {
             self.cluster.put(&remediation);
             let message = Some("PR #7 waits for checks".into());
             self.propose(false, 1, ProposalStatus { phase: ProposalPhase::Draft, message, pull_request: Some(opened()), ..ProposalStatus::default() });
+            let pending = VerificationSpec { remediation: self.name.clone(), proposal: self.name.clone(), pull_request: Some(7), ..VerificationSpec::default() };
+            self.cluster.put(&Verification { metadata: meta(&self.name, 1), spec: pending, status: None });
         }
 
         fn option(&self) -> RemediationOption {
@@ -2316,5 +2318,73 @@ mod tests {
             assert!(forge.proposed.lock().unwrap().is_empty());
             assert!(forge.closed.lock().unwrap().is_empty());
         }
+    }
+
+    fn verified(case: &Case, phase: VerificationPhase, message: &str) -> Verification {
+        let spec = VerificationSpec { remediation: case.name.clone(), proposal: case.name.clone(), merged_sha: "0748786".into(), pull_request: Some(7), ..VerificationSpec::default() };
+        let status = crate::api::VerificationStatus {
+            observed_generation: Some(1),
+            phase,
+            message: Some(message.into()),
+            evidence: vec!["baseline at 2026-12-13T22:45:00Z (before the change): owners and pods healthy".into(), "the change never reached the workloads".into()],
+            ..crate::api::VerificationStatus::default()
+        };
+        Verification { metadata: meta(&case.name, 1), spec, status: Some(status) }
+    }
+
+    fn merged_case() -> Case {
+        let case = Case::hardening();
+        case.settle(Phase::Verifying, "PR #7 merged, checking the rollout");
+        case.propose(false, 2, followed(ProposalPhase::Merged, false));
+        let mut remediation = case.remediation();
+        remediation.status.get_or_insert_default().pull_request = Some(7);
+        case.cluster.put(&remediation);
+        case
+    }
+
+    #[tokio::test]
+    async fn an_inconclusive_verification_settles_unverified_without_a_revert() {
+        let case = merged_case();
+        let reason = "the change never became live within 30 minutes: flux rollout: Kustomization flux-system/sonarr is applying 0748786";
+        case.cluster.put(&verified(&case, VerificationPhase::Inconclusive, reason));
+        let (status, forge) = case.reconcile(&policy(false, |_| {})).await;
+        assert_eq!(status.phase, Some(Phase::Unverified));
+        assert_eq!(status.message.as_deref(), Some(format!("Not verified, no revert: {reason}").as_str()));
+        assert!(status.rejected.is_empty(), "{:?}", status.rejected);
+        assert!(case.cluster.writes().iter().all(|write| !write.contains("-revert")), "{:?}", case.cluster.writes());
+        assert!(forge.proposed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_verification_opens_a_revert_and_rejects_the_option() {
+        let case = merged_case();
+        let reason = "after the change: permission errors: 1 new permission error line: mkdir /config/cache: permission denied";
+        case.cluster.put(&verified(&case, VerificationPhase::Failed, reason));
+        let (status, _) = case.reconcile(&policy(false, |_| {})).await;
+        assert_eq!(status.phase, Some(Phase::Reverting));
+        assert_eq!(status.rejected, [HARDENING]);
+        let revert: Proposal = case.cluster.get(&format!("{}-revert", case.name));
+        assert_eq!(revert.spec.revert_of, Some(7));
+        assert_eq!(status.message.as_deref(), Some(format!("Rollout failed ({reason}), opening a revert").as_str()));
+    }
+
+    #[tokio::test]
+    async fn an_open_pull_request_records_a_baseline_until_it_closes() {
+        let case = Case::hardening();
+        case.settle(Phase::Proposed, "PR #7 waits for checks");
+        case.propose(false, 2, followed(ProposalPhase::Open, false));
+        let (status, _) = case.reconcile(&policy(false, |_| {})).await;
+        assert_eq!(status.phase, Some(Phase::Proposed));
+        let pending: Verification = case.cluster.get(&case.name);
+        assert_eq!((pending.spec.pull_request, pending.spec.merged_sha.as_str(), pending.spec.soak_minutes), (Some(7), "", 10));
+        assert_eq!(pending.spec.proposal, case.name);
+        let applies = |case: &Case| case.cluster.writes().iter().filter(|write| write.starts_with("PATCH ") && write.contains("/verifications/")).count();
+        assert_eq!(applies(&case), 1);
+        case.reconcile(&policy(false, |_| {})).await;
+        assert_eq!(applies(&case), 1);
+        case.report(followed(ProposalPhase::Closed, false));
+        let (closed, _) = case.reconcile(&policy(false, |_| {})).await;
+        assert_eq!(closed.phase, Some(Phase::Rejected));
+        assert!(case.cluster.writes().iter().any(|write| write.starts_with("DELETE ") && write.contains("/verifications/")), "{:?}", case.cluster.writes());
     }
 }

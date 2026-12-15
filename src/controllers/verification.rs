@@ -430,6 +430,11 @@ async fn warnings(api: Api<Event>) -> Vec<Seen> {
     }
 }
 
+fn compare(known: &[String], lines: &[String], read: usize) -> Logs {
+    let fresh = signals::fresh(known, lines);
+    Logs { read, fresh: fresh.len(), excerpts: trial::excerpts(fresh) }
+}
+
 fn content(spec: &ProposalSpec) -> String {
     flow::fingerprint(&serde_json::to_string(&(&spec.replacements, &spec.changes, &spec.files)).unwrap_or_default())
 }
@@ -657,7 +662,7 @@ async fn hook_problems(ctx: &Context, hook: &signals::Hook, since: Option<DateTi
 #[derive(Debug, Default)]
 struct Facts {
     owners: Vec<(String, Rollout)>,
-    involved: Option<String>,
+    involved: Option<(String, String)>,
     workloads: Vec<WorkloadFacts>,
     dependents: Vec<String>,
     webhooks: Vec<String>,
@@ -729,7 +734,7 @@ async fn observe(ctx: &Context, policy: &RemediationPolicy, verification: &Verif
         if let Rollout::Failed(message) = &state
             && involves(message, &markers)
         {
-            facts.involved = Some(message.clone());
+            facts.involved = Some((name.clone(), message.clone()));
         }
         facts.owners.push((name, state));
     }
@@ -775,8 +780,7 @@ async fn observe(ctx: &Context, policy: &RemediationPolicy, verification: &Verif
             lines.extend(more);
             read += count;
         }
-        let fresh = signals::fresh(&baseline.permission_errors, &lines);
-        facts.logs = Some(Logs { read, fresh: fresh.len(), excerpts: trial::excerpts(fresh) });
+        facts.logs = Some(compare(&baseline.permission_errors, &lines, read));
     }
     facts
 }
@@ -1067,18 +1071,18 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
         }
         checks.push(check(LOGS_CHECK, logs.fresh == 0, message));
     }
-    if let Some(involved) = &facts.involved {
+    if let Some((owner, involved)) = &facts.involved {
         let why = format!("the owners were already failing before the change ({})", baseline.owners.join("; "));
-        signals.push(signal("owner", format!("the change could not be applied: {involved}"), baseline.owners.is_empty(), why));
+        signals.push(signal(owner, format!("the change could not be applied: {involved}"), baseline.owners.is_empty(), why));
     }
     status.checks = checks;
     if let Some(found) = signals.iter().find(|found| found.attributable) {
         status.evidence = evidence(&baseline, &status, &found.detail, &facts.notes);
-        return finish(status, VerificationPhase::Failed, format!("{} failed after the change went live: {}", found.name, found.detail), now);
+        return finish(status, VerificationPhase::Failed, format!("after the change: {}: {}", found.name, found.detail), now);
     }
     if let Some(found) = signals.first() {
         status.evidence = evidence(&baseline, &status, &found.detail, &facts.notes);
-        return finish(status, VerificationPhase::Inconclusive, format!("{} failed, but {}: {}", found.name, found.why, found.detail), now);
+        return finish(status, VerificationPhase::Inconclusive, format!("{}: {}, but {}", found.name, found.detail, found.why), now);
     }
     let deadline_at = deadline_of(previous, spec, now);
     let minutes = deadline(spec.deadline_minutes);
@@ -1096,9 +1100,9 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
             status.evidence = evidence(&baseline, &status, &message, &facts.notes);
             let problems = baseline_lines(&label, &baseline.problems);
             if scheduled && problems.is_empty() {
-                return finish(status, VerificationPhase::Failed, format!("{label}: pods with the change did not become ready within {minutes} minutes: {message}"), now);
+                return finish(status, VerificationPhase::Failed, format!("after the change: {label} pods did not become ready within {minutes} minutes: {message}"), now);
             }
-            return finish(status, VerificationPhase::Inconclusive, format!("{label}: the rollout did not finish within {minutes} minutes: {message}"), now);
+            return finish(status, VerificationPhase::Inconclusive, format!("{label} pods did not finish rolling out within {minutes} minutes: {message}"), now);
         }
         return running(status, format!("waiting for {label} pods: {message}"));
     };
@@ -1277,4 +1281,647 @@ fn stamp(at: DateTime<Utc>) -> String {
 
 fn parse_time(text: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(text).ok().map(|at| at.with_timezone(&Utc))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::api::{FileChange, ValueChange};
+
+    const NAME: &str = "ghcr.io/gucio1200/patched/ghcr.io/home-operations/sonarr";
+    const DIGEST: &str = "sha256:7d3ac4c5b2a1e0f9d8c7b6a5948372615f4e3d2c1b0a99887766554433221100";
+    const OTHER: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
+    const SEARXNG: &str = "Deployment selfhosted/searxng";
+    const DISK: &str = "CronJob monitoring/disk-health";
+    const OLD_POD: &str = "searxng-6d9f7c9b8-x2k4p";
+    const NEW_POD: &str = "searxng-7c4b5d6f9-q8w3z";
+    const STUCK: &str = "Kustomization flux-system/searxng is applying 0748786";
+    const JOB: &str = "disk-health-29434985";
+
+    fn deployment(generation: i64, observed: i64, ready: i32) -> Deployment {
+        serde_json::from_value(json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "sonarr", "namespace": "media", "generation": generation},
+            "spec": {
+                "replicas": 2,
+                "selector": {"matchLabels": {"app.kubernetes.io/name": "sonarr"}},
+                "template": {
+                    "metadata": {"labels": {"app.kubernetes.io/name": "sonarr"}},
+                    "spec": {
+                        "initContainers": [{"name": "init", "image": "busybox:1.37"}],
+                        "containers": [{"name": "app", "image": format!("{NAME}:4.0.0-patched@{DIGEST}")}]
+                    }
+                }
+            },
+            "status": {"observedGeneration": observed, "replicas": 2, "updatedReplicas": 2, "readyReplicas": ready, "availableReplicas": ready}
+        }))
+        .unwrap()
+    }
+
+    fn pod(name: &str, init: Option<&str>, app: Option<&str>) -> Pod {
+        let container = |container: &str, waiting: Option<&str>| {
+            let state = match waiting {
+                Some(reason) => json!({"waiting": {"reason": reason}}),
+                None => json!({"running": {}}),
+            };
+            json!({"name": container, "image": "app", "imageID": "", "ready": waiting.is_none(), "restartCount": 0, "state": state})
+        };
+        serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": name, "namespace": "media"},
+            "status": {"initContainerStatuses": [container("init", init)], "containerStatuses": [container("app", app)]}
+        }))
+        .unwrap()
+    }
+
+    fn expected() -> ImageTarget {
+        ImageTarget { name: NAME.into(), tag: Some("4.0.0-patched".into()), digest: Some(DIGEST.into()) }
+    }
+
+    fn at(seconds: i64) -> DateTime<Utc> {
+        parse_time("2026-12-13T22:50:00Z").unwrap() + TimeDelta::seconds(seconds)
+    }
+
+    fn minutes(count: i64) -> DateTime<Utc> {
+        at(count * 60)
+    }
+
+    fn spec() -> VerificationSpec {
+        VerificationSpec {
+            remediation: "searxng".into(),
+            proposal: "searxng".into(),
+            merged_sha: "0748786".into(),
+            pull_request: Some(5050),
+            deadline_minutes: 30,
+            soak_minutes: 10,
+            ..VerificationSpec::default()
+        }
+    }
+
+    fn baseline() -> Baseline {
+        let old = ["2026-12-13 22:31:07 chown: /etc/searxng/settings.yml: Operation not permitted".to_string()];
+        Baseline {
+            at: stamp(at(-300)),
+            pull_request: Some(5050),
+            before: true,
+            fields: vec![ExpectedField { workload: SEARXNG.into(), path: "/securityContext/seccompProfile/type".into(), value: "\"RuntimeDefault\"".into() }],
+            rendered: "1 changed pod template fields in 1 workloads".into(),
+            pods: vec![format!("selfhosted/{OLD_POD}")],
+            logs: true,
+            permission_errors: signals::signatures(&old),
+            ..Baseline::default()
+        }
+    }
+
+    fn cron_baseline() -> Baseline {
+        Baseline { jobs: vec![format!("{DISK}: Job disk-health-29434980 succeeded")], fields: Vec::new(), pods: Vec::new(), ..baseline() }
+    }
+
+    fn started(baseline: Baseline) -> VerificationStatus {
+        VerificationStatus { observed_generation: Some(2), phase: VerificationPhase::Running, started_at: Some(stamp(at(0))), baseline: Some(baseline), ..VerificationStatus::default() }
+    }
+
+    fn running_pod(name: &str, carries: bool) -> PodFacts {
+        PodFacts { name: name.into(), carries, ready: true, scheduled: true, ..PodFacts::default() }
+    }
+
+    fn rollout(missing: &[&str], pods: Vec<PodFacts>) -> WorkloadFacts {
+        WorkloadFacts {
+            label: SEARXNG.into(),
+            touches: true,
+            missing: missing.iter().map(ToString::to_string).collect(),
+            progress: Some((true, "1/1 updated, 1 ready, 1 available".into())),
+            pods,
+            ..WorkloadFacts::default()
+        }
+    }
+
+    fn live() -> WorkloadFacts {
+        rollout(&[], vec![running_pod(NEW_POD, true)])
+    }
+
+    fn cron(job: JobFacts) -> WorkloadFacts {
+        WorkloadFacts { label: DISK.into(), touches: true, job: Some(job), ..WorkloadFacts::default() }
+    }
+
+    fn facts(owner: Rollout, workloads: Vec<WorkloadFacts>) -> Facts {
+        Facts { owners: vec![("flux rollout".into(), owner)], workloads, ..Facts::default() }
+    }
+
+    fn applied(workloads: Vec<WorkloadFacts>) -> Facts {
+        facts(Rollout::Applied, workloads)
+    }
+
+    fn soaked(mut facts: Facts, logs: Logs) -> Facts {
+        facts.logs = Some(logs);
+        facts
+    }
+
+    fn quiet(read: usize) -> Logs {
+        Logs { read, ..Logs::default() }
+    }
+
+    fn message(status: &VerificationStatus) -> &str {
+        status.message.as_deref().unwrap_or_default()
+    }
+
+    fn verification(generation: i64, merged_sha: &str, pull_request: Option<u64>, status: Option<VerificationStatus>) -> Verification {
+        let spec = VerificationSpec { merged_sha: merged_sha.into(), pull_request, ..spec() };
+        let mut verification = Verification::new("searxng", spec);
+        verification.metadata.generation = Some(generation);
+        verification.status = status;
+        verification
+    }
+
+    #[test]
+    fn workload_progress_compares_with_the_desired_count() {
+        assert_eq!(Workload::from(deployment(3, 3, 2)).progress.verdict(), (true, "2/2 updated, 2 ready, 2 available".to_string()));
+        assert_eq!(Workload::from(deployment(4, 3, 2)).progress.verdict(), (false, "generation 4 is not observed yet".to_string()));
+        assert_eq!(Workload::from(deployment(3, 3, 1)).progress.verdict(), (false, "2/2 updated, 1 ready, 1 available".to_string()));
+        let statefulset: StatefulSet = serde_json::from_value(json!({
+            "apiVersion": "apps/v1",
+            "kind": "StatefulSet",
+            "metadata": {"name": "db", "namespace": "database", "generation": 1},
+            "spec": {"replicas": 3, "serviceName": "db", "selector": {"matchLabels": {"app": "db"}}, "template": {}},
+            "status": {"observedGeneration": 1, "replicas": 3, "updatedReplicas": 3, "readyReplicas": 3, "availableReplicas": 2}
+        }))
+        .unwrap();
+        assert_eq!(Workload::from(statefulset).progress.verdict(), (false, "3/3 updated, 3 ready, 2 available".to_string()));
+        let daemonset: DaemonSet = serde_json::from_value(json!({
+            "apiVersion": "apps/v1",
+            "kind": "DaemonSet",
+            "metadata": {"name": "agent", "namespace": "monitoring", "generation": 2},
+            "spec": {"selector": {"matchLabels": {"app": "agent"}}, "template": {}},
+            "status": {"observedGeneration": 2, "currentNumberScheduled": 4, "desiredNumberScheduled": 4, "numberMisscheduled": 0, "numberReady": 4, "numberAvailable": 4, "updatedNumberScheduled": 4}
+        }))
+        .unwrap();
+        assert_eq!(Workload::from(daemonset).progress.verdict(), (true, "4/4 updated, 4 ready, 4 available".to_string()));
+        let workload = Workload::from(deployment(1, 1, 2));
+        assert_eq!(workload.labels, BTreeMap::from([("app.kubernetes.io/name".to_string(), "sonarr".to_string())]));
+        assert_eq!(workload.pod["containers"][0]["name"], "app");
+        assert!(workload.cron.is_none());
+    }
+
+    #[test]
+    fn cronjobs_read_their_schedule_and_job_template() {
+        let cronjob: CronJob = serde_json::from_value(json!({
+            "apiVersion": "batch/v1",
+            "kind": "CronJob",
+            "metadata": {"name": "disk-health", "namespace": "monitoring", "uid": "c0ffee"},
+            "spec": {
+                "schedule": "*/5 * * * *",
+                "jobTemplate": {"spec": {"template": {
+                    "metadata": {"labels": {"app.kubernetes.io/name": "disk-health"}},
+                    "spec": {"restartPolicy": "OnFailure", "containers": [{"name": "smartctl", "image": "ghcr.io/example/smartctl:7.5"}]}
+                }}}
+            }
+        }))
+        .unwrap();
+        let workload = Workload::from(cronjob);
+        let schedule = workload.cron.unwrap();
+        assert_eq!((schedule.schedule.as_str(), schedule.suspended, schedule.uid.as_str()), ("*/5 * * * *", false, "c0ffee"));
+        assert_eq!(workload.pod["containers"][0]["name"], "smartctl");
+        assert_eq!(workload.labels.get("app.kubernetes.io/name").map(String::as_str), Some("disk-health"));
+        assert_eq!(workload.progress, Progress::default());
+    }
+
+    #[test]
+    fn waiting_containers_with_errors_are_reported() {
+        let pods = [pod("sonarr-1", None, Some("CrashLoopBackOff")), pod("sonarr-2", Some("ErrImagePull"), Some("PodInitializing")), pod("sonarr-3", None, Some("ContainerCreating"))];
+        assert_eq!(container_errors(&pods), ["sonarr-1 app: CrashLoopBackOff", "sonarr-2 init: ErrImagePull"]);
+        assert!(container_errors(&[pod("sonarr-4", None, None)]).is_empty());
+        assert_eq!(pod_facts(&pods[0], true).errors, ["sonarr-1 app: CrashLoopBackOff"]);
+    }
+
+    #[test]
+    fn recent_restarts_are_dated_and_old_ones_ignored() {
+        let restarted_pod: Pod = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": OLD_POD, "namespace": "selfhosted"},
+            "status": {"containerStatuses": [{
+                "name": "app", "image": "searxng", "imageID": "", "ready": true, "restartCount": 3,
+                "state": {"running": {}},
+                "lastState": {"terminated": {"exitCode": 1, "finishedAt": "2026-12-13T22:30:00Z"}}
+            }]}
+        }))
+        .unwrap();
+        assert_eq!(restarted(&restarted_pod, at(0)), parse_time("2026-12-13T22:30:00Z"));
+        assert_eq!(restarted(&restarted_pod, minutes(41)), None);
+        assert_eq!(restarts(&restarted_pod), 3);
+        assert_eq!(restarted(&pod("sonarr-1", None, None), at(0)), None);
+    }
+
+    #[test]
+    fn expected_images_match_by_digest_or_else_by_tag() {
+        let deployed = ImageRef::parse(&format!("{NAME}:4.0.0-patched@{DIGEST}")).unwrap();
+        let wanted = |tag: Option<&str>, digest: Option<&str>| ImageTarget { name: NAME.into(), tag: tag.map(Into::into), digest: digest.map(Into::into) };
+        assert!(deployed_as(&wanted(Some("4.0.0"), Some(DIGEST)), &deployed));
+        assert!(!deployed_as(&wanted(Some("4.0.0-patched"), Some(OTHER)), &deployed));
+        assert!(deployed_as(&wanted(Some("4.0.0-patched"), None), &deployed));
+        assert!(!deployed_as(&wanted(Some("4.0.0"), None), &deployed));
+        let upstream = ImageTarget { name: "ghcr.io/home-operations/sonarr".into(), tag: None, digest: Some(DIGEST.into()) };
+        assert!(!deployed_as(&upstream, &deployed));
+        let python = ImageTarget { name: "docker.io/library/python".into(), tag: Some("3.15-alpine".into()), digest: None };
+        assert!(deployed_as(&python, &ImageRef::parse("python:3.15-alpine").unwrap()));
+    }
+
+    #[test]
+    fn missing_images_are_named() {
+        let template = Workload::from(deployment(1, 1, 2)).template;
+        assert!(missing_images(template.as_ref(), &[expected()]).is_empty());
+        let init = ImageTarget { name: "busybox".into(), tag: Some("1.37".into()), digest: None };
+        assert!(missing_images(template.as_ref(), &[init]).is_empty());
+        let old = ImageTarget { name: "ghcr.io/home-operations/sonarr".into(), tag: Some("4.0.0".into()), digest: None };
+        assert_eq!(missing_images(template.as_ref(), &[old]), ["ghcr.io/home-operations/sonarr:4.0.0"]);
+    }
+
+    #[test]
+    fn pod_selectors_combine_labels_and_expressions() {
+        let selector: LabelSelector = serde_json::from_value(json!({
+            "matchLabels": {"app": "sonarr"},
+            "matchExpressions": [{"key": "tier", "operator": "In", "values": ["web"]}]
+        }))
+        .unwrap();
+        assert_eq!(pod_selector(&selector).unwrap().to_string(), "app=sonarr,tier in (web)");
+        assert!(pod_selector(&LabelSelector::default()).is_err());
+    }
+
+    #[test]
+    fn workloads_are_checked_once_and_cronjobs_are_supported() {
+        let workload = |api_version: &str, kind: &str, container: Option<&str>| WorkloadRef {
+            api_version: api_version.into(),
+            kind: kind.into(),
+            namespace: "media".into(),
+            name: "sonarr".into(),
+            container: container.map(Into::into),
+        };
+        let distinct = unique(&[workload("apps/v1", "Deployment", Some("app")), workload("apps/v1", "Deployment", Some("sidecar")), workload("apps/v1", "Deployment", None)]);
+        assert_eq!(distinct, [workload("apps/v1", "Deployment", None)]);
+        assert!(supported(&workload("apps/v1", "StatefulSet", None)));
+        assert!(supported(&workload("batch/v1", "CronJob", None)));
+        assert!(!supported(&workload("batch/v1", "Job", None)));
+        assert!(!supported(&workload("batch/v1", "Deployment", None)));
+        assert_eq!(label(&workload("apps/v1", "DaemonSet", None)), "DaemonSet media/sonarr");
+        let extra = Baseline { workloads: vec![workload("apps/v1", "Deployment", None), workload("apps/v1", "StatefulSet", None)], ..Baseline::default() };
+        let spec = VerificationSpec { workloads: vec![workload("apps/v1", "Deployment", Some("app"))], ..VerificationSpec::default() };
+        assert_eq!(checked_workloads(&spec, &extra), [workload("apps/v1", "Deployment", None), workload("apps/v1", "StatefulSet", None)]);
+    }
+
+    #[test]
+    fn markers_name_the_changed_keys_and_added_objects() {
+        let change = |key: &str| ValueChange { file: "k8s/apps/selfhosted/searxng/app/helmrelease.yaml".into(), key: key.into(), value: "x".into(), ..ValueChange::default() };
+        let policy = "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: searxng\nspec:\n  podSelector: {}\n";
+        let proposal = ProposalSpec {
+            changes: vec![change("spec.values.defaultPodOptions.securityContext.seccompProfile.type"), change("spec.values.controllers.searxng.containers.app.securityContext.runAsUser")],
+            files: vec![FileChange { path: "k8s/apps/selfhosted/searxng/app/networkpolicy.yaml".into(), content: Some(policy.into()) }],
+            ..ProposalSpec::default()
+        };
+        let found = markers(&proposal);
+        assert_eq!(found, [vec!["NetworkPolicy/".to_string(), "searxng".to_string()], vec!["runAsUser".to_string()], vec!["seccompProfile".to_string()]]);
+        assert!(involves("Deployment.apps \"searxng\" is invalid: spec.template.spec.securityContext.seccompProfile.type: Unsupported value", &found));
+        assert!(involves("NetworkPolicy/selfhosted/searxng dry-run failed: field not declared in schema", &found));
+        assert!(!involves("Deployment/selfhosted/searxng status: 'InProgress'", &found));
+        assert!(!involves("NetworkPolicy/selfhosted/other dry-run failed", &found));
+    }
+
+    #[test]
+    fn a_baseline_freezes_once_the_pod_templates_move() {
+        let earlier = Baseline { templates: vec![format!("{SEARXNG}=0a1b2c3d4e5f")], ..Baseline::default() };
+        assert!(!moved(&earlier, &[format!("{SEARXNG}=0a1b2c3d4e5f")]));
+        assert!(moved(&earlier, &[format!("{SEARXNG}=99aa88bb77cc")]));
+        assert!(!moved(&earlier, &["Deployment selfhosted/other=99aa88bb77cc".into()]));
+    }
+
+    #[test]
+    fn logs_compare_with_the_baseline_by_shape() {
+        let known = baseline().permission_errors;
+        let lines = [
+            "2026-12-13 23:02:41 chown: /etc/searxng/settings.yml: Operation not permitted".to_string(),
+            "2026-12-13 23:02:42 mkdir /etc/searxng/cache: permission denied".to_string(),
+        ];
+        let logs = compare(&known, &lines, 2);
+        assert_eq!((logs.read, logs.fresh), (2, 1));
+        assert_eq!(logs.excerpts, ["2026-12-13 23:02:42 mkdir /etc/searxng/cache: permission denied"]);
+    }
+
+    #[test]
+    fn verifications_keep_the_baseline_of_their_pull_request_across_the_merge() {
+        let pending = VerificationStatus { observed_generation: Some(1), message: Some("waiting for the merge".into()), baseline: Some(baseline()), ..VerificationStatus::default() };
+        assert_eq!(resume(&verification(1, "", Some(5050), Some(pending.clone())), at(0)), Some(pending.clone()));
+        let fresh = resume(&verification(1, "", Some(5050), None), at(0)).unwrap();
+        assert_eq!((fresh.phase, fresh.started_at.as_deref(), fresh.baseline.as_ref()), (VerificationPhase::Pending, None, None));
+        let merged = resume(&verification(2, "0748786", Some(5050), Some(pending.clone())), at(0)).unwrap();
+        assert_eq!((merged.phase, merged.started_at.as_deref()), (VerificationPhase::Running, Some("2026-12-13T22:50:00Z")));
+        assert_eq!(merged.baseline, Some(baseline()));
+        assert_eq!(merged.message, None);
+        let other = resume(&verification(2, "0748786", Some(5051), Some(pending)), at(0)).unwrap();
+        assert_eq!(other.baseline, None);
+        let running = VerificationStatus { observed_generation: Some(2), ..merged.clone() };
+        assert_eq!(resume(&verification(2, "0748786", Some(5050), Some(running.clone())), at(60)), Some(running.clone()));
+        let restarted = resume(&verification(3, "0748786", Some(5050), Some(running.clone())), at(60)).unwrap();
+        assert_eq!((restarted.started_at.as_deref(), restarted.baseline), (Some("2026-12-13T22:51:00Z"), Some(baseline())));
+        let finished = VerificationStatus { phase: VerificationPhase::Inconclusive, ..running };
+        assert_eq!(resume(&verification(2, "0748786", Some(5050), Some(finished)), at(60)), None);
+    }
+
+    #[test]
+    fn statuses_are_written_only_when_they_change() {
+        let status = started(baseline());
+        assert_eq!(scheduled(Some(&status), status.clone(), Some(POLL), at(0)), None);
+        let changed = VerificationStatus { message: Some("soaking".into()), ..status.clone() };
+        let written = scheduled(Some(&status), changed, Some(POLL), at(0)).unwrap();
+        assert_eq!(written.retry_at.as_deref(), Some("2026-12-13T22:51:00Z"));
+        assert_eq!(scheduled(None, status, None, at(0)).unwrap().retry_at, None);
+    }
+
+    #[test]
+    fn a_stuck_owner_and_a_change_that_never_went_live_is_inconclusive() {
+        let missing = "/securityContext/seccompProfile/type is not set, expected \"RuntimeDefault\"";
+        let stuck = || facts(Rollout::Pending(STUCK.into()), vec![rollout(&[missing], vec![running_pod(OLD_POD, false)])]);
+        let waiting = judge(&started(baseline()), stuck(), &spec(), minutes(5));
+        assert_eq!(waiting.phase, VerificationPhase::Running);
+        assert_eq!(message(&waiting), format!("waiting for the change to go live: flux rollout: {STUCK}"));
+        assert_eq!((waiting.applied_at.as_deref(), waiting.live_since.as_deref()), (None, None));
+        assert_eq!(judge(&waiting, stuck(), &spec(), minutes(29)).phase, VerificationPhase::Running);
+        let late = judge(&waiting, stuck(), &spec(), minutes(30));
+        assert_eq!(late.phase, VerificationPhase::Inconclusive);
+        assert_eq!(message(&late), format!("the change never became live within 30 minutes: flux rollout: {STUCK}"));
+        assert_eq!(late.completed_at.as_deref(), Some("2026-12-13T23:20:00Z"));
+        assert_eq!(
+            late.evidence,
+            [
+                "baseline at 2026-12-13T22:45:00Z (before the change): owners and pods healthy",
+                "baseline logs: 1 permission error shape",
+                "expected fields: 1 changed pod template fields in 1 workloads",
+                "the change never reached the workloads",
+                format!("flux rollout: {STUCK}").as_str(),
+            ]
+        );
+        let names: Vec<(&str, bool)> = late.checks.iter().map(|check| (check.name.as_str(), check.passed)).collect();
+        assert_eq!(names, [("flux rollout", false), ("Deployment selfhosted/searxng change", false), ("Deployment selfhosted/searxng pods", false), ("Deployment selfhosted/searxng containers", true)]);
+        assert_eq!(late.checks[1].message, missing);
+    }
+
+    #[test]
+    fn a_change_live_in_the_pods_is_judged_even_when_the_owner_lags() {
+        let first = judge(&started(baseline()), facts(Rollout::Pending(STUCK.into()), vec![live()]), &spec(), minutes(2));
+        assert_eq!(first.phase, VerificationPhase::Running);
+        assert_eq!((first.applied_at.as_deref(), first.live_since.as_deref()), (Some("2026-12-13T22:52:00Z"), Some("2026-12-13T22:52:00Z")));
+        assert_eq!(message(&first), "soaking: live since 2026-12-13T22:52:00Z, 0 of 10 minutes");
+        let owner_waits = judge(&first, soaked(facts(Rollout::Pending(STUCK.into()), vec![live()]), quiet(2)), &spec(), minutes(12));
+        assert_eq!(owner_waits.phase, VerificationPhase::Running);
+        assert_eq!(message(&owner_waits), format!("the workloads are healthy, waiting for flux rollout: {STUCK}"));
+        let passed = judge(&owner_waits, soaked(applied(vec![live()]), quiet(2)), &spec(), minutes(13));
+        assert_eq!(passed.phase, VerificationPhase::Passed);
+        let late = judge(&owner_waits, soaked(facts(Rollout::Pending(STUCK.into()), vec![live()]), quiet(2)), &spec(), minutes(30));
+        assert_eq!(late.phase, VerificationPhase::Inconclusive);
+        assert_eq!(message(&late), format!("the workloads stayed healthy with the change, but flux rollout did not finish: {STUCK}"));
+    }
+
+    #[test]
+    fn a_live_change_soaks_before_it_passes() {
+        let first = judge(&started(baseline()), applied(vec![live()]), &spec(), minutes(2));
+        assert_eq!(first.phase, VerificationPhase::Running);
+        assert_eq!(message(&first), "soaking: live since 2026-12-13T22:52:00Z, 0 of 10 minutes");
+        assert_eq!(first.restarts, BTreeMap::from([(NEW_POD.to_string(), 0)]));
+        let soaking = judge(&first, applied(vec![live()]), &spec(), minutes(7));
+        assert_eq!(message(&soaking), "soaking: live since 2026-12-13T22:52:00Z, 5 of 10 minutes");
+        let reading = judge(&soaking, applied(vec![live()]), &spec(), minutes(12));
+        assert_eq!((reading.phase, message(&reading)), (VerificationPhase::Running, "reading the logs of the new pods"));
+        let passed = judge(&soaking, soaked(applied(vec![live()]), quiet(2)), &spec(), minutes(12));
+        assert_eq!(passed.phase, VerificationPhase::Passed);
+        assert_eq!(message(&passed), "the change is live since 2026-12-13T22:52:00Z and stayed healthy for 10 minutes");
+        assert_eq!(passed.completed_at.as_deref(), Some("2026-12-13T23:02:00Z"));
+        let names: Vec<&str> = passed.checks.iter().map(|check| check.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "flux rollout",
+                "Deployment selfhosted/searxng change",
+                "Deployment selfhosted/searxng pods",
+                "Deployment selfhosted/searxng containers",
+                "Deployment selfhosted/searxng restarts",
+                "Deployment selfhosted/searxng events",
+                "dependents",
+                "permission errors"
+            ]
+        );
+        assert!(passed.checks.iter().all(|check| check.passed), "{:?}", passed.checks);
+        assert_eq!(passed.checks[1].message, "the pod template carries the change");
+        assert_eq!(passed.checks[7].message, "no new permission errors in 2 log reads");
+        assert_eq!(passed.evidence.last().map(String::as_str), Some("change applied at 2026-12-13T22:52:00Z, live since 2026-12-13T22:52:00Z"));
+    }
+
+    #[test]
+    fn new_permission_errors_after_the_change_fail_it() {
+        let known = baseline().permission_errors;
+        let lines = [
+            "2026-12-13 23:02:41 chown: /etc/searxng/settings.yml: Operation not permitted".to_string(),
+            "2026-12-13 23:02:42 mkdir /etc/searxng/cache: permission denied".to_string(),
+        ];
+        let first = judge(&started(baseline()), applied(vec![live()]), &spec(), minutes(2));
+        let failed = judge(&first, soaked(applied(vec![live()]), compare(&known, &lines, 2)), &spec(), minutes(12));
+        assert_eq!(failed.phase, VerificationPhase::Failed);
+        let excerpt = "1 new permission error line: 2026-12-13 23:02:42 mkdir /etc/searxng/cache: permission denied";
+        assert_eq!(message(&failed), format!("after the change: permission errors: {excerpt}"));
+        assert!(failed.checks.iter().any(|check| check.name == LOGS_CHECK && !check.passed && check.message == excerpt));
+        assert!(failed.evidence.iter().any(|line| line == excerpt), "{:?}", failed.evidence);
+
+        let same = soaked(applied(vec![live()]), compare(&known, &lines[..1], 2));
+        assert_eq!(judge(&first, same, &spec(), minutes(12)).phase, VerificationPhase::Passed);
+
+        let unknown = Baseline { logs: false, permission_errors: Vec::new(), ..baseline() };
+        let first = judge(&started(unknown), applied(vec![live()]), &spec(), minutes(2));
+        let inconclusive = judge(&first, soaked(applied(vec![live()]), compare(&[], &lines, 2)), &spec(), minutes(12));
+        assert_eq!(inconclusive.phase, VerificationPhase::Inconclusive);
+        assert!(message(&inconclusive).ends_with(", but no logs from before the change exist to compare with"), "{}", message(&inconclusive));
+    }
+
+    #[test]
+    fn crashing_new_pods_fail_once_the_error_persists() {
+        let crashing = || {
+            let mut workload = live();
+            workload.pods[0].ready = false;
+            workload.pods[0].errors = vec![format!("{NEW_POD} app: CrashLoopBackOff")];
+            applied(vec![workload])
+        };
+        let first = judge(&started(baseline()), crashing(), &spec(), minutes(3));
+        assert_eq!(first.phase, VerificationPhase::Running);
+        let containers = first.checks.iter().find(|check| check.name == format!("{SEARXNG} containers")).unwrap();
+        assert_eq!(containers.message, format!("{NEW_POD} app: CrashLoopBackOff (since 2026-12-13T22:53:00Z)"));
+        assert_eq!(judge(&first, crashing(), &spec(), at(210)).phase, VerificationPhase::Running);
+        let failed = judge(&first, crashing(), &spec(), minutes(4));
+        assert_eq!(failed.phase, VerificationPhase::Failed);
+        assert_eq!(message(&failed), format!("after the change: {SEARXNG} containers: {NEW_POD} app: CrashLoopBackOff for at least a minute"));
+        assert_eq!(judge(&first, applied(vec![live()]), &spec(), minutes(4)).phase, VerificationPhase::Running);
+
+        let unhealthy = Baseline { problems: vec![format!("{SEARXNG}: pod {OLD_POD} is not ready")], ..baseline() };
+        let first = judge(&started(unhealthy), crashing(), &spec(), minutes(3));
+        let inconclusive = judge(&first, crashing(), &spec(), minutes(4));
+        assert_eq!(inconclusive.phase, VerificationPhase::Inconclusive);
+        assert_eq!(
+            message(&inconclusive),
+            format!("{SEARXNG} containers: {NEW_POD} app: CrashLoopBackOff for at least a minute, but the pods were already failing before the change ({SEARXNG}: pod {OLD_POD} is not ready)")
+        );
+    }
+
+    #[test]
+    fn restarts_after_the_change_went_live_fail_it() {
+        let first = judge(&started(baseline()), applied(vec![live()]), &spec(), minutes(2));
+        let mut restarting = live();
+        restarting.pods[0].restarts = 2;
+        let failed = judge(&first, applied(vec![restarting]), &spec(), minutes(6));
+        assert_eq!(failed.phase, VerificationPhase::Failed);
+        assert_eq!(message(&failed), format!("after the change: {SEARXNG} restarts: {NEW_POD} restarted 2 times since the change went live"));
+        let mut replaced = live();
+        replaced.pods = vec![PodFacts { name: "searxng-7c4b5d6f9-m2n7c".into(), restarts: 1, ..running_pod("", true) }];
+        let moved_on = judge(&first, applied(vec![replaced]), &spec(), minutes(6));
+        assert_eq!(moved_on.phase, VerificationPhase::Running);
+        assert_eq!(moved_on.restarts, BTreeMap::from([("searxng-7c4b5d6f9-m2n7c".to_string(), 1)]));
+    }
+
+    #[test]
+    fn failure_events_fail_unless_the_baseline_saw_them() {
+        let event = format!("Unhealthy on Pod {NEW_POD} (x4): Readiness probe failed: Get \"http://pod:8080/healthz\": context deadline exceeded");
+        let warned = || {
+            let mut workload = live();
+            workload.events = vec![event.clone()];
+            applied(vec![workload])
+        };
+        let failed = judge(&started(baseline()), warned(), &spec(), minutes(4));
+        assert_eq!(failed.phase, VerificationPhase::Failed);
+        assert_eq!(message(&failed), format!("after the change: {SEARXNG} events: {event}"));
+        let seen = Baseline { events: vec![format!("{SEARXNG}: Unhealthy on Pod {OLD_POD} (x9): Readiness probe failed")], ..baseline() };
+        let inconclusive = judge(&started(seen), warned(), &spec(), minutes(4));
+        assert_eq!(inconclusive.phase, VerificationPhase::Inconclusive);
+        assert!(message(&inconclusive).contains(", but the same kind of events were seen before the change"), "{}", message(&inconclusive));
+    }
+
+    #[test]
+    fn an_owner_failure_that_names_the_change_fails_at_once() {
+        let failure = "Kustomization flux-system/searxng: Deployment.apps \"searxng\" is invalid: spec.template.spec.securityContext.seccompProfile.type: Unsupported value";
+        let missing = "/securityContext/seccompProfile/type is not set, expected \"RuntimeDefault\"";
+        let mut found = facts(Rollout::Failed(failure.into()), vec![rollout(&[missing], vec![running_pod(OLD_POD, false)])]);
+        found.involved = Some(("flux rollout".into(), failure.into()));
+        let failed = judge(&started(baseline()), found, &spec(), minutes(3));
+        assert_eq!(failed.phase, VerificationPhase::Failed);
+        assert_eq!(message(&failed), format!("after the change: flux rollout: the change could not be applied: {failure}"));
+        let unrelated = facts(Rollout::Failed("Kustomization flux-system/searxng: dependency 'flux-system/cert-manager' is not ready".into()), vec![rollout(&[missing], vec![running_pod(OLD_POD, false)])]);
+        assert_eq!(judge(&started(baseline()), unrelated, &spec(), minutes(3)).phase, VerificationPhase::Running);
+    }
+
+    #[test]
+    fn an_owner_failing_while_the_change_stays_healthy_is_inconclusive() {
+        let failure = "Kustomization flux-system/searxng: health check failed after 5m0s: timeout waiting for: [Deployment/selfhosted/redis status: 'InProgress']";
+        let first = judge(&started(baseline()), facts(Rollout::Failed(failure.into()), vec![live()]), &spec(), minutes(2));
+        assert_eq!(first.phase, VerificationPhase::Running);
+        let result = judge(&first, soaked(facts(Rollout::Failed(failure.into()), vec![live()]), quiet(2)), &spec(), minutes(12));
+        assert_eq!(result.phase, VerificationPhase::Inconclusive);
+        assert_eq!(message(&result), format!("the workloads stayed healthy with the change, but flux rollout failed: {failure}"));
+    }
+
+    #[test]
+    fn pods_with_the_change_that_never_become_ready_fail_at_the_deadline() {
+        let unready = |scheduled: bool| {
+            let mut workload = live();
+            workload.pods[0].ready = false;
+            workload.pods[0].scheduled = scheduled;
+            workload.progress = Some((false, "1/1 updated, 0 ready, 0 available".into()));
+            applied(vec![workload])
+        };
+        let waiting = judge(&started(baseline()), unready(true), &spec(), minutes(10));
+        assert_eq!(waiting.phase, VerificationPhase::Running);
+        let progress = format!("not ready: {NEW_POD}; 1/1 updated, 0 ready, 0 available");
+        assert_eq!(message(&waiting), format!("waiting for {SEARXNG} pods: {progress}"));
+        let failed = judge(&waiting, unready(true), &spec(), minutes(30));
+        assert_eq!(failed.phase, VerificationPhase::Failed);
+        assert_eq!(message(&failed), format!("after the change: {SEARXNG} pods did not become ready within 30 minutes: {progress}"));
+        let unscheduled = judge(&waiting, unready(false), &spec(), minutes(30));
+        assert_eq!(unscheduled.phase, VerificationPhase::Inconclusive);
+        assert_eq!(message(&unscheduled), format!("{SEARXNG} pods did not finish rolling out within 30 minutes: {progress}"));
+        let old = judge(&waiting, applied(vec![rollout(&[], vec![running_pod(NEW_POD, true), running_pod(OLD_POD, false)])]), &spec(), minutes(12));
+        assert_eq!(message(&old), format!("waiting for {SEARXNG} pods: 1 pod without the change: {OLD_POD}; 1/1 updated, 1 ready, 1 available"));
+    }
+
+    #[test]
+    fn broken_dependents_and_webhooks_fail_once_they_persist() {
+        let watched = Baseline { ready: vec!["Certificate selfhosted/searxng-tls".into()], webhooks: vec!["webhook.cert-manager.io".into()], ..baseline() };
+        let broken = || {
+            let mut found = applied(vec![live()]);
+            found.dependents = vec!["Certificate selfhosted/searxng-tls is no longer ready: Issuing certificate as Secret does not exist".into()];
+            found
+        };
+        let first = judge(&started(watched.clone()), broken(), &spec(), minutes(2));
+        assert_eq!(first.phase, VerificationPhase::Running);
+        let failed = judge(&first, broken(), &spec(), minutes(3));
+        assert_eq!(failed.phase, VerificationPhase::Failed);
+        assert_eq!(message(&failed), "after the change: dependents: Certificate selfhosted/searxng-tls is no longer ready: Issuing certificate as Secret does not exist");
+        let hooked = || {
+            let mut found = applied(vec![live()]);
+            found.webhooks = vec!["webhook webhook.cert-manager.io has no ready endpoints behind service cert-manager/cert-manager-webhook".into()];
+            found
+        };
+        let first = judge(&started(watched), hooked(), &spec(), minutes(2));
+        assert!(first.checks.iter().any(|check| check.name == WEBHOOKS_CHECK && !check.passed));
+        let failed = judge(&first, hooked(), &spec(), minutes(3));
+        assert_eq!(failed.phase, VerificationPhase::Failed);
+        assert!(message(&failed).starts_with("after the change: webhooks: webhook webhook.cert-manager.io has no ready endpoints"));
+    }
+
+    #[test]
+    fn cronjobs_pass_once_the_first_job_after_the_change_succeeds() {
+        let first = judge(&started(cron_baseline()), applied(vec![cron(JobFacts::Pending)]), &spec(), minutes(2));
+        assert_eq!(first.phase, VerificationPhase::Running);
+        assert_eq!(message(&first), format!("waiting for the Jobs of {DISK} to be checked"));
+        let due = judge(&first, applied(vec![cron(JobFacts::Waiting(Some(minutes(5))))]), &spec(), minutes(3));
+        assert_eq!(message(&due), format!("waiting for the first Job of {DISK} after the change, due at 2026-12-13T22:55:00Z"));
+        let running = judge(&due, applied(vec![cron(JobFacts::Running(JOB.into()))]), &spec(), minutes(6));
+        assert_eq!(message(&running), format!("waiting for Job {JOB} of {DISK} to finish"));
+        let passed = judge(&running, soaked(applied(vec![cron(JobFacts::Finished(JOB.into(), JobState::Succeeded))]), quiet(1)), &spec(), minutes(7));
+        assert_eq!(passed.phase, VerificationPhase::Passed);
+        assert_eq!(message(&passed), "the change is live and the first Job after it succeeded");
+        assert!(passed.evidence.iter().any(|line| *line == format!("{DISK}: Job {JOB} succeeded after the change")), "{:?}", passed.evidence);
+    }
+
+    #[test]
+    fn cronjobs_fail_when_the_first_job_after_the_change_fails() {
+        let failed_job = || {
+            let mut workload = cron(JobFacts::Finished(JOB.into(), JobState::Failed("BackoffLimitExceeded: Job has reached the specified backoff limit".into())));
+            workload.events = vec![format!("BackOff on Pod {JOB}-x7k2p (x5): Back-off restarting failed container smartctl in pod {JOB}-x7k2p")];
+            applied(vec![workload])
+        };
+        let first = judge(&started(cron_baseline()), applied(vec![cron(JobFacts::Pending)]), &spec(), minutes(2));
+        let failed = judge(&first, failed_job(), &spec(), minutes(7));
+        assert_eq!(failed.phase, VerificationPhase::Failed);
+        assert_eq!(
+            message(&failed),
+            format!(
+                "after the change: {DISK} job: Job {JOB} failed: BackoffLimitExceeded: Job has reached the specified backoff limit; BackOff on Pod {JOB}-x7k2p (x5): Back-off restarting failed container smartctl in pod {JOB}-x7k2p"
+            )
+        );
+        let flaky = Baseline { jobs: vec![format!("{DISK}: Job disk-health-29434980 failed: BackoffLimitExceeded: Job has reached the specified backoff limit")], ..cron_baseline() };
+        let first = judge(&started(flaky), applied(vec![cron(JobFacts::Pending)]), &spec(), minutes(2));
+        let inconclusive = judge(&first, failed_job(), &spec(), minutes(7));
+        assert_eq!(inconclusive.phase, VerificationPhase::Inconclusive);
+        assert!(message(&inconclusive).contains(", but the last Job before the change failed too"), "{}", message(&inconclusive));
+    }
+
+    #[test]
+    fn cronjobs_without_a_run_before_the_deadline_pass_with_a_note() {
+        let first = judge(&started(cron_baseline()), applied(vec![cron(JobFacts::Pending)]), &spec(), minutes(2));
+        let passed = judge(&first, soaked(applied(vec![cron(JobFacts::Waiting(None))]), quiet(0)), &spec(), minutes(3));
+        assert_eq!(passed.phase, VerificationPhase::Passed);
+        assert_eq!(message(&passed), "the change is live, no Job runs before the deadline to check");
+        assert!(passed.evidence.iter().any(|line| *line == format!("{DISK} has no run before 2026-12-13T23:20:00Z, the next Job is not checked")), "{:?}", passed.evidence);
+        let suspended = judge(&first, soaked(applied(vec![cron(JobFacts::Suspended)]), quiet(0)), &spec(), minutes(3));
+        assert_eq!(suspended.phase, VerificationPhase::Passed);
+        let overdue = judge(&first, applied(vec![cron(JobFacts::Waiting(Some(minutes(5))))]), &spec(), minutes(32));
+        assert_eq!(overdue.phase, VerificationPhase::Inconclusive);
+        assert_eq!(message(&overdue), format!("not finished by the deadline: waiting for the first Job of {DISK} after the change, due at 2026-12-13T22:55:00Z"));
+    }
 }
