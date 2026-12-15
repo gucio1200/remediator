@@ -10,8 +10,6 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::tools::posture;
-
 const LISTED: usize = 8;
 const NAME_LIMIT: usize = 80;
 
@@ -39,8 +37,9 @@ const CHECKS: [Check; 19] = [
     checked::<HorizontalPodAutoscaler>,
 ];
 
+#[cfg(test)]
 pub fn problems(manifests: &str) -> Vec<String> {
-    problems_in(&posture::documents(manifests))
+    problems_in(&crate::tools::posture::documents(manifests))
 }
 
 pub fn problems_in(documents: &[Value]) -> Vec<String> {

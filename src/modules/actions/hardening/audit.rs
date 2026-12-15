@@ -14,7 +14,7 @@ use crate::tools::posture::{self, Check, ContainerEvidence, Gap, Posture, RUNTIM
 use crate::tools::registry::Registry;
 use crate::tools::render::{self, LocalChart};
 use crate::tools::repo::Files;
-use crate::tools::{schema, trial, yamledit};
+use crate::tools::{schema, trial, work, yamledit};
 
 pub const POST_RENDERERS: &str = "spec.postRenderers[+]";
 pub const CORRECTION: &str = "correction of PR #";
@@ -161,8 +161,12 @@ pub struct HelmChart {
 impl HelmChart {
     pub async fn pull(chart: &ChartRef, release: &str, namespace: &str) -> Result<HelmChart> {
         let local = render::helm_pull(chart).await?;
-        let defaults = local.file("values.yaml").and_then(|text| serde_saphyr::from_str::<Value>(&text).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
-        let schema = local.file("values.schema.json").and_then(|text| serde_json::from_str::<Value>(&text).ok()).filter(Value::is_object);
+        let read = work::heavy(move || {
+            let defaults = local.file("values.yaml").and_then(|text| serde_saphyr::from_str::<Value>(&text).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+            let schema = local.file("values.schema.json").and_then(|text| serde_json::from_str::<Value>(&text).ok()).filter(Value::is_object);
+            (local, defaults, schema)
+        });
+        let (local, defaults, schema) = read.await.context("read the chart values")?;
         Ok(HelmChart { local, release: release.to_string(), namespace: namespace.to_string(), defaults, schema })
     }
 }
@@ -358,7 +362,7 @@ impl Renderer<'_> {
         let manifests = self.chart.render(values).await?;
         let renderers: Vec<Value> = self.renderers.iter().chain(added).cloned().collect();
         let manifests = if renderers.is_empty() { manifests } else { self.chart.post_render(manifests, &renderers).await? };
-        Ok(Rendered::parse(&manifests))
+        work::heavy(move || Rendered::parse(&manifests)).await.context("read the rendered manifests")
     }
 
     async fn probe(&mut self, values: &Value) -> Option<Result<Rendered>> {

@@ -90,6 +90,9 @@ pub trait Forge: Send + Sync {
     async fn open_pull_requests(&self) -> anyhow::Result<u32>;
     async fn propose(&self, draft: &Draft) -> anyhow::Result<PullRequestRef>;
     async fn pull_request(&self, number: u64) -> anyhow::Result<PullRequestState>;
+    async fn state(&self, number: u64) -> anyhow::Result<PullState> {
+        Ok(self.pull_request(number).await?.state)
+    }
     async fn ready(&self, number: u64) -> anyhow::Result<()>;
     async fn revert(&self, number: u64, title: &str, body: &str) -> anyhow::Result<PullRequestRef>;
     async fn open_pull_request(&self, _branch: &str) -> anyhow::Result<Option<PullRequestRef>> {

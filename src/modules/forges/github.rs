@@ -16,12 +16,13 @@ use octocrab::{EncodingKey, GitHubError, Octocrab};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::{Checks, Draft, Forge, Merged, MergedFile, PullRequestState, PullState, Refused, Release};
 use crate::api::{PullRequestRef, RepositorySpec};
 use crate::context::Context;
 use crate::tools::repo::{self, Files};
+use crate::tools::work;
 
 const MAX_ARCHIVE: usize = 256 * 1024 * 1024;
 const READY: &str = "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }";
@@ -33,7 +34,9 @@ const BACKOFF: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
 const PULL_PAGES: u32 = 10;
 const PULLS_PER_PAGE: u8 = 100;
-const FILE_PAGES: u32 = 30;
+const MAX_COMMIT_FILES: usize = 300;
+const WEB_FLOW: &str = "web-flow";
+const BOT: &str = "Bot";
 const MAX_FILE: usize = 2 * 1024 * 1024;
 const RAW: &str = "application/vnd.github.raw";
 
@@ -117,7 +120,7 @@ impl GitHub {
     async fn commit(&self, base: &str, draft: &Draft, entries: &[Value]) -> Result<String> {
         let parent = self.git_commit(base).await?;
         let tree = self.tree(&parent.tree.sha, entries).await?;
-        let message = format!("{}\n\n{}\n", draft.title.trim(), draft.body.trim());
+        let message = commit_message(&draft.title, &draft.body);
         let commit: Created = self
             .client
             .post(self.route("git/commits"), Some(&json!({"message": message, "tree": tree, "parents": [base]})))
@@ -187,18 +190,19 @@ impl GitHub {
         bail!("list the merged pull requests of {branch}: there are more than {} closed pull requests", PULL_PAGES * u32::from(PULLS_PER_PAGE))
     }
 
-    async fn changed_files(&self, number: u64) -> Result<Vec<ChangedFile>> {
-        let mut files = Vec::new();
-        for page in 1..=FILE_PAGES {
-            let query = [("per_page", PULLS_PER_PAGE.to_string()), ("page", page.to_string())];
-            let mut found: Vec<ChangedFile> = retried!(format!("list the files of PR #{number}"), self.client.get(self.route(&format!("pulls/{number}/files")), Some(&query[..])))?;
-            let last = found.len() < usize::from(PULLS_PER_PAGE);
-            files.append(&mut found);
-            if last {
-                return Ok(files);
-            }
+    async fn pushed(&self, pull: &PullRequest) -> Result<Option<Commit>> {
+        let number = pull.number;
+        let query = [("per_page", "1")];
+        let first: Vec<Commit> = retried!(format!("list the commits of PR #{number}"), self.client.get(self.route(&format!("pulls/{number}/commits")), Some(&query[..])))?;
+        let Some(first) = first.into_iter().next().filter(|commit| commit.written_for(pull)) else {
+            info!(number, "the first commit of the pull request is not from the operator, so the operator set none of its keys");
+            return Ok(None);
+        };
+        let commit: Commit = retried!(format!("read commit {}", first.sha), self.client.get(self.route(&format!("commits/{}", first.sha)), None::<&()>))?;
+        if commit.files.len() >= MAX_COMMIT_FILES {
+            bail!("read commit {}: it changes {MAX_COMMIT_FILES} files or more", commit.sha);
         }
-        bail!("list the files of PR #{number}: it changes more than {} files", FILE_PAGES * u32::from(PULLS_PER_PAGE))
+        Ok(Some(commit))
     }
 
     async fn file_at(&self, path: &str, sha: &str) -> Result<String> {
@@ -216,12 +220,12 @@ impl GitHub {
         String::from_utf8(bytes.to_vec()).map_err(|_| anyhow!("{action}: the file is not UTF-8 text"))
     }
 
-    async fn merged_file(&self, pull: &PullRequest, changed: &ChangedFile) -> Result<MergedFile> {
-        let (number, path) = (pull.number, &changed.filename);
+    async fn merged_file(&self, number: u64, sha: &str, changed: &ChangedFile) -> Result<MergedFile> {
+        let path = &changed.filename;
         let patch = changed.patch.as_deref().with_context(|| format!("PR #{number} shows no diff of {path}"))?;
         let after = match changed.status.as_str() {
             "removed" => None,
-            _ => Some(self.file_at(path, &pull.head.sha).await?),
+            _ => Some(self.file_at(path, sha).await?),
         };
         let before = unpatch(after.as_deref().unwrap_or_default(), patch).with_context(|| format!("the diff of {path} in PR #{number} does not match the file"))?;
         Ok(MergedFile { path: path.clone(), before: (changed.status != "added").then_some(before), after })
@@ -276,9 +280,12 @@ impl GitHub {
         Ok(combine(&results))
     }
 
+    async fn read_pull(&self, number: u64) -> Result<PullRequest> {
+        retried!(format!("read PR #{number}"), self.client.pulls(&self.owner, &self.name).get(number))
+    }
+
     async fn node_id(&self, number: u64) -> Result<String> {
-        let pull = retried!(format!("read PR #{number}"), self.client.pulls(&self.owner, &self.name).get(number))?;
-        pull.node_id.with_context(|| format!("PR #{number} has no node id"))
+        self.read_pull(number).await?.node_id.with_context(|| format!("PR #{number} has no node id"))
     }
 
     async fn graphql(&self, action: &str, query: &str, variables: Value) -> Result<Value> {
@@ -310,7 +317,8 @@ impl Forge for GitHub {
         let bytes = axum::body::to_bytes(axum::body::Body::new(response.into_body()), MAX_ARCHIVE)
             .await
             .map_err(|error| anyhow!("{action}: the archive could not be read: {error}"))?;
-        repo::from_tarball(&bytes, &self.prefix)
+        let prefix = self.prefix.clone();
+        work::heavy(move || repo::from_tarball(&bytes, &prefix)).await?
     }
 
     async fn open_pull_requests(&self) -> Result<u32> {
@@ -368,14 +376,8 @@ impl Forge for GitHub {
     }
 
     async fn pull_request(&self, number: u64) -> Result<PullRequestState> {
-        let pull = retried!(format!("read PR #{number}"), self.client.pulls(&self.owner, &self.name).get(number))?;
-        let state = if pull.merged_at.is_some() {
-            PullState::Merged
-        } else if matches!(pull.state, Some(IssueState::Closed)) {
-            PullState::Closed
-        } else {
-            PullState::Open
-        };
+        let pull = self.read_pull(number).await?;
+        let state = pull_state(&pull);
         let checks = if state == PullState::Open { self.checks(&pull.head.sha).await? } else { Checks::None };
         Ok(PullRequestState {
             number,
@@ -386,6 +388,10 @@ impl Forge for GitHub {
             merged_sha: if state == PullState::Merged { pull.merge_commit_sha.clone() } else { None },
             checks,
         })
+    }
+
+    async fn state(&self, number: u64) -> Result<PullState> {
+        Ok(pull_state(&self.read_pull(number).await?))
     }
 
     async fn ready(&self, number: u64) -> Result<()> {
@@ -410,11 +416,11 @@ impl Forge for GitHub {
     }
 
     async fn close(&self, number: u64, comment: &str) -> Result<()> {
-        let pull = retried!(format!("read PR #{number}"), self.client.pulls(&self.owner, &self.name).get(number))?;
+        let pull = self.read_pull(number).await?;
         if !operator_branch(pull.head.label.as_deref(), &pull.head.ref_field, &self.owner, &self.branch_prefix) {
             bail!("PR #{number} is not on an operator branch under {}", self.branch_prefix);
         }
-        if matches!(pull.state, Some(IssueState::Closed)) || pull.merged_at.is_some() {
+        if pull_state(&pull) != PullState::Open {
             return Ok(());
         }
         if !comment.is_empty() {
@@ -453,9 +459,12 @@ impl Forge for GitHub {
     async fn merged(&self, branch: &str, paths: &[String]) -> Result<Vec<Merged>> {
         let mut merged = Vec::new();
         for pull in self.merged_pulls(branch).await? {
+            let Some(commit) = self.pushed(&pull).await? else {
+                continue;
+            };
             let mut files = Vec::new();
-            for changed in self.changed_files(pull.number).await?.iter().filter(|changed| paths.contains(&changed.filename)) {
-                files.push(self.merged_file(&pull, changed).await?);
+            for changed in commit.files.iter().filter(|changed| paths.contains(&changed.filename)) {
+                files.push(self.merged_file(pull.number, &commit.sha, changed).await?);
             }
             merged.push(Merged { number: pull.number, merged_at: pull.merged_at.map(|at| at.to_string()).unwrap_or_default(), files });
         }
@@ -474,6 +483,40 @@ struct ChangedFile {
     #[serde(default)]
     status: String,
     patch: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Commit {
+    sha: String,
+    commit: CommitText,
+    author: Option<Account>,
+    committer: Option<Account>,
+    #[serde(default)]
+    files: Vec<ChangedFile>,
+}
+
+#[derive(Deserialize)]
+struct CommitText {
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct Account {
+    #[serde(default)]
+    login: String,
+}
+
+impl Commit {
+    fn written_for(&self, pull: &PullRequest) -> bool {
+        let Some(operator) = pull.user.as_deref() else {
+            return false;
+        };
+        let by = |account: &Option<Account>, logins: &[&str]| account.as_ref().is_some_and(|account| logins.contains(&account.login.as_str()));
+        let signed = by(&self.author, &[&operator.login]) && by(&self.committer, &[&operator.login, WEB_FLOW]);
+        let message = commit_message(pull.title.as_deref().unwrap_or_default(), pull.body.as_deref().unwrap_or_default());
+        signed && (operator.r#type == BOT || self.commit.message.trim() == message.trim())
+    }
 }
 
 #[derive(Deserialize)]
@@ -642,6 +685,20 @@ fn graphql_error(action: &str, errors: &[Value]) -> anyhow::Error {
     match refusal {
         Some(kind) => Refused(format!("GitHub refused to {action}: {kind} {}", messages.join("; "))).into(),
         None => anyhow!("{action}: GitHub GraphQL answered {}", messages.join("; ")),
+    }
+}
+
+fn commit_message(title: &str, body: &str) -> String {
+    format!("{}\n\n{}\n", title.trim(), body.trim())
+}
+
+fn pull_state(pull: &PullRequest) -> PullState {
+    if pull.merged_at.is_some() {
+        PullState::Merged
+    } else if matches!(pull.state, Some(IssueState::Closed)) {
+        PullState::Closed
+    } else {
+        PullState::Open
     }
 }
 
@@ -1073,8 +1130,24 @@ mod tests {
         assert_eq!(escaped("k8s/apps/a b/values.yaml"), "k8s/apps/a%20b/values.yaml");
     }
 
+    const OPERATOR: &str = "remediator[bot]";
+
+    fn account(login: &str, kind: &str) -> Value {
+        let url = format!("https://api.github.com/users/{login}");
+        json!({
+            "login": login, "id": 1, "node_id": "u1", "gravatar_id": "", "type": kind, "site_admin": false,
+            "avatar_url": url, "url": url, "html_url": url, "followers_url": url, "following_url": url, "gists_url": url, "starred_url": url,
+            "subscriptions_url": url, "organizations_url": url, "repos_url": url, "events_url": url, "received_events_url": url
+        })
+    }
+
+    fn written(sha: &str, author: &str, committer: &str, message: &str) -> Value {
+        json!({"sha": sha, "commit": {"message": message}, "author": account(author, "User"), "committer": account(committer, "User")})
+    }
+
     fn closed(number: u64, label: &str, merged: Option<&str>) -> Value {
         let mut pull: Value = serde_json::from_str(&pull_json(number)).unwrap();
+        pull["user"] = account(OPERATOR, "Bot");
         let branch = label.split_once(':').map_or(label, |(_, branch)| branch);
         pull["head"] = json!({"label": label, "ref": branch, "sha": format!("head{number}")});
         pull["state"] = json!("closed");
@@ -1082,8 +1155,32 @@ mod tests {
         pull
     }
 
+    #[test]
+    fn only_commits_the_operator_wrote_count_as_its_own() {
+        let pull = |author: Option<Value>| -> PullRequest {
+            let mut pull = closed(7, "o:remediation/app", Some("2026-12-15T00:30:00Z"));
+            pull["title"] = json!("Set runAsGroup");
+            pull["body"] = json!("Issue:\n- No group is set\n");
+            pull["user"] = json!(author);
+            serde_json::from_value(pull).unwrap()
+        };
+        let commit = |author: &str, committer: &str, message: &str| -> Commit { serde_json::from_value(written("c1", author, committer, message)).unwrap() };
+        let message = "Set runAsGroup\n\nIssue:\n- No group is set\n";
+        let app = pull(Some(account(OPERATOR, "Bot")));
+        assert!(commit(OPERATOR, WEB_FLOW, message).written_for(&app));
+        assert!(commit(OPERATOR, OPERATOR, "An older title").written_for(&app));
+        assert!(!commit("owner", WEB_FLOW, message).written_for(&app));
+        assert!(!commit(OPERATOR, "owner", message).written_for(&app));
+        let user = pull(Some(account("owner", "User")));
+        assert!(commit("owner", "owner", message).written_for(&user));
+        assert!(!commit("owner", "owner", "Fix the group by hand").written_for(&user));
+        assert!(!commit(OPERATOR, WEB_FLOW, message).written_for(&pull(None)));
+        let unknown: Commit = serde_json::from_value(json!({"sha": "c1", "commit": {"message": message}, "author": null, "committer": null})).unwrap();
+        assert!(!unknown.written_for(&app));
+    }
+
     #[tokio::test]
-    async fn merged_pull_requests_of_the_branch_bring_their_files_before_and_after() {
+    async fn merged_pull_requests_bring_the_files_of_the_commit_the_operator_pushed() {
         use crate::tools::endpoint::tests::reply;
         let json = [("content-type", "application/json")];
         let pulls = json!([
@@ -1093,39 +1190,55 @@ mod tests {
             closed(6, "someone:remediation/app", Some("2026-12-15T00:20:00Z")),
             closed(5, "o:revert-7-remediation/app", Some("2026-12-15T00:50:00Z")),
         ]);
-        let files = json!([
+        let first = written("c1", OPERATOR, WEB_FLOW, "Set runAsGroup");
+        let mut pushed = first.clone();
+        pushed["files"] = json!([
             {"filename": "k8s/app/helmrelease.yaml", "status": "modified", "patch": PATCH},
             {"filename": "k8s/app/kustomization.yaml", "status": "modified", "patch": "@@ -1 +1 @@\n-a\n+b"},
         ]);
         let (github, requests) = recording(vec![
             reply("200 OK", &json, &pulls.to_string()),
-            reply("200 OK", &json, &files.to_string()),
+            reply("200 OK", &json, &json!([first]).to_string()),
+            reply("200 OK", &json, &pushed.to_string()),
             reply("200 OK", &[("content-type", "text/plain")], AFTER),
-            reply("200 OK", &json, "[]"),
+            reply("200 OK", &json, &json!([written("c2", "owner", "owner", "Change it by hand")]).to_string()),
         ])
         .await;
         let merged = github.merged("remediation/app", &["k8s/app/helmrelease.yaml".to_string()]).await.unwrap();
         let file = MergedFile { path: "k8s/app/helmrelease.yaml".into(), before: Some(BEFORE.into()), after: Some(AFTER.into()) };
-        assert_eq!(
-            merged,
-            vec![
-                Merged { number: 7, merged_at: "2026-12-15T00:30:00Z".into(), files: vec![file] },
-                Merged { number: 9, merged_at: "2026-12-15T00:40:00Z".into(), files: Vec::new() },
-            ]
-        );
+        assert_eq!(merged, vec![Merged { number: 7, merged_at: "2026-12-15T00:30:00Z".into(), files: vec![file] }]);
         assert_eq!(
             *requests.lock().unwrap(),
-            vec!["GET /repos/o/n/pulls", "GET /repos/o/n/pulls/7/files", "GET /repos/o/n/contents/k8s/app/helmrelease.yaml", "GET /repos/o/n/pulls/9/files"]
+            vec![
+                "GET /repos/o/n/pulls",
+                "GET /repos/o/n/pulls/7/commits",
+                "GET /repos/o/n/commits/c1",
+                "GET /repos/o/n/contents/k8s/app/helmrelease.yaml",
+                "GET /repos/o/n/pulls/9/commits"
+            ]
         );
 
         let changed = AFTER.replace("runAsGroup: 1000", "runAsGroup: 2000");
         let github = forge(vec![
             reply("200 OK", &json, &json!([closed(7, "o:remediation/app", Some("2026-12-15T00:30:00Z"))]).to_string()),
-            reply("200 OK", &json, &files.to_string()),
+            reply("200 OK", &json, &json!([first]).to_string()),
+            reply("200 OK", &json, &pushed.to_string()),
             reply("200 OK", &[("content-type", "text/plain")], &changed),
         ])
         .await;
         let error = github.merged("remediation/app", &["k8s/app/helmrelease.yaml".to_string()]).await.unwrap_err();
         assert_eq!(format!("{error:#}"), "the diff of k8s/app/helmrelease.yaml in PR #7 does not match the file");
+    }
+
+    #[tokio::test]
+    async fn the_state_of_a_pull_request_takes_one_request() {
+        use crate::tools::endpoint::tests::reply;
+        let json = [("content-type", "application/json")];
+        let open: Value = serde_json::from_str(&pull_json(7)).unwrap();
+        for (pull, state) in [(open, PullState::Open), (closed(7, "o:remediation/app", None), PullState::Closed), (closed(7, "o:remediation/app", Some("2026-12-15T00:30:00Z")), PullState::Merged)] {
+            let (github, requests) = recording(vec![reply("200 OK", &json, &pull.to_string())]).await;
+            assert_eq!(github.state(7).await.unwrap(), state);
+            assert_eq!(*requests.lock().unwrap(), vec!["GET /repos/o/n/pulls/7"]);
+        }
     }
 }

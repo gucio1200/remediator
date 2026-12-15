@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer};
 use tokio::process::Command;
 
 use crate::api::{Advisory, ScanSummary};
-use crate::tools::{endpoint, process};
+use crate::tools::{endpoint, process, work};
 
 pub const SERIOUS: [&str; 2] = ["Critical", "High"];
 pub const OS_PACKAGES: [&str; 5] = ["apk", "deb", "rpm", "alpm", "portage"];
@@ -320,7 +320,7 @@ impl Scanner {
             }
             bail!(message);
         }
-        Report::from_json(&String::from_utf8_lossy(&output.stdout))
+        work::heavy(move || Report::from_json(&String::from_utf8_lossy(&output.stdout))).await?
     }
 }
 

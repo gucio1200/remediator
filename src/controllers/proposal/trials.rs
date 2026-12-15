@@ -1,14 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use kube::ResourceExt;
 use kube::api::PostParams;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{has_kustomization, nearest_kustomization, placeholders, write_tree};
+use super::{has_kustomization, nearest_kustomization, write_copy};
 use crate::api::{ChartRef, Proposal, Remediation, Research, Trial, TrialPhase, TrialResult, TrialSettings, TrialSpec, WorkloadRef};
 use crate::context::{Context, child_meta};
 use crate::controllers::trial::FINALIZER;
@@ -16,9 +16,11 @@ use crate::modules::actions::hardening::audit::{Chart, HelmChart};
 use crate::modules::platforms::flux;
 use crate::tools::posture::{self, Workload};
 use crate::tools::repo::Files;
-use crate::tools::{render, schema};
+use crate::tools::{render, schema, work};
 
 pub const MAX_WORKLOADS: usize = 10;
+pub const LABELS: &str = "labels";
+pub const ANNOTATIONS: &str = "annotations";
 const NAME_LIMIT: usize = 63;
 const HASH_LENGTH: usize = 10;
 
@@ -42,28 +44,64 @@ pub trait Templates: Send + Sync {
     async fn renderings(&self, base: &Files, files: &Files, changed: &Files) -> Result<Vec<Rendering>>;
 }
 
-pub fn pairs(renderings: &[Rendering]) -> Vec<Pair> {
-    let mut unique: Vec<Pair> = Vec::new();
-    for pair in renderings.iter().flat_map(|rendering| pair_workloads(&rendering.control, &rendering.candidate, rendering.namespace.as_deref())) {
-        if !unique.iter().any(|known| known.workload == pair.workload) {
-            unique.push(pair);
-        }
-    }
-    unique
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetadataChange {
+    pub workload: WorkloadRef,
+    pub field: &'static str,
+    pub key: String,
 }
 
-pub fn invalid(renderings: &[Rendering]) -> Vec<String> {
-    let mut found = Vec::new();
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Comparison {
+    pub renders: usize,
+    pub workloads: Vec<WorkloadRef>,
+    pub pairs: Vec<Pair>,
+    pub metadata: Vec<MetadataChange>,
+    pub invalid: Vec<String>,
+}
+
+pub fn compare(renderings: &[Rendering]) -> Comparison {
+    let mut found = Comparison { renders: renderings.len(), ..Comparison::default() };
     for rendering in renderings {
-        let known = schema::problems(&rendering.control);
-        for problem in schema::problems(&rendering.candidate).into_iter().filter(|problem| !known.contains(problem)) {
+        let (control, candidate) = (posture::documents(&rendering.control), posture::documents(&rendering.candidate));
+        let known = schema::problems_in(&control);
+        for problem in schema::problems_in(&candidate).into_iter().filter(|problem| !known.contains(problem)) {
             let problem = format!("{}: {problem}", rendering.source);
-            if !found.contains(&problem) {
-                found.push(problem);
+            if !found.invalid.contains(&problem) {
+                found.invalid.push(problem);
+            }
+        }
+        let mut before = templates(&control, rendering.namespace.as_deref());
+        for (key, after) in templates(&candidate, rendering.namespace.as_deref()) {
+            let Some(old) = before.remove(&key) else {
+                continue;
+            };
+            for (field, control, candidate) in [(LABELS, &old.labels, &after.labels), (ANNOTATIONS, &old.annotations, &after.annotations)] {
+                for key in differing(control, candidate) {
+                    let change = MetadataChange { workload: after.workload.clone(), field, key };
+                    if !found.metadata.contains(&change) {
+                        found.metadata.push(change);
+                    }
+                }
+            }
+            if !found.workloads.contains(&after.workload) {
+                found.workloads.push(after.workload.clone());
+            }
+            if old.pod != after.pod && !found.pairs.iter().any(|known| known.workload == after.workload) {
+                found.pairs.push(Pair { workload: after.workload, control: old.pod, candidate: after.pod });
             }
         }
     }
     found
+}
+
+pub async fn compared(renderings: Vec<Rendering>) -> Result<Comparison> {
+    work::heavy(move || compare(&renderings)).await.context("compare the rendered manifests")
+}
+
+fn differing(before: &Map<String, Value>, after: &Map<String, Value>) -> Vec<String> {
+    let keys: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    keys.into_iter().filter(|key| before.get(*key) != after.get(*key)).cloned().collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,27 +176,31 @@ pub async fn ensure(ctx: &Context, trial: &Trial) -> Result<Trial> {
     }
 }
 
-fn workloads(manifests: &str, namespace: Option<&str>) -> BTreeMap<(String, String, String), (WorkloadRef, Value)> {
-    posture::documents(manifests)
+struct Template {
+    workload: WorkloadRef,
+    pod: Value,
+    labels: Map<String, Value>,
+    annotations: Map<String, Value>,
+}
+
+fn templates(documents: &[Value], namespace: Option<&str>) -> BTreeMap<(String, String, String), Template> {
+    documents
         .iter()
         .filter_map(|document| {
             let workload = Workload::from_document(document)?;
             let namespace = document.pointer("/metadata/namespace").and_then(Value::as_str).or(namespace)?.to_string();
             let reference = WorkloadRef { api_version: workload.api_version, kind: workload.kind.clone(), namespace: namespace.clone(), name: workload.name.clone(), container: None };
-            Some(((workload.kind, namespace, workload.name), (reference, workload.pod)))
+            let entries = |field: &str| metadata(document, &workload.kind, field);
+            let template = Template { workload: reference, labels: entries(LABELS), annotations: entries(ANNOTATIONS), pod: workload.pod };
+            Some(((workload.kind, namespace, workload.name), template))
         })
         .collect()
 }
 
-pub fn pair_workloads(control: &str, candidate: &str, namespace: Option<&str>) -> Vec<Pair> {
-    let before = workloads(control, namespace);
-    workloads(candidate, namespace)
-        .into_iter()
-        .filter_map(|(key, (workload, pod))| {
-            let (_, old) = before.get(&key)?;
-            (*old != pod).then(|| Pair { workload, control: old.clone(), candidate: pod })
-        })
-        .collect()
+fn metadata(document: &Value, kind: &str, field: &str) -> Map<String, Value> {
+    let (_, owner) = posture::pod_path(kind).split_last().unwrap_or((&"", &[]));
+    let template = owner.iter().try_fold(document, |node, step| node.get(step));
+    template.and_then(|template| template.get("metadata")?.get(field)?.as_object().cloned()).unwrap_or_default()
 }
 
 pub struct Cluster {
@@ -207,12 +249,8 @@ fn git_renderers(files: &Files, release: &flux::Release) -> Vec<Value> {
 async fn materialize(workdir: &Path, files: &Files) -> Result<tempfile::TempDir> {
     tokio::fs::create_dir_all(workdir).await.with_context(|| format!("create {}", workdir.display()))?;
     let tree = tempfile::Builder::new().prefix("trial-").tempdir_in(workdir).context("create a directory for rendering")?;
-    let mut copy = files.clone();
-    for path in placeholders(files) {
-        copy.entry(path).or_default();
-    }
-    let root = tree.path().to_path_buf();
-    tokio::task::spawn_blocking(move || write_tree(&root, &copy)).await.context("write the files for rendering")??;
+    let (root, copy) = (tree.path().to_path_buf(), files.clone());
+    work::heavy(move || write_copy(&root, copy)).await.context("write the files for rendering")??;
     Ok(tree)
 }
 
@@ -272,33 +310,55 @@ mod tests {
         TrialResult { candidate: "strict".into(), workload: workload.into(), trial: "t".into(), phase, reason: Some(reason.into()) }
     }
 
+    fn rendered(control: &str, candidate: &str, namespace: Option<&str>) -> Rendering {
+        Rendering { source: "HelmRelease web/web".into(), namespace: namespace.map(Into::into), control: control.into(), candidate: candidate.into() }
+    }
+
+    fn paired(renderings: &[Rendering]) -> Vec<String> {
+        compare(renderings).pairs.iter().map(|pair| describe(&pair.workload)).collect()
+    }
+
     #[test]
     fn only_workloads_whose_pod_template_changed_are_paired() {
         let candidate = CONTROL.replace("nginx:1", "nginx:2");
-        let pairs = pair_workloads(CONTROL, &candidate, Some("web"));
+        let found = compare(&[rendered(CONTROL, &candidate, Some("web"))]);
+        assert_eq!(found.renders, 1);
+        assert_eq!(found.workloads.iter().map(describe).collect::<Vec<_>>(), ["Deployment web/web", "StatefulSet data/db"]);
+        let pairs = found.pairs;
         assert_eq!(pairs.len(), 1);
         assert_eq!(describe(&pairs[0].workload), "Deployment web/web");
         assert_eq!(pairs[0].control.pointer("/containers/0/image"), Some(&json!("nginx:1")));
         assert_eq!(pairs[0].candidate.pointer("/containers/0/image"), Some(&json!("nginx:2")));
-        assert!(pair_workloads(CONTROL, CONTROL, Some("web")).is_empty());
+        assert!(paired(&[rendered(CONTROL, CONTROL, Some("web"))]).is_empty());
         let moved = CONTROL.replace("postgres:17", "postgres:18");
-        assert_eq!(pair_workloads(CONTROL, &moved, None).iter().map(|pair| describe(&pair.workload)).collect::<Vec<_>>(), vec!["StatefulSet data/db"]);
+        assert_eq!(paired(&[rendered(CONTROL, &moved, None)]), ["StatefulSet data/db"]);
+    }
+
+    #[test]
+    fn changed_labels_and_annotations_of_the_pod_template_are_named() {
+        let annotated = |checksum: &str, version: &str| {
+            let metadata = format!("    metadata:\n      labels:\n        app: web\n        version: \"{version}\"\n      annotations:\n        checksum/config: {checksum}\n    spec:\n      containers:\n        - name: app");
+            CONTROL.replacen("    spec:\n      containers:\n        - name: app", &metadata, 1)
+        };
+        let found = compare(&[rendered(&annotated("aaa", "1"), &annotated("bbb", "2"), Some("web")), rendered(&annotated("aaa", "1"), &annotated("ccc", "1"), Some("web"))]);
+        assert!(found.pairs.is_empty() && found.invalid.is_empty(), "{found:?}");
+        let changed: Vec<(String, &str, &str)> = found.metadata.iter().map(|change| (describe(&change.workload), change.field, change.key.as_str())).collect();
+        assert_eq!(changed, [("Deployment web/web".to_string(), LABELS, "version"), ("Deployment web/web".to_string(), ANNOTATIONS, "checksum/config")]);
     }
 
     #[test]
     fn renders_pair_each_workload_once_and_report_only_new_schema_problems() {
         let bumped = CONTROL.replace("nginx:1", "nginx:2");
-        let helm = Rendering { source: "HelmRelease web/web".into(), namespace: Some("web".into()), control: CONTROL.into(), candidate: bumped.clone() };
+        let helm = rendered(CONTROL, &bumped, Some("web"));
         let kustomize = Rendering { source: "kustomize build k8s/apps/web".into(), ..helm.clone() };
-        let paired = pairs(&[helm.clone(), kustomize]);
-        assert_eq!(paired.iter().map(|pair| describe(&pair.workload)).collect::<Vec<_>>(), vec!["Deployment web/web"]);
-        assert!(invalid(std::slice::from_ref(&helm)).is_empty());
+        assert_eq!(paired(&[helm.clone(), kustomize]), ["Deployment web/web"]);
+        assert!(compare(std::slice::from_ref(&helm)).invalid.is_empty());
         let misplaced = bumped.replacen("    spec:\n      containers:", "    spec:\n      securityContext:\n        privileged: false\n      containers:", 1);
         let broken = Rendering { candidate: misplaced.clone(), ..helm.clone() };
         let problem = "HelmRelease web/web: Deployment/web: /spec/template/spec/securityContext has unknown fields privileged".to_string();
-        assert_eq!(invalid(&[broken.clone(), broken]), vec![problem]);
+        assert_eq!(compare(&[broken.clone(), broken]).invalid, vec![problem]);
         let inherited = Rendering { control: misplaced.clone(), candidate: misplaced.replace("postgres:17", "postgres:18"), ..helm };
-        assert!(invalid(&[inherited]).is_empty());
+        assert!(compare(&[inherited]).invalid.is_empty());
     }
 
     #[test]
