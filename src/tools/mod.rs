@@ -11,6 +11,7 @@ pub mod render;
 pub mod repo;
 pub mod sanitize;
 pub mod scan;
+pub mod schema;
 pub mod trial;
 pub mod version;
 pub mod yamledit;
