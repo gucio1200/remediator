@@ -32,7 +32,7 @@ pub fn rank(found: Vec<(usize, RemediationOption)>, rejected: &[String]) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{Evidence, Finding, FindingSpec, ImageTarget, RemediationPolicy, Target};
+    use crate::api::{Evidence, Finding, FindingSpec, ImageTarget, PatchingSpec, RemediationPolicy, Target};
     use crate::context::tests::{OFFLINE, calls, context};
     use crate::modules::Snapshot;
 
@@ -100,5 +100,32 @@ mod tests {
         let options = collect(&Input { snapshot: &split, ..input }, &mut notes).await.unwrap();
         assert_eq!(ids(&options), vec!["wait"]);
         assert_eq!(notes, vec!["ImageBump options failed: ghcr.io/home-operations/prowlarr is pinned with different tags: 3.1, 3.1.0.5799"]);
+    }
+
+    #[tokio::test]
+    async fn a_gone_digest_without_a_kubescape_scan_leaves_notes() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("stderr"), crate::tools::scan::tests::GONE).unwrap();
+        let ctx = context(root.path(), "[ \"$1\" = db ] && exit 0\ncat \"$(dirname \"$0\")/stderr\" >&2\nexit 1");
+        let mut policy = RemediationPolicy::new("default", Default::default());
+        policy.spec.patching = Some(PatchingSpec { registry_prefix: "ghcr.io/gucio1200/patched".into(), ..PatchingSpec::default() });
+        let target = Target::image("ghcr.io/nginxinc/nginx-unprivileged");
+        let running = "sha256:c0b9a4ee62daf4e8b59c39215d0d5184859a0e0e169dd73bd1f057e3e70d0f73";
+        let image = ImageTarget { name: "ghcr.io/nginxinc/nginx-unprivileged".into(), tag: Some("1.27.4-alpine".into()), digest: Some(running.into()) };
+        let findings = vec![Finding::new("nginx", FindingSpec { source: "kubescape".into(), image: Some(image), ..FindingSpec::default() })];
+        let values = "spec:\n  values:\n    gateway:\n      image:\n        registry: ghcr.io\n        repository: nginxinc/nginx-unprivileged\n        tag: 1.27.4-alpine\n";
+        let snapshot = Snapshot { sha: "abc".into(), files: [("k8s/apps/monitoring/loki/app/helmrelease.yaml".to_string(), values.to_string())].into() };
+        let evidence = Evidence::default();
+        let input = Input { ctx: &ctx, policy: &policy, name: "nginx-unprivileged-307c1cee1e", target: &target, findings: &findings, snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[] };
+        let mut notes = Vec::new();
+        let options = collect(&input, &mut notes).await.unwrap();
+        assert_eq!(ids(&options), vec!["wait"]);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes[0].starts_with(&format!("ImageBump options failed: The running digest sha256:c0b9a4ee62da of nginx-unprivileged 1.27.4-alpine is gone upstream and Kubescape holds no scan of it: grype failed on ghcr.io/nginxinc/nginx-unprivileged@{running}: ")),
+            "{}",
+            notes[0]
+        );
+        assert_eq!(notes[1], "ImagePatch options failed: the digest of nginx-unprivileged 1.27.4-alpine is gone upstream, so there is no base to patch");
     }
 }

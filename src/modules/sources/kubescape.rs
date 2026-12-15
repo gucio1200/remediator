@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{anyhow, bail};
+use anyhow::{Context as _, anyhow, bail};
 use async_trait::async_trait;
 use kube::Resource;
-use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams};
+use kube::api::{Api, ApiResource, DynamicObject, GetParams, GroupVersionKind, ListParams, ObjectMeta};
 use kube::core::ObjectList;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
@@ -11,10 +11,12 @@ use serde_json::Value;
 use tracing::warn;
 
 use super::{Observed, Source};
-use crate::api::{FailedControl, FindingSpec, FindingType, FixPath, ImageTarget, ObjectRef, RemediationPolicy, Severities, Target, WorkloadRef, slug};
+use crate::api::{FailedControl, Finding, FindingSpec, FindingType, FixPath, ImageTarget, ObjectRef, RemediationPolicy, Severities, Target, WorkloadRef, slug};
 use crate::context::Context;
+use crate::research::runtime::capped;
 use crate::tools::engine::PATCHED_SUFFIX;
 use crate::tools::image::ImageRef;
+use crate::tools::scan::Report;
 
 const SOURCE: &str = "kubescape";
 const GROUP: &str = "spdx.softwarecomposition.kubescape.io";
@@ -24,6 +26,12 @@ const PAGE_SIZE: u32 = 100;
 const MAX_PAGES: usize = 500;
 const COMPLETE_SCAN: usize = 10;
 const SUMMARY_KIND: &str = "VulnerabilityManifestSummary";
+const SUMMARIES: &str = "vulnerabilitymanifestsummaries";
+const MANIFEST_KIND: &str = "VulnerabilityManifest";
+const MANIFESTS: &str = "vulnerabilitymanifests";
+const MAX_MANIFEST_BYTES: usize = 32 << 20;
+const STATUS: &str = "kubescape.io/status";
+const READY: &str = "ready";
 const SCAN_KIND: &str = "WorkloadConfigurationScan";
 const IMAGE_TAG: &str = "kubescape.io/image-tag";
 const IMAGE_ID: &str = "kubescape.io/image-id";
@@ -63,7 +71,7 @@ impl Source for Kubescape {
         let minimum = settings.posture.then(|| minimum_severity(&settings.posture_minimum_severity)).transpose()?;
         let mut observed = Vec::new();
         if settings.vulnerabilities {
-            let summaries = list(ctx, SUMMARY_KIND, "vulnerabilitymanifestsummaries", None).await?;
+            let summaries = list(ctx, SUMMARY_KIND, SUMMARIES, None).await?;
             let prefix = policy.spec.patching.as_ref().map(|patching| patching.registry_prefix.as_str());
             observed.extend(vulnerabilities(&summaries, prefix));
         }
@@ -92,6 +100,78 @@ async fn list(ctx: &Context, kind: &str, plural: &str, selector: Option<&str>) -
         }
     }
     bail!("listing Kubescape {plural}: there are more than {} objects", MAX_PAGES * PAGE_SIZE as usize)
+}
+
+pub async fn scanned(ctx: &Context, findings: &[Finding], image: &ImageRef) -> anyhow::Result<Option<Report>> {
+    for summary in summaries_of(findings, image) {
+        let Some(namespace) = summary.namespace.as_deref() else {
+            continue;
+        };
+        let read = api(ctx, SUMMARY_KIND, SUMMARIES, namespace).get_opt(&summary.name).await;
+        let Some(found) = read.with_context(|| format!("read the Kubescape summary {namespace}/{}", summary.name))? else {
+            continue;
+        };
+        let Some(all) = spec::<SummarySpec>(&found).map(|spec| spec.vulnerabilities_ref.all).filter(|all| !all.name.is_empty()) else {
+            continue;
+        };
+        let namespace = if all.namespace.is_empty() { namespace } else { all.namespace.as_str() };
+        if let Some(report) = manifest(ctx, namespace, &all.name).await?.and_then(|manifest| manifest.report(image)) {
+            return Ok(Some(report));
+        }
+    }
+    Ok(None)
+}
+
+fn summaries_of<'a>(findings: &'a [Finding], image: &ImageRef) -> Vec<&'a ObjectRef> {
+    findings
+        .iter()
+        .filter(|finding| finding.spec.source == SOURCE)
+        .filter(|finding| finding.spec.image.as_ref().and_then(|found| ImageRef::parse(&found.to_string())).is_some_and(|found| same_digest(&found, image)))
+        .flat_map(|finding| &finding.spec.source_refs)
+        .filter(|reference| reference.kind == SUMMARY_KIND)
+        .collect()
+}
+
+fn same_digest(found: &ImageRef, wanted: &ImageRef) -> bool {
+    found.name() == wanted.name() && found.digest.is_some() && found.digest == wanted.digest
+}
+
+fn api(ctx: &Context, kind: &str, plural: &str, namespace: &str) -> Api<DynamicObject> {
+    Api::namespaced_with(ctx.client.clone(), namespace, &ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk(GROUP, VERSION, kind), plural))
+}
+
+async fn manifest(ctx: &Context, namespace: &str, name: &str) -> anyhow::Result<Option<Manifest>> {
+    let what = || format!("read the Kubescape vulnerability manifest {namespace}/{name}");
+    let request = kube::core::Request::new(api(ctx, MANIFEST_KIND, MANIFESTS, namespace).resource_url()).get(name, &GetParams::default()).with_context(what)?;
+    let body = match ctx.client.request_stream(request).await {
+        Ok(body) => body,
+        Err(kube::Error::Api(status)) if status.is_not_found() => return Ok(None),
+        Err(error) => return Err(error).with_context(what),
+    };
+    let body = capped(body, MAX_MANIFEST_BYTES).await.with_context(what)?;
+    let body = body.with_context(|| format!("the Kubescape vulnerability manifest {name} is larger than {} MiB", MAX_MANIFEST_BYTES >> 20))?;
+    serde_json::from_slice(&body).map(Some).with_context(|| format!("the Kubescape vulnerability manifest {name} is unreadable"))
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    metadata: ObjectMeta,
+    #[serde(default)]
+    spec: ManifestSpec,
+}
+
+#[derive(Default, Deserialize)]
+struct ManifestSpec {
+    payload: Option<Report>,
+}
+
+impl Manifest {
+    fn report(self, image: &ImageRef) -> Option<Report> {
+        let annotations = self.metadata.annotations.unwrap_or_default();
+        let ready = annotations.get(STATUS).is_some_and(|status| status == READY);
+        let scanned = image_of(&annotations).is_some_and(|scanned| same_digest(&scanned, image));
+        self.spec.payload.filter(|_| ready && scanned)
+    }
 }
 
 fn page_params(selector: Option<&str>, token: Option<&str>) -> ListParams {
@@ -177,6 +257,7 @@ struct SummarySpec {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct References {
+    all: Reference,
     relevant: Reference,
 }
 
@@ -184,6 +265,7 @@ struct References {
 #[serde(default)]
 struct Reference {
     name: String,
+    namespace: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -544,9 +626,15 @@ fn walk<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod tests {
+    use std::net::Ipv4Addr;
+    use std::sync::{Arc, Mutex};
+
+    use axum::Router;
+    use axum::http::{StatusCode, Uri, header};
     use serde_json::json;
+
+    use super::*;
 
     const DIGEST: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
     const OTHER: &str = "sha256:229b0685768aec0adf7f0d9536890c93bcffc06b17336e1c1fdd4372c4c27dca";
@@ -591,8 +679,8 @@ mod tests {
                     "unknown": {}
                 },
                 "vulnerabilitiesRef": {
-                    "all": {"kind": "vulnerabilitymanifestsummaries", "name": "ghcr.io-home-operations-prowlarr-3.1.0.5799-6346dd", "namespace": "kubescape"},
-                    "relevant": {"kind": "vulnerabilitymanifestsummaries", "name": format!("deployment-{workload}-{container}-5c4f-8d2e"), "namespace": "kubescape"}
+                    "all": {"kind": "vulnerabilitymanifests", "name": "ghcr.io-home-operations-prowlarr-3.1.0.5799-6346dd", "namespace": "kubescape"},
+                    "relevant": {"kind": "vulnerabilitymanifests", "name": format!("deployment-{workload}-{container}-5c4f-8d2e"), "namespace": "kubescape"}
                 }
             },
             "status": {}
@@ -932,6 +1020,187 @@ mod tests {
         let next = kube::core::Request::new(DynamicObject::url_path(&resource, None)).list(&page_params(None, Some("42"))).unwrap();
         let uri = full_spec(&next.uri().to_string());
         assert!(uri.contains("limit=100") && uri.contains("continue=42") && uri.ends_with("&resourceVersion=fullSpec"), "{uri}");
+    }
+
+    pub(crate) const NGINX: &str = "ghcr.io/nginxinc/nginx-unprivileged";
+    pub(crate) const RUNNING: &str = "sha256:c0b9a4ee62daf4e8b59c39215d0d5184859a0e0e169dd73bd1f057e3e70d0f73";
+    pub(crate) const REBUILT: &str = "sha256:e234d4f7e346c098f7b22245690372382aded5be988611eb2c53ae62231eece7";
+    pub(crate) const SUMMARY_PATH: &str = "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/namespaces/monitoring/vulnerabilitymanifestsummaries/deployment-loki-gateway-nginx";
+    pub(crate) const MANIFEST_PATH: &str =
+        "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/namespaces/kubescape/vulnerabilitymanifests/ghcr.io-nginxinc-nginx-unprivileged-1.27.4-alpine-0d0f73";
+
+    pub(crate) fn gateway_finding(digest: &str) -> Finding {
+        let spec = FindingSpec {
+            source: SOURCE.into(),
+            kind: FindingType::Vulnerability,
+            image: Some(ImageTarget { name: NGINX.into(), tag: Some("1.27.4-alpine".into()), digest: Some(digest.into()) }),
+            workloads: vec![WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "monitoring".into(), name: "loki-gateway".into(), container: Some("nginx".into()) }],
+            severities: Severities { critical: 1, high: 2, medium: 1, low: 0, relevant_critical: Some(1), relevant_high: Some(1) },
+            controls: Vec::new(),
+            source_refs: vec![ObjectRef {
+                api_version: format!("{GROUP}/{VERSION}"),
+                kind: SUMMARY_KIND.into(),
+                namespace: Some("monitoring".into()),
+                name: "deployment-loki-gateway-nginx".into(),
+            }],
+        };
+        Finding::new("kubescape-nginx-unprivileged-1-27-4-alpine-473e6f496f", spec)
+    }
+
+    pub(crate) fn gateway_summary() -> Value {
+        json!({
+            "apiVersion": "spdx.softwarecomposition.kubescape.io/v1beta1",
+            "kind": "VulnerabilityManifestSummary",
+            "metadata": {
+                "name": "deployment-loki-gateway-nginx",
+                "namespace": "monitoring",
+                "labels": {"kubescape.io/workload-kind": "deployment", "kubescape.io/workload-name": "loki-gateway", "kubescape.io/workload-container-name": "nginx"},
+                "annotations": {"kubescape.io/image-id": format!("{NGINX}@{RUNNING}"), "kubescape.io/image-tag": format!("{NGINX}:1.27.4-alpine"), "kubescape.io/status": "ready"}
+            },
+            "spec": {
+                "severities": {"critical": {"all": 1, "relevant": 1}, "high": {"all": 2, "relevant": 1}, "medium": {"all": 1, "relevant": 1}, "low": {"all": 0}, "negligible": {"all": 0}, "unknown": {"all": 0}},
+                "vulnerabilitiesRef": {
+                    "all": {"kind": "vulnerabilitymanifests", "name": "ghcr.io-nginxinc-nginx-unprivileged-1.27.4-alpine-0d0f73", "namespace": "kubescape"},
+                    "relevant": {"kind": "vulnerabilitymanifests", "name": "replicaset-loki-gateway-7655cf4f7b-nginx-0bf9-ede2", "namespace": "kubescape"}
+                }
+            }
+        })
+    }
+
+    fn found(id: &str, severity: &str, package: &str, version: &str, fix: Value) -> Value {
+        let related = match fix["versions"] {
+            Value::Null => Value::Null,
+            _ => json!([{"id": id, "dataSource": "https://nvd.nist.gov/vuln/detail", "namespace": "nvd:cpe", "severity": severity, "urls": null, "description": format!("{package} reads out of bounds"), "cvss": []}]),
+        };
+        json!({
+            "vulnerability": {
+                "id": id,
+                "dataSource": format!("https://security.alpinelinux.org/vuln/{id}"),
+                "namespace": "alpine:distro:alpine:3.21",
+                "severity": severity,
+                "urls": null,
+                "cvss": [],
+                "fix": fix,
+                "advisories": null
+            },
+            "relatedVulnerabilities": related,
+            "matchDetails": [{"type": "exact-indirect-match", "matcher": "apk-matcher", "searchedBy": {"distro": {"type": "alpine", "version": "3.21.2"}, "package": {"name": package, "version": version}, "namespace": "alpine:distro:alpine:3.21"}, "found": {"versionConstraint": "< 9 (apk)", "vulnerabilityID": id}}],
+            "artifact": {
+                "name": package,
+                "version": version,
+                "type": "apk",
+                "locations": [{"path": "/lib/apk/db/installed", "layerID": "sha256:0d0f73"}],
+                "language": "",
+                "licenses": ["MIT"],
+                "cpes": [],
+                "purl": format!("pkg:apk/alpine/{package}@{version}?arch=x86_64&distro=alpine-3.21.2"),
+                "upstreams": []
+            }
+        })
+    }
+
+    pub(crate) fn gateway_manifest(digest: &str, status: &str) -> Value {
+        json!({
+            "apiVersion": "spdx.softwarecomposition.kubescape.io/v1beta1",
+            "kind": "VulnerabilityManifest",
+            "metadata": {
+                "name": "ghcr.io-nginxinc-nginx-unprivileged-1.27.4-alpine-0d0f73",
+                "namespace": "kubescape",
+                "annotations": {
+                    "kubescape.io/image-id": format!("{NGINX}@{digest}"),
+                    "kubescape.io/image-tag": format!("{NGINX}:1.27.4-alpine"),
+                    "kubescape.io/status": status,
+                    "kubescape.io/tool-version": "v1.55.0"
+                }
+            },
+            "spec": {
+                "metadata": {"withRelevancy": false, "tool": {"name": "", "version": "v0.121.0-matching-adaptive", "databaseVersion": "6"}, "report": {"createdAt": "2026-12-14T12:35:11Z"}},
+                "payload": {
+                    "matches": [
+                        found("VULN-1", "Critical", "brotli-libs", "1.1.0-r2", json!({"versions": ["1.1.1-r0"], "state": "fixed"})),
+                        found("VULN-2", "High", "libxml2", "2.13.4-r3", json!({"versions": ["2.13.4-r4"], "state": "fixed"})),
+                        found("VULN-3", "High", "libexpat", "2.6.4-r0", json!({"versions": null, "state": "unknown"})),
+                        found("VULN-4", "Medium", "busybox", "1.37.0-r12", json!({"versions": null, "state": ""}))
+                    ],
+                    "source": {"type": "image", "target": {"userInput": format!("{NGINX}@{digest}"), "repoDigests": [format!("{NGINX}@{digest}")], "tags": [format!("{NGINX}:1.27.4-alpine")]}},
+                    "distro": {"name": "alpine", "version": "3.21.2", "idLike": null},
+                    "descriptor": {"name": "", "version": "", "db": {"built": "2026-12-11T06:24:32Z", "schemaVersion": "v6.1.10"}}
+                }
+            }
+        })
+    }
+
+    pub(crate) async fn storage(objects: Vec<(&str, StatusCode, Value)>) -> (kube::Client, Arc<Mutex<Vec<String>>>) {
+        let objects: Arc<BTreeMap<String, (StatusCode, Value)>> = Arc::new(objects.into_iter().map(|(path, status, body)| (path.to_string(), (status, body))).collect());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = Router::new().fallback(move |uri: Uri| {
+            let (objects, seen) = (objects.clone(), seen.clone());
+            async move {
+                seen.lock().unwrap().push(uri.path().to_string());
+                let missing = (StatusCode::NOT_FOUND, json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure", "reason": "NotFound", "code": 404}));
+                let (status, body) = objects.get(uri.path()).cloned().unwrap_or(missing);
+                (status, [(header::CONTENT_TYPE, "application/json")], serde_json::to_vec(&body).unwrap())
+            }
+        });
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (kube::Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap(), requests)
+    }
+
+    async fn scanned_with(objects: Vec<(&str, StatusCode, Value)>, findings: &[Finding]) -> (anyhow::Result<Option<Report>>, Vec<String>) {
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = crate::context::tests::context(root.path(), "exit 0");
+        let (client, requests) = storage(objects).await;
+        ctx.client = client;
+        let running = ImageRef::parse(&format!("{NGINX}:1.27.4-alpine@{RUNNING}")).unwrap();
+        let found = scanned(&ctx, findings, &running).await;
+        let requests = requests.lock().unwrap().clone();
+        (found, requests)
+    }
+
+    #[tokio::test]
+    async fn the_running_image_scan_comes_from_its_vulnerability_manifest() {
+        let stored = || vec![(SUMMARY_PATH, StatusCode::OK, gateway_summary()), (MANIFEST_PATH, StatusCode::OK, gateway_manifest(RUNNING, "ready"))];
+        let (found, requests) = scanned_with(stored(), &[gateway_finding(RUNNING)]).await;
+        let report = found.unwrap().unwrap();
+        let serious: Vec<(String, String)> = report.serious().into_iter().collect();
+        let pair = |id: &str, package: &str| (id.to_string(), package.to_string());
+        assert_eq!(serious, vec![pair("VULN-1", "brotli-libs"), pair("VULN-2", "libxml2"), pair("VULN-3", "libexpat")]);
+        let summary = report.summary();
+        assert_eq!((summary.serious, summary.fixable, summary.os_fixable, summary.kev), (3, 2, 2, 0));
+        assert_eq!(report.advisories(1)[0].summary, "brotli-libs reads out of bounds");
+        assert_eq!(requests, vec![SUMMARY_PATH, MANIFEST_PATH]);
+        let (found, requests) = scanned_with(stored(), &[gateway_finding(REBUILT)]).await;
+        assert!(found.unwrap().is_none());
+        assert!(requests.is_empty());
+        let mut other_source = gateway_finding(RUNNING);
+        other_source.spec.source = "values-audit".into();
+        assert!(scanned_with(stored(), &[other_source]).await.0.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn only_a_ready_scan_of_the_same_digest_is_used() {
+        let summary = (SUMMARY_PATH, StatusCode::OK, gateway_summary());
+        let (found, requests) = scanned_with(vec![summary.clone(), (MANIFEST_PATH, StatusCode::OK, gateway_manifest(REBUILT, "ready"))], &[gateway_finding(RUNNING)]).await;
+        assert!(found.unwrap().is_none());
+        assert_eq!(requests, vec![SUMMARY_PATH, MANIFEST_PATH]);
+        let (found, _) = scanned_with(vec![summary.clone(), (MANIFEST_PATH, StatusCode::OK, gateway_manifest(RUNNING, "incomplete"))], &[gateway_finding(RUNNING)]).await;
+        assert!(found.unwrap().is_none());
+        let (found, requests) = scanned_with(vec![summary.clone()], &[gateway_finding(RUNNING)]).await;
+        assert!(found.unwrap().is_none());
+        assert_eq!(requests, vec![SUMMARY_PATH, MANIFEST_PATH]);
+        let (found, requests) = scanned_with(Vec::new(), &[gateway_finding(RUNNING)]).await;
+        assert!(found.unwrap().is_none());
+        assert_eq!(requests, vec![SUMMARY_PATH]);
+        let forbidden = json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure", "reason": "Forbidden", "message": "access denied", "code": 403});
+        let (found, _) = scanned_with(vec![summary, (MANIFEST_PATH, StatusCode::FORBIDDEN, forbidden)], &[gateway_finding(RUNNING)]).await;
+        let error = found.unwrap_err();
+        assert!(
+            format!("{error:#}").starts_with("read the Kubescape vulnerability manifest kubescape/ghcr.io-nginxinc-nginx-unprivileged-1.27.4-alpine-0d0f73: "),
+            "{error:#}"
+        );
     }
 
     #[test]

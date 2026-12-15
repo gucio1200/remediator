@@ -1,3 +1,4 @@
+pub(crate) mod baseline;
 mod exposure;
 mod locations;
 mod options;
@@ -15,11 +16,11 @@ use crate::api::{
     WorkloadRef,
 };
 use crate::context::Context;
-use crate::flow;
 use crate::modules::actions::Input;
 use crate::tools::engine::{PATCHED_SUFFIX, upstream_of};
 use crate::tools::image::ImageRef;
 use crate::tools::repo;
+use crate::tools::scan::gone;
 
 const ADVISORIES: usize = 25;
 const MAX_WORKLOADS: usize = 10;
@@ -64,10 +65,15 @@ pub async fn investigate(ctx: &Context, research: &Research) -> Result<ResearchS
     let current = locations::current(&occurrences);
     let patched = current.as_ref().is_some_and(|image| patched_image(&policy, image));
     if let Some(image) = current {
-        let reference = image.to_string();
-        let report = flow::scan(ctx, &policy, &research.spec.remediation, target, "current", &reference, image.tag.as_deref()).await?;
-        evidence.baseline = Some(report.summary());
-        evidence.advisories = report.advisories(ADVISORIES);
+        match baseline::current(ctx, &policy, &research.spec.remediation, target, &findings, &image).await {
+            Ok(found) => {
+                evidence.baseline = Some(found.report.summary());
+                evidence.advisories = found.report.advisories(ADVISORIES);
+                notes.extend(found.note);
+            }
+            Err(error) if gone(&error).is_some() => notes.push(error.to_string()),
+            Err(error) => return Err(error),
+        }
         let upstream = releases::collect(ctx, &policy, &image, &mut notes).await;
         evidence.source_repository = upstream.repository;
         evidence.releases = upstream.releases;

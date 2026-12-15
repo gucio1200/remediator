@@ -17,6 +17,8 @@ use super::Snapshot;
 use crate::api::{ActionKind, Candidate, Decision, Evidence, FileChange, Finding, Location, RemediationOption, RemediationPolicy, Replacement, Target, ValueChange};
 use crate::context::Context;
 use crate::flow;
+use crate::research::baseline;
+use crate::tools::image::ImageRef;
 use crate::tools::scan::Report;
 
 pub struct Input<'a> {
@@ -34,6 +36,10 @@ pub struct Input<'a> {
 impl Input<'_> {
     pub async fn scan(&self, role: &str, reference: &str, tag: Option<&str>) -> anyhow::Result<Arc<Report>> {
         flow::scan(self.ctx, self.policy, self.name, self.target, role, reference, tag).await
+    }
+
+    pub async fn baseline(&self, image: &ImageRef) -> anyhow::Result<Arc<Report>> {
+        baseline::current(self.ctx, self.policy, self.name, self.target, self.findings, image).await.map(|found| found.report)
     }
 }
 

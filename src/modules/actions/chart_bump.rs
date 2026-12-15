@@ -38,7 +38,7 @@ impl ActionModule for ChartBump {
         let Some(current) = running_images(input.target, input.findings, None).into_iter().next() else {
             return Ok(Vec::new());
         };
-        let baseline = input.scan("current", &engine::reference(&current), current.tag.as_deref()).await?;
+        let baseline = input.baseline(&current).await?;
         let available = chart_versions(&site.chart).await?;
         let mut candidates = Vec::new();
         for version in version::candidates(&site.chart.version, &available) {

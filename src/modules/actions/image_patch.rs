@@ -1,14 +1,14 @@
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 
-use super::image_bump::{disabled, image_of, patched_prefix, pinned_current, public_fields, replacements};
+use super::image_bump::{disabled, image_of, patched_prefix, pinned_current, public_fields, replacements, tagged};
 use super::{ActionModule, Input, Rendered};
 use crate::api::{ActionKind, Decision, ImageTarget, RemediationOption};
 use crate::tools::engine::{self, Current};
 use crate::tools::image::ImageRef;
 use crate::tools::plan;
 use crate::tools::registry::Registry;
-use crate::tools::scan::{Report, SERIOUS};
+use crate::tools::scan::{Report, SERIOUS, gone};
 use crate::tools::version;
 
 pub struct ImagePatch;
@@ -33,7 +33,10 @@ impl ActionModule for ImagePatch {
         let Some(base) = base.filter(|base| !input.rejected.contains(&patch_id(base))) else {
             return Ok(Vec::new());
         };
-        let report = input.scan("patch-base", &engine::reference(&base), base.tag.as_deref()).await?;
+        let report = match input.scan("patch-base", &engine::reference(&base), base.tag.as_deref()).await {
+            Err(error) if gone(&error).is_some() => bail!("the digest of {} is gone upstream, so there is no base to patch", tagged(&base.short(), base.tag.as_deref().unwrap_or_default())),
+            scanned => scanned?,
+        };
         Ok(patch_option(prefix, &current, &base, &report).into_iter().collect())
     }
 

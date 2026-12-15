@@ -163,7 +163,7 @@ async fn read(client: &kube::Client, api: &Api<DynamicObject>, name: &str) -> Re
     serde_json::from_slice(&body).map(Some).with_context(|| format!("the container profile {name} is not a Kubernetes object"))
 }
 
-async fn capped(body: impl AsyncRead + Unpin, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
+pub(crate) async fn capped(body: impl AsyncRead + Unpin, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
     let mut read = Vec::new();
     body.take(limit as u64 + 1).read_to_end(&mut read).await?;
     Ok((read.len() <= limit).then_some(read))

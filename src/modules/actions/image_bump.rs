@@ -33,7 +33,7 @@ impl ActionModule for ImageBump {
         let Some((current, _)) = pinned_current(input.target, input.findings, &input.snapshot.files, patched_prefix(input.policy))? else {
             return Ok(Vec::new());
         };
-        let baseline = input.scan("current", &engine::reference(&current.image), current.image.tag.as_deref()).await?;
+        let baseline = input.baseline(&current.image).await?;
         let scanned = scan_candidates(input, &current, |candidate| !input.rejected.contains(&bump_id(&candidate.tag))).await?;
         Ok(bump_options(&current, plan::preferred(&baseline, scanned, current.patched)))
     }
@@ -644,6 +644,31 @@ pub(super) mod tests {
         assert_eq!(options[0].base.as_ref().unwrap().to_string(), format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{OLD}"));
         assert_eq!(options[0].target.as_ref().unwrap().to_string(), "ghcr.io/home-operations/prowlarr:3.2.0.5840@sha256:3.2.0.5840");
         assert_eq!(options[2].scan.as_ref().map(|scan| scan.serious), Some(1));
+    }
+
+    #[test]
+    fn a_rebuilt_tag_is_pinned_by_its_new_digest() {
+        let running = format!("ghcr.io/nginxinc/nginx-unprivileged:1.27.4-alpine@{OLD}");
+        let text = "spec:\n  values:\n    gateway:\n      image:\n        registry: ghcr.io\n        repository: nginxinc/nginx-unprivileged\n        tag: 1.27.4-alpine\n";
+        let repo = files(&[("k8s/apps/monitoring/loki/app/helmrelease.yaml", text)]);
+        let (current, _) = pinned_current(&Target::image("ghcr.io/nginxinc/nginx-unprivileged"), &[finding("nginx", &running)], &repo, None).unwrap().unwrap();
+        let baseline = report(&[("A", "apk", true), ("B", "apk", true), ("C", "apk", false)]);
+        let candidates = vec![
+            scanned("1.27.4-alpine", Jump::Rebuild, report(&[("C", "apk", false)])),
+            scanned("1.27.5-alpine", Jump::Patch, report(&[("B", "apk", true), ("C", "apk", false)])),
+            scanned("1.28.0-alpine", Jump::Minor, report(&[("C", "apk", false), ("Z", "apk", true)])),
+        ];
+        let options = bump_options(&current, plan::preferred(&baseline, candidates, false));
+        let ids: Vec<&str> = options.iter().map(|option| option.id.as_str()).collect();
+        assert_eq!(ids, vec!["bump:1.27.4-alpine", "bump:1.27.5-alpine"]);
+        assert_eq!(options[0].notes, vec!["rebuild of the same tag"]);
+        let rebuilt = image(&format!("ghcr.io/nginxinc/nginx-unprivileged:1.27.4-alpine@{NEW}"));
+        let (_, changed) = render(&repo, &current.image, &rebuilt).unwrap();
+        assert_eq!(changed["k8s/apps/monitoring/loki/app/helmrelease.yaml"], text.replace("tag: 1.27.4-alpine", &format!("tag: 1.27.4-alpine@{NEW}")));
+        let (title, body) = bump_text(&current, &rebuilt, &[]).unwrap();
+        assert_eq!(title, "Rebuild nginx-unprivileged 1.27.4-alpine");
+        assert_eq!(body, "Issue:\n- nginx-unprivileged 1.27.4-alpine has a newer upstream build\n\nSolution:\n- Update ghcr.io/nginxinc/nginx-unprivileged 1.27.4-alpine to the newer build");
+        assert_public(&body);
     }
 
     #[test]
