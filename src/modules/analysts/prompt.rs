@@ -140,9 +140,53 @@ pub fn check_change(change: &ValueChange, option: &RemediationOption) -> anyhow:
         return offered(change, option);
     }
     let value = change.value.trim();
-    let allowed = setting(&change.key).with_context(|| format!("{key} is not a security context or persistence setting the analyst may change"))?;
+    let (allowed, placement) = setting(&change.key).with_context(|| format!("{key} is not a security context or persistence setting the analyst may change"))?;
     ensure!(allowed.accepts(value), "{key} accepts only {}, not {}", allowed.describe(), clip(value, NAME_LIMIT));
-    Ok(())
+    match placement {
+        Placement::Fits => Ok(()),
+        Placement::Pod => bail!("{key} sets a field that only a container security context has, but the key is a pod security context"),
+        Placement::Unknown => bail!("{key} sets a field that only a container security context has, under a key not known to render into one; only keys a render of the chart proved may be changed"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    Fits,
+    Pod,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Context {
+    Pod,
+    Container,
+}
+
+fn context(parts: &[(&str, &str)]) -> Option<Context> {
+    let at = parts.iter().rposition(|(name, brackets)| *name == "securityContext" && brackets.is_empty())?;
+    let before = &parts[..at];
+    match after_prefix(before, &["spec", "values"]).unwrap_or(before) {
+        [("controllers", ""), (_, ""), ("containers" | "initContainers", ""), (_, "")] => return Some(Context::Container),
+        [("controllers", ""), (_, ""), ("containers" | "initContainers", selector)] if !selector.is_empty() => return Some(Context::Container),
+        [("controllers", ""), (_, ""), ("pod", "")] | [("defaultPodOptions", "")] => return Some(Context::Pod),
+        _ => {}
+    }
+    for pod in [["spec", "template", "spec"].as_slice(), ["spec", "jobTemplate", "spec", "template", "spec"].as_slice(), ["spec"].as_slice()] {
+        let Some(rest) = after_prefix(before, pod) else {
+            continue;
+        };
+        match rest {
+            [] => return Some(Context::Pod),
+            [("containers" | "initContainers", index)] if !index.is_empty() => return Some(Context::Container),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn after_prefix<'p, 'a>(parts: &'p [(&'a str, &'a str)], names: &[&str]) -> Option<&'p [(&'a str, &'a str)]> {
+    let head = parts.get(..names.len())?;
+    head.iter().zip(names).all(|((name, brackets), wanted)| name == wanted && brackets.is_empty()).then(|| &parts[names.len()..])
 }
 
 fn same_place(own: &ValueChange, change: &ValueChange) -> bool {
@@ -242,7 +286,7 @@ fn offered(change: &ValueChange, option: &RemediationOption) -> anyhow::Result<(
     Ok(())
 }
 
-fn setting(key: &str) -> Option<Allowed> {
+fn setting(key: &str) -> Option<(Allowed, Placement)> {
     let parts: Vec<(&str, &str)> = key.split('.').map(|part| part.find('[').map_or((part, ""), |at| part.split_at(at))).collect();
     let names: Vec<&str> = parts.iter().map(|(name, _)| *name).collect();
     let root = match names.as_slice() {
@@ -251,27 +295,38 @@ fn setting(key: &str) -> Option<Allowed> {
         _ => None,
     };
     if let Some(at) = root {
-        return parts[..=at].iter().all(|(_, brackets)| brackets.is_empty()).then(|| persistence(&parts[at + 1..])).flatten();
+        return parts[..=at].iter().all(|(_, brackets)| brackets.is_empty()).then(|| persistence(&parts[at + 1..])).flatten().map(|allowed| (allowed, Placement::Fits));
     }
     let last = parts.last()?.1;
-    let allowed = match names.as_slice() {
-        [.., "securityContext", "allowPrivilegeEscalation" | "privileged"] => Allowed::Exactly("false"),
-        [.., "securityContext", "readOnlyRootFilesystem" | "runAsNonRoot"] => Allowed::Exactly("true"),
-        [.., "securityContext", "runAsUser" | "runAsGroup"] => Allowed::RunAs(None),
+    let (allowed, container_only) = match names.as_slice() {
+        [.., "securityContext", "allowPrivilegeEscalation" | "privileged"] => (Allowed::Exactly("false"), true),
+        [.., "securityContext", "readOnlyRootFilesystem"] => (Allowed::Exactly("true"), true),
+        [.., "securityContext", "runAsNonRoot"] => (Allowed::Exactly("true"), false),
+        [.., "securityContext", "runAsUser" | "runAsGroup"] => (Allowed::RunAs(None), false),
         [.., "securityContext", "capabilities", "drop"] => {
-            return match last {
-                "" => Some(Allowed::DropList),
-                "[+]" => Some(Allowed::Capability),
-                index if position(index) => Some(Allowed::Exactly("ALL")),
-                _ => None,
+            let allowed = match last {
+                "" => Allowed::DropList,
+                "[+]" => Allowed::Capability,
+                index if position(index) => Allowed::Exactly("ALL"),
+                _ => return None,
             };
+            return Some((allowed, placed(&parts, true)));
         }
-        [.., "securityContext", "capabilities", "add"] => Allowed::Exactly("[]"),
-        [.., "securityContext", "seccompProfile", "type"] => Allowed::Exactly("RuntimeDefault"),
-        [.., "automountServiceAccountToken" | "hostNetwork" | "hostPID" | "hostIPC"] => Allowed::Exactly("false"),
+        [.., "securityContext", "capabilities", "add"] => (Allowed::Exactly("[]"), true),
+        [.., "securityContext", "seccompProfile", "type"] => (Allowed::Exactly("RuntimeDefault"), false),
+        [.., "automountServiceAccountToken" | "hostNetwork" | "hostPID" | "hostIPC"] => return last.is_empty().then_some((Allowed::Exactly("false"), Placement::Fits)),
         _ => return None,
     };
-    last.is_empty().then_some(allowed)
+    last.is_empty().then(|| (allowed, placed(&parts, container_only)))
+}
+
+fn placed(parts: &[(&str, &str)], container_only: bool) -> Placement {
+    match context(parts) {
+        _ if !container_only => Placement::Fits,
+        Some(Context::Container) => Placement::Fits,
+        Some(Context::Pod) => Placement::Pod,
+        None => Placement::Unknown,
+    }
 }
 
 fn persistence(parts: &[(&str, &str)]) -> Option<Allowed> {
@@ -862,8 +917,8 @@ mod tests {
             ("spec.values.controllers.app.containers.app.securityContext.privileged", "false"),
             ("spec.values.controllers.app.containers.app.securityContext.readOnlyRootFilesystem", "true"),
             ("spec.values.controllers.app.pod.securityContext.runAsNonRoot", "true"),
-            ("spec.values.securityContext.capabilities.drop", "[ALL]"),
-            ("spec.values.securityContext.capabilities.drop", "[NET_RAW, ALL]"),
+            ("spec.values.controllers.app.containers.app.securityContext.capabilities.drop", "[ALL]"),
+            ("spec.values.controllers.app.containers.app.securityContext.capabilities.drop", "[NET_RAW, ALL]"),
             ("spec.template.spec.containers[name=app].securityContext.capabilities.drop[+]", "NET_RAW"),
             ("spec.template.spec.containers[name=app].securityContext.capabilities.drop[0]", "ALL"),
             ("spec.template.spec.containers[name=app].securityContext.capabilities.add", "[]"),
@@ -1098,9 +1153,46 @@ mod tests {
     }
 
     #[test]
+    fn free_container_fields_need_a_container_security_context() {
+        let free = option("hardening", ActionKind::Hardening, true, 2);
+        let check = |key: &str, value: &str| check_change(&ValueChange { value: value.into(), ..change(key) }, &free).err().map(|error| format!("{error:#}"));
+        for (key, value) in [
+            ("spec.values.controllers.app.containers.app.securityContext.allowPrivilegeEscalation", "false"),
+            ("controllers.app.initContainers.init.securityContext.readOnlyRootFilesystem", "true"),
+            ("spec.template.spec.containers[name=app].securityContext.privileged", "false"),
+            ("spec.jobTemplate.spec.template.spec.containers[0].securityContext.capabilities.drop", "[ALL]"),
+            ("spec.containers[name=app].securityContext.allowPrivilegeEscalation", "false"),
+            ("spec.values.controllers.app.pod.securityContext.seccompProfile.type", "RuntimeDefault"),
+            ("spec.template.spec.securityContext.runAsNonRoot", "true"),
+            ("spec.values.securityContext.seccompProfile.type", "RuntimeDefault"),
+            ("spec.values.controllers.app.containers[name=app].securityContext.readOnlyRootFilesystem", "true"),
+        ] {
+            assert_eq!(check(key, value), None, "{key}");
+        }
+        for key in [
+            "spec.values.controllers.app.pod.securityContext.allowPrivilegeEscalation",
+            "spec.template.spec.securityContext.allowPrivilegeEscalation",
+            "spec.values.defaultPodOptions.securityContext.privileged",
+        ] {
+            assert_eq!(check(key, "false"), Some(format!("{key} sets a field that only a container security context has, but the key is a pod security context")));
+        }
+        for (key, value) in [
+            ("spec.values.securityContext.allowPrivilegeEscalation", "false"),
+            ("spec.values.securityContext.capabilities.drop", "[ALL]"),
+            ("spec.values.operator.securityContext.readOnlyRootFilesystem", "true"),
+            ("spec.template.spec.containers.securityContext.privileged", "false"),
+        ] {
+            assert_eq!(
+                check(key, value),
+                Some(format!("{key} sets a field that only a container security context has, under a key not known to render into one; only keys a render of the chart proved may be changed"))
+            );
+        }
+    }
+
+    #[test]
     fn checked_changes_can_be_rechecked_without_research() {
         let free = option("hardening", ActionKind::Hardening, true, 2);
-        let good = ValueChange { value: "false".into(), ..change("spec.values.securityContext.privileged") };
+        let good = ValueChange { value: "false".into(), ..change("spec.values.controllers.app.containers.app.securityContext.privileged") };
         assert!(check_change(&good, &free).is_ok());
         let raised = ValueChange { value: "true".into(), ..good.clone() };
         assert!(check_change(&raised, &free).is_err());

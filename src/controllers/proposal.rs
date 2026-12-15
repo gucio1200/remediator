@@ -25,7 +25,7 @@ use crate::tools::{render, sanitize, yamledit};
 
 pub mod trials;
 
-use trials::{MAX_WORKLOADS, Outcome, Templates};
+use trials::{MAX_WORKLOADS, Outcome, Rendering, Templates};
 
 const POLL: Duration = Duration::from_secs(300);
 const RETRY: Duration = Duration::from_secs(300);
@@ -39,9 +39,11 @@ const MESSAGE_LIMIT: usize = 600;
 const RENDER_TAIL: usize = 400;
 const KUSTOMIZATIONS: [&str; 2] = ["kustomization.yaml", "kustomization.yml"];
 const NOTED_PATHS: usize = 3;
+const SCHEMA: &str = "schema";
 const TRIAL_POLL: Duration = Duration::from_secs(30);
 const REVERT_POLL: Duration = Duration::from_secs(60);
 const WITHDRAWN: &str = "The operator tried this change in the cluster next to the current version and could not confirm that the workload keeps running with it, so it withdraws this pull request.";
+const INVALID: &str = "The operator rendered this change and found manifests that Kubernetes would reject, so it withdraws this pull request.";
 
 pub async fn run(ctx: Arc<Context>) {
     Controller::new(ctx.api::<Proposal>(), watcher::Config::default())
@@ -140,7 +142,7 @@ fn failed_before(proposal: &Proposal, status: &ProposalStatus) -> bool {
 
 async fn retire(ctx: &Context, pull: PullRequestRef, status: &mut ProposalStatus, wait: Option<Duration>) -> Option<Duration> {
     let reason = status.message.take().unwrap_or_default();
-    match close(ctx, pull.number).await {
+    match close(ctx, pull.number, WITHDRAWN).await {
         Ok(()) => {
             status.message = Some(short(&format!("{reason}; PR #{} with a candidate that failed its trial was closed", pull.number)));
             wait
@@ -153,9 +155,9 @@ async fn retire(ctx: &Context, pull: PullRequestRef, status: &mut ProposalStatus
     }
 }
 
-async fn close(ctx: &Context, number: u64) -> Result<()> {
+async fn close(ctx: &Context, number: u64, comment: &str) -> Result<()> {
     let policy = ctx.policy().await?;
-    ctx.forge(&policy).await?.close(number, WITHDRAWN).await
+    ctx.forge(&policy).await?.close(number, comment).await
 }
 
 fn keep(status: &mut ProposalStatus, pull: PullRequestRef, wait: Option<Duration>) -> Option<Duration> {
@@ -190,25 +192,27 @@ async fn attempt(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatus
     let snapshot = ctx.snapshot(&policy).await?;
     let renderer = Kustomize { workdir: ctx.settings.workdir.join("proposals") };
     let limit = policy.spec.limits.max_open_pull_requests;
+    let templates = trials::Cluster::new(ctx, &spec.remediation).await?;
     if !tried(spec, &policy) {
         let gate = checked(ctx, spec, &snapshot.files, &policy, &renderer).await?;
+        let (gate, _) = validated(ctx, gate, &templates, &snapshot.files).await?;
         let wait = submit(spec, &gate, &snapshot.sha, limit, forge.as_ref(), status).await?;
         if held.is_some() && status.phase == ProposalPhase::DryRun {
             settle(status, ProposalPhase::DryRun, format!("Dry run: the policy does not allow {:?} pull requests, the change passed every check", spec.action));
         }
         return Ok(wait);
     }
-    let templates = trials::Cluster::new(ctx, &spec.remediation).await?;
     let mut failures = Vec::new();
     for candidate in spec.candidates() {
         let content = spec.with_candidate(&candidate);
         let gate = checked(ctx, &content, &snapshot.files, &policy, &renderer).await?;
+        let (gate, renderings) = validated(ctx, gate, &templates, &snapshot.files).await?;
         if !gate.passed() {
             return submit(&content, &gate, &snapshot.sha, limit, forge.as_ref(), status).await;
         }
         status.candidate = Some(candidate.name.clone());
-        let trial = Attempt { ctx, proposal, settings: &policy.spec.trial, candidate: &candidate.name, base: &snapshot.files, gate: &gate };
-        match trial.run(&templates, &mut status.trials).await? {
+        let trial = Attempt { ctx, proposal, settings: &policy.spec.trial, candidate: &candidate.name };
+        match trial.run(&renderings, &mut status.trials).await? {
             Outcome::NotNeeded | Outcome::Passed => return submit(&content, &gate, &snapshot.sha, limit, forge.as_ref(), status).await,
             Outcome::Running => {
                 status.gate = gate.checks.clone();
@@ -236,10 +240,37 @@ fn tried(spec: &ProposalSpec, policy: &RemediationPolicy) -> bool {
 async fn checked(ctx: &Context, spec: &ProposalSpec, base: &Files, policy: &RemediationPolicy, renderer: &dyn Render) -> Result<Gate> {
     let gate = gate(spec, base, &policy.spec.repository, renderer).await?;
     for check in &gate.checks {
-        let result = if check.passed { "passed" } else { "failed" };
-        ctx.metrics.gate_checks.get_or_create(&CheckLabels { check: check.name.clone(), result: result.into() }).inc();
+        counted(ctx, check);
     }
     Ok(gate)
+}
+
+fn counted(ctx: &Context, check: &GateCheck) {
+    let result = if check.passed { "passed" } else { "failed" };
+    ctx.metrics.gate_checks.get_or_create(&CheckLabels { check: check.name.clone(), result: result.into() }).inc();
+}
+
+async fn validated(ctx: &Context, gate: Gate, templates: &dyn Templates, base: &Files) -> Result<(Gate, Vec<Rendering>)> {
+    let (gate, renderings) = schema_gate(gate, templates, base).await?;
+    if let Some(check) = gate.checks.last().filter(|check| check.name == SCHEMA) {
+        counted(ctx, check);
+    }
+    Ok((gate, renderings))
+}
+
+async fn schema_gate(mut gate: Gate, templates: &dyn Templates, base: &Files) -> Result<(Gate, Vec<Rendering>)> {
+    if !gate.passed() {
+        return Ok((gate, Vec::new()));
+    }
+    let mut files = base.clone();
+    files.extend(gate.changed.iter().map(|(path, content)| (path.clone(), content.clone())));
+    let renderings = templates.renderings(base, &files, &gate.changed).await?;
+    let success = match renderings.len() {
+        0 => "the change touches no rendered manifests".to_string(),
+        rendered => format!("{} with no new schema problems", count(rendered, "render", "renders")),
+    };
+    gate.checks.push(verdict(SCHEMA, trials::invalid(&renderings), success));
+    Ok((gate, renderings))
 }
 
 struct Attempt<'a> {
@@ -247,15 +278,11 @@ struct Attempt<'a> {
     proposal: &'a Proposal,
     settings: &'a TrialSettings,
     candidate: &'a str,
-    base: &'a Files,
-    gate: &'a Gate,
 }
 
 impl Attempt<'_> {
-    async fn run(&self, templates: &dyn Templates, records: &mut Vec<TrialResult>) -> Result<Outcome> {
-        let mut files = self.base.clone();
-        files.extend(self.gate.changed.iter().map(|(path, content)| (path.clone(), content.clone())));
-        let pairs = templates.pairs(self.base, &files, &self.gate.changed).await?;
+    async fn run(&self, renderings: &[Rendering], records: &mut Vec<TrialResult>) -> Result<Outcome> {
+        let pairs = trials::pairs(renderings);
         let results = match pairs.len() {
             0 => vec![self.noted(TrialPhase::Passed, "the change does not touch a pod template".into())],
             count if count > MAX_WORKLOADS => vec![self.noted(TrialPhase::Inconclusive, format!("the change touches {count} workloads and at most {MAX_WORKLOADS} are tried"))],
@@ -343,7 +370,7 @@ async fn review(ctx: &Context, proposal: &Proposal, number: u64, status: &mut Pr
     let outcome = match trials::combine(&recorded(status)) {
         Outcome::Passed | Outcome::Inconclusive(_) => return Ok(None),
         Outcome::Failed(reason) => {
-            close(ctx, number).await?;
+            close(ctx, number, WITHDRAWN).await?;
             status.pull_request = None;
             settle(status, ProposalPhase::TrialFailed, format!("Candidate {name} failed its trial in the cluster ({reason}); PR #{number} was closed"));
             return Ok(None);
@@ -364,9 +391,17 @@ async fn review(ctx: &Context, proposal: &Proposal, number: u64, status: &mut Pr
                 return Ok(None);
             }
             let templates = trials::Cluster::new(ctx, &spec.remediation).await?;
+            let (gate, renderings) = validated(ctx, gate, &templates, &snapshot.files).await?;
+            if !gate.passed() {
+                close(ctx, number, INVALID).await?;
+                status.pull_request = None;
+                status.gate = gate.checks.clone();
+                settle(status, ProposalPhase::Blocked, format!("{}; PR #{number} was closed", gate.problems()));
+                return Ok(None);
+            }
             status.candidate = Some(name.clone());
-            let trial = Attempt { ctx, proposal, settings: &policy.spec.trial, candidate: &name, base: &snapshot.files, gate: &gate };
-            trial.run(&templates, &mut status.trials).await?
+            let trial = Attempt { ctx, proposal, settings: &policy.spec.trial, candidate: &name };
+            trial.run(&renderings, &mut status.trials).await?
         }
     };
     match outcome {
@@ -1226,6 +1261,53 @@ mod tests {
 
     fn pull_ref() -> PullRequestRef {
         PullRequestRef { number: 7, url: "https://github.com/o/r/pull/7".into(), ..PullRequestRef::default() }
+    }
+
+    struct FakeTemplates {
+        renderings: Vec<Rendering>,
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Templates for FakeTemplates {
+        async fn renderings(&self, _: &Files, files: &Files, changed: &Files) -> Result<Vec<Rendering>> {
+            assert!(changed.iter().all(|(path, content)| files.get(path) == Some(content)));
+            *self.calls.lock().unwrap() += 1;
+            Ok(self.renderings.clone())
+        }
+    }
+
+    const RENDERED: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: sonarr\nspec:\n  selector:\n    matchLabels:\n      app: sonarr\n  template:\n    spec:\n      securityContext:\n        runAsNonRoot: true\n      containers:\n        - name: app\n          image: ghcr.io/home-operations/sonarr:4.0.12\n";
+
+    fn rendering(control: &str, candidate: &str) -> Rendering {
+        Rendering { source: "HelmRelease media/sonarr".into(), namespace: Some("media".into()), control: control.into(), candidate: candidate.into() }
+    }
+
+    #[tokio::test]
+    async fn changes_that_render_fields_kubernetes_rejects_are_blocked() {
+        let misplaced = RENDERED.replace("        runAsNonRoot: true\n", "        runAsNonRoot: true\n        allowPrivilegeEscalation: false\n");
+        let templates = FakeTemplates { renderings: vec![rendering(RENDERED, &misplaced)], calls: Mutex::new(0) };
+        let (blocked, renderings) = schema_gate(run_gate(&bump()).await, &templates, &base()).await.unwrap();
+        assert!(!blocked.passed());
+        assert_eq!(renderings.len(), 1);
+        assert_eq!(blocked.problems(), "schema: HelmRelease media/sonarr: Deployment/sonarr: /spec/template/spec/securityContext has unknown fields allowPrivilegeEscalation");
+        let mut status = ProposalStatus::default();
+        let forge = FakeForge::default();
+        submit(&bump(), &blocked, "c0ffee", 5, &forge, &mut status).await.unwrap();
+        assert_eq!(status.phase, ProposalPhase::Blocked);
+        assert!(status.pull_request.is_none());
+
+        let inherited = FakeTemplates { renderings: vec![rendering(&misplaced, &misplaced.replace("4.0.12", "4.0.13"))], calls: Mutex::new(0) };
+        let (passed, _) = schema_gate(run_gate(&bump()).await, &inherited, &base()).await.unwrap();
+        assert!(passed.passed(), "{}", passed.problems());
+        assert_eq!(check(&passed, "schema").message, "1 render with no new schema problems");
+
+        let mut spec = bump();
+        spec.replacements[0].find = "tag: 9.9.9".into();
+        let (failed, renderings) = schema_gate(run_gate(&spec).await, &templates, &base()).await.unwrap();
+        assert!(renderings.is_empty());
+        assert!(failed.checks.iter().all(|check| check.name != "schema"));
+        assert_eq!(*templates.calls.lock().unwrap(), 1);
     }
 
     #[tokio::test]

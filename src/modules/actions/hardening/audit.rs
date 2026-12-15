@@ -14,7 +14,7 @@ use crate::tools::posture::{self, Check, ContainerEvidence, Gap, Posture, RUNTIM
 use crate::tools::registry::Registry;
 use crate::tools::render::{self, LocalChart};
 use crate::tools::repo::Files;
-use crate::tools::{trial, yamledit};
+use crate::tools::{schema, trial, yamledit};
 
 pub const POST_RENDERERS: &str = "spec.postRenderers[+]";
 pub const CORRECTION: &str = "correction of PR #";
@@ -319,13 +319,14 @@ struct Rendered {
     workloads: Vec<Workload>,
     accounts: BTreeMap<String, bool>,
     policies: usize,
+    invalid: Vec<String>,
 }
 
 impl Rendered {
     fn parse(manifests: &str) -> Rendered {
         let documents = posture::documents(manifests);
         let policies = documents.iter().filter(|document| document.get("kind").and_then(Value::as_str).is_some_and(|kind| kind.ends_with("NetworkPolicy"))).count();
-        Rendered { workloads: posture::workloads(&documents), accounts: posture::service_accounts(&documents), policies }
+        Rendered { workloads: posture::workloads(&documents), accounts: posture::service_accounts(&documents), policies, invalid: schema::problems_in(&documents) }
     }
 
     fn workload(&self, key: &str) -> Option<&Workload> {
@@ -1865,6 +1866,9 @@ async fn verify(renderer: &Renderer<'_>, context: &Context<'_>, bundle: &Bundle)
         Err(error) => return Err(vec![format!("the chart could not be rendered with the proposed values: {error:#}")]),
     };
     let mut violations = Vec::new();
+    for problem in after.invalid.iter().filter(|problem| !context.baseline.invalid.contains(problem)) {
+        violations.push(format!("the proposed change renders a manifest that Kubernetes rejects: {problem}"));
+    }
     for fixed in &bundle.fixed {
         if !after.holds(fixed, plan) {
             let target = fixed.container.as_ref().map_or_else(|| fixed.workload.clone(), |name| format!("{name} in {}", fixed.workload));
@@ -2346,6 +2350,89 @@ mod tests {
                 part("Job", "cert-manager-startupapicheck", "startupapicheck", "cert-manager-startupapicheck", "quay.io/jetstack/cert-manager-startupapicheck:v1.21.3"),
             ],
         )
+    }
+
+    const SNMP_IMAGE: &str = "quay.io/prometheus/snmp-exporter:v0.29.0";
+    const SNMP_HARDENING: [(&str, &str); 8] = [
+        ("allowPrivilegeEscalation", "false"),
+        ("privileged", "false"),
+        ("capabilities.drop", "[ALL]"),
+        ("readOnlyRootFilesystem", "true"),
+        ("runAsNonRoot", "true"),
+        ("runAsUser", "1000"),
+        ("runAsGroup", "1000"),
+        ("seccompProfile.type", "RuntimeDefault"),
+    ];
+    const CONTAINER_ONLY: [&str; 4] = ["allowPrivilegeEscalation", "privileged", "capabilities", "readOnlyRootFilesystem"];
+
+    fn snmp_exporter() -> Fake {
+        let defaults = json!({"securityContext": {}, "containerSecurityContext": {"runAsNonRoot": true, "runAsUser": 1000, "readOnlyRootFilesystem": true}});
+        let filled = |value: &Value| value.as_object().is_some_and(|map| !map.is_empty());
+        let template = move |values: &Value| -> Result<Vec<Value>> {
+            let mut container = json!({"name": "snmp-exporter", "image": SNMP_IMAGE, "resources": resources()});
+            if filled(&values["containerSecurityContext"]) {
+                container["securityContext"] = values["containerSecurityContext"].clone();
+            }
+            let mut pod = json!({"automountServiceAccountToken": false, "containers": [container]});
+            if filled(&values["securityContext"]) {
+                pod["securityContext"] = values["securityContext"].clone();
+            }
+            let labels = json!({"app.kubernetes.io/name": "prometheus-snmp-exporter"});
+            Ok(vec![json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "snmp-exporter"}, "spec": {"selector": {"matchLabels": labels}, "template": {"metadata": {"labels": labels}, "spec": pod}}})])
+        };
+        Fake { defaults, template: Box::new(template) }
+    }
+
+    #[tokio::test]
+    async fn container_only_fields_of_snmp_exporter_go_to_its_container_security_context() {
+        let runtime = evidence(vec![("Deployment/snmp-exporter", "snmp-exporter", profile())]);
+        let files = release_file("snmp-exporter", "    replicas: 1\n");
+        let users = Users::of(&[(SNMP_IMAGE, "65534")]);
+        let found = examined(&snmp_exporter(), &files, "snmp-exporter", &runtime, Patching::Refused("patches are off".into()), false, &users).await;
+        let keys = allowed(&found);
+        assert!(keys.contains(&("spec.values.securityContext".to_string(), KeyScope::PodSecurityContext)), "{keys:?}");
+        assert!(keys.contains(&("spec.values.containerSecurityContext".to_string(), KeyScope::ContainerSecurityContext)), "{keys:?}");
+        let set = changes(&found);
+        for (key, value) in [("spec.values.containerSecurityContext.allowPrivilegeEscalation", "false"), ("spec.values.containerSecurityContext.capabilities.drop", "[ALL]")] {
+            assert!(set.contains(&(key.to_string(), value.to_string())), "{key}: {set:?}");
+        }
+        for (key, _) in &set {
+            let field = key.strip_prefix("spec.values.securityContext.").unwrap_or_default();
+            assert!(!CONTAINER_ONLY.iter().any(|only| field.starts_with(only)), "{key} is a pod key: {set:?}");
+        }
+        assert!(found.concerns.iter().all(|concern| !concern.contains("Kubernetes rejects")), "{:?}", found.concerns);
+        let option = RemediationOption { requires_analyst: true, allowed_keys: found.allowed.clone(), ..RemediationOption::default() };
+        for (field, value) in SNMP_HARDENING {
+            let pod = proposed(&format!("spec.values.securityContext.{field}"), value);
+            let container = proposed(&format!("spec.values.containerSecurityContext.{field}"), value);
+            let only = CONTAINER_ONLY.iter().any(|only| field.starts_with(only));
+            if only {
+                let error = prompt::check_change(&pod, &option).expect_err(field);
+                assert!(error.to_string().contains("is not a security context or persistence setting"), "{field}: {error}");
+            }
+            if !field.starts_with("runAs") || field == "runAsNonRoot" {
+                prompt::check_change(&container, &option).unwrap_or_else(|error| panic!("{field}: {error:#}"));
+            }
+        }
+        let mut misplaced = json!({"replicas": 1, "securityContext": {}});
+        for (field, value) in SNMP_HARDENING {
+            let path: Vec<String> = field.split('.').map(String::from).collect();
+            set_at(&mut misplaced["securityContext"], &path, serde_saphyr::from_str::<Value>(value).expect("a YAML value"));
+        }
+        let manifests = snmp_exporter().render(&misplaced).await.expect("the chart renders");
+        assert_eq!(
+            schema::problems(&manifests),
+            vec!["Deployment/snmp-exporter: /spec/template/spec/securityContext has unknown fields allowPrivilegeEscalation, capabilities, privileged, readOnlyRootFilesystem".to_string()]
+        );
+        let defaults = snmp_exporter().render(&json!({"replicas": 1})).await.expect("the chart renders");
+        assert!(schema::problems(&defaults).is_empty());
+        let template = |manifests: &str| posture::documents(manifests)[0].pointer("/spec/template/spec").cloned().expect("a pod template");
+        let pod = template(&manifests);
+        assert!(trial::pod_spec(&pod).is_ok());
+        assert_eq!(
+            trial::added_problems(&template(&defaults), &pod).as_deref(),
+            Some("the pod template is not a valid pod spec: /securityContext has unknown fields allowPrivilegeEscalation, capabilities, privileged, readOnlyRootFilesystem")
+        );
     }
 
     fn plain(switching: bool) -> Fake {
