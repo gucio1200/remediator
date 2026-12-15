@@ -869,6 +869,9 @@ spec:
               seed:
                 nullable: true
                 type: string
+              sources:
+                nullable: true
+                type: string
               unobservedSince:
                 nullable: true
                 type: string
@@ -2034,6 +2037,7 @@ spec:
                 - Trialing
                 - TrialFailed
                 - Inconclusive
+                - Unneeded
                 - Draft
                 - Open
                 - Merged
@@ -2062,6 +2066,9 @@ spec:
                 - url
                 type: object
               retryAt:
+                nullable: true
+                type: string
+              sources:
                 nullable: true
                 type: string
               trials:

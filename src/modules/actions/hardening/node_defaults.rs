@@ -1,12 +1,11 @@
 use serde_json::{Map, Value};
 
 use super::audit::{self, POST_RENDERERS};
-use super::{CORRECTION_TITLE, RELEASE_TITLE, WORKLOAD_TITLE, body, release_body};
+use super::{CONTAINER_LISTS, CORRECTION_TITLE, RELEASE_TITLE, WORKLOAD_TITLE, body, release_body};
 use crate::api::{Candidate, ProposalSpec, ValueChange};
 
 const SECCOMP: &str = "seccompProfile";
 const SECURITY_CONTEXT: &str = "securityContext";
-const CONTAINER_LISTS: [&str; 3] = ["initContainers", "containers", "ephemeralContainers"];
 
 pub fn without_seccomp(spec: &ProposalSpec) -> Option<ProposalSpec> {
     let candidates = spec.candidates();
