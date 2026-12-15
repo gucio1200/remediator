@@ -100,6 +100,7 @@ fn policy_note(action: ActionKind, mode: Mode) -> Option<String> {
 const ORIGIN_WAIT: [&str; 3] = [" rollout still failing after ", ": Kustomization ", " is applying "];
 const FORGOTTEN: &str = "Forgot the rejection of ";
 const REJECTING: [&str; 3] = ["Pending", "Rejected", "Reverting"];
+const DISABLED: &str = " is disabled in the policy";
 const DEFERRED: &str = ", which applies at the next evaluation because the stored research or analysis is gone; ";
 
 fn deferred_note(action: ActionKind, mode: Mode) -> String {
@@ -669,7 +670,7 @@ impl<'a> Orchestrator<'a> {
         }
         let mode = policy.spec.mode(action);
         if mode == Mode::Disabled {
-            self.held(policy, Phase::Waiting, format!("{action:?} is disabled in the policy"));
+            self.held(policy, Phase::Waiting, format!("{action:?}{DISABLED}"));
             return Ok(());
         }
         if let Some(module) = actions::find(action).filter(|module| module.in_cluster()) {
@@ -822,7 +823,7 @@ impl<'a> Orchestrator<'a> {
                     (Some(mut option), Some(patched)) => {
                         option.target = Some(patched);
                         match policy.spec.mode(ActionKind::ImagePatch) {
-                            Mode::Disabled => self.held(policy, Phase::Waiting, format!("{:?} is disabled in the policy", ActionKind::ImagePatch)),
+                            Mode::Disabled => self.held(policy, Phase::Waiting, format!("{:?}{DISABLED}", ActionKind::ImagePatch)),
                             mode => self.propose(policy, &research, findings, option, decision, mode == Mode::DryRun).await?,
                         }
                     }
@@ -880,7 +881,7 @@ impl<'a> Orchestrator<'a> {
                 return self.restart(format!("The change did not pass the checks: {reason}")).await;
             }
             ProposalPhase::DryRun => match policy.spec.mode(proposal.spec.action) {
-                Mode::Disabled => self.settle(policy, Phase::Waiting, format!("{:?} is disabled in the policy", proposal.spec.action)),
+                Mode::Disabled => self.settle(policy, Phase::Waiting, format!("{:?}{DISABLED}", proposal.spec.action)),
                 _ => self.settle(policy, Phase::DryRun, format!("Would open: {}", proposal.spec.title)),
             },
             ProposalPhase::TrialFailed => {
@@ -1107,7 +1108,7 @@ impl<'a> Orchestrator<'a> {
         };
         let settled = match self.phase() {
             Phase::DryRun => Mode::DryRun,
-            Phase::Waiting if !matches!(decided.action, ActionKind::Wait | ActionKind::NoAction) => Mode::Disabled,
+            Phase::Waiting if self.status.message.as_deref().is_some_and(|message| message.ends_with(DISABLED)) => Mode::Disabled,
             _ => return Ok(None),
         };
         let mode = policy.spec.mode(decided.action);
@@ -1198,7 +1199,7 @@ impl<'a> Orchestrator<'a> {
         };
         self.ctx.apply(&dry_run).await?;
         let message = match mode {
-            Mode::Disabled => format!("{action:?} is disabled in the policy, withdrawing the change"),
+            Mode::Disabled => format!("{action:?}{DISABLED}, withdrawing the change"),
             _ => format!("Policy no longer allows {action:?} pull requests, checking the change as a dry run"),
         };
         self.transition(Phase::Proposing, message);
@@ -2859,6 +2860,24 @@ mod tests {
             assert_eq!(status.rejected, rejected);
             assert!(forge.proposed.lock().unwrap().is_empty());
             assert!(forge.closed.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_that_cannot_be_tried_waits_for_the_next_evaluation() {
+        for dry_run in [false, true] {
+            let case = Case::hardening();
+            case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+            let reason = "Candidate strict could not be tried in the cluster: DaemonSet media/sonarr: the pod cannot be tried safely";
+            case.propose(dry_run, 2, ProposalStatus { phase: ProposalPhase::Inconclusive, message: Some(reason.into()), ..ProposalStatus::default() });
+            let allowed = policy(dry_run, |_| {});
+            let (waiting, _) = case.reconcile(&allowed).await;
+            assert_eq!((waiting.phase, waiting.message), (Some(Phase::Waiting), Some(format!("No pull request: {reason}"))));
+            assert!(waiting.next_evaluation.is_some());
+            let (before, writes) = (case.remediation().status, case.cluster.writes());
+            case.reconcile(&allowed).await;
+            assert_eq!(case.remediation().status, before);
+            assert_eq!(case.cluster.writes(), writes);
         }
     }
 
