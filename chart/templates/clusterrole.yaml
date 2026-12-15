@@ -33,6 +33,12 @@ rules:
       - get
       - list
       - watch
+  - apiGroups:
+      - ""
+    resources:
+      - pods/log
+    verbs:
+      - get
   {{- if include "remediator.trials" . }}
   - apiGroups:
       - ""
@@ -41,12 +47,6 @@ rules:
     verbs:
       - create
       - delete
-  - apiGroups:
-      - ""
-    resources:
-      - pods/log
-    verbs:
-      - get
   {{- end }}
   - apiGroups:
       - ""
@@ -77,6 +77,45 @@ rules:
       - jobs
     verbs:
       - get
+  - apiGroups:
+      - batch
+    resources:
+      - jobs
+    verbs:
+      - list
+  - apiGroups:
+      - events.k8s.io
+    resources:
+      - events
+    verbs:
+      - list
+  - apiGroups:
+      - discovery.k8s.io
+    resources:
+      - endpointslices
+    verbs:
+      - list
+  - apiGroups:
+      - admissionregistration.k8s.io
+    resources:
+      - mutatingwebhookconfigurations
+      - validatingwebhookconfigurations
+    verbs:
+      - list
+  - apiGroups:
+      - cert-manager.io
+    resources:
+      - certificates
+      - issuers
+    verbs:
+      - list
+  - apiGroups:
+      - external-secrets.io
+    resources:
+      - externalsecrets
+      - secretstores
+    verbs:
+      - list
   - apiGroups:
       - networking.k8s.io
     resources:

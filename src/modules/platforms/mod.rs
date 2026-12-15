@@ -20,6 +20,9 @@ pub trait Platform: Send + Sync {
     async fn detect(&self, ctx: &Context) -> bool;
     async fn locate(&self, ctx: &Context, snapshot: &Snapshot, target: &Target, workloads: &[WorkloadRef]) -> anyhow::Result<Vec<Location>>;
     async fn rollout(&self, ctx: &Context, merged_sha: &str, workloads: &[WorkloadRef]) -> anyhow::Result<Rollout>;
+    async fn health(&self, _ctx: &Context, _workloads: &[WorkloadRef]) -> anyhow::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 }
 
 pub fn all() -> Vec<Box<dyn Platform>> {
