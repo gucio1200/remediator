@@ -17,7 +17,7 @@ Finding -> Remediation -> Research -> Analysis -> Patch -> Proposal -> Trial -> 
 | Research | Evidence (scans, locations in the repository) and ranked options from the action modules. |
 | Analysis | Optional. An LLM analyst picks one researched option; without analysts the best-ranked option that needs no judgment is used. |
 | Patch | Only for an image patch: a Kubernetes Job runs Copa against a rootless BuildKit, pushes and signs the patched image, and the operator scans it before and after. |
-| Proposal | The gate re-applies the change on the latest base branch, checks it and, once a trial passed, opens the pull request (in dry run it only stores the diff). |
+| Proposal | The gate re-applies the change on the latest base branch, checks it and, once a trial passed, opens the pull request with the `remediator` label (in dry run it only stores the diff). |
 | Trial | The current pod and the changed pod run side by side in the workload's namespace, cut off from the network, and the change goes ahead only when the changed pod runs at least as well. A change that breaks the workload falls back to a weaker candidate, or opens no pull request. |
 | Verification | Records a baseline while the pull request is open. After the merge it checks that the new pods carry the change and stay healthy, and opens a revert pull request only for a failure the change caused. |
 
