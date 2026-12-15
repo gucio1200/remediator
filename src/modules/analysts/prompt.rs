@@ -376,11 +376,31 @@ fn path_segment(segment: &str) -> bool {
 pub fn parse(text: &str) -> anyhow::Result<Decision> {
     let text = text.trim();
     ensure!(!text.is_empty(), "the analyst returned an empty answer");
-    if let Ok(decision) = serde_json::from_str(text) {
+    if let Ok(decision) = decision(text) {
         return Ok(decision);
     }
     let object = json_object(unfence(text)).context("the analyst answer holds no JSON object")?;
-    serde_json::from_str(object).context("the analyst answer is not a valid decision")
+    decision(object).context("the analyst answer is not a valid decision")
+}
+
+fn decision(text: &str) -> serde_json::Result<Decision> {
+    let mut answer: Value = serde_json::from_str(text)?;
+    for value in answer.get_mut("changes").and_then(Value::as_array_mut).into_iter().flatten().filter_map(|change| change.get_mut("value")) {
+        if let Some(list) = flow_list(value) {
+            *value = Value::String(list);
+        }
+    }
+    serde_json::from_value(answer)
+}
+
+fn flow_list(value: &Value) -> Option<String> {
+    let list = match value {
+        Value::Array(_) => value.clone(),
+        Value::String(text) if text.trim_start().starts_with(['-', '[']) => serde_saphyr::from_str(text.trim()).ok()?,
+        _ => return None,
+    };
+    let names = list.as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
+    Some(format!("[{}]", names.join(", ")))
 }
 
 pub fn unfence(text: &str) -> &str {
@@ -1199,6 +1219,27 @@ mod tests {
         let offering = RemediationOption { changes: vec![good.clone()], ..free.clone() };
         assert!(check_change(&good, &offering).is_ok());
         assert!(check_change(&raised, &offering).is_err());
+    }
+
+    #[test]
+    fn list_values_in_any_form_become_flow_lists() {
+        let answer = |value: &str| {
+            format!(r#"{{"option":"harden","action":"Hardening","risk":"Low","rationale":"r","changes":[{{"file":"a.yaml","key":"spec.values.app.securityContext.capabilities.drop","value":{value}}}]}}"#)
+        };
+        for (value, expected) in [
+            (r#""- ALL""#, "[ALL]"),
+            (r#""- ALL\n- NET_RAW""#, "[ALL, NET_RAW]"),
+            (r#"["ALL"]"#, "[ALL]"),
+            (r#""['ALL']""#, "[ALL]"),
+            (r#""[ALL]""#, "[ALL]"),
+            (r#""[]""#, "[]"),
+            (r#""false""#, "false"),
+            (r#""-1""#, "-1"),
+            (r#""- name: a""#, "- name: a"),
+        ] {
+            assert_eq!(parse(&answer(value)).unwrap().changes[0].value, expected, "{value}");
+        }
+        assert!(Allowed::DropList.accepts(&parse(&answer(r#""- ALL""#)).unwrap().changes[0].value));
     }
 
     #[test]
