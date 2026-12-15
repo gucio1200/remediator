@@ -20,6 +20,7 @@ use crate::api::{
     RepositorySpec, Trial, TrialPhase, TrialResult, TrialSettings, ValueChange,
 };
 use crate::context::{Context, Error, current};
+use crate::controllers::rejections;
 use crate::controllers::remediation::{self, Plan};
 use crate::flow;
 use crate::metrics::{CheckLabels, TransitionLabels};
@@ -47,8 +48,8 @@ const NOTED_PATHS: usize = 3;
 const SCHEMA: &str = "schema";
 const TRIAL_POLL: Duration = Duration::from_secs(30);
 const REVERT_POLL: Duration = Duration::from_secs(60);
-const WITHDRAWN: &str = "The operator tried this change in the cluster next to the current version and could not confirm that the workload keeps running with it, so it withdraws this pull request.";
-const INVALID: &str = "The operator rendered this change and found manifests that Kubernetes would reject, so it withdraws this pull request.";
+pub(super) const WITHDRAWN: &str = "The operator tried this change in the cluster next to the current version and could not confirm that the workload keeps running with it, so it withdraws this pull request.";
+pub(super) const INVALID: &str = "The operator rendered this change and found manifests that Kubernetes would reject, so it withdraws this pull request.";
 const REPLAN_POLL: Duration = Duration::from_secs(30);
 pub(super) const UNNEEDED: &str = "The nodes already apply the default seccomp profile, so nothing is left to change";
 pub(super) const APPLIED: &str = "The repository already has this change, so nothing is left to change";
@@ -101,9 +102,13 @@ fn idle(proposal: &Proposal, now: DateTime<Utc>) -> Option<Action> {
 pub(super) fn settled(status: &ProposalStatus) -> bool {
     match status.phase {
         ProposalPhase::Merged | ProposalPhase::Closed => true,
-        ProposalPhase::Blocked | ProposalPhase::DryRun | ProposalPhase::Failed | ProposalPhase::TrialFailed | ProposalPhase::Inconclusive | ProposalPhase::Unneeded => {
-            status.pull_request.is_none()
-        }
+        ProposalPhase::Blocked
+        | ProposalPhase::DryRun
+        | ProposalPhase::Failed
+        | ProposalPhase::TrialFailed
+        | ProposalPhase::Inconclusive
+        | ProposalPhase::Unneeded
+        | ProposalPhase::Repeated => status.pull_request.is_none(),
         _ => false,
     }
 }
@@ -124,7 +129,13 @@ pub(super) async fn step(ctx: &Context, proposal: &Proposal) -> Result<Action> {
         }
         (ProposalPhase::Trialing, _) if fresh && !repoliced(ctx, proposal, &before).await && running(ctx, &mut status.trials).await => Some(TRIAL_POLL),
         (
-            ProposalPhase::Blocked | ProposalPhase::DryRun | ProposalPhase::Failed | ProposalPhase::TrialFailed | ProposalPhase::Inconclusive | ProposalPhase::Unneeded,
+            ProposalPhase::Blocked
+            | ProposalPhase::DryRun
+            | ProposalPhase::Failed
+            | ProposalPhase::TrialFailed
+            | ProposalPhase::Inconclusive
+            | ProposalPhase::Unneeded
+            | ProposalPhase::Repeated,
             Some(pull),
         ) if fresh => watch(ctx, pull, &mut status).await?,
         _ if fresh && settled(&before) => None,
@@ -209,7 +220,8 @@ async fn abandon(ctx: &Context, previous: &[TrialResult], current: &[TrialResult
 }
 
 fn failed_before(proposal: &Proposal, status: &ProposalStatus) -> bool {
-    !proposal.spec.failed_candidates.is_empty() && matches!(status.phase, ProposalPhase::Blocked | ProposalPhase::TrialFailed | ProposalPhase::Inconclusive)
+    let unfit = matches!(status.phase, ProposalPhase::Blocked | ProposalPhase::TrialFailed | ProposalPhase::Inconclusive | ProposalPhase::Repeated);
+    !proposal.spec.failed_candidates.is_empty() && unfit
 }
 
 async fn retire(ctx: &Context, pull: PullRequestRef, status: &mut ProposalStatus, wait: Option<Duration>, comment: &str, ended: &str) -> Option<Duration> {
@@ -290,6 +302,9 @@ async fn attempt(ctx: &Context, proposal: &Proposal, followed: Option<&PullReque
     if spec.dry_run {
         let gate = checked(ctx, spec, &snapshot.files, &policy, &renderer).await?;
         let (gate, _) = validated(ctx, gate, &templates, &snapshot.files).await?;
+        if let Some(reason) = repeated(ctx, &policy, forge.as_ref(), &snapshot.files, &gate).await? {
+            return Ok(refuse(status, &gate, reason));
+        }
         let wait = opening.submit(spec, &gate, &snapshot.sha, status).await?;
         if held.is_some() && status.phase == ProposalPhase::DryRun {
             settle(status, ProposalPhase::DryRun, format!("Dry run: the policy does not allow {:?} pull requests, the change passed every check", spec.action));
@@ -309,7 +324,12 @@ async fn attempt(ctx: &Context, proposal: &Proposal, followed: Option<&PullReque
         }
         status.candidate = Some(candidate.name.clone());
         let trial = Attempt { ctx, proposal, settings: &policy.spec.trial, candidate: &candidate.name };
-        match trial.run(pairs, &mut status.trials).await? {
+        let outcome = match repeated(ctx, &policy, forge.as_ref(), &snapshot.files, &gate).await? {
+            Some(reason) if ended.is_empty() => return Ok(refuse(status, &gate, reason)),
+            Some(reason) => Outcome::Failed(reason),
+            None => trial.run(pairs, &mut status.trials).await?,
+        };
+        match outcome {
             Outcome::NotNeeded | Outcome::Passed => {
                 gate.notes.extend(trials::notes(&status.trials, &candidate.name));
                 return opening.submit(&content, &gate, &snapshot.sha, status).await;
@@ -379,6 +399,21 @@ impl Opening<'_> {
             ControlFlow::Continue(()) => open(spec, gate, base, self.forge, status).await,
         }
     }
+}
+
+async fn repeated(ctx: &Context, policy: &RemediationPolicy, forge: &dyn Forge, base: &Files, gate: &Gate) -> Result<Option<String>> {
+    if !gate.passed() {
+        return Ok(None);
+    }
+    let number = rejections::repeated(ctx, forge, &policy.spec.repository.branch_prefix, base, &gate.changed).await?;
+    Ok(number.map(|number| format!("The change repeats all of PR #{number}, which was closed without merging")))
+}
+
+fn refuse(status: &mut ProposalStatus, gate: &Gate, reason: String) -> Option<Duration> {
+    status.gate = gate.checks.clone();
+    status.diff = gate.diff.clone();
+    settle(status, ProposalPhase::Repeated, reason);
+    None
 }
 
 fn tried(spec: &ProposalSpec, policy: &RemediationPolicy) -> bool {
@@ -2232,7 +2267,7 @@ pub(super) mod tests {
         let ended = |phase| ProposalStatus { phase, ..ProposalStatus::default() };
         assert!(!failed_before(&proposal, &ended(ProposalPhase::TrialFailed)));
         proposal.spec.failed_candidates = vec!["strict".into()];
-        for phase in [ProposalPhase::Blocked, ProposalPhase::TrialFailed, ProposalPhase::Inconclusive] {
+        for phase in [ProposalPhase::Blocked, ProposalPhase::TrialFailed, ProposalPhase::Inconclusive, ProposalPhase::Repeated] {
             assert!(failed_before(&proposal, &ended(phase)), "{phase:?}");
         }
         for phase in [ProposalPhase::DryRun, ProposalPhase::Failed, ProposalPhase::Draft, ProposalPhase::Trialing] {

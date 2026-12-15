@@ -870,6 +870,41 @@ spec:
                 items:
                   type: string
                 type: array
+              rejections:
+                items:
+                  properties:
+                    changes:
+                      default: []
+                      items:
+                        properties:
+                          document:
+                            nullable: true
+                            type: string
+                          file:
+                            type: string
+                          key:
+                            type: string
+                          removed:
+                            items:
+                              type: string
+                            type: array
+                          values:
+                            items:
+                              type: string
+                            type: array
+                        required:
+                        - file
+                        - key
+                        type: object
+                      type: array
+                    pullRequest:
+                      minimum: 0.0
+                      type: integer
+                  required:
+                  - pullRequest
+                  type: object
+                nullable: true
+                type: array
               research:
                 nullable: true
                 type: string
@@ -2053,6 +2088,7 @@ spec:
                 - TrialFailed
                 - Inconclusive
                 - Unneeded
+                - Repeated
                 - Draft
                 - Open
                 - Merged
