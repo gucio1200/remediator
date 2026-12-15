@@ -16,6 +16,7 @@ use octocrab::{EncodingKey, GitHubError, Octocrab};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tracing::warn;
 
 use super::{Checks, Draft, Forge, Merged, MergedFile, PullRequestState, PullState, Refused, Release};
 use crate::api::{PullRequestRef, RepositorySpec};
@@ -24,6 +25,7 @@ use crate::tools::repo::{self, Files};
 
 const MAX_ARCHIVE: usize = 256 * 1024 * 1024;
 const READY: &str = "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }";
+const LABEL: &str = "remediator";
 const REVERT: &str = "mutation($id: ID!, $title: String!, $body: String!) { revertPullRequest(input: {pullRequestId: $id, title: $title, body: $body}) { revertPullRequest { number url headRefOid } } }";
 const REFUSING_GRAPHQL_ERRORS: [&str; 3] = ["FORBIDDEN", "NOT_FOUND", "UNPROCESSABLE"];
 const ATTEMPTS: u32 = 4;
@@ -226,6 +228,21 @@ impl GitHub {
     }
 
     async fn upsert_pull(&self, draft: &Draft, found: Option<PullRequest>) -> Result<PullRequest> {
+        let pull = self.write_pull(draft, found).await?;
+        if !labelled(&pull) {
+            self.label(pull.number).await;
+        }
+        Ok(pull)
+    }
+
+    async fn label(&self, number: u64) {
+        let added = retried!(format!("label PR #{number}"), self.client.issues(&self.owner, &self.name).add_labels(number, &[LABEL.to_string()]));
+        if let Err(error) = added {
+            warn!(number, error = %format!("{error:#}"), "the pull request got no {LABEL} label");
+        }
+    }
+
+    async fn write_pull(&self, draft: &Draft, found: Option<PullRequest>) -> Result<PullRequest> {
         let pulls = self.client.pulls(&self.owner, &self.name);
         match found {
             Some(pull) if pull.title.as_deref() == Some(draft.title.as_str()) && pull.body.as_deref() == Some(draft.body.as_str()) => Ok(pull),
@@ -382,6 +399,7 @@ impl Forge for GitHub {
         let data = self.graphql(&format!("revert PR #{number}"), REVERT, json!({"id": id, "title": title, "body": body})).await?;
         let created = &data["revertPullRequest"]["revertPullRequest"];
         let reverting = created["number"].as_u64().with_context(|| format!("GitHub did not return the revert of PR #{number}"))?;
+        self.label(reverting).await;
         Ok(PullRequestRef {
             number: reverting,
             url: created["url"].as_str().unwrap_or_default().to_string(),
@@ -744,6 +762,10 @@ fn status_result(state: &str) -> Checks {
     }
 }
 
+fn labelled(pull: &PullRequest) -> bool {
+    pull.labels.iter().flatten().any(|label| label.name == LABEL)
+}
+
 fn combine(results: &[Checks]) -> Checks {
     [Checks::Failure, Checks::Pending, Checks::Success].into_iter().find(|wanted| results.contains(wanted)).unwrap_or(Checks::None)
 }
@@ -828,7 +850,7 @@ mod tests {
     }
 
     fn pull_json(number: u64) -> String {
-        json!({"url": format!("https://api.github.com/repos/o/n/pulls/{number}"), "id": number, "number": number, "locked": false, "html_url": format!("https://github.com/o/n/pull/{number}"), "head": {"ref": "remediation/app", "sha": "abc"}, "base": {"ref": "main", "sha": "def"}}).to_string()
+        json!({"url": format!("https://api.github.com/repos/o/n/pulls/{number}"), "id": number, "number": number, "locked": false, "html_url": format!("https://github.com/o/n/pull/{number}"), "head": {"ref": "remediation/app", "sha": "abc"}, "base": {"ref": "main", "sha": "def"}, "labels": [{"id": 1, "node_id": "l1", "url": "https://api.github.com/repos/o/n/labels/remediator", "name": LABEL, "color": "5319e7", "default": false}]}).to_string()
     }
 
     async fn forge(responses: Vec<String>) -> GitHub {
@@ -851,6 +873,44 @@ mod tests {
 
     fn draft() -> Draft {
         Draft { branch: "remediation/app".into(), base: "abc".into(), title: "Bump app".into(), body: "Body".into(), ..Draft::default() }
+    }
+
+    #[tokio::test]
+    async fn operator_pull_requests_get_its_label() {
+        use crate::tools::endpoint::tests::reply;
+        let json = [("content-type", "application/json")];
+        let added = || reply("200 OK", &json, "[]");
+        let pull = |labels: Value| {
+            let mut pull: Value = serde_json::from_str(&pull_json(7)).unwrap();
+            pull["title"] = json!("Bump app");
+            pull["body"] = json!("Body");
+            pull["node_id"] = json!("p7");
+            pull["labels"] = labels;
+            pull
+        };
+        let found = |pull: Value| Some(serde_json::from_value::<PullRequest>(pull).unwrap());
+
+        let (github, requests) = recording(vec![reply("201 Created", &json, &pull(json!([])).to_string()), added()]).await;
+        assert_eq!(github.upsert_pull(&draft(), None).await.unwrap().number, 7);
+        assert_eq!(*requests.lock().unwrap(), ["POST /repos/o/n/pulls", "POST /repos/o/n/issues/7/labels"]);
+
+        let (github, requests) = recording(vec![added()]).await;
+        github.upsert_pull(&draft(), found(pull(json!([])))).await.unwrap();
+        assert_eq!(*requests.lock().unwrap(), ["POST /repos/o/n/issues/7/labels"]);
+
+        let labels = serde_json::from_str::<Value>(&pull_json(7)).unwrap()["labels"].clone();
+        let (github, requests) = recording(Vec::new()).await;
+        github.upsert_pull(&draft(), found(pull(labels))).await.unwrap();
+        assert!(requests.lock().unwrap().is_empty());
+
+        let refused = reply("403 Forbidden", &json, r#"{"message":"Resource not accessible by integration"}"#);
+        let (github, _) = recording(vec![refused]).await;
+        assert_eq!(github.upsert_pull(&draft(), found(pull(json!([])))).await.unwrap().number, 7);
+
+        let reverted = json!({"data": {"revertPullRequest": {"revertPullRequest": {"number": 9, "url": "https://github.com/o/n/pull/9", "headRefOid": "abc"}}}});
+        let (github, requests) = recording(vec![reply("200 OK", &json, &pull(json!([])).to_string()), reply("200 OK", &json, &reverted.to_string()), added()]).await;
+        assert_eq!(github.revert(7, "Revert it", "Body").await.unwrap().number, 9);
+        assert_eq!(*requests.lock().unwrap(), ["GET /repos/o/n/pulls/7", "POST /graphql", "POST /repos/o/n/issues/9/labels"]);
     }
 
     #[tokio::test]
