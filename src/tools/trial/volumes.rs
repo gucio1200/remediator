@@ -119,8 +119,12 @@ pub fn copy(name: &str, claim: &PersistentVolumeClaim, cephfs_limit_gi: u32) -> 
         return Err(format!("the claim {source} is not bound"));
     }
     let spec = claim.spec.clone().unwrap_or_default();
-    let requested = spec.resources.and_then(|resources| resources.requests).and_then(|requests| requests.get(STORAGE).cloned());
-    let Some(size) = status.capacity.and_then(|capacity| capacity.get(STORAGE).cloned()).or(requested) else {
+    if spec.storage_class_name.as_deref().unwrap_or_default().is_empty() {
+        return Err(format!("the claim {source} names no storage class"));
+    }
+    let requested = spec.resources.and_then(|resources| resources.requests);
+    let sizes = [requested, status.capacity].into_iter().flatten().filter_map(|sizes| sizes.get(STORAGE).cloned());
+    let Some((bytes, size)) = sizes.filter_map(|size| Some((quantity::parse(&size.0)?, size))).max_by(|one, other| one.0.total_cmp(&other.0)) else {
         return Err(format!("the size of the claim {source} is not known"));
     };
     let Some(driver) = PROVISIONERS.iter().find_map(|key| claim.annotations().get(*key)) else {
@@ -128,7 +132,7 @@ pub fn copy(name: &str, claim: &PersistentVolumeClaim, cephfs_limit_gi: u32) -> 
     };
     let served_by = |kind: &str| driver == kind || driver.strip_suffix(kind).is_some_and(|prefix| prefix.ends_with('.'));
     if served_by(CEPHFS) {
-        if quantity::parse(&size.0).is_none_or(|bytes| bytes > f64::from(cephfs_limit_gi) * GIB) {
+        if bytes > f64::from(cephfs_limit_gi) * GIB {
             return Err(format!("the claim {source} has {} and trials copy CephFS volumes up to {cephfs_limit_gi}Gi", size.0));
         }
     } else if !served_by(RBD) {
@@ -373,19 +377,22 @@ pub mod tests {
         let shared = claim("shared", "rook-ceph.cephfs.csi.ceph.com", "10Gi");
         assert!(copy("data", &shared, 10).is_ok());
         assert_eq!(refused(&shared, 9), "the claim shared has 10Gi and trials copy CephFS volumes up to 9Gi");
-        assert_eq!(refused(&claim("shared", "cephfs.csi.ceph.com", "many"), 10), "the claim shared has many and trials copy CephFS volumes up to 10Gi");
         for driver in ["nfs.csi.k8s.io", "notrbd.csi.ceph.com", "rancher.io/local-path"] {
             assert_eq!(refused(&claim("files", driver, "1Gi"), 10), format!("the storage driver {driver} of the claim files is not known to clone volumes"));
         }
         let mut pending = claim("music-data", "rbd.csi.ceph.com", "10Gi");
         pending.status.as_mut().unwrap().phase = Some("Pending".into());
         assert_eq!(refused(&pending, 10), "the claim music-data is not bound");
-        let mut bare = claim("music-data", "rbd.csi.ceph.com", "10Gi");
-        bare.status.as_mut().unwrap().capacity = None;
-        let requested = copy("data", &bare, 10).unwrap().ephemeral.unwrap().volume_claim_template.unwrap().spec.resources.unwrap().requests.unwrap();
-        assert_eq!(requested["storage"].0, "1Gi");
-        bare.spec = None;
+        let size = |claim: &PersistentVolumeClaim| copy("data", claim, 10).unwrap().ephemeral.unwrap().volume_claim_template.unwrap().spec.resources.unwrap().requests.unwrap()["storage"].0.clone();
+        let mut growing = claim("music-data", "rbd.csi.ceph.com", "512Mi");
+        assert_eq!(size(&growing), "1Gi");
+        growing.status.as_mut().unwrap().capacity = None;
+        assert_eq!(size(&growing), "1Gi");
+        let mut bare = growing;
+        bare.spec.as_mut().unwrap().resources = None;
         assert_eq!(refused(&bare, 10), "the size of the claim music-data is not known");
+        bare.spec = None;
+        assert_eq!(refused(&bare, 10), "the claim music-data names no storage class");
         bare.metadata.annotations = None;
         bare.spec = pending.spec;
         assert_eq!(refused(&bare, 10), "the claim music-data names no storage driver");

@@ -1,5 +1,6 @@
 {{- $trial := "remediation.gucio1200.github.io/trial" }}
 {{- $role := "remediation.gucio1200.github.io/trial-role" }}
+{{- $copies := include "remediator.trialCopies" . }}
 {{- if and (include "remediator.trials" .) .Values.trials.admissionPolicy.enabled }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -49,8 +50,8 @@ spec:
       message: Trial pods go through the scheduler
     - expression: "!has(object.spec.ephemeralContainers) && (!has(object.spec.resourceClaims) || size(object.spec.resourceClaims) == 0)"
       message: Trial pods take no ephemeral containers or resource claims
-    - expression: "variables.volumes.all(volume, has(volume.configMap) || has(volume.secret) || has(volume.projected) || has(volume.downwardAPI) || has(volume.emptyDir) || has(volume.image))"
-      message: Trial pods only mount config maps, secrets, projected, downward API, emptyDir and image volumes
+    - expression: "variables.volumes.all(volume, has(volume.configMap) || has(volume.secret) || has(volume.projected) || has(volume.downwardAPI) || has(volume.emptyDir) || has(volume.image){{ if $copies }} || (has(volume.nfs) && has(volume.nfs.readOnly) && volume.nfs.readOnly) || (has(volume.ephemeral) && has(volume.ephemeral.volumeClaimTemplate) && has(volume.ephemeral.volumeClaimTemplate.spec.dataSource) && volume.ephemeral.volumeClaimTemplate.spec.dataSource.kind == 'PersistentVolumeClaim'){{ end }})"
+      message: Trial pods only mount config maps, secrets, projected, downward API, emptyDir and image volumes{{ if $copies }}, read-only NFS and copies of claims{{ end }}
     - expression: "variables.containers.all(container, !has(container.securityContext) || !has(container.securityContext.privileged) || !container.securityContext.privileged)"
       message: Trial pods must not run privileged containers
     - expression: "variables.containers.all(container, !has(container.securityContext) || !has(container.securityContext.capabilities) || !has(container.securityContext.capabilities.add) || container.securityContext.capabilities.add.all(capability, capability in variables.added))"
@@ -71,7 +72,7 @@ spec:
   validationActions:
     - Deny
 {{- end }}
-{{- if and (include "remediator.trials" .) .Values.trials.networkPolicy.enabled (.Capabilities.APIVersions.Has "cilium.io/v2/CiliumClusterwideNetworkPolicy") }}
+{{- if include "remediator.trialsIsolated" . }}
 ---
 apiVersion: cilium.io/v2
 kind: CiliumClusterwideNetworkPolicy
