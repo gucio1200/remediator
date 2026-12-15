@@ -875,6 +875,9 @@ spec:
               seed:
                 nullable: true
                 type: string
+              sources:
+                nullable: true
+                type: string
               unobservedSince:
                 nullable: true
                 type: string
@@ -1206,6 +1209,9 @@ spec:
                     type: object
                 type: object
               evidenceHash:
+                nullable: true
+                type: string
+              filesHash:
                 nullable: true
                 type: string
               locations:
@@ -2034,12 +2040,14 @@ spec:
                 default: Pending
                 enum:
                 - Pending
+                - Outdated
                 - Gated
                 - Blocked
                 - DryRun
                 - Trialing
                 - TrialFailed
                 - Inconclusive
+                - Unneeded
                 - Draft
                 - Open
                 - Merged
@@ -2068,6 +2076,9 @@ spec:
                 - url
                 type: object
               retryAt:
+                nullable: true
+                type: string
+              sources:
                 nullable: true
                 type: string
               trials:

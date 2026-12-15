@@ -25,9 +25,13 @@ use crate::tools::{sanitize, trial, yamledit};
 
 pub mod audit;
 pub mod ladder;
+pub mod node_defaults;
 pub mod provenance;
 
 const APP_TEMPLATE: &str = "app-template";
+const WORKLOAD_TITLE: &str = "Set the security context of ";
+const RELEASE_TITLE: &str = "Harden the Helm values of ";
+const CORRECTION_TITLE: &str = "Correct the run-as ids of ";
 const PLACEHOLDER: &str = "YOUR_VALUE";
 const RUNTIME_DEFAULT: &str = "RuntimeDefault";
 const CONTAINER_LISTS: [&str; 3] = ["containers", "initContainers", "ephemeralContainers"];
@@ -361,9 +365,9 @@ fn release_rendered(name: &str, option: &RemediationOption, decision: Option<&De
     }
     ensure!(sanitize::name(name), "the name {} cannot be published", prompt::clip(name, 80));
     let title = if changes.iter().all(|change| correction(change, &option.changes).is_some()) {
-        format!("Correct the run-as ids of {name}")
+        format!("{CORRECTION_TITLE}{name}")
     } else {
-        format!("Harden the Helm values of {name}")
+        format!("{RELEASE_TITLE}{name}")
     };
     Ok(Rendered { title, body: release_body(name, &changes, &option.changes)?, changes, ..Rendered::default() })
 }
@@ -463,7 +467,7 @@ fn rendered(workload: &str, option: &RemediationOption, decision: Option<&Decisi
         prompt::check_change(change, option)?;
     }
     ensure!(sanitize::name(workload), "the workload name {} cannot be published", prompt::clip(workload, 80));
-    Ok(Rendered { title: format!("Set the security context of {workload}"), body: body(workload, &changes)?, changes, ..Rendered::default() })
+    Ok(Rendered { title: format!("{WORKLOAD_TITLE}{workload}"), body: body(workload, &changes)?, changes, ..Rendered::default() })
 }
 
 fn body(workload: &str, changes: &[ValueChange]) -> anyhow::Result<String> {

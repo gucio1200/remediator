@@ -12,14 +12,14 @@ use anyhow::{Context as _, Result};
 use sha2::{Digest, Sha256};
 
 use crate::api::{
-    Evidence, Finding, RemediationOption, RemediationPolicy, Research, ResearchStatus, RuntimeFacts, StepPhase, Target, TargetType, WorkloadFacts,
+    Evidence, Finding, Location, RemediationOption, RemediationPolicy, Research, ResearchStatus, RuntimeFacts, StepPhase, Target, TargetType, WorkloadFacts,
     WorkloadRef,
 };
 use crate::context::Context;
 use crate::modules::actions::Input;
 use crate::tools::engine::{PATCHED_SUFFIX, upstream_of};
 use crate::tools::image::ImageRef;
-use crate::tools::repo;
+use crate::tools::repo::{self, Files};
 use crate::tools::scan::gone;
 
 const ADVISORIES: usize = 25;
@@ -108,11 +108,17 @@ pub async fn investigate(ctx: &Context, research: &Research) -> Result<ResearchS
         message: Some(message(target.kind, clean, options.len(), locations.len(), &notes)),
         evidence_hash: Some(evidence_hash(&evidence, &options)),
         option_count: count(options.len()),
+        files_hash: files_hash(&snapshot.files, &locations),
         locations,
         options,
         evidence,
         ..ResearchStatus::default()
     })
+}
+
+pub(crate) fn files_hash(files: &Files, locations: &[Location]) -> Option<String> {
+    let charts = locations.iter().filter_map(|location| location.chart.as_ref()?.source_path.as_deref());
+    repo::fingerprint(files, locations.iter().map(|location| location.path.as_str()).chain(charts).filter(|path| !path.is_empty()))
 }
 
 fn failed(message: impl Into<String>) -> ResearchStatus {
