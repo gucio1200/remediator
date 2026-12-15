@@ -172,7 +172,8 @@ async fn audit(args: &[String]) -> Result<()> {
             println!("change    {} [{}] {} = {}", change.file, change.document.as_deref().unwrap_or("-"), change.key, change.value);
         }
         for allowed in &found.allowed {
-            println!("allowed   {:?} {} {}", allowed.scope, allowed.file, allowed.key);
+            let id = allowed.run_as_id.map(|id| format!(" runAsId={id}")).unwrap_or_default();
+            println!("allowed   {:?} {} {}{id}", allowed.scope, allowed.file, allowed.key);
         }
         for concern in &found.concerns {
             println!("concern   {concern}");

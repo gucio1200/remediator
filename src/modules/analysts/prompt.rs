@@ -21,7 +21,7 @@ const SYSTEM_PATHS: [&str; 3] = ["/dev", "/proc", "/sys"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Allowed {
     Exactly(&'static str),
-    Id,
+    RunAs(Option<u32>),
     Capability,
     DropList,
     MountPath,
@@ -31,9 +31,9 @@ impl Allowed {
     fn accepts(self, value: &str) -> bool {
         match self {
             Allowed::Exactly(expected) => value == expected,
-            Allowed::Id => {
-                !value.starts_with('0') && value.bytes().all(|byte| byte.is_ascii_digit()) && value.parse::<u32>().is_ok_and(|id| (1..=MAX_ID).contains(&id))
-            }
+            Allowed::RunAs(id) => id.is_some_and(|id| {
+                !value.starts_with('0') && value.bytes().all(|byte| byte.is_ascii_digit()) && value.parse::<u32>().is_ok_and(|found| (1..=MAX_ID).contains(&found) && found == id)
+            }),
             Allowed::Capability => capability(value),
             Allowed::DropList => value.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).is_some_and(|items| {
                 let names: Vec<&str> = items.split(',').map(str::trim).collect();
@@ -43,13 +43,14 @@ impl Allowed {
         }
     }
 
-    fn describe(self) -> &'static str {
+    fn describe(self) -> String {
         match self {
-            Allowed::Exactly(expected) => expected,
-            Allowed::Id => "a numeric id from 1",
-            Allowed::Capability => "one capability name",
-            Allowed::DropList => "a list of capability names with ALL",
-            Allowed::MountPath => "an absolute path outside /dev, /proc and /sys",
+            Allowed::Exactly(expected) => expected.to_string(),
+            Allowed::RunAs(Some(id)) => format!("{id}, the id the evidence gives for this key"),
+            Allowed::RunAs(None) => "an id from evidence, and the evidence gives none for this key".to_string(),
+            Allowed::Capability => "one capability name".to_string(),
+            Allowed::DropList => "a list of capability names with ALL".to_string(),
+            Allowed::MountPath => "an absolute path outside /dev, /proc and /sys".to_string(),
         }
     }
 }
@@ -161,7 +162,7 @@ fn within(change: &ValueChange, allowed_keys: &[AllowedKey]) -> anyhow::Result<(
                 None => continue,
             }
         };
-        let Some(rule) = scoped(allowed.scope, rest) else {
+        let Some(rule) = scoped(allowed.scope, rest, allowed.run_as_id) else {
             continue;
         };
         if rule.accepts(value) {
@@ -172,7 +173,7 @@ fn within(change: &ValueChange, allowed_keys: &[AllowedKey]) -> anyhow::Result<(
     bail!(refusal.unwrap_or_else(|| format!("{key} is not a security context or persistence setting the analyst may change")))
 }
 
-fn scoped(scope: KeyScope, rest: &str) -> Option<Allowed> {
+fn scoped(scope: KeyScope, rest: &str, run_as_id: Option<u32>) -> Option<Allowed> {
     let parts: Vec<(&str, &str)> = if rest.is_empty() { Vec::new() } else { rest.split('.').map(|part| part.find('[').map_or((part, ""), |at| part.split_at(at))).collect() };
     let names: Vec<&str> = parts.iter().map(|(name, _)| *name).collect();
     let last = parts.last().map_or("", |(_, brackets)| *brackets);
@@ -183,8 +184,8 @@ fn scoped(scope: KeyScope, rest: &str) -> Option<Allowed> {
         KeyScope::Persistence => persistence(&parts),
         KeyScope::PodSecurityContext | KeyScope::CommonSecurityContext if plain => match names.as_slice() {
             ["runAsNonRoot"] | ["enabled"] => Some(Allowed::Exactly("true")),
-            ["runAsUser" | "runAsGroup"] => Some(Allowed::Id),
-            ["fsGroup"] if scope == KeyScope::PodSecurityContext => Some(Allowed::Id),
+            ["runAsUser" | "runAsGroup"] => Some(Allowed::RunAs(run_as_id)),
+            ["fsGroup"] if scope == KeyScope::PodSecurityContext => Some(Allowed::RunAs(run_as_id)),
             ["seccompProfile", "type"] => Some(Allowed::Exactly("RuntimeDefault")),
             _ => None,
         },
@@ -203,7 +204,7 @@ fn scoped(scope: KeyScope, rest: &str) -> Option<Allowed> {
             match names.as_slice() {
                 ["allowPrivilegeEscalation" | "privileged"] => Some(Allowed::Exactly("false")),
                 ["readOnlyRootFilesystem" | "runAsNonRoot"] | ["enabled"] => Some(Allowed::Exactly("true")),
-                ["runAsUser" | "runAsGroup"] => Some(Allowed::Id),
+                ["runAsUser" | "runAsGroup"] => Some(Allowed::RunAs(run_as_id)),
                 ["seccompProfile", "type"] => Some(Allowed::Exactly("RuntimeDefault")),
                 ["capabilities", "add"] => Some(Allowed::Exactly("[]")),
                 _ => None,
@@ -256,7 +257,7 @@ fn setting(key: &str) -> Option<Allowed> {
     let allowed = match names.as_slice() {
         [.., "securityContext", "allowPrivilegeEscalation" | "privileged"] => Allowed::Exactly("false"),
         [.., "securityContext", "readOnlyRootFilesystem" | "runAsNonRoot"] => Allowed::Exactly("true"),
-        [.., "securityContext", "runAsUser" | "runAsGroup"] => Allowed::Id,
+        [.., "securityContext", "runAsUser" | "runAsGroup"] => Allowed::RunAs(None),
         [.., "securityContext", "capabilities", "drop"] => {
             return match last {
                 "" => Some(Allowed::DropList),
@@ -368,8 +369,8 @@ fn system(policy: &RemediationPolicy) -> String {
         format!("- Choose Exception only when no fix exists and runtime evidence shows the vulnerable packages are not loaded; then set exceptionDays to at most {days} and write a justification."),
         format!("- Only an option with requiresAnalyst takes changes: propose concrete changes limited to that option's files, which must be location paths, at most {MAX_CHANGES} of them. key is a dot path such as spec.values.securityContext.runAsNonRoot, with [N] for a list item by position, [name=x] for the list item named x and a trailing [+] to append to a list. value is the new YAML value as text, at most {MAX_VALUE} characters. document is null unless the option's own changes name one. Every other option gets an empty changes list."),
         "- When the chosen option lists its own changes and no allowedKeys, use only those changes and copy each one you keep with its file, document, key and value unchanged.".to_string(),
-        "- When the chosen option lists allowedKeys, a render of the chart proved that each of those keys controls a setting. Keep any of the option's own changes unchanged and add changes only below an allowed key, in its file and document: below a ContainerSecurityContext key allowPrivilegeEscalation false, privileged false, readOnlyRootFilesystem true, runAsNonRoot true, runAsUser and runAsGroup a numeric id from 1, seccompProfile.type RuntimeDefault, capabilities.drop a list that contains ALL, capabilities.add [] and enabled true; below a PodSecurityContext key runAsNonRoot true, runAsUser, runAsGroup and fsGroup a numeric id from 1, seccompProfile.type RuntimeDefault and enabled true; below a CommonSecurityContext key, which the chart copies into both the pod and its containers, the same without fsGroup; a PodField key itself false; below a Persistence key <name>.type emptyDir and the mount fields below; below a NetworkPolicy key enabled true. Set readOnlyRootFilesystem, capabilities and seccompProfile only where the runtime facts and the notes show the workload does not need what they take away.".to_string(),
-        "- Otherwise change only these settings and only to these values: securityContext allowPrivilegeEscalation false, privileged false, readOnlyRootFilesystem true, runAsNonRoot true, runAsUser and runAsGroup a numeric id from 1, capabilities.drop a list that contains ALL or one capability name appended with [+], capabilities.add [], seccompProfile.type RuntimeDefault; automountServiceAccountToken, hostNetwork, hostPID and hostIPC false; persistence.<name>.type emptyDir and, for globalMounts[N] or advancedMounts.<controller>.<container>[N] of a persistence entry, path an absolute path and readOnly true. Never set a whole mapping.".to_string(),
+        "- When the chosen option lists allowedKeys, a render of the chart proved that each of those keys controls a setting. Keep any of the option's own changes unchanged and add changes only below an allowed key, in its file and document: below a ContainerSecurityContext key allowPrivilegeEscalation false, privileged false, readOnlyRootFilesystem true, runAsNonRoot true, runAsUser and runAsGroup the key's runAsId, seccompProfile.type RuntimeDefault, capabilities.drop a list that contains ALL, capabilities.add [] and enabled true; below a PodSecurityContext key runAsNonRoot true, runAsUser, runAsGroup and fsGroup the key's runAsId, seccompProfile.type RuntimeDefault and enabled true; below a CommonSecurityContext key, which the chart copies into both the pod and its containers, the same without fsGroup; a PodField key itself false; below a Persistence key <name>.type emptyDir and the mount fields below; below a NetworkPolicy key enabled true. runAsId comes from the rendered runAsUser or the numeric USER of the image; a key without runAsId takes no runAsUser, runAsGroup or fsGroup, and the notes say why. Set readOnlyRootFilesystem, capabilities and seccompProfile only where the runtime facts and the notes show the workload does not need what they take away.".to_string(),
+        "- Otherwise change only these settings and only to these values: securityContext allowPrivilegeEscalation false, privileged false, readOnlyRootFilesystem true, runAsNonRoot true, capabilities.drop a list that contains ALL or one capability name appended with [+], capabilities.add [], seccompProfile.type RuntimeDefault; automountServiceAccountToken, hostNetwork, hostPID and hostIPC false; persistence.<name>.type emptyDir and, for globalMounts[N] or advancedMounts.<controller>.<container>[N] of a persistence entry, path an absolute path and readOnly true. Never set a whole mapping.".to_string(),
         "- risk is how likely the change is to break the workload: Low, Medium or High.".to_string(),
         "- breakingChanges lists the breaking changes from the release notes that affect this target.".to_string(),
         "- summary is one short English sentence for a status column.".to_string(),
@@ -463,6 +464,7 @@ fn option_facts(option: &RemediationOption, budget: &Budget) -> Value {
             "document": allowed.document,
             "key": allowed.key,
             "scope": allowed.scope,
+            "runAsId": allowed.run_as_id,
         })).collect::<Vec<_>>(),
     })
 }
@@ -860,8 +862,6 @@ mod tests {
             ("spec.values.controllers.app.containers.app.securityContext.privileged", "false"),
             ("spec.values.controllers.app.containers.app.securityContext.readOnlyRootFilesystem", "true"),
             ("spec.values.controllers.app.pod.securityContext.runAsNonRoot", "true"),
-            ("spec.values.controllers.app.pod.securityContext.runAsUser", "568"),
-            ("spec.template.spec.securityContext.runAsGroup", "2147483647"),
             ("spec.values.securityContext.capabilities.drop", "[ALL]"),
             ("spec.values.securityContext.capabilities.drop", "[NET_RAW, ALL]"),
             ("spec.template.spec.containers[name=app].securityContext.capabilities.drop[+]", "NET_RAW"),
@@ -899,6 +899,8 @@ mod tests {
             ("spec.values.securityContext.allowPrivilegeEscalation", "true"),
             ("spec.values.securityContext.allowPrivilegeEscalation", "\"false\""),
             ("spec.values.securityContext.runAsNonRoot", "false"),
+            ("spec.values.controllers.app.pod.securityContext.runAsUser", "568"),
+            ("spec.template.spec.securityContext.runAsGroup", "2147483647"),
             ("spec.values.securityContext.runAsUser", "0"),
             ("spec.values.securityContext.runAsUser", "007"),
             ("spec.values.securityContext.runAsUser", "+5"),
@@ -931,13 +933,13 @@ mod tests {
 
     #[test]
     fn chart_proven_keys_open_upstream_layouts() {
-        let allowed = |key: &str, scope: KeyScope| AllowedKey { file: VALUES.into(), document: Some("HelmRelease/loki".into()), key: key.into(), scope };
+        let allowed = |key: &str, scope: KeyScope| AllowedKey { file: VALUES.into(), document: Some("HelmRelease/loki".into()), key: key.into(), scope, run_as_id: None };
         let mut offering = option("harden-review:seccomp", ActionKind::Hardening, true, 15);
         offering.changes = vec![ValueChange { document: Some("HelmRelease/loki".into()), value: "RuntimeDefault".into(), ..change("spec.values.loki.podSecurityContext.seccompProfile.type") }];
         offering.allowed_keys = vec![
             allowed("spec.values.loki.containerSecurityContext", KeyScope::ContainerSecurityContext),
             allowed("spec.values.gateway.containerSecurityContext", KeyScope::ContainerSecurityContext),
-            allowed("spec.values.loki.podSecurityContext", KeyScope::PodSecurityContext),
+            AllowedKey { run_as_id: Some(10001), ..allowed("spec.values.loki.podSecurityContext", KeyScope::PodSecurityContext) },
             allowed("spec.values.containerSecurityContext", KeyScope::ContainerSecurityContext),
             allowed("spec.values.serviceAccount.automountServiceAccountToken", KeyScope::PodField),
             allowed("spec.values.networkPolicy", KeyScope::NetworkPolicy),
@@ -975,6 +977,9 @@ mod tests {
             ("spec.values.loki.containerSecurityContext.capabilities.add", "[NET_ADMIN]"),
             ("spec.values.loki.podSecurityContext.runAsUser", "0"),
             ("spec.values.loki.podSecurityContext.fsGroup", "root"),
+            ("spec.values.loki.podSecurityContext.fsGroup", "1000"),
+            ("spec.values.loki.podSecurityContext.runAsGroup", "010001"),
+            ("spec.values.loki.containerSecurityContext.runAsGroup", "10001"),
             ("spec.values.serviceAccount.automountServiceAccountToken", "true"),
             ("spec.values.networkPolicy.enabled", "false"),
             ("spec.values.loki.podSecurityContext.seccompProfile.type", "Unconfined"),
@@ -1009,7 +1014,48 @@ mod tests {
         let prompt: Value = serde_json::from_str(&request.prompt).unwrap();
         assert_eq!(prompt["options"][0]["allowedKeys"][0]["key"], "spec.values.loki.containerSecurityContext");
         assert_eq!(prompt["options"][0]["allowedKeys"][0]["scope"], "ContainerSecurityContext");
+        assert_eq!(prompt["options"][0]["allowedKeys"][2]["runAsId"], 10001);
+        assert!(request.system.contains("the key's runAsId") && !request.system.contains("a numeric id from 1"), "{}", request.system);
         assert!(request.system.contains("allowedKeys"));
+    }
+
+    #[test]
+    fn ids_below_allowed_keys_come_from_evidence() {
+        let key = |key: &str, scope: KeyScope, run_as_id: Option<u32>| AllowedKey { file: VALUES.into(), document: None, key: key.into(), scope, run_as_id };
+        let mut offering = option("harden-review:root-group", ActionKind::Hardening, true, 15);
+        offering.allowed_keys = vec![
+            key("spec.values.containerSecurityContext", KeyScope::ContainerSecurityContext, Some(65532)),
+            key("spec.values.securityContext", KeyScope::PodSecurityContext, Some(65532)),
+            key("spec.values.operator.containerSecurityContext", KeyScope::ContainerSecurityContext, Some(1000)),
+            key("spec.values.app.securityContext", KeyScope::ContainerSecurityContext, None),
+        ];
+        let check = |key: &str, value: &str| check_change(&ValueChange { value: value.into(), ..change(key) }, &offering).err().map(|error| format!("{error:#}"));
+        for (key, value) in [
+            ("spec.values.containerSecurityContext.runAsUser", "65532"),
+            ("spec.values.containerSecurityContext.runAsGroup", "65532"),
+            ("spec.values.securityContext.fsGroup", "65532"),
+            ("spec.values.operator.containerSecurityContext.runAsGroup", "1000"),
+        ] {
+            assert_eq!(check(key, value), None, "{key} = {value}");
+        }
+        assert_eq!(
+            check("spec.values.containerSecurityContext.runAsGroup", "1000").as_deref(),
+            Some("spec.values.containerSecurityContext.runAsGroup accepts only 65532, the id the evidence gives for this key, not 1000")
+        );
+        assert_eq!(
+            check("spec.values.operator.containerSecurityContext.runAsGroup", "65532").as_deref(),
+            Some("spec.values.operator.containerSecurityContext.runAsGroup accepts only 1000, the id the evidence gives for this key, not 65532")
+        );
+        assert_eq!(
+            check("spec.values.app.securityContext.runAsGroup", "65532").as_deref(),
+            Some("spec.values.app.securityContext.runAsGroup accepts only an id from evidence, and the evidence gives none for this key, not 65532")
+        );
+        for (key, value) in [("spec.values.securityContext.fsGroup", "0"), ("spec.values.securityContext.runAsUser", "065532"), ("spec.values.securityContext.runAsUser", "+65532")] {
+            assert!(check(key, value).is_some_and(|text| text.contains(" accepts only 65532")), "{key} = {value}");
+        }
+        let free = option("hardening", ActionKind::Hardening, true, 2);
+        let error = check_change(&ValueChange { value: "568".into(), ..change("spec.values.controllers.app.pod.securityContext.runAsUser") }, &free).unwrap_err();
+        assert!(format!("{error:#}").contains("the evidence gives none"), "{error:#}");
     }
 
     #[test]

@@ -205,6 +205,7 @@ pub async fn audit_release(
             audit::Loaded { values: found.release.merged(), renderers }
         })
     };
+    let images = audit::RegistryImages::new();
     let subject = audit::Subject {
         files,
         release,
@@ -217,6 +218,7 @@ pub async fn audit_release(
         scope,
         seccomp_default,
         trial,
+        images: &images,
     };
     audit::audit(&helm, &subject).await
 }
@@ -1830,16 +1832,19 @@ spec:
         assert!(rendered("web", &options[1], Some(&decision)).is_err());
         decision.changes = options[1].changes.clone();
         assert!(rendered("web", &options[1], Some(&decision)).unwrap().body.ends_with("Solution:\n- Set `allowPrivilegeEscalation` to `false`"));
-        decision.changes.push(ValueChange { key: container_key("app", "runAsUser"), value: "568".into(), ..options[1].changes[0].clone() });
+        decision.changes.push(ValueChange { key: container_key("app", "runAsNonRoot"), value: "true".into(), ..options[1].changes[0].clone() });
         assert!(rendered("web", &options[1], Some(&decision)).is_err());
         let free = RemediationOption { changes: Vec::new(), ..options[1].clone() };
         let analysed = rendered("web", &free, Some(&decision)).unwrap();
-        assert!(analysed.body.ends_with("Solution:\n- Set `allowPrivilegeEscalation` to `false`\n- Set `runAsUser` to `568`"));
-        for value in [PLACEHOLDER, "0", "568 @octocat"] {
+        assert!(analysed.body.ends_with("Solution:\n- Set `allowPrivilegeEscalation` to `false`\n- Set `runAsNonRoot` to `true`"), "{}", analysed.body);
+        for value in [PLACEHOLDER, "0", "true @octocat"] {
             decision.changes[1].value = value.into();
             assert!(rendered("web", &free, Some(&decision)).is_err(), "{value}");
         }
-        decision.changes[1].value = "568".into();
+        let invented = ValueChange { key: container_key("app", "runAsUser"), value: "568".into(), ..options[1].changes[0].clone() };
+        let error = rendered("web", &free, Some(&Decision { changes: vec![decision.changes[0].clone(), invented], ..decision.clone() })).unwrap_err();
+        assert!(format!("{error:#}").contains("the evidence gives none"), "{error:#}");
+        decision.changes[1].value = "true".into();
         assert!(rendered("Web <b>", &free, Some(&decision)).is_err());
         decision.changes[0].value = "true".into();
         assert!(rendered("web", &options[1], Some(&decision)).is_err());

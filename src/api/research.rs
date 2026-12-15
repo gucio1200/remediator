@@ -138,6 +138,8 @@ pub struct AllowedKey {
     pub document: Option<String>,
     pub key: String,
     pub scope: KeyScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as_id: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
