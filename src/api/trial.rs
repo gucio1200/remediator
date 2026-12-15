@@ -1,0 +1,111 @@
+use kube::CustomResource;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::common::WorkloadRef;
+
+#[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[kube(
+    group = "remediation.gucio1200.github.io",
+    version = "v1alpha1",
+    kind = "Trial",
+    namespaced,
+    shortname = "rtrial",
+    category = "remediator",
+    status = "TrialStatus",
+    printcolumn = r#"{"name":"Candidate","type":"string","jsonPath":".spec.candidate"}"#,
+    printcolumn = r#"{"name":"Workload","type":"string","jsonPath":".spec.workload.name"}"#,
+    printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#,
+    printcolumn = r#"{"name":"Reason","type":"string","jsonPath":".status.reason"}"#,
+    printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#
+)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialSpec {
+    pub remediation: String,
+    pub proposal: String,
+    pub candidate: String,
+    pub workload: WorkloadRef,
+    #[schemars(schema_with = "pod_spec")]
+    pub control_pod: Value,
+    #[schemars(schema_with = "pod_spec")]
+    pub candidate_pod: Value,
+    pub timeout_seconds: u32,
+    pub ready_seconds: u32,
+}
+
+fn pod_spec(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({"type": "object", "x-kubernetes-preserve-unknown-fields": true})
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TrialPhase {
+    #[default]
+    Pending,
+    Running,
+    Passed,
+    Failed,
+    Inconclusive,
+}
+
+impl TrialPhase {
+    pub fn settled(self) -> bool {
+        matches!(self, TrialPhase::Passed | TrialPhase::Failed | TrialPhase::Inconclusive)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+pub enum PodOutcome {
+    #[default]
+    Waiting,
+    Healthy,
+    Completed,
+    Crashed,
+    NotReady,
+    Unscheduled,
+    Blocked,
+    Missing,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialPod {
+    pub name: String,
+    #[serde(default)]
+    pub outcome: PodOutcome,
+    #[serde(default)]
+    pub scheduled: bool,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_to_ready: Option<u32>,
+    #[serde(default)]
+    pub restarts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminated: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub permission_errors: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excerpts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_generation: Option<i64>,
+    #[serde(default)]
+    pub phase: TrialPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<TrialPod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<TrialPod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+}

@@ -89,6 +89,9 @@ pub trait Forge: Send + Sync {
     async fn contains(&self, _sha: &str, _ancestor: &str) -> anyhow::Result<bool> {
         anyhow::bail!("this repository provider cannot compare commits")
     }
+    async fn close(&self, number: u64, _comment: &str) -> anyhow::Result<()> {
+        anyhow::bail!("this repository provider cannot close PR #{number}")
+    }
 }
 
 pub async fn build(ctx: &Context, policy: &RemediationPolicy) -> anyhow::Result<Arc<dyn Forge>> {

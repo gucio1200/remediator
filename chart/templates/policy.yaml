@@ -1,4 +1,8 @@
 {{- with .Values.policy }}
+{{- $spec := deepCopy . }}
+{{- if not (include "remediator.trials" $) }}
+{{- $_ := set $spec "trial" (merge (dict "enabled" false) (get $spec "trial" | default (dict))) }}
+{{- end }}
 apiVersion: remediation.gucio1200.github.io/v1alpha1
 kind: RemediationPolicy
 metadata:
@@ -6,5 +10,5 @@ metadata:
   labels:
     {{- include "remediator.labels" $ | nindent 4 }}
 spec:
-  {{- toYaml . | nindent 2 }}
+  {{- toYaml $spec | nindent 2 }}
 {{- end }}

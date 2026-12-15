@@ -11,7 +11,7 @@ use crate::modules::platforms::flux::{Release, dotted, pointer};
 use crate::tools::posture::{self, Check, ContainerEvidence, Gap, Posture, RUNTIME_DEFAULT, Workload};
 use crate::tools::render::{self, LocalChart};
 use crate::tools::repo::Files;
-use crate::tools::yamledit;
+use crate::tools::{trial, yamledit};
 
 pub const POST_RENDERERS: &str = "spec.postRenderers[+]";
 const MAX_PROBES: usize = 60;
@@ -199,6 +199,7 @@ pub struct Subject<'a> {
     pub api_addresses: Option<&'a [String]>,
     pub scope: Option<&'a str>,
     pub seccomp_default: bool,
+    pub trial: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -441,7 +442,7 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
         }
         return Ok(audit);
     }
-    let mut plan = decide(&baseline, subject.evidence, subject.api_addresses, subject.seccomp_default);
+    let mut plan = decide(&baseline, subject.evidence, subject.api_addresses, subject.seccomp_default, subject.trial);
     let mut merged = chart.defaults().clone();
     merge(&mut merged, &loaded.values);
     let persistence = persistence_probe(&mut renderer, &loaded.values, &baseline, chart.defaults()).await;
@@ -528,10 +529,14 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
     Ok(audit)
 }
 
-fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, api: Option<&[String]>, seccomp_default: bool) -> Plan {
+fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, api: Option<&[String]>, seccomp_default: bool, tried: bool) -> Plan {
     let mut plan = Plan::default();
     for workload in &rendered.workloads {
         let key = workload.key();
+        if tried && let Some(reason) = trial::pod_spec(&workload.pod).ok().and_then(|spec| trial::untrialable(&spec)) {
+            plan.concerns.entry((key.clone(), None)).or_default().push(format!("{key} cannot be tried in the cluster: {reason}"));
+            continue;
+        }
         let profiles = evidence.get(&key);
         let mut seen = Vec::new();
         for container in workload.containers() {
@@ -1561,6 +1566,22 @@ async fn verify(renderer: &Renderer<'_>, context: &Context<'_>, bundle: &Bundle)
     if violations.is_empty() { Ok(after) } else { Err(violations) }
 }
 
+pub fn rewrite_patch(value: &str, edit: impl FnOnce(&mut Map<String, Value>) -> bool) -> Option<String> {
+    let renderer: Value = serde_saphyr::from_str(value).ok()?;
+    let patch = renderer.pointer("/kustomize/patches/0")?;
+    let target = patch.get("target")?;
+    let kind = target.get("kind")?.as_str()?;
+    let mut body: Value = serde_json::from_str(patch.get("patch")?.as_str()?).ok()?;
+    let pod = posture::pod_path(kind).iter().try_fold(&mut body, |node, step| node.get_mut(*step))?.as_object_mut()?;
+    if !edit(pod) {
+        return None;
+    }
+    let text = serde_json::to_string(&body).ok()?;
+    let target = serde_json::to_string(target).ok()?;
+    let value = format!("{{kustomize: {{patches: [{{target: {target}, patch: '{text}'}}]}}}}");
+    (value.chars().count() <= PATCH_LIMIT && !text.contains('\'')).then_some(value)
+}
+
 pub fn describe_patch(value: &str) -> Option<(String, String, Vec<String>)> {
     let renderer: Value = serde_saphyr::from_str(value).ok()?;
     let patch = renderer.pointer("/kustomize/patches/0")?;
@@ -1739,6 +1760,7 @@ mod tests {
             api_addresses: Some(&addresses),
             scope: None,
             seccomp_default,
+            trial: true,
         };
         audit(chart, &subject).await.expect("the audit runs")
     }

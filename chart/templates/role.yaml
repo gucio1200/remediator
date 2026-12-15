@@ -15,6 +15,7 @@ rules:
       - proposals
       - remediations
       - researches
+      - trials
       - verifications
     verbs:
       - create
@@ -41,6 +42,7 @@ rules:
       - remediationpolicies/status
       - remediations/status
       - researches/status
+      - trials/status
       - verifications/status
     verbs:
       - get
@@ -48,6 +50,7 @@ rules:
   - apiGroups:
       - remediation.gucio1200.github.io
     resources:
+      - proposals/finalizers
       - remediations/finalizers
     verbs:
       - update

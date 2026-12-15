@@ -6,6 +6,7 @@ mod policy;
 mod proposal;
 mod remediation;
 mod research;
+mod trial;
 mod verification;
 
 pub use analysis::*;
@@ -16,6 +17,7 @@ pub use policy::*;
 pub use proposal::*;
 pub use remediation::*;
 pub use research::*;
+pub use trial::*;
 pub use verification::*;
 
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
@@ -25,6 +27,8 @@ pub const MANAGER: &str = "remediator";
 pub const LABEL_REMEDIATION: &str = "remediation.gucio1200.github.io/remediation";
 pub const LABEL_TARGET: &str = "remediation.gucio1200.github.io/target";
 pub const LABEL_SOURCE: &str = "remediation.gucio1200.github.io/source";
+pub const LABEL_TRIAL: &str = "remediation.gucio1200.github.io/trial";
+pub const LABEL_TRIAL_ROLE: &str = "remediation.gucio1200.github.io/trial-role";
 
 pub fn crds() -> Vec<CustomResourceDefinition> {
     vec![
@@ -35,6 +39,7 @@ pub fn crds() -> Vec<CustomResourceDefinition> {
         Analysis::crd(),
         Patch::crd(),
         Proposal::crd(),
+        Trial::crd(),
         Verification::crd(),
     ]
     .into_iter()
@@ -71,7 +76,7 @@ mod tests {
     fn crds_have_no_unsigned_formats() {
         let text = serde_json::to_string(&crds()).unwrap();
         assert!(!text.contains("\"uint"));
-        assert_eq!(crds().len(), 8);
+        assert_eq!(crds().len(), 9);
         assert!(crds().iter().all(|crd| crd.spec.group == "remediation.gucio1200.github.io"));
     }
 }

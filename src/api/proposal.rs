@@ -3,6 +3,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::common::{ActionKind, FileChange, GateCheck, Replacement, ValueChange};
+use super::trial::TrialPhase;
 
 #[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[kube(
@@ -17,6 +18,7 @@ use super::common::{ActionKind, FileChange, GateCheck, Replacement, ValueChange}
     printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#,
     printcolumn = r#"{"name":"PR","type":"integer","jsonPath":".status.pullRequest.number"}"#,
     printcolumn = r#"{"name":"Checks","type":"string","jsonPath":".status.pullRequest.checks"}"#,
+    printcolumn = r#"{"name":"Candidate","type":"string","priority":1,"jsonPath":".status.candidate"}"#,
     printcolumn = r#"{"name":"Title","type":"string","jsonPath":".spec.title"}"#,
     printcolumn = r#"{"name":"URL","type":"string","priority":1,"jsonPath":".status.pullRequest.url"}"#,
     printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#
@@ -40,6 +42,62 @@ pub struct ProposalSpec {
     pub revert_of: Option<u64>,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub candidate: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<Candidate>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Candidate {
+    pub name: String,
+    pub body: String,
+    #[serde(default)]
+    pub replacements: Vec<Replacement>,
+    #[serde(default)]
+    pub changes: Vec<ValueChange>,
+    #[serde(default)]
+    pub files: Vec<FileChange>,
+}
+
+pub const DEFAULT_CANDIDATE: &str = "change";
+
+impl ProposalSpec {
+    pub fn candidate_name(&self) -> &str {
+        if self.candidate.is_empty() { DEFAULT_CANDIDATE } else { &self.candidate }
+    }
+
+    pub fn candidates(&self) -> Vec<Candidate> {
+        let top = Candidate {
+            name: self.candidate_name().to_string(),
+            body: self.body.clone(),
+            replacements: self.replacements.clone(),
+            changes: self.changes.clone(),
+            files: self.files.clone(),
+        };
+        std::iter::once(top).chain(self.fallbacks.iter().cloned()).collect()
+    }
+
+    pub fn with_candidate(&self, candidate: &Candidate) -> ProposalSpec {
+        ProposalSpec {
+            candidate: candidate.name.clone(),
+            body: candidate.body.clone(),
+            replacements: candidate.replacements.clone(),
+            changes: candidate.changes.clone(),
+            files: candidate.files.clone(),
+            fallbacks: Vec::new(),
+            ..self.clone()
+        }
+    }
+
+    pub fn promoted(&self, name: &str) -> Option<ProposalSpec> {
+        let candidates = self.candidates();
+        let position = candidates.iter().position(|candidate| candidate.name == name).filter(|position| *position > 0)?;
+        let mut rest = candidates.into_iter().skip(position);
+        let top = rest.next()?;
+        Some(ProposalSpec { fallbacks: rest.collect(), ..self.with_candidate(&top) })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -49,6 +107,9 @@ pub enum ProposalPhase {
     Gated,
     Blocked,
     DryRun,
+    Trialing,
+    TrialFailed,
+    Inconclusive,
     Draft,
     Open,
     Merged,
@@ -85,7 +146,22 @@ pub struct ProposalStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<PullRequestRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trials: Vec<TrialResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialResult {
+    pub candidate: String,
+    pub workload: String,
+    pub trial: String,
+    pub phase: TrialPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }

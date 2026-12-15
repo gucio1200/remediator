@@ -1,0 +1,96 @@
+{{- $trial := "remediation.gucio1200.github.io/trial" }}
+{{- $role := "remediation.gucio1200.github.io/trial-role" }}
+{{- if and (include "remediator.trials" .) .Values.trials.admissionPolicy.enabled }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "remediator.fullname" . }}-trial-pods
+  labels:
+    {{- include "remediator.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods
+  matchConditions:
+    - name: remediator
+      expression: request.userInfo.username == "system:serviceaccount:{{ .Release.Namespace }}:{{ include "remediator.serviceAccountName" . }}"
+  variables:
+    - name: labels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: containers
+      expression: "object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])"
+    - name: volumes
+      expression: "has(object.spec.volumes) ? object.spec.volumes : []"
+    - name: native
+      expression: "['cpu', 'memory', 'ephemeral-storage']"
+    - name: added
+      expression: "['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'SETGID', 'SETUID', 'NET_BIND_SERVICE', 'CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_FOWNER', 'CAP_SETGID', 'CAP_SETUID', 'CAP_NET_BIND_SERVICE']"
+  validations:
+    - expression: "'{{ $trial }}' in variables.labels && '{{ $role }}' in variables.labels && variables.labels['{{ $role }}'] in ['control', 'candidate']"
+      message: The remediator only creates trial pods with the trial and role labels
+    - expression: "has(object.spec.restartPolicy) && object.spec.restartPolicy == 'Never'"
+      message: Trial pods must not restart
+    - expression: "has(object.spec.activeDeadlineSeconds) && object.spec.activeDeadlineSeconds > 0 && object.spec.activeDeadlineSeconds <= 7200"
+      message: Trial pods need an activeDeadlineSeconds of at most two hours
+    - expression: "has(object.spec.automountServiceAccountToken) && !object.spec.automountServiceAccountToken"
+      message: Trial pods must not mount a service account token
+    - expression: "!(has(object.spec.hostNetwork) && object.spec.hostNetwork) && !(has(object.spec.hostPID) && object.spec.hostPID) && !(has(object.spec.hostIPC) && object.spec.hostIPC)"
+      message: Trial pods must not share host namespaces
+    - expression: "!has(object.spec.nodeName) || object.spec.nodeName == ''"
+      message: Trial pods go through the scheduler
+    - expression: "!has(object.spec.ephemeralContainers) && (!has(object.spec.resourceClaims) || size(object.spec.resourceClaims) == 0)"
+      message: Trial pods take no ephemeral containers or resource claims
+    - expression: "variables.volumes.all(volume, has(volume.configMap) || has(volume.secret) || has(volume.projected) || has(volume.downwardAPI) || has(volume.emptyDir) || has(volume.image))"
+      message: Trial pods only mount config maps, secrets, projected, downward API, emptyDir and image volumes
+    - expression: "variables.containers.all(container, !has(container.securityContext) || !has(container.securityContext.privileged) || !container.securityContext.privileged)"
+      message: Trial pods must not run privileged containers
+    - expression: "variables.containers.all(container, !has(container.securityContext) || !has(container.securityContext.capabilities) || !has(container.securityContext.capabilities.add) || container.securityContext.capabilities.add.all(capability, capability in variables.added))"
+      message: Trial pods only add the capabilities a container needs to start
+    - expression: "variables.containers.all(container, !has(container.ports) || container.ports.all(port, !has(port.hostPort) || port.hostPort == 0))"
+      message: Trial pods must not bind host ports
+    - expression: "variables.containers.all(container, !has(container.volumeDevices) && (!has(container.resources) || ((!has(container.resources.limits) || container.resources.limits.all(name, name in variables.native || name.startsWith('hugepages-'))) && (!has(container.resources.requests) || container.resources.requests.all(name, name in variables.native || name.startsWith('hugepages-'))))))"
+      message: Trial pods must not ask for devices or extended resources
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "remediator.fullname" . }}-trial-pods
+  labels:
+    {{- include "remediator.labels" . | nindent 4 }}
+spec:
+  policyName: {{ include "remediator.fullname" . }}-trial-pods
+  validationActions:
+    - Deny
+{{- end }}
+{{- if and (include "remediator.trials" .) .Values.trials.networkPolicy.enabled (.Capabilities.APIVersions.Has "cilium.io/v2/CiliumClusterwideNetworkPolicy") }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: {{ include "remediator.fullname" . }}-trial-pods
+  labels:
+    {{- include "remediator.labels" . | nindent 4 }}
+spec:
+  description: Trial pods reach nothing and only take kubelet probes
+  endpointSelector:
+    matchExpressions:
+      - key: {{ $trial }}
+        operator: Exists
+  enableDefaultDeny:
+    ingress: true
+    egress: true
+  ingress:
+    - fromEntities:
+        - host
+  egress:
+    - {}
+{{- end }}

@@ -14,6 +14,7 @@ use tracing::{info, warn};
 
 use crate::api::*;
 use crate::context::{Context, Error, child_meta, current, now};
+use crate::controllers::proposal::trials::{self, Outcome};
 use crate::flow::{self, Trigger};
 use crate::metrics::{DecisionLabels, ReasonLabel, TransitionLabels};
 use crate::modules::actions::{self, Input};
@@ -557,6 +558,8 @@ impl<'a> Orchestrator<'a> {
                 labels: Vec::new(),
                 revert_of: None,
                 dry_run,
+                candidate: rendered.candidate,
+                fallbacks: rendered.fallbacks,
             },
             status: None,
         };
@@ -627,8 +630,17 @@ impl<'a> Orchestrator<'a> {
                 return self.restart(format!("The change did not pass the checks: {reason}")).await;
             }
             ProposalPhase::DryRun => self.settle(policy, Phase::DryRun, format!("Would open: {}", proposal.spec.title)),
+            ProposalPhase::TrialFailed => {
+                self.reject(&self.chosen());
+                self.settle(policy, Phase::Waiting, format!("No pull request: {reason}"));
+            }
+            ProposalPhase::Inconclusive => self.settle(policy, Phase::Waiting, format!("No pull request: {reason}")),
             ProposalPhase::Draft | ProposalPhase::Open => {
                 let pull = number.map(|number| format!("PR #{number}")).unwrap_or_else(|| "PR".into());
+                if let Some(note) = self.switch(policy, findings, &proposal, &status).await? {
+                    self.transition(Phase::Proposed, format!("{pull}: {note}"));
+                    return Ok(None);
+                }
                 let state = if status.phase == ProposalPhase::Draft { "waits for checks" } else { "is ready for review" };
                 if self.phase() != Phase::Proposed {
                     self.announce(format!("{pull} opened: {}", proposal.spec.title), vec![format!("Remediation {}", self.name)]);
@@ -689,10 +701,82 @@ impl<'a> Orchestrator<'a> {
         Ok(None)
     }
 
+    async fn switch(&mut self, policy: &RemediationPolicy, findings: &[Finding], proposal: &Proposal, status: &ProposalStatus) -> Result<Option<String>> {
+        let spec = &proposal.spec;
+        if !policy.spec.trial.enabled || spec.dry_run || spec.revert_of.is_some() {
+            return Ok(None);
+        }
+        let current = status.candidate.clone().unwrap_or_else(|| spec.candidate_name().to_string());
+        let records: Vec<TrialResult> = status.trials.iter().filter(|record| record.candidate == current).cloned().collect();
+        if !matches!(trials::combine(&records), Outcome::Failed(_)) {
+            return Ok(None);
+        }
+        let next = spec.candidates().into_iter().skip_while(|candidate| candidate.name != current).nth(1);
+        let switched = match next {
+            Some(next) => spec.promoted(&next.name),
+            None if spec.candidate.is_empty() && spec.fallbacks.is_empty() => self.laddered(policy, findings, spec).await?,
+            None => None,
+        };
+        let Some(switched) = switched else {
+            return Ok(None);
+        };
+        let note = format!("candidate {current} failed its trial in the cluster, trying {}", switched.candidate_name());
+        self.ctx.apply(&Proposal { metadata: child_meta(self.remediation, &self.name), spec: switched, status: None }).await?;
+        Ok(Some(note))
+    }
+
+    async fn laddered(&self, policy: &RemediationPolicy, findings: &[Finding], spec: &ProposalSpec) -> Result<Option<ProposalSpec>> {
+        let Some(decided) = self.status.decision.clone() else {
+            return Ok(None);
+        };
+        let Some((research, option, choice)) = self.stored(&decided).await? else {
+            return Ok(None);
+        };
+        let Some(module) = actions::find(option.action) else {
+            return Ok(None);
+        };
+        let decision = match choice {
+            Choice::Analyst(decision, _) => Some(*decision),
+            Choice::Fallback(_) => None,
+        };
+        let snapshot = self.ctx.snapshot(policy).await?;
+        let status = research.status.clone().unwrap_or_default();
+        let input = Input {
+            ctx: self.ctx,
+            policy,
+            name: &self.name,
+            target: &self.remediation.spec.target,
+            findings,
+            snapshot: &snapshot,
+            locations: &status.locations,
+            evidence: &status.evidence,
+            rejected: &self.status.rejected,
+        };
+        let Ok(rendered) = module.render(&input, &option, decision.as_ref()).await else {
+            return Ok(None);
+        };
+        if rendered.fallbacks.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ProposalSpec {
+            title: rendered.title,
+            body: rendered.body,
+            replacements: rendered.replacements,
+            changes: rendered.changes,
+            files: rendered.files,
+            candidate: rendered.candidate,
+            fallbacks: rendered.fallbacks,
+            ..spec.clone()
+        }))
+    }
+
     async fn clear_failed_proposal(&self, name: &str) -> Result<()> {
         let api = self.ctx.api::<Proposal>();
         if let Some(existing) = api.get_opt(name).await? {
-            let failed = existing.status.as_ref().is_some_and(|status| status.phase == ProposalPhase::Failed && current(&existing, status.observed_generation));
+            let failed = existing
+                .status
+                .as_ref()
+                .is_some_and(|status| matches!(status.phase, ProposalPhase::Failed | ProposalPhase::Inconclusive) && current(&existing, status.observed_generation));
             if failed {
                 api.delete(name, &DeleteParams::default()).await?;
             }

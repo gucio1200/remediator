@@ -7,21 +7,23 @@ use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams};
 use serde_json::Value;
 use serde_saphyr::granit_parser::{Event, Parser};
+use tracing::info;
 
 use super::{ActionModule, Input, Rendered};
 use crate::api::{
-    ActionKind, Decision, Evidence, FailedControl, Finding, FindingType, FixPath, Location, LocationForm, ObjectRef, RemediationOption, RuntimeFacts, TargetType, ValueChange,
+    ActionKind, Candidate, Decision, Evidence, FailedControl, Finding, FindingType, FixPath, Location, LocationForm, ObjectRef, RemediationOption, RuntimeFacts, TargetType, ValueChange,
     WorkloadRef,
 };
 use crate::context::Context;
 use crate::modules::analysts::prompt;
 use crate::modules::platforms::flux;
 use crate::research::runtime;
-use crate::tools::posture::Check;
+use crate::tools::posture::{self, Check};
 use crate::tools::repo::Files;
-use crate::tools::{sanitize, yamledit};
+use crate::tools::{sanitize, trial, yamledit};
 
 pub mod audit;
+pub mod ladder;
 
 const APP_TEMPLATE: &str = "app-template";
 const PLACEHOLDER: &str = "YOUR_VALUE";
@@ -83,6 +85,12 @@ impl ActionModule for Hardening {
                 return Ok(options);
             }
         }
+        if input.policy.spec.trial.enabled
+            && let Some(reason) = untrialable(input.ctx, workload).await
+        {
+            info!(workload = %workload.name, namespace = %workload.namespace, "no hardening option: the pod cannot be tried in the cluster: {reason}");
+            return Ok(Vec::new());
+        }
         let mut live = None;
         if needs_container_names(&controls) {
             live = live_workload(input.ctx, workload).await.ok().flatten().map(|object| object.data);
@@ -103,15 +111,33 @@ impl ActionModule for Hardening {
     }
 
     async fn render(&self, input: &Input<'_>, option: &RemediationOption, decision: Option<&Decision>) -> anyhow::Result<Rendered> {
-        if let Some(release) = input.target.release.as_ref() {
-            return release_rendered(&release.name, option, decision);
+        let (name, release) = match (input.target.release.as_ref(), input.target.workload.as_ref()) {
+            (Some(release), _) => (release.name.as_str(), true),
+            (None, Some(workload)) => (workload.name.as_str(), !option.allowed_keys.is_empty() || option.changes.iter().any(|change| change.key == audit::POST_RENDERERS)),
+            (None, None) => return Err(anyhow!("the remediation has no workload target")),
+        };
+        let strict = if release { release_rendered(name, option, decision)? } else { rendered(name, option, decision)? };
+        if !input.policy.spec.trial.enabled {
+            return Ok(strict);
         }
-        let workload = input.target.workload.as_ref().ok_or_else(|| anyhow!("the remediation has no workload target"))?;
-        if !option.allowed_keys.is_empty() || option.changes.iter().any(|change| change.key == audit::POST_RENDERERS) {
-            return release_rendered(&workload.name, option, decision);
-        }
-        rendered(&workload.name, option, decision)
+        let describe = |changes: &[ValueChange]| if release { release_body(name, changes) } else { body(name, changes) };
+        Ok(laddered(strict, &input.snapshot.files, describe))
     }
+}
+
+fn laddered(strict: Rendered, files: &Files, describe: impl Fn(&[ValueChange]) -> anyhow::Result<String>) -> Rendered {
+    let fallbacks = ladder::rungs(&strict.changes, files)
+        .into_iter()
+        .skip(1)
+        .filter_map(|rung| Some(Candidate { name: rung.name.into(), body: describe(&rung.changes).ok()?, changes: rung.changes, ..Candidate::default() }))
+        .collect();
+    Rendered { candidate: ladder::STRICT.into(), fallbacks, ..strict }
+}
+
+async fn untrialable(ctx: &Context, workload: &WorkloadRef) -> Option<String> {
+    let object = live_workload(ctx, workload).await.ok().flatten()?;
+    let pod = posture::pod_path(&workload.kind).iter().try_fold(&object.data, |node, step| node.get(step))?;
+    trial::pod_spec(pod).ok().and_then(|spec| trial::untrialable(&spec))
 }
 
 fn helm_owner(locations: &[Location]) -> Option<&ObjectRef> {
@@ -132,7 +158,7 @@ async fn release_options(input: &Input<'_>) -> anyhow::Result<Vec<RemediationOpt
     let workloads: BTreeSet<WorkloadRef> = input.findings.iter().flat_map(|finding| finding.spec.workloads.iter().cloned()).collect();
     let evidence = collect_evidence(&input.ctx.client, workloads.iter()).await;
     let addresses = api_server_addresses(&input.ctx.client).await.ok();
-    let found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), None, input.policy.spec.sources.seccomp_default).await?;
+    let found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), None, input.policy.spec.sources.seccomp_default, input.policy.spec.trial.enabled).await?;
     Ok(audit_options(&reference.name, &found))
 }
 
@@ -142,7 +168,7 @@ async fn scoped_options(input: &Input<'_>, owner: &ObjectRef, workload: &Workloa
     let evidence = collect_evidence(&input.ctx.client, std::iter::once(workload)).await;
     let addresses = api_server_addresses(&input.ctx.client).await.ok();
     let scope = format!("{}/{}", workload.kind, workload.name);
-    let found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), Some(&scope), input.policy.spec.sources.seccomp_default).await?;
+    let found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), Some(&scope), input.policy.spec.sources.seccomp_default, input.policy.spec.trial.enabled).await?;
     ensure!(!found.workloads.is_empty(), "the chart renders no {scope}");
     Ok(audit_options(&workload.name, &found))
 }
@@ -165,6 +191,7 @@ pub async fn audit_release(
     addresses: Option<&[String]>,
     scope: Option<&str>,
     seccomp_default: bool,
+    trial: bool,
 ) -> anyhow::Result<audit::Audit> {
     let release = &resolved.found.release;
     let chart = release.chart.as_ref().with_context(|| format!("the chart of HelmRelease {} is not known", release.owner.name))?;
@@ -189,6 +216,7 @@ pub async fn audit_release(
         api_addresses: addresses,
         scope,
         seccomp_default,
+        trial,
     };
     audit::audit(&helm, &subject).await
 }

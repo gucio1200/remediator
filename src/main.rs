@@ -155,7 +155,7 @@ async fn audit(args: &[String]) -> Result<()> {
             }
         }
         let seccomp_default = args.iter().any(|arg| arg == "--seccomp-default");
-        let found = match hardening::audit_release(&resolved, &files, &evidence, addresses.as_deref(), None, seccomp_default).await {
+        let found = match hardening::audit_release(&resolved, &files, &evidence, addresses.as_deref(), None, seccomp_default, true).await {
             Ok(found) => found,
             Err(error) => {
                 println!("failed    {error:#}");
