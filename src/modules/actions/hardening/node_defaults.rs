@@ -9,26 +9,29 @@ const SECURITY_CONTEXT: &str = "securityContext";
 
 pub fn without_seccomp(spec: &ProposalSpec) -> Option<ProposalSpec> {
     let candidates = spec.candidates();
+    let trimmed: Vec<Candidate> = candidates.iter().map(|candidate| trimmed(&spec.title, candidate)).collect();
+    if trimmed == candidates {
+        return Some(spec.clone());
+    }
     let mut kept: Vec<Candidate> = Vec::new();
-    for candidate in &candidates {
-        let changes: Vec<ValueChange> = candidate.changes.iter().filter_map(unprofiled).collect();
-        let candidate = if changes == candidate.changes {
-            candidate.clone()
-        } else {
-            let body = described(&spec.title, &changes).unwrap_or_else(|| candidate.body.clone());
-            Candidate { body, changes, ..candidate.clone() }
-        };
+    for candidate in trimmed {
         let empty = candidate.changes.is_empty() && candidate.replacements.is_empty() && candidate.files.is_empty();
         if !empty && !kept.iter().any(|known| same(known, &candidate)) {
             kept.push(candidate);
         }
     }
-    if kept == candidates {
-        return Some(spec.clone());
-    }
     let mut kept = kept.into_iter();
     let top = kept.next()?;
     Some(ProposalSpec { fallbacks: kept.collect(), ..spec.with_candidate(&top) })
+}
+
+fn trimmed(title: &str, candidate: &Candidate) -> Candidate {
+    let changes: Vec<ValueChange> = candidate.changes.iter().filter_map(unprofiled).collect();
+    if changes == candidate.changes {
+        return candidate.clone();
+    }
+    let body = described(title, &changes).unwrap_or_else(|| candidate.body.clone());
+    Candidate { body, changes, ..candidate.clone() }
 }
 
 pub fn profiled(spec: &ProposalSpec) -> bool {
@@ -162,5 +165,9 @@ mod tests {
         let first = set(&format!("{SIDECAR}.readOnlyRootFilesystem"), "true");
         let ladder = spec(vec![first.clone()], vec![candidate("minimal", vec![set(&format!("{SIDECAR}.capabilities.drop[+]"), "NET_RAW")])]);
         assert_eq!(without_seccomp(&ladder).unwrap().candidates(), ladder.candidates());
+        let revert = ProposalSpec { title: "Revert \"Harden the Helm values of loki\"".into(), revert_of: Some(7), ..ProposalSpec::default() };
+        assert_eq!(without_seccomp(&revert).unwrap().candidates(), revert.candidates());
+        assert!(!profiled(&revert) && !profiled(&workload) && !profiled(&ladder));
+        assert!(profiled(&spec(vec![set(&format!("{SIDECAR}.seccompProfile.type"), "RuntimeDefault"), first], Vec::new())));
     }
 }
