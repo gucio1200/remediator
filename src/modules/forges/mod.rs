@@ -72,6 +72,12 @@ pub struct Merged {
     pub files: Vec<MergedFile>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Closed {
+    pub declined: bool,
+    pub files: Vec<MergedFile>,
+}
+
 #[derive(Debug)]
 pub struct Refused(pub String);
 
@@ -109,6 +115,12 @@ pub trait Forge: Send + Sync {
     }
     async fn merged(&self, _branch: &str, _paths: &[String]) -> anyhow::Result<Vec<Merged>> {
         anyhow::bail!("this repository provider cannot read merged pull requests")
+    }
+    async fn unmerged(&self, branch: &str) -> anyhow::Result<Vec<u64>> {
+        Err(Refused(format!("this repository provider cannot list the closed pull requests of {branch}")).into())
+    }
+    async fn closed(&self, _branch: &str, number: u64, _withdrawals: &[&str]) -> anyhow::Result<Option<Closed>> {
+        Err(Refused(format!("this repository provider cannot read what closed PR #{number} changed")).into())
     }
 }
 

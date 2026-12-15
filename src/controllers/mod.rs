@@ -2,6 +2,7 @@ pub mod analysis;
 pub mod patch;
 pub mod policy;
 pub mod proposal;
+mod rejections;
 pub mod remediation;
 pub mod research;
 pub mod sources;

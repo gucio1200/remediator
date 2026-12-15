@@ -18,13 +18,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::warn;
 
-use super::{Checks, Draft, Forge, Merged, MergedFile, PullRequestState, PullState, Refused, Release};
+use super::{Checks, Closed, Draft, Forge, Merged, MergedFile, PullRequestState, PullState, Refused, Release};
 use crate::api::{PullRequestRef, RepositorySpec};
 use crate::context::Context;
 use crate::tools::repo::{self, Files};
 
 const MAX_ARCHIVE: usize = 256 * 1024 * 1024;
 const READY: &str = "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }";
+const CLOSING: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { timelineItems(last: 50, itemTypes: [ISSUE_COMMENT, CLOSED_EVENT]) { nodes { __typename ... on IssueComment { body } ... on ClosedEvent { actor { __typename } } } } } } }";
 const LABEL: &str = "remediator";
 const REVERT: &str = "mutation($id: ID!, $title: String!, $body: String!) { revertPullRequest(input: {pullRequestId: $id, title: $title, body: $body}) { revertPullRequest { number url headRefOid } } }";
 const REFUSING_GRAPHQL_ERRORS: [&str; 3] = ["FORBIDDEN", "NOT_FOUND", "UNPROCESSABLE"];
@@ -170,21 +171,31 @@ impl GitHub {
         bail!("list the open pull requests: there are more than {} open pull requests", PULL_PAGES * u32::from(PULLS_PER_PAGE))
     }
 
-    async fn merged_pulls(&self, branch: &str) -> Result<Vec<PullRequest>> {
+    async fn closed_pulls(&self, branch: &str) -> Result<Vec<PullRequest>> {
         let mut pulls = Vec::new();
         for number in 1..=PULL_PAGES {
             let mut page = retried!(
-                format!("list the merged pull requests of {branch}"),
+                format!("list the closed pull requests of {branch}"),
                 self.client.pulls(&self.owner, &self.name).list().state(State::Closed).head(format!("{}:{branch}", self.owner)).per_page(PULLS_PER_PAGE).page(number).send()
             )?;
             pulls.append(&mut page.items);
             if page.next.is_none() {
-                pulls.retain(|pull| pull.merged_at.is_some() && own_branch(pull.head.label.as_deref(), &pull.head.ref_field, &self.owner, branch));
+                pulls.retain(|pull| own_branch(pull.head.label.as_deref(), &pull.head.ref_field, &self.owner, branch));
                 pulls.sort_by_key(|pull| (pull.merged_at, pull.number));
                 return Ok(pulls);
             }
         }
-        bail!("list the merged pull requests of {branch}: there are more than {} closed pull requests", PULL_PAGES * u32::from(PULLS_PER_PAGE))
+        bail!("list the closed pull requests of {branch}: there are more than {}", PULL_PAGES * u32::from(PULLS_PER_PAGE))
+    }
+
+    async fn declined(&self, number: u64, withdrawals: &[&str]) -> Result<bool> {
+        let variables = json!({"owner": self.owner, "name": self.name, "number": number});
+        let data = self.graphql(&format!("read who closed PR #{number}"), CLOSING, variables).await?;
+        let items = data.pointer("/repository/pullRequest/timelineItems/nodes").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let closing = items.iter().rposition(|item| item["__typename"] == "ClosedEvent").unwrap_or(items.len());
+        let by_bot = items.get(closing).is_some_and(|event| event["actor"]["__typename"] == "Bot");
+        let mut comments = items[..closing].iter().rev().take_while(|item| item["__typename"] == "IssueComment").filter_map(|comment| comment["body"].as_str());
+        Ok(!by_bot && !comments.any(|comment| withdrawals.iter().any(|text| comment.starts_with(text))))
     }
 
     async fn changed_files(&self, number: u64) -> Result<Vec<ChangedFile>> {
@@ -218,12 +229,12 @@ impl GitHub {
 
     async fn merged_file(&self, pull: &PullRequest, changed: &ChangedFile) -> Result<MergedFile> {
         let (number, path) = (pull.number, &changed.filename);
-        let patch = changed.patch.as_deref().with_context(|| format!("PR #{number} shows no diff of {path}"))?;
+        let patch = changed.patch.as_deref().ok_or_else(|| Refused(format!("PR #{number} shows no diff of {path}")))?;
         let after = match changed.status.as_str() {
             "removed" => None,
             _ => Some(self.file_at(path, &pull.head.sha).await?),
         };
-        let before = unpatch(after.as_deref().unwrap_or_default(), patch).with_context(|| format!("the diff of {path} in PR #{number} does not match the file"))?;
+        let before = unpatch(after.as_deref().unwrap_or_default(), patch).ok_or_else(|| Refused(format!("the diff of {path} in PR #{number} does not match the file")))?;
         Ok(MergedFile { path: path.clone(), before: (changed.status != "added").then_some(before), after })
     }
 
@@ -452,7 +463,7 @@ impl Forge for GitHub {
 
     async fn merged(&self, branch: &str, paths: &[String]) -> Result<Vec<Merged>> {
         let mut merged = Vec::new();
-        for pull in self.merged_pulls(branch).await? {
+        for pull in self.closed_pulls(branch).await?.into_iter().filter(|pull| pull.merged_at.is_some()) {
             let mut files = Vec::new();
             for changed in self.changed_files(pull.number).await?.iter().filter(|changed| paths.contains(&changed.filename)) {
                 files.push(self.merged_file(&pull, changed).await?);
@@ -460,6 +471,26 @@ impl Forge for GitHub {
             merged.push(Merged { number: pull.number, merged_at: pull.merged_at.map(|at| at.to_string()).unwrap_or_default(), files });
         }
         Ok(merged)
+    }
+
+    async fn unmerged(&self, branch: &str) -> Result<Vec<u64>> {
+        Ok(self.closed_pulls(branch).await?.iter().filter(|pull| pull.merged_at.is_none()).map(|pull| pull.number).collect())
+    }
+
+    async fn closed(&self, branch: &str, number: u64, withdrawals: &[&str]) -> Result<Option<Closed>> {
+        let pull = retried!(format!("read PR #{number}"), self.client.pulls(&self.owner, &self.name).get(number))?;
+        let unmerged = matches!(pull.state, Some(IssueState::Closed)) && pull.merged_at.is_none();
+        if !unmerged || !own_branch(pull.head.label.as_deref(), &pull.head.ref_field, &self.owner, branch) {
+            return Ok(None);
+        }
+        if !self.declined(number, withdrawals).await? {
+            return Ok(Some(Closed::default()));
+        }
+        let mut files = Vec::new();
+        for changed in self.changed_files(number).await?.iter().filter(|changed| repo::relevant(&changed.filename, &self.prefix)) {
+            files.push(self.merged_file(&pull, changed).await?);
+        }
+        Ok(Some(Closed { declined: true, files }))
     }
 }
 
@@ -1127,5 +1158,94 @@ mod tests {
         .await;
         let error = github.merged("remediation/app", &["k8s/app/helmrelease.yaml".to_string()]).await.unwrap_err();
         assert_eq!(format!("{error:#}"), "the diff of k8s/app/helmrelease.yaml in PR #7 does not match the file");
+    }
+
+    fn timeline(items: &[Value]) -> String {
+        json!({"data": {"repository": {"pullRequest": {"timelineItems": {"nodes": items}}}}}).to_string()
+    }
+
+    fn commented(body: &str) -> Value {
+        json!({"__typename": "IssueComment", "body": body})
+    }
+
+    fn closed_by(actor: Value) -> Value {
+        json!({"__typename": "ClosedEvent", "actor": actor})
+    }
+
+    #[tokio::test]
+    async fn pull_requests_a_person_closed_bring_their_files_before_and_after() {
+        use crate::tools::endpoint::tests::reply;
+        let json = [("content-type", "application/json")];
+        let person = || closed_by(json!({"__typename": "User"}));
+        let files = json!([
+            {"filename": "README.md", "status": "modified", "patch": "@@ -1 +1 @@\n-a\n+b"},
+            {"filename": "k8s/app/helmrelease.yaml", "status": "modified", "patch": PATCH},
+            {"filename": "k8s/app/new.yaml", "status": "added", "patch": "@@ -0,0 +1 @@\n+a: 1"},
+        ]);
+        let (mut github, requests) = recording(vec![
+            reply("200 OK", &json, &closed(7, "o:remediation/app", None).to_string()),
+            reply("200 OK", &json, &timeline(&[person()])),
+            reply("200 OK", &json, &files.to_string()),
+            reply("200 OK", &[("content-type", "text/plain")], AFTER),
+            reply("200 OK", &[("content-type", "text/plain")], "a: 1\n"),
+        ])
+        .await;
+        github.prefix = "k8s/".into();
+        let changed = MergedFile { path: "k8s/app/helmrelease.yaml".into(), before: Some(BEFORE.into()), after: Some(AFTER.into()) };
+        let added = MergedFile { path: "k8s/app/new.yaml".into(), before: None, after: Some("a: 1\n".into()) };
+        assert_eq!(github.closed("remediation/app", 7, &[]).await.unwrap(), Some(Closed { declined: true, files: vec![changed, added] }));
+        let read = ["GET /repos/o/n/pulls/7", "POST /graphql", "GET /repos/o/n/pulls/7/files", "GET /repos/o/n/contents/k8s/app/helmrelease.yaml", "GET /repos/o/n/contents/k8s/app/new.yaml"];
+        assert_eq!(*requests.lock().unwrap(), read);
+
+        let mut reopened = closed(7, "o:remediation/app", None);
+        reopened["state"] = json!("open");
+        for other in [reopened, closed(7, "o:remediation/app", Some("2026-12-15T00:30:00Z")), closed(7, "o:remediation/other", None), closed(7, "someone:remediation/app", None)] {
+            let github = forge(vec![reply("200 OK", &json, &other.to_string())]).await;
+            assert_eq!(github.closed("remediation/app", 7, &[]).await.unwrap(), None, "{other}");
+        }
+
+        let hidden = json!([{"filename": "app.yaml", "status": "modified"}]);
+        let replies = vec![reply("200 OK", &json, &closed(7, "o:remediation/app", None).to_string()), reply("200 OK", &json, &timeline(&[person()])), reply("200 OK", &json, &hidden.to_string())];
+        let error = forge(replies).await.closed("remediation/app", 7, &[]).await.unwrap_err();
+        assert!(error.downcast_ref::<Refused>().is_some(), "{error:#}");
+        assert_eq!(format!("{error:#}"), "PR #7 shows no diff of app.yaml");
+    }
+
+    #[tokio::test]
+    async fn only_a_person_declines_a_pull_request() {
+        use crate::tools::endpoint::tests::reply;
+        let json = [("content-type", "application/json")];
+        let (person, bot) = (|| closed_by(json!({"__typename": "User"})), || closed_by(json!({"__typename": "Bot"})));
+        let (preview, withdrawal, reason) = (commented("### Preview"), commented("Nothing is left to change. Bye"), commented("Closing: the app needs this capability"));
+        let cases = [
+            (vec![preview.clone(), person()], true),
+            (vec![preview.clone(), reason, person(), preview.clone()], true),
+            (vec![withdrawal.clone(), bot(), person()], true),
+            (vec![person(), withdrawal.clone()], true),
+            (vec![closed_by(Value::Null)], true),
+            (Vec::new(), true),
+            (vec![withdrawal.clone(), bot(), preview.clone()], false),
+            (vec![person(), preview.clone(), bot()], false),
+            (vec![withdrawal, preview, person()], false),
+        ];
+        for (items, declined) in cases {
+            let replies = [closed(7, "o:remediation/app", None).to_string(), timeline(&items), "[]".into()].map(|body| reply("200 OK", &json, &body));
+            let read = forge(replies.to_vec()).await.closed("remediation/app", 7, &["Nothing is left to change"]).await.unwrap();
+            assert_eq!(read, Some(Closed { declined, files: Vec::new() }), "{items:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_pull_requests_of_the_branch_are_listed_without_the_merged_ones() {
+        use crate::tools::endpoint::tests::reply;
+        let pulls = json!([
+            closed(9, "o:remediation/app", None),
+            closed(8, "o:remediation/app", Some("2026-12-15T00:30:00Z")),
+            closed(7, "o:remediation/app", None),
+            closed(6, "someone:remediation/app", None),
+            closed(5, "o:revert-8-remediation/app", None),
+        ]);
+        let github = forge(vec![reply("200 OK", &[("content-type", "application/json")], &pulls.to_string())]).await;
+        assert_eq!(github.unmerged("remediation/app").await.unwrap(), [7, 9]);
     }
 }
