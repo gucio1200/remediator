@@ -26,6 +26,22 @@ rules:
     verbs:
       - get
       - list
+      - watch
+  {{- if include "remediator.trials" . }}
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - create
+      - delete
+  - apiGroups:
+      - ""
+    resources:
+      - pods/log
+    verbs:
+      - get
+  {{- end }}
   - apiGroups:
       - ""
     resources:

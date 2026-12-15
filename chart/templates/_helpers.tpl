@@ -91,3 +91,8 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 {{- $names | compact | uniq | sortAlpha | toJson }}
 {{- end }}
+
+{{- define "remediator.trials" -}}
+{{- $policy := dig "trial" "enabled" true (.Values.policy | default (dict)) }}
+{{- if and .Values.trials.enabled (ne (toString $policy) "false") }}true{{ end }}
+{{- end }}

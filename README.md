@@ -7,7 +7,7 @@ Every step is a custom resource, so `kubectl get` shows what it does and why.
 ## Flow
 
 ```text
-Finding -> Remediation -> Research -> Analysis -> Patch -> Proposal -> Verification
+Finding -> Remediation -> Research -> Analysis -> Patch -> Proposal -> Trial -> Verification
 ```
 
 | Step | What happens |
@@ -17,7 +17,8 @@ Finding -> Remediation -> Research -> Analysis -> Patch -> Proposal -> Verificat
 | Research | Evidence (scans, locations in the repository) and ranked options from the action modules. |
 | Analysis | Optional. An LLM analyst picks one researched option; without analysts the best-ranked option that needs no judgment is used. |
 | Patch | Only for an image patch: a Kubernetes Job runs Copa against a rootless BuildKit, pushes and signs the patched image, and the operator scans it before and after. |
-| Proposal | The gate re-applies the change on the latest base branch, checks it and opens the pull request (in dry run it only stores the diff). |
+| Proposal | The gate re-applies the change on the latest base branch, checks it and, once a trial passed, opens the pull request (in dry run it only stores the diff). |
+| Trial | The current pod and the changed pod run side by side in the workload's namespace, cut off from the network, and the change goes ahead only when the changed pod runs at least as well. A change that breaks the workload falls back to a weaker candidate, or opens no pull request. |
 | Verification | After the merge it waits for Flux or Argo CD to roll out the change and opens a revert pull request if the rollout fails. |
 
 Child resources share the Remediation's name, so `kubectl get research,analysis,proposal <name>` shows one target end to end.
@@ -62,7 +63,8 @@ Needs the Kubescape operator (vulnerability and configuration scans; container p
 | `kubectl get rpol` | The policy: ready, dry run, targets, open pull requests, waiting, failed and a message naming what is missing. |
 | `kubectl get rem` | One line per target: phase, chosen action, pull request number and a plain-English message. `-o wide` adds risk and the next evaluation. |
 | `kubectl describe rem <name>` | The event timeline and the last 20 phase changes in `status.history`. |
-| `kubectl get proposal <name> -o yaml` | The gate results (`status.gate`), the diff (`status.diff`) and the pull request. |
+| `kubectl get proposal <name> -o yaml` | The gate results (`status.gate`), the diff (`status.diff`), the candidate in use (`status.candidate`), its trials (`status.trials`) and the pull request. |
+| `kubectl get rtrial` | Trials: candidate, workload, verdict and the reason; `status.control` and `status.candidate` hold readiness, seconds to ready, restarts, exit codes and permission error counts per pod. |
 | `kubectl get fnd,rsch,anl,rpatch,rver` | Findings, research, analyses, patches and verifications. |
 
 Metrics on `:8080/metrics` (OpenMetrics):
@@ -86,8 +88,9 @@ Metrics on `:8080/metrics` (OpenMetrics):
 | `remediator_decisions_total` | `action`, `risk`, `decided_by` |
 | `remediator_proposal_transitions_total` | `phase`, `action` |
 | `remediator_gate_checks_total` | `check`, `result` |
+| `remediator_trials_total` | `result`, `candidate` |
 
-Each step also logs one JSON line at `info` whose `event` field names it, with the `remediation` and its `target`: `finding.observed`, `finding.resolved`, `research.requested` (its `reason` is `new`, `retry`, `research-missing`, `re-evaluation`, `option-rejected`, `findings-changed` or `scan-changed`), `research.started`, `research.scan`, `research.finished`, `analysis.requested`, `analysis.question` (the full prompt), `analysis.answer` (the decision, or the rejected answer), `remediation.decision`, `remediation.replayed` (a stored decision acting again after a policy change; `remediator_decisions_total` counts only new decisions), `remediation.phase`, `proposal.phase`, `patch.phase` and `verification.phase`. Logged text passes the same secret redaction as tool output, and proposals log changed files and keys without values. The dashboard reads these lines from Loki; its collapsed LLM usage row reads LiteLLM metrics for the key aliases in `key_alias`.
+Each step also logs one JSON line at `info` whose `event` field names it, with the `remediation` and its `target`: `finding.observed`, `finding.resolved`, `research.requested` (its `reason` is `new`, `retry`, `research-missing`, `re-evaluation`, `option-rejected`, `findings-changed` or `scan-changed`), `research.started`, `research.scan`, `research.finished`, `analysis.requested`, `analysis.question` (the full prompt), `analysis.answer` (the decision, or the rejected answer), `remediation.decision`, `remediation.replayed` (a stored decision acting again after a policy change; `remediator_decisions_total` counts only new decisions), `remediation.phase`, `proposal.phase`, `trial.started`, `trial.finished` (the verdict, seconds, how each pod ended and permission error counts), `patch.phase` and `verification.phase`. Logged text passes the same secret redaction as tool output, and proposals log changed files and keys without values. The dashboard reads these lines from Loki; its collapsed LLM usage row reads LiteLLM metrics for the key aliases in `key_alias`.
 
 Metrics and `/healthz` have no authentication and listen on every pod address; `networkPolicy.enabled=true` limits who reaches them. `metrics.serviceMonitor.enabled=true` adds a ServiceMonitor; `dashboard.enabled=true` adds a Grafana dashboard ConfigMap labelled `grafana_dashboard: "1"` for the Grafana sidecar.
 
@@ -170,9 +173,26 @@ One `RemediationPolicy` per operator, named by the `POLICY` setting (chart value
 | `limits.verificationMinutes` | `30` | Rollout wait after a merge. |
 | `limits.exceptionMaxDays` | `30` | Longest exception expiry. |
 | `limits.patchTimeoutMinutes` | `60` | One patch build. |
+| `trial.enabled` | `true` | Try every proposal in the cluster before its pull request opens; with `false` the gate alone decides. |
+| `trial.timeoutSeconds` | `300` | Longest wait for both trial pods to settle; a pod that is not ready by then counts as not ready. |
+| `trial.readySeconds` | `30` | How long a pod must stay ready to count as healthy. |
+| `trial.maxConcurrent` | `1` | Trials running at once; the others wait for a free slot. |
 | `notifications[]` | `[]` | `type: Discord` with `secret.name` and `secret.key` of the webhook URL. |
 
 Changes of `dryRun`, `actions` or `patching` apply within seconds, also to targets that already settled. When the mode of its chosen action changes, a target in `DryRun`, or in `Waiting` because that action was disabled, acts again on its stored research and decision, without new research or analysis: with `Propose` it opens its pull request or applies its exception. If that research or analysis is gone, its message says the change applies at the next evaluation. A proposal still waiting to open its pull request becomes a dry run once its action is no longer `Propose`, and no pull request opens while the policy does not allow it; one that opened in the meantime is followed like any other. Open pull requests are never touched.
+
+### Trials
+
+With `trial.enabled` and `dryRun: false`, every proposal except a revert is tried in the cluster before its pull request opens: image bumps, patches, overrides and hardening alike.
+
+1. The operator renders the pod templates of the workloads the change touches twice, from the base branch and with the change, the way the gate does: the Helm chart with the release values and post-renderers, or `kustomize build`. A change that touches no pod template needs no trial; one that touches more than ten workloads is not tried and opens no pull request.
+2. Each pair becomes a `Trial` in the operator's namespace. The trial controller creates `<trial>-control` with the current template and `<trial>-candidate` with the changed one in the workload's namespace. They keep containers, images, commands, environment, resources, node selector, node affinity and tolerations, and ConfigMap, Secret, projected and downward API volumes. They lose what ties them to the real workload: its labels (they carry only `remediation.gucio1200.github.io/trial` and `trial-role`), service account tokens, also projected ones, service links, host ports, priority, pod affinity and spread constraints. Persistent volume claims and other volumes become emptyDirs of at most 1 GiB, so a trial never touches the workload's data. They run with `restartPolicy: Never` and a deadline of `timeoutSeconds` plus two minutes, and are deleted once the verdict is in, when the Trial goes away and at operator start.
+3. A pod counts as healthy once it stayed ready for `readySeconds`. `Passed`: the candidate ends like the current version (ready, or completed), restarts no more often and logs no permission error (`permission denied`, `operation not permitted`, `read-only file system`, failing capabilities) that the current version does not log. `Failed`: the current version is healthy and the candidate is not. `Inconclusive`: the current version does not run in a trial pod either (for example without its data or network), the candidate is not scheduled, or the pod cannot be tried safely: host namespaces, host paths, privileged containers, capabilities beyond the startup set, devices, extended resources such as GPUs or resource claims.
+4. Hardening offers a ladder of candidates and the proposal takes the strictest that passes: `strict` (the researched change, typically `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]` and `seccompProfile.type: RuntimeDefault`), `keep-startup-caps` (the same, but containers that drop ALL keep `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID` and `SETUID`, which images that start as root and then switch user need) and `minimal` (only RuntimeDefault seccomp and dropping `NET_RAW`). Other actions have one candidate. When no candidate passes, no pull request opens and the Remediation says why. Hardening proposes nothing for workloads that cannot be tried.
+5. `Inconclusive` opens no pull request, because a trial that proves nothing is no test: the Remediation waits with the reason and tries again at the next evaluation.
+6. An open pull request is tried too when its candidate has no trial yet, for example after an operator upgrade. When its candidate fails, the next candidate replaces it on the same branch; when none passes, the operator closes the pull request with a neutral comment. A new change for an open pull request that fails its trial leaves the pull request with its earlier change, like a change the gate blocks.
+
+Trial status keeps counts and at most three redacted excerpts of new permission errors; log text never reaches a pull request. The chart adds two guards. A ValidatingAdmissionPolicy that applies only to the operator's service account rejects pods without the trial labels, with a restart policy other than `Never`, without a deadline of at most two hours, with a service account token, host namespaces, a node name, ephemeral containers or resource claims, volumes other than ConfigMap, Secret, projected, downward API, emptyDir and image, privileged containers, capabilities beyond the startup set and `NET_BIND_SERVICE`, host ports, devices or extended resources. On Cilium clusters a CiliumClusterwideNetworkPolicy puts every pod with the trial label in default deny both ways and allows only ingress from the node for probes, so trial pods reach nothing, not even DNS, and cannot write to the databases or APIs the real workload uses. Without Cilium nothing cuts them off the network.
 
 ### Patch Jobs
 
@@ -199,7 +219,7 @@ cosign verify --key k8s://remediator-patch/cosign-key --insecure-ignore-tlog \
   ghcr.io/example/patched/docker.io/library/python@sha256:<digest>
 ```
 
-Operator settings are environment variables; the chart sets `POLICY`, `CONTROLLERS`, `METRICS_PORT`, `PATCH_NAMESPACE`, `PATCH_RUNNER_IMAGE` (the operator image) and `PATCH_BUILDKIT_IMAGE`, and `extraEnv` sets the rest: `POLICY` (`default`), `CONTROLLERS` (comma-separated subset of `sources,policy,remediation,research,analysis,patch,proposal,verification`; empty runs all), `RESYNC_SECONDS` (`900`, at least `60`), `METRICS_PORT` (`8080`), `GRYPE_PATH` (`grype`), `HELM_PATH` (`helm`), `KUSTOMIZE_PATH` (`kustomize`), `WORK_DIR` (`/tmp/remediator`).
+Operator settings are environment variables; the chart sets `POLICY`, `CONTROLLERS`, `METRICS_PORT`, `PATCH_NAMESPACE`, `PATCH_RUNNER_IMAGE` (the operator image) and `PATCH_BUILDKIT_IMAGE`, and `extraEnv` sets the rest: `POLICY` (`default`), `CONTROLLERS` (comma-separated subset of `sources,policy,remediation,research,analysis,patch,proposal,trial,verification`; empty runs all), `RESYNC_SECONDS` (`900`, at least `60`), `METRICS_PORT` (`8080`), `GRYPE_PATH` (`grype`), `HELM_PATH` (`helm`), `KUSTOMIZE_PATH` (`kustomize`), `WORK_DIR` (`/tmp/remediator`).
 
 ## Safety
 
@@ -209,7 +229,8 @@ Operator settings are environment variables; the chart sets `POLICY`, `CONTROLLE
 - Analyst changes only tighten: a change an option offers comes back with its offered value, and other hardening changes must sit under a key the chart renders proved for that scope (or, without such keys, match a setting name) and match an allow-list per setting, such as `privileged: false`, `allowPrivilegeEscalation: false`, `runAsUser` from 1, `capabilities.drop` with `ALL`, `seccompProfile.type: RuntimeDefault` or `persistence.<name>.type: emptyDir`; mappings and other keys are refused.
 - Nothing merges by itself: the operator opens pull requests and a person merges them; a failed rollout gets a revert pull request, which also waits for review.
 - Exceptions stay in the cluster: the exception action applies a Kubescape `ClusterSecurityException` labelled `remediation.gucio1200.github.io/remediation=<name>`, with an expiry of at most `limits.exceptionMaxDays`, and never commits it. The chart grants that only with `exceptions.enabled=true`, and the operator applies one only with `actions.applyExceptions: true`. An exception also needs Kubescape relevancy data with no relevant critical or high findings, and a complete runtime profile in which no serious OS package is loaded; packages outside the OS always count as loaded.
-- Least privilege: read-only access to workloads, network objects, GitOps objects and Kubescape results; writes only to its own resources and events in its namespace; Secrets only by name.
+- Least privilege: read-only access to workloads, network objects, GitOps objects and Kubescape results; writes only to its own resources and events in its namespace; Secrets only by name. The only pods it creates are trial pods, which the admission policy above holds to the trial shape.
+- Tried before proposed: a change that keeps the workload from starting, makes it restart or adds permission errors in a trial opens no pull request.
 - Registry credentials only in patch Jobs: the operator scans images, including patched ones, anonymously, so patched images must live in public packages; push credentials and the signing key stay in Secrets of the patch namespace, mounted only into the patch container.
 - Patch Jobs are isolated: in the patch namespace the operator may create and delete Jobs, read their pods and logs, and read only the Secrets the policy names.
 - Bounded outbound calls: analysts, Helm repositories and registries need https (plain http only to a cluster Service for analysts and Helm repositories), registry token services must sit on the registry host or a known auth host, and registry, analyst and Helm index responses and tool output have size limits.
@@ -226,6 +247,9 @@ Operator settings are environment variables; the chart sets `POLICY`, `CONTROLLE
 | `controllers` | `[]` | Subset of controllers to run; empty runs all. |
 | `logLevel` | `info` | `RUST_LOG` filter. |
 | `exceptions.enabled` | `false` | Allow ClusterSecurityException writes. |
+| `trials.enabled` | `true` | Grant creating and deleting trial pods and reading their logs; `false`, or `trial.enabled: false` in `policy`, drops those rights and the two guards and turns trials off in the rendered policy. |
+| `trials.admissionPolicy.enabled` | `true` | ValidatingAdmissionPolicy that holds the operator's pods to the trial shape. |
+| `trials.networkPolicy.enabled` | `true` | CiliumClusterwideNetworkPolicy that cuts trial pods off the network; rendered only when the cluster serves the Cilium API. |
 | `patchJobs.enabled` | `false` | Render the patch namespace RBAC even when `policy.patching` is not in the values. |
 | `patchJobs.namespace` | `remediator-patch` | Namespace of the patch Jobs and their Secrets. |
 | `patchJobs.createNamespace` | `true` | Create that namespace with the `privileged` Pod Security level. |

@@ -19,6 +19,13 @@ extraEnv: []
 exceptions:
   enabled: false
 
+trials:
+  enabled: true
+  admissionPolicy:
+    enabled: true
+  networkPolicy:
+    enabled: true
+
 patchJobs:
   enabled: false
   namespace: remediator-patch

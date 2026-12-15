@@ -363,6 +363,29 @@ spec:
                         type: boolean
                     type: object
                 type: object
+              trial:
+                default:
+                  enabled: true
+                  maxConcurrent: 1
+                  readySeconds: 30
+                  timeoutSeconds: 300
+                properties:
+                  enabled:
+                    default: true
+                    type: boolean
+                  maxConcurrent:
+                    default: 1
+                    minimum: 0.0
+                    type: integer
+                  readySeconds:
+                    default: 30
+                    minimum: 0.0
+                    type: integer
+                  timeoutSeconds:
+                    default: 300
+                    minimum: 0.0
+                    type: integer
+                type: object
             required:
             - repository
             type: object
@@ -1773,6 +1796,10 @@ spec:
     - jsonPath: .status.pullRequest.checks
       name: Checks
       type: string
+    - jsonPath: .status.candidate
+      name: Candidate
+      priority: 1
+      type: string
     - jsonPath: .spec.title
       name: Title
       type: string
@@ -1806,6 +1833,8 @@ spec:
                 type: string
               branch:
                 type: string
+              candidate:
+                type: string
               changes:
                 default: []
                 items:
@@ -1830,6 +1859,76 @@ spec:
               dryRun:
                 default: false
                 type: boolean
+              failedCandidates:
+                items:
+                  type: string
+                type: array
+              fallbacks:
+                items:
+                  properties:
+                    body:
+                      type: string
+                    changes:
+                      default: []
+                      items:
+                        properties:
+                          document:
+                            nullable: true
+                            type: string
+                          file:
+                            type: string
+                          key:
+                            type: string
+                          reason:
+                            type: string
+                          value:
+                            type: string
+                        required:
+                        - file
+                        - key
+                        - value
+                        type: object
+                      type: array
+                    files:
+                      default: []
+                      items:
+                        properties:
+                          content:
+                            nullable: true
+                            type: string
+                          path:
+                            type: string
+                        required:
+                        - path
+                        type: object
+                      type: array
+                    name:
+                      type: string
+                    replacements:
+                      default: []
+                      items:
+                        properties:
+                          count:
+                            default: 1
+                            minimum: 0.0
+                            type: integer
+                          file:
+                            type: string
+                          find:
+                            type: string
+                          replace:
+                            type: string
+                        required:
+                        - file
+                        - find
+                        - replace
+                        type: object
+                      type: array
+                  required:
+                  - body
+                  - name
+                  type: object
+                type: array
               files:
                 default: []
                 items:
@@ -1886,6 +1985,9 @@ spec:
           status:
             nullable: true
             properties:
+              candidate:
+                nullable: true
+                type: string
               diff:
                 nullable: true
                 type: string
@@ -1920,6 +2022,9 @@ spec:
                 - Gated
                 - Blocked
                 - DryRun
+                - Trialing
+                - TrialFailed
+                - Inconclusive
                 - Draft
                 - Open
                 - Merged
@@ -1950,6 +2055,33 @@ spec:
               retryAt:
                 nullable: true
                 type: string
+              trials:
+                items:
+                  properties:
+                    candidate:
+                      type: string
+                    phase:
+                      enum:
+                      - Pending
+                      - Running
+                      - Passed
+                      - Failed
+                      - Inconclusive
+                      type: string
+                    reason:
+                      nullable: true
+                      type: string
+                    trial:
+                      type: string
+                    workload:
+                      type: string
+                  required:
+                  - candidate
+                  - phase
+                  - trial
+                  - workload
+                  type: object
+                type: array
               updatedAt:
                 nullable: true
                 type: string
@@ -1957,6 +2089,225 @@ spec:
         required:
         - spec
         title: Proposal
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: trials.remediation.gucio1200.github.io
+spec:
+  group: remediation.gucio1200.github.io
+  names:
+    categories:
+    - remediator
+    kind: Trial
+    plural: trials
+    shortNames:
+    - rtrial
+    singular: trial
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.candidate
+      name: Candidate
+      type: string
+    - jsonPath: .spec.workload.name
+      name: Workload
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.reason
+      name: Reason
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for TrialSpec via `CustomResource`
+        properties:
+          spec:
+            properties:
+              candidate:
+                type: string
+              candidatePod:
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+              controlPod:
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+              proposal:
+                type: string
+              readySeconds:
+                minimum: 0.0
+                type: integer
+              remediation:
+                type: string
+              timeoutSeconds:
+                minimum: 0.0
+                type: integer
+              workload:
+                properties:
+                  apiVersion:
+                    type: string
+                  container:
+                    nullable: true
+                    type: string
+                  kind:
+                    type: string
+                  name:
+                    type: string
+                  namespace:
+                    type: string
+                required:
+                - apiVersion
+                - kind
+                - name
+                - namespace
+                type: object
+            required:
+            - candidate
+            - candidatePod
+            - controlPod
+            - proposal
+            - readySeconds
+            - remediation
+            - timeoutSeconds
+            - workload
+            type: object
+          status:
+            nullable: true
+            properties:
+              candidate:
+                nullable: true
+                properties:
+                  excerpts:
+                    items:
+                      type: string
+                    type: array
+                  exitCode:
+                    format: int32
+                    nullable: true
+                    type: integer
+                  name:
+                    type: string
+                  outcome:
+                    default: Waiting
+                    enum:
+                    - Waiting
+                    - Healthy
+                    - Completed
+                    - Crashed
+                    - NotReady
+                    - Unscheduled
+                    - Blocked
+                    - Missing
+                    type: string
+                  permissionErrors:
+                    default: 0
+                    minimum: 0.0
+                    type: integer
+                  ready:
+                    default: false
+                    type: boolean
+                  restarts:
+                    default: 0
+                    minimum: 0.0
+                    type: integer
+                  scheduled:
+                    default: false
+                    type: boolean
+                  secondsToReady:
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  terminated:
+                    nullable: true
+                    type: string
+                required:
+                - name
+                type: object
+              control:
+                nullable: true
+                properties:
+                  excerpts:
+                    items:
+                      type: string
+                    type: array
+                  exitCode:
+                    format: int32
+                    nullable: true
+                    type: integer
+                  name:
+                    type: string
+                  outcome:
+                    default: Waiting
+                    enum:
+                    - Waiting
+                    - Healthy
+                    - Completed
+                    - Crashed
+                    - NotReady
+                    - Unscheduled
+                    - Blocked
+                    - Missing
+                    type: string
+                  permissionErrors:
+                    default: 0
+                    minimum: 0.0
+                    type: integer
+                  ready:
+                    default: false
+                    type: boolean
+                  restarts:
+                    default: 0
+                    minimum: 0.0
+                    type: integer
+                  scheduled:
+                    default: false
+                    type: boolean
+                  secondsToReady:
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  terminated:
+                    nullable: true
+                    type: string
+                required:
+                - name
+                type: object
+              finishedAt:
+                nullable: true
+                type: string
+              observedGeneration:
+                format: int64
+                nullable: true
+                type: integer
+              phase:
+                default: Pending
+                enum:
+                - Pending
+                - Running
+                - Passed
+                - Failed
+                - Inconclusive
+                type: string
+              reason:
+                nullable: true
+                type: string
+              startedAt:
+                nullable: true
+                type: string
+            type: object
+        required:
+        - spec
+        title: Trial
         type: object
     served: true
     storage: true

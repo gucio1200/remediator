@@ -9,7 +9,7 @@ use tracing::info;
 use crate::api::{
     Advisory, AnalystSpec, Decision, DecisionSummary, FailedControl, Finding, FindingSpec, GateCheck, ImageTarget, Mode, Patch, PatchPhase, PatchStatus, Phase,
     Proposal, ProposalPhase, ProposalStatus, RemediationOption, RemediationPolicy, RemediationStatus, Research, ResearchStatus, ScanSummary, Severities,
-    Target, Verification, VerificationPhase, VerificationStatus,
+    Target, Trial, TrialPod, TrialStatus, Verification, VerificationPhase, VerificationStatus,
 };
 use crate::context::Context;
 use crate::modules::analysts::{Request, Response, prompt};
@@ -500,6 +500,45 @@ pub fn patch_phase(target: &str, patch: &Patch, patcher: &str, from: Option<Patc
     );
 }
 
+pub fn trial_started(target: &str, trial: &Trial) {
+    let spec = &trial.spec;
+    info!(
+        event = "trial.started",
+        remediation = %spec.remediation,
+        target,
+        trial = %trial.name_any(),
+        candidate = %spec.candidate,
+        workload = %format!("{} {}/{}", spec.workload.kind, spec.workload.namespace, spec.workload.name),
+        timeout_seconds = spec.timeout_seconds,
+        "trial of {target}: candidate {} started",
+        spec.candidate
+    );
+}
+
+pub fn trial_finished(target: &str, trial: &Trial, status: &TrialStatus, seconds: u64) {
+    let spec = &trial.spec;
+    let outcome = |pod: Option<&TrialPod>| pod.map(|pod| format!("{:?}", pod.outcome)).unwrap_or_default();
+    let errors = |pod: Option<&TrialPod>| pod.map(|pod| pod.permission_errors);
+    info!(
+        event = "trial.finished",
+        remediation = %spec.remediation,
+        target,
+        trial = %trial.name_any(),
+        candidate = %spec.candidate,
+        workload = %format!("{} {}/{}", spec.workload.kind, spec.workload.namespace, spec.workload.name),
+        verdict = ?status.phase,
+        seconds,
+        control = %outcome(status.control.as_ref()),
+        tried = %outcome(status.candidate.as_ref()),
+        control_permission_errors = errors(status.control.as_ref()),
+        candidate_permission_errors = errors(status.candidate.as_ref()),
+        detail = %text(status.reason.as_deref().unwrap_or_default(), TEXT_LIMIT),
+        "trial of {target}: candidate {} {:?}",
+        spec.candidate,
+        status.phase
+    );
+}
+
 pub fn verification_phase(target: &str, verification: &Verification, from: Option<VerificationPhase>, status: &VerificationStatus) {
     let spec = &verification.spec;
     info!(
@@ -530,7 +569,8 @@ pub mod tests {
 
     use super::*;
     use crate::api::{
-        ActionKind, AnalystType, GateCheck, PatchSpec, ProposalSpec, PullRequestRef, ResearchSpec, Risk, StepPhase, ValueChange, VerificationSpec, WorkloadRef,
+        ActionKind, AnalystType, GateCheck, PatchSpec, PodOutcome, ProposalSpec, PullRequestRef, ResearchSpec, Risk, StepPhase, TrialPhase, TrialSpec, ValueChange,
+        VerificationSpec, WorkloadRef,
     };
     use crate::modules::analysts::Usage;
 
@@ -619,6 +659,18 @@ pub mod tests {
         let spec = VerificationSpec { remediation: NAME.into(), proposal: NAME.into(), merged_sha: "abc".into(), expected_images: Vec::new(), workloads: vec![workload()], deadline_minutes: 30 };
         let verification = Verification::new(NAME, spec);
         let verified = VerificationStatus { phase: VerificationPhase::Passed, ..VerificationStatus::default() };
+        let trial = Trial::new(
+            "app-0a1b2c3d4e",
+            TrialSpec { remediation: NAME.into(), proposal: NAME.into(), candidate: "strict".into(), workload: workload(), timeout_seconds: 300, ready_seconds: 30, ..TrialSpec::default() },
+        );
+        let failing = TrialPod { outcome: PodOutcome::Crashed, permission_errors: 2, ..TrialPod::default() };
+        let tried = TrialStatus {
+            phase: TrialPhase::Failed,
+            reason: Some("the candidate crashed with exit code 1 while the current version became ready; token=abcdefghijklmnopqrstuvwxyz0123456789".into()),
+            control: Some(TrialPod { outcome: PodOutcome::Healthy, ..TrialPod::default() }),
+            candidate: Some(failing),
+            ..TrialStatus::default()
+        };
         let events = capture(|| {
             finding_observed(NAME, &target(), "app-finding", &finding, None);
             finding_resolved(NAME, "app-finding", &finding, Some("2026-12-01T10:00:00Z"));
@@ -630,6 +682,8 @@ pub mod tests {
             phase_changed(NAME, &target(), Some(Phase::Proposing), &remediation);
             proposal_phase(IMAGE, &proposal, ProposalPhase::Pending, &gated);
             patch_phase(IMAGE, &patch, "copa", None, &patched);
+            trial_started(IMAGE, &trial);
+            trial_finished(IMAGE, &trial, &tried, 95);
             verification_phase(IMAGE, &verification, Some(VerificationPhase::Running), &verified);
         });
         let names: Vec<&str> = events.iter().map(|event| event["fields"]["event"].as_str().unwrap()).collect();
@@ -646,6 +700,8 @@ pub mod tests {
                 "remediation.phase",
                 "proposal.phase",
                 "patch.phase",
+                "trial.started",
+                "trial.finished",
                 "verification.phase"
             ]
         );
@@ -667,6 +723,11 @@ pub mod tests {
         assert_eq!((events[7]["fields"]["from"].as_str(), events[7]["fields"]["to"].as_str()), (Some("Proposing"), Some("DryRun")));
         assert_eq!((events[8]["fields"]["to"].as_str(), events[8]["fields"]["dry_run"].as_bool()), (Some("DryRun"), Some(true)));
         assert_eq!(events[9]["fields"]["from"], "New");
+        assert_eq!((events[10]["fields"]["candidate"].as_str(), events[10]["fields"]["workload"].as_str()), (Some("strict"), Some("Deployment media/app")));
+        let finished = &events[11]["fields"];
+        assert_eq!((finished["verdict"].as_str(), finished["seconds"].as_u64()), (Some("Failed"), Some(95)));
+        assert_eq!((finished["control"].as_str(), finished["tried"].as_str(), finished["candidate_permission_errors"].as_u64()), (Some("Healthy"), Some("Crashed"), Some(2)));
+        assert!(!finished["detail"].as_str().unwrap().contains("abcdefghijklmnopqrstuvwxyz"), "{finished}");
     }
 
     #[test]

@@ -13,8 +13,8 @@ use kube::runtime::watcher;
 use serde_json::Value;
 
 use crate::api::{
-    FileChange, GateCheck, Mode, Proposal, ProposalPhase, ProposalSpec, ProposalStatus, PullRequestRef, RemediationPolicySpec, Replacement, RepositorySpec,
-    ValueChange,
+    FileChange, GateCheck, Mode, Proposal, ProposalPhase, ProposalSpec, ProposalStatus, PullRequestRef, RemediationPolicy, RemediationPolicySpec, Replacement,
+    RepositorySpec, Trial, TrialPhase, TrialResult, TrialSettings, ValueChange,
 };
 use crate::context::{Context, Error, current};
 use crate::flow;
@@ -22,6 +22,10 @@ use crate::metrics::{CheckLabels, TransitionLabels};
 use crate::modules::forges::{Checks, Draft, Forge, PullState, Refused};
 use crate::tools::repo::Files;
 use crate::tools::{render, sanitize, yamledit};
+
+pub mod trials;
+
+use trials::{MAX_WORKLOADS, Outcome, Templates};
 
 const POLL: Duration = Duration::from_secs(300);
 const RETRY: Duration = Duration::from_secs(300);
@@ -35,6 +39,8 @@ const MESSAGE_LIMIT: usize = 600;
 const RENDER_TAIL: usize = 400;
 const KUSTOMIZATIONS: [&str; 2] = ["kustomization.yaml", "kustomization.yml"];
 const NOTED_PATHS: usize = 3;
+const TRIAL_POLL: Duration = Duration::from_secs(30);
+const WITHDRAWN: &str = "The operator tried this change in the cluster next to the current version and could not confirm that the workload keeps running with it, so it withdraws this pull request.";
 
 pub async fn run(ctx: Arc<Context>) {
     Controller::new(ctx.api::<Proposal>(), watcher::Config::default())
@@ -82,7 +88,7 @@ fn idle(proposal: &Proposal, now: DateTime<Utc>) -> Option<Action> {
 fn settled(status: &ProposalStatus) -> bool {
     match status.phase {
         ProposalPhase::Merged | ProposalPhase::Closed => true,
-        ProposalPhase::Blocked | ProposalPhase::DryRun | ProposalPhase::Failed => status.pull_request.is_none(),
+        ProposalPhase::Blocked | ProposalPhase::DryRun | ProposalPhase::Failed | ProposalPhase::TrialFailed | ProposalPhase::Inconclusive => status.pull_request.is_none(),
         _ => false,
     }
 }
@@ -94,9 +100,12 @@ pub(super) async fn step(ctx: &Context, proposal: &Proposal) -> Result<Action> {
     let wait = match (before.phase, &before.pull_request) {
         (ProposalPhase::Draft | ProposalPhase::Open, Some(pull)) if fresh || proposal.spec.dry_run => {
             status.observed_generation = proposal.metadata.generation;
-            follow(ctx, pull, &mut status).await
+            follow(ctx, proposal, pull, &mut status).await
         }
-        (ProposalPhase::Blocked | ProposalPhase::DryRun | ProposalPhase::Failed, Some(pull)) if fresh => watch(ctx, pull, &mut status).await?,
+        (ProposalPhase::Trialing, _) if fresh && running(ctx, &mut status.trials).await => Some(TRIAL_POLL),
+        (ProposalPhase::Blocked | ProposalPhase::DryRun | ProposalPhase::Failed | ProposalPhase::TrialFailed | ProposalPhase::Inconclusive, Some(pull)) if fresh => {
+            watch(ctx, pull, &mut status).await?
+        }
         _ if fresh && settled(&before) => None,
         _ => evaluate(ctx, proposal, &mut status).await,
     };
@@ -112,14 +121,39 @@ async fn evaluate(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatu
         _ => status.pull_request.clone(),
     };
     *status = ProposalStatus { observed_generation: proposal.metadata.generation, ..ProposalStatus::default() };
-    let wait = match attempt(ctx, &proposal.spec, status).await {
+    let wait = match attempt(ctx, proposal, status).await {
         Ok(wait) => wait,
         Err(error) => setback(status, &error),
     };
     match followed {
+        Some(pull) if status.pull_request.is_none() && failed_before(proposal, status) => retire(ctx, pull, status, wait).await,
         Some(pull) if status.pull_request.is_none() => keep(status, pull, wait),
         _ => wait,
     }
+}
+
+fn failed_before(proposal: &Proposal, status: &ProposalStatus) -> bool {
+    !proposal.spec.failed_candidates.is_empty() && matches!(status.phase, ProposalPhase::Blocked | ProposalPhase::TrialFailed | ProposalPhase::Inconclusive)
+}
+
+async fn retire(ctx: &Context, pull: PullRequestRef, status: &mut ProposalStatus, wait: Option<Duration>) -> Option<Duration> {
+    let reason = status.message.take().unwrap_or_default();
+    match close(ctx, pull.number).await {
+        Ok(()) => {
+            status.message = Some(short(&format!("{reason}; PR #{} with a candidate that failed its trial was closed", pull.number)));
+            wait
+        }
+        Err(error) => {
+            status.pull_request = Some(pull.clone());
+            settle(status, ProposalPhase::Pending, format!("Retrying in 5 minutes: PR #{} could not be closed: {error:#}; {reason}", pull.number));
+            Some(RETRY)
+        }
+    }
+}
+
+async fn close(ctx: &Context, number: u64) -> Result<()> {
+    let policy = ctx.policy().await?;
+    ctx.forge(&policy).await?.close(number, WITHDRAWN).await
 }
 
 fn keep(status: &mut ProposalStatus, pull: PullRequestRef, wait: Option<Duration>) -> Option<Duration> {
@@ -139,7 +173,8 @@ fn setback(status: &mut ProposalStatus, error: &anyhow::Error) -> Option<Duratio
     Some(RETRY)
 }
 
-async fn attempt(ctx: &Context, spec: &ProposalSpec, status: &mut ProposalStatus) -> Result<Option<Duration>> {
+async fn attempt(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatus) -> Result<Option<Duration>> {
+    let spec = &proposal.spec;
     let policy = ctx.policy().await?;
     let forge = ctx.forge(&policy).await?;
     if let Some(number) = spec.revert_of {
@@ -152,16 +187,109 @@ async fn attempt(ctx: &Context, spec: &ProposalSpec, status: &mut ProposalStatus
     let spec = held.as_ref().unwrap_or(spec);
     let snapshot = ctx.snapshot(&policy).await?;
     let renderer = Kustomize { workdir: ctx.settings.workdir.join("proposals") };
-    let gate = gate(spec, &snapshot.files, &policy.spec.repository, &renderer).await?;
+    let limit = policy.spec.limits.max_open_pull_requests;
+    if !tried(spec, &policy) {
+        let gate = checked(ctx, spec, &snapshot.files, &policy, &renderer).await?;
+        let wait = submit(spec, &gate, &snapshot.sha, limit, forge.as_ref(), status).await?;
+        if held.is_some() && status.phase == ProposalPhase::DryRun {
+            settle(status, ProposalPhase::DryRun, format!("Dry run: the policy does not allow {:?} pull requests, the change passed every check", spec.action));
+        }
+        return Ok(wait);
+    }
+    let templates = trials::Cluster::new(ctx, &spec.remediation).await?;
+    let mut failures = Vec::new();
+    for candidate in spec.candidates() {
+        let content = spec.with_candidate(&candidate);
+        let gate = checked(ctx, &content, &snapshot.files, &policy, &renderer).await?;
+        if !gate.passed() {
+            return submit(&content, &gate, &snapshot.sha, limit, forge.as_ref(), status).await;
+        }
+        status.candidate = Some(candidate.name.clone());
+        let trial = Attempt { ctx, proposal, settings: &policy.spec.trial, candidate: &candidate.name, base: &snapshot.files, gate: &gate };
+        match trial.run(&templates, &mut status.trials).await? {
+            Outcome::NotNeeded | Outcome::Passed => return submit(&content, &gate, &snapshot.sha, limit, forge.as_ref(), status).await,
+            Outcome::Running => {
+                status.gate = gate.checks.clone();
+                status.diff = gate.diff.clone();
+                settle(status, ProposalPhase::Trialing, format!("Trying candidate {} in the cluster next to the current version", candidate.name));
+                return Ok(Some(TRIAL_POLL));
+            }
+            Outcome::Inconclusive(reason) => {
+                status.gate = gate.checks.clone();
+                status.diff = gate.diff.clone();
+                settle(status, ProposalPhase::Inconclusive, format!("Candidate {} could not be tried in the cluster: {reason}", candidate.name));
+                return Ok(None);
+            }
+            Outcome::Failed(reason) => failures.push(format!("{}: {reason}", candidate.name)),
+        }
+    }
+    settle(status, ProposalPhase::TrialFailed, format!("No candidate passed its trial in the cluster ({})", failures.join("; ")));
+    Ok(None)
+}
+
+fn tried(spec: &ProposalSpec, policy: &RemediationPolicy) -> bool {
+    policy.spec.trial.enabled && !spec.dry_run && spec.revert_of.is_none()
+}
+
+async fn checked(ctx: &Context, spec: &ProposalSpec, base: &Files, policy: &RemediationPolicy, renderer: &dyn Render) -> Result<Gate> {
+    let gate = gate(spec, base, &policy.spec.repository, renderer).await?;
     for check in &gate.checks {
         let result = if check.passed { "passed" } else { "failed" };
         ctx.metrics.gate_checks.get_or_create(&CheckLabels { check: check.name.clone(), result: result.into() }).inc();
     }
-    let wait = submit(spec, &gate, &snapshot.sha, policy.spec.limits.max_open_pull_requests, forge.as_ref(), status).await?;
-    if held.is_some() && status.phase == ProposalPhase::DryRun {
-        settle(status, ProposalPhase::DryRun, format!("Dry run: the policy does not allow {:?} pull requests, the change passed every check", spec.action));
+    Ok(gate)
+}
+
+struct Attempt<'a> {
+    ctx: &'a Context,
+    proposal: &'a Proposal,
+    settings: &'a TrialSettings,
+    candidate: &'a str,
+    base: &'a Files,
+    gate: &'a Gate,
+}
+
+impl Attempt<'_> {
+    async fn run(&self, templates: &dyn Templates, records: &mut Vec<TrialResult>) -> Result<Outcome> {
+        let mut files = self.base.clone();
+        files.extend(self.gate.changed.iter().map(|(path, content)| (path.clone(), content.clone())));
+        let pairs = templates.pairs(self.base, &files, &self.gate.changed).await?;
+        let results = match pairs.len() {
+            0 => vec![self.noted(TrialPhase::Passed, "the change does not touch a pod template".into())],
+            count if count > MAX_WORKLOADS => vec![self.noted(TrialPhase::Inconclusive, format!("the change touches {count} workloads and at most {MAX_WORKLOADS} are tried"))],
+            _ => {
+                let mut results = Vec::new();
+                for pair in pairs {
+                    let trial = trials::trial_object(self.proposal, self.settings, self.candidate, pair);
+                    let found = trials::ensure(self.ctx, &trial).await?;
+                    results.push(TrialResult { candidate: self.candidate.to_string(), ..trials::result_of(&found) });
+                }
+                results
+            }
+        };
+        records.retain(|known| known.candidate != self.candidate);
+        records.extend(results.iter().cloned());
+        Ok(trials::combine(&results))
     }
-    Ok(wait)
+
+    fn noted(&self, phase: TrialPhase, reason: String) -> TrialResult {
+        TrialResult { candidate: self.candidate.to_string(), workload: String::new(), trial: String::new(), phase, reason: Some(reason) }
+    }
+}
+
+async fn running(ctx: &Context, records: &mut [TrialResult]) -> bool {
+    for record in records.iter_mut().filter(|record| !record.phase.settled()) {
+        match ctx.api::<Trial>().get_opt(&record.trial).await {
+            Ok(Some(trial)) => {
+                let found = trials::result_of(&trial);
+                record.phase = found.phase;
+                record.reason = found.reason;
+            }
+            Ok(None) => return false,
+            Err(_) => return true,
+        }
+    }
+    records.iter().any(|record| !record.phase.settled())
 }
 
 fn held_back(spec: &ProposalSpec, policy: &RemediationPolicySpec) -> Option<ProposalSpec> {
@@ -178,13 +306,74 @@ fn misconfigured(branch: &str, repository: &RepositorySpec, status: &mut Proposa
     true
 }
 
-async fn follow(ctx: &Context, pull: &PullRequestRef, status: &mut ProposalStatus) -> Option<Duration> {
-    match track(ctx, pull, status).await {
+async fn follow(ctx: &Context, proposal: &Proposal, pull: &PullRequestRef, status: &mut ProposalStatus) -> Option<Duration> {
+    let wait = match track(ctx, pull, status).await {
         Ok(wait) => wait,
         Err(error) => {
             status.message = Some(short(&format!("PR #{} could not be checked, retrying: {error:#}", pull.number)));
-            Some(POLL)
+            return Some(POLL);
         }
+    };
+    if !matches!(status.phase, ProposalPhase::Draft | ProposalPhase::Open) {
+        return wait;
+    }
+    match review(ctx, proposal, pull.number, status).await {
+        Ok(None) => wait,
+        Ok(Some(next)) => Some(wait.map_or(next, |wait| wait.min(next))),
+        Err(error) => {
+            status.message = Some(short(&format!("PR #{} could not be tried in the cluster, retrying: {error:#}", pull.number)));
+            wait
+        }
+    }
+}
+
+async fn review(ctx: &Context, proposal: &Proposal, number: u64, status: &mut ProposalStatus) -> Result<Option<Duration>> {
+    let spec = &proposal.spec;
+    let policy = ctx.policy().await?;
+    if !tried(spec, &policy) || status.earlier_change {
+        return Ok(None);
+    }
+    let name = status.candidate.clone().unwrap_or_else(|| spec.candidate_name().to_string());
+    let Some(candidate) = spec.candidates().into_iter().find(|candidate| candidate.name == name) else {
+        return Ok(None);
+    };
+    let recorded = |status: &ProposalStatus| status.trials.iter().filter(|record| record.candidate == name).cloned().collect::<Vec<_>>();
+    let outcome = match trials::combine(&recorded(status)) {
+        Outcome::Passed | Outcome::Inconclusive(_) => return Ok(None),
+        Outcome::Failed(reason) => {
+            close(ctx, number).await?;
+            status.pull_request = None;
+            settle(status, ProposalPhase::TrialFailed, format!("Candidate {name} failed its trial in the cluster ({reason}); PR #{number} was closed"));
+            return Ok(None);
+        }
+        Outcome::Running if running(ctx, &mut status.trials).await => return Ok(Some(TRIAL_POLL)),
+        Outcome::Running => {
+            let refreshed = trials::combine(&recorded(status));
+            if refreshed == Outcome::Running {
+                status.trials.retain(|record| record.candidate != name);
+            }
+            refreshed
+        }
+        Outcome::NotNeeded => {
+            let snapshot = ctx.snapshot(&policy).await?;
+            let renderer = Kustomize { workdir: ctx.settings.workdir.join("proposals") };
+            let gate = gate(&spec.with_candidate(&candidate), &snapshot.files, &policy.spec.repository, &renderer).await?;
+            if !gate.passed() {
+                return Ok(None);
+            }
+            let templates = trials::Cluster::new(ctx, &spec.remediation).await?;
+            status.candidate = Some(name.clone());
+            let trial = Attempt { ctx, proposal, settings: &policy.spec.trial, candidate: &name, base: &snapshot.files, gate: &gate };
+            trial.run(&templates, &mut status.trials).await?
+        }
+    };
+    match outcome {
+        Outcome::Running => Ok(Some(TRIAL_POLL)),
+        Outcome::Failed(reason) => {
+            status.message = Some(short(&format!("Candidate {name} in PR #{number} failed its trial in the cluster: {reason}")));
+            Ok(Some(POLL))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -219,7 +408,7 @@ async fn save(ctx: &Context, proposal: &Proposal, before: &ProposalStatus, statu
         flow::proposal_phase(&target, proposal, before.phase, status);
         let labels = TransitionLabels { phase: format!("{:?}", status.phase), action: format!("{:?}", proposal.spec.action) };
         ctx.metrics.proposal_transitions.get_or_create(&labels).inc();
-        let warning = matches!(status.phase, ProposalPhase::Blocked | ProposalPhase::Closed | ProposalPhase::Failed);
+        let warning = matches!(status.phase, ProposalPhase::Blocked | ProposalPhase::TrialFailed | ProposalPhase::Closed | ProposalPhase::Failed);
         ctx.event(proposal, warning, &format!("{:?}", status.phase), status.message.as_deref().unwrap_or_default()).await;
     }
     Ok(())
@@ -1674,5 +1863,19 @@ mod tests {
         assert_eq!(status.phase, ProposalPhase::Blocked);
         assert_eq!(status.message.as_deref(), Some("public-text: the title has the IP address 192.0.2.10"));
         assert!(forge.reverted.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_pull_request_whose_own_candidate_failed_is_closed_for_a_new_change() {
+        let mut proposal = Proposal::new("app", bump());
+        let ended = |phase| ProposalStatus { phase, ..ProposalStatus::default() };
+        assert!(!failed_before(&proposal, &ended(ProposalPhase::TrialFailed)));
+        proposal.spec.failed_candidates = vec!["strict".into()];
+        for phase in [ProposalPhase::Blocked, ProposalPhase::TrialFailed, ProposalPhase::Inconclusive] {
+            assert!(failed_before(&proposal, &ended(phase)), "{phase:?}");
+        }
+        for phase in [ProposalPhase::DryRun, ProposalPhase::Failed, ProposalPhase::Draft, ProposalPhase::Trialing] {
+            assert!(!failed_before(&proposal, &ended(phase)), "{phase:?}");
+        }
     }
 }

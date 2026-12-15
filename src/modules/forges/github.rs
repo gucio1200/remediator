@@ -286,6 +286,28 @@ impl Forge for GitHub {
         })
     }
 
+    async fn close(&self, number: u64, comment: &str) -> Result<()> {
+        let pull = retried!(format!("read PR #{number}"), self.client.pulls(&self.owner, &self.name).get(number))?;
+        if !operator_branch(pull.head.label.as_deref(), &pull.head.ref_field, &self.owner, &self.branch_prefix) {
+            bail!("PR #{number} is not on an operator branch under {}", self.branch_prefix);
+        }
+        if matches!(pull.state, Some(IssueState::Closed)) || pull.merged_at.is_some() {
+            return Ok(());
+        }
+        if !comment.is_empty() {
+            let route = self.route(&format!("issues/{number}/comments"));
+            let _: Value = self.client.post(route, Some(&json!({"body": comment}))).await.map_err(explain(format!("comment on PR #{number}")))?;
+        }
+        self.client
+            .pulls(&self.owner, &self.name)
+            .update(number)
+            .state(octocrab::params::pulls::State::Closed)
+            .send()
+            .await
+            .map_err(explain(format!("close PR #{number}")))?;
+        Ok(())
+    }
+
     async fn releases(&self, repository: &str) -> Result<Vec<Release>> {
         retried!(format!("read the releases of {repository}"), self.client.get(format!("/repos/{repository}/releases"), Some(&[("per_page", "30")][..])))
     }
@@ -650,6 +672,26 @@ mod tests {
         assert!(!github.contains("bbb", "aaa").await.unwrap());
         let github = forge(vec![reply("404 Not Found", &json, r#"{"message":"Not Found"}"#)]).await;
         assert!(!github.contains("bbb", "aaa").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn only_open_operator_pull_requests_are_closed_with_a_comment() {
+        use crate::tools::endpoint::tests::reply;
+        let json = [("content-type", "application/json")];
+        let pull = |label: &str, state: &str| {
+            let mut pull: Value = serde_json::from_str(&pull_json(7)).unwrap();
+            pull["head"]["label"] = json!(label);
+            pull["state"] = json!(state);
+            pull.to_string()
+        };
+        let comment = reply("201 Created", &json, r#"{"id":1}"#);
+        let github = forge(vec![reply("200 OK", &json, &pull("o:remediation/app", "open")), comment, reply("200 OK", &json, &pull("o:remediation/app", "closed"))]).await;
+        github.close(7, "Closing").await.unwrap();
+        let github = forge(vec![reply("200 OK", &json, &pull("o:remediation/app", "closed"))]).await;
+        github.close(7, "Closing").await.unwrap();
+        let github = forge(vec![reply("200 OK", &json, &pull("someone:feature", "open"))]).await;
+        let error = github.close(7, "Closing").await.unwrap_err();
+        assert_eq!(error.to_string(), "PR #7 is not on an operator branch under remediation/");
     }
 
     #[test]

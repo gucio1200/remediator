@@ -1,0 +1,550 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context as _, Result};
+use k8s_openapi::api::core::v1::{Container, EmptyDirVolumeSource, Pod, PodSpec, Volume};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
+use serde_json::Value;
+
+use crate::api::{LABEL_TRIAL, LABEL_TRIAL_ROLE, PodOutcome, TrialPhase, TrialPod};
+use crate::modules::analysts::prompt;
+use crate::tools::posture::normalize_capability;
+use crate::tools::process;
+
+pub const STARTUP_CAPABILITIES: [&str; 5] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"];
+pub const ALLOWED_ADDITIONS: [&str; 6] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID", "NET_BIND_SERVICE"];
+pub const DEADLINE_MARGIN: u32 = 120;
+const GRACE_SECONDS: i64 = 5;
+const SCRATCH_LIMIT: &str = "1Gi";
+const KEPT_VOLUMES: [&str; 6] = ["configMap", "secret", "projected", "downwardAPI", "emptyDir", "image"];
+const CREDENTIAL_PROJECTIONS: [&str; 2] = ["serviceAccountToken", "podCertificate"];
+const NATIVE_RESOURCES: [&str; 3] = ["cpu", "memory", "ephemeral-storage"];
+const STUCK: [&str; 4] = ["InvalidImageName", "CreateContainerConfigError", "CreateContainerError", "RunContainerError"];
+const PULLING: [&str; 2] = ["ErrImagePull", "ImagePullBackOff"];
+const PERMISSION_MARKERS: [&str; 5] = ["permission denied", "operation not permitted", "read-only file system", "eacces", "eperm"];
+const CAPABILITY_TROUBLE: [&str; 8] = ["fail", "unable", "cannot", "can't", "denied", "missing", "not permitted", "required"];
+const LINE_LIMIT: usize = 400;
+const EXCERPT_LIMIT: usize = 200;
+const EXCERPTS: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Control,
+    Candidate,
+}
+
+impl Role {
+    pub fn label(self) -> &'static str {
+        match self {
+            Role::Control => "control",
+            Role::Candidate => "candidate",
+        }
+    }
+}
+
+pub fn pod_spec(template: &Value) -> Result<PodSpec> {
+    serde_json::from_value(template.clone()).context("the pod template is not a pod spec")
+}
+
+fn containers(spec: &PodSpec) -> impl Iterator<Item = &Container> {
+    spec.init_containers.iter().flatten().chain(spec.containers.iter())
+}
+
+fn containers_mut(spec: &mut PodSpec) -> impl Iterator<Item = &mut Container> {
+    spec.init_containers.iter_mut().flatten().chain(spec.containers.iter_mut())
+}
+
+fn extended(resource: &str) -> bool {
+    !NATIVE_RESOURCES.contains(&resource) && !resource.starts_with("hugepages-")
+}
+
+pub fn untrialable(spec: &PodSpec) -> Option<String> {
+    let namespaces = [(spec.host_network, "the host network"), (spec.host_pid, "the host process namespace"), (spec.host_ipc, "the host IPC namespace")];
+    if let Some((_, namespace)) = namespaces.iter().find(|(flag, _)| *flag == Some(true)) {
+        return Some(format!("the pod uses {namespace}"));
+    }
+    if let Some(volume) = spec.volumes.iter().flatten().find(|volume| volume.host_path.is_some()) {
+        return Some(format!("the pod mounts the host path volume {}", volume.name));
+    }
+    if spec.resource_claims.as_ref().is_some_and(|claims| !claims.is_empty()) {
+        return Some("the pod claims dynamic resources".into());
+    }
+    for container in containers(spec) {
+        let context = container.security_context.as_ref();
+        if context.and_then(|context| context.privileged) == Some(true) {
+            return Some(format!("{} runs privileged", container.name));
+        }
+        let added = context.and_then(|context| context.capabilities.as_ref()).and_then(|capabilities| capabilities.add.as_ref());
+        if let Some(extra) = added.into_iter().flatten().map(|capability| normalize_capability(capability)).find(|capability| !ALLOWED_ADDITIONS.contains(&capability.as_str())) {
+            return Some(format!("{} adds the capability {extra}", container.name));
+        }
+        let resources = container.resources.as_ref();
+        let names = resources.into_iter().flat_map(|resources| resources.limits.iter().chain(resources.requests.iter()).flat_map(BTreeMap::keys));
+        if let Some(name) = names.into_iter().find(|name| extended(name)) {
+            return Some(format!("{} requests the extended resource {name}", container.name));
+        }
+        if container.volume_devices.as_ref().is_some_and(|devices| !devices.is_empty()) {
+            return Some(format!("{} uses a raw block device", container.name));
+        }
+    }
+    None
+}
+
+fn scratch(name: String) -> Volume {
+    Volume { name, empty_dir: Some(EmptyDirVolumeSource { size_limit: Some(Quantity(SCRATCH_LIMIT.into())), ..EmptyDirVolumeSource::default() }), ..Volume::default() }
+}
+
+fn sanitized_volume(volume: Volume) -> Volume {
+    let Ok(mut value) = serde_json::to_value(&volume) else {
+        return scratch(volume.name);
+    };
+    let kinds: Vec<String> = value.as_object().map(|fields| fields.keys().filter(|key| key.as_str() != "name").cloned().collect()).unwrap_or_default();
+    let [kind] = kinds.as_slice() else {
+        return scratch(volume.name);
+    };
+    match kind.as_str() {
+        "projected" => {
+            let Some(sources) = value.pointer_mut("/projected/sources").and_then(Value::as_array_mut) else {
+                return volume;
+            };
+            sources.retain(|source| !CREDENTIAL_PROJECTIONS.iter().any(|kind| source.get(kind).is_some()));
+            if sources.is_empty() {
+                return scratch(volume.name);
+            }
+            serde_json::from_value(value).unwrap_or_else(|_| scratch(volume.name))
+        }
+        "emptyDir" => {
+            let mut volume = volume;
+            if let Some(empty) = volume.empty_dir.as_mut().filter(|empty| empty.size_limit.is_none()) {
+                empty.size_limit = Some(Quantity(SCRATCH_LIMIT.into()));
+            }
+            volume
+        }
+        kept if KEPT_VOLUMES.contains(&kept) => volume,
+        _ => scratch(volume.name),
+    }
+}
+
+pub fn pod_name(trial: &str, role: Role) -> String {
+    format!("{trial}-{}", role.label())
+}
+
+pub fn trial_pod(mut spec: PodSpec, trial: &str, role: Role, namespace: &str, deadline_seconds: u32) -> Pod {
+    spec.restart_policy = Some("Never".into());
+    spec.active_deadline_seconds = Some(i64::from(deadline_seconds));
+    spec.automount_service_account_token = Some(false);
+    spec.enable_service_links = Some(false);
+    spec.termination_grace_period_seconds = Some(GRACE_SECONDS);
+    spec.node_name = None;
+    spec.hostname = None;
+    spec.hostname_override = None;
+    spec.subdomain = None;
+    spec.set_hostname_as_fqdn = None;
+    spec.priority = None;
+    spec.priority_class_name = None;
+    spec.preemption_policy = None;
+    spec.readiness_gates = None;
+    spec.scheduling_gates = None;
+    spec.topology_spread_constraints = None;
+    spec.overhead = None;
+    spec.ephemeral_containers = None;
+    spec.scheduling_group = None;
+    if let Some(affinity) = spec.affinity.as_mut() {
+        affinity.pod_affinity = None;
+        affinity.pod_anti_affinity = None;
+    }
+    let mut volumes: Vec<Volume> = spec.volumes.take().unwrap_or_default().into_iter().map(sanitized_volume).collect();
+    let mounted: BTreeSet<String> = containers(&spec).flat_map(|container| container.volume_mounts.iter().flatten()).map(|mount| mount.name.clone()).collect();
+    for name in mounted {
+        if !volumes.iter().any(|volume| volume.name == name) {
+            volumes.push(scratch(name));
+        }
+    }
+    spec.volumes = (!volumes.is_empty()).then_some(volumes);
+    for container in containers_mut(&mut spec) {
+        for port in container.ports.iter_mut().flatten() {
+            port.host_port = None;
+            port.host_ip = None;
+        }
+    }
+    let labels = BTreeMap::from([(LABEL_TRIAL.to_string(), trial.to_string()), (LABEL_TRIAL_ROLE.to_string(), role.label().to_string())]);
+    Pod {
+        metadata: ObjectMeta { name: Some(pod_name(trial, role)), namespace: Some(namespace.to_string()), labels: Some(labels), ..ObjectMeta::default() },
+        spec: Some(spec),
+        status: None,
+    }
+}
+
+pub struct Clock {
+    pub now: i64,
+    pub deadline: i64,
+    pub ready_seconds: u32,
+}
+
+fn seconds(time: &Time) -> i64 {
+    time.0.as_second()
+}
+
+pub fn observe(name: &str, pod: Option<&Pod>, clock: &Clock) -> (TrialPod, bool) {
+    let mut seen = TrialPod { name: name.to_string(), ..TrialPod::default() };
+    let Some(pod) = pod else {
+        seen.outcome = PodOutcome::Missing;
+        return (seen, true);
+    };
+    let status = pod.status.clone().unwrap_or_default();
+    let condition = |kind: &str| status.conditions.iter().flatten().find(|condition| condition.type_ == kind && condition.status == "True");
+    seen.scheduled = condition("PodScheduled").is_some();
+    let ready = condition("Ready");
+    seen.ready = ready.is_some();
+    let created = pod.metadata.creation_timestamp.as_ref().or(status.start_time.as_ref()).map(seconds);
+    let ready_since = ready.and_then(|condition| condition.last_transition_time.as_ref()).map(seconds);
+    if let (Some(created), Some(since)) = (created, ready_since) {
+        seen.seconds_to_ready = u32::try_from(since - created).ok();
+    }
+    let init = status.init_container_statuses.iter().flatten();
+    let main: Vec<_> = status.container_statuses.iter().flatten().collect();
+    let restarts: i32 = init.clone().chain(main.iter().copied()).map(|container| container.restart_count).sum();
+    seen.restarts = u32::try_from(restarts).unwrap_or(0);
+    let terminated = init
+        .clone()
+        .chain(main.iter().copied())
+        .filter_map(|container| container.state.as_ref().and_then(|state| state.terminated.as_ref()))
+        .max_by_key(|state| state.exit_code != 0);
+    if let Some(state) = terminated {
+        seen.terminated = state.reason.clone();
+        seen.exit_code = Some(state.exit_code);
+    }
+    let waiting: Vec<&str> = init
+        .chain(main.iter().copied())
+        .filter_map(|container| container.state.as_ref().and_then(|state| state.waiting.as_ref()).and_then(|waiting| waiting.reason.as_deref()))
+        .collect();
+    let crashed = main.iter().any(|container| container.state.as_ref().and_then(|state| state.terminated.as_ref()).is_some_and(|state| state.exit_code != 0));
+    let (outcome, settled) = match status.phase.as_deref() {
+        Some("Succeeded") => (PodOutcome::Completed, true),
+        Some("Failed") => {
+            if seen.terminated.is_none() {
+                seen.terminated = status.reason.clone();
+            }
+            (PodOutcome::Crashed, true)
+        }
+        _ if crashed => (PodOutcome::Crashed, true),
+        _ if waiting.iter().any(|reason| STUCK.contains(reason)) => {
+            seen.terminated = waiting.iter().find(|reason| STUCK.contains(reason)).map(|reason| reason.to_string());
+            (PodOutcome::Blocked, true)
+        }
+        _ if seen.ready && ready_since.is_some_and(|since| clock.now - since >= i64::from(clock.ready_seconds)) => (PodOutcome::Healthy, true),
+        _ if clock.now < clock.deadline => (PodOutcome::Waiting, false),
+        _ if !seen.scheduled => (PodOutcome::Unscheduled, true),
+        _ if seen.ready => (PodOutcome::Healthy, true),
+        _ if waiting.iter().any(|reason| PULLING.contains(reason)) => {
+            seen.terminated = waiting.iter().find(|reason| PULLING.contains(reason)).map(|reason| reason.to_string());
+            (PodOutcome::Blocked, true)
+        }
+        _ => (PodOutcome::NotReady, true),
+    };
+    seen.outcome = outcome;
+    (seen, settled)
+}
+
+pub fn permission_lines(log: &str) -> Vec<String> {
+    log.lines()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            PERMISSION_MARKERS.iter().any(|marker| lower.contains(marker)) || (lower.contains("capabilit") && CAPABILITY_TROUBLE.iter().any(|word| lower.contains(word)))
+        })
+        .map(|line| prompt::clip(line.trim(), LINE_LIMIT))
+        .collect()
+}
+
+fn signature(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let mut out = String::with_capacity(lower.len());
+    let mut last = ' ';
+    for character in lower.chars() {
+        let mapped = if character.is_ascii_digit() {
+            '#'
+        } else if character.is_whitespace() {
+            ' '
+        } else {
+            character
+        };
+        if (mapped == '#' && last == '#') || (mapped == ' ' && last == ' ') {
+            continue;
+        }
+        out.push(mapped);
+        last = mapped;
+    }
+    out.trim().to_string()
+}
+
+pub fn new_lines<'a>(control: &[String], candidate: &'a [String]) -> Vec<&'a String> {
+    let known: BTreeSet<String> = control.iter().map(|line| signature(line)).collect();
+    let mut seen = BTreeSet::new();
+    candidate.iter().filter(|line| !known.contains(&signature(line)) && seen.insert(signature(line))).collect()
+}
+
+pub fn excerpts<'a>(lines: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    lines.into_iter().take(EXCERPTS).map(|line| prompt::clip(&process::redact(line), EXCERPT_LIMIT)).collect()
+}
+
+fn describe(pod: &TrialPod) -> String {
+    match pod.outcome {
+        PodOutcome::Healthy => match pod.seconds_to_ready {
+            Some(seconds) => format!("became ready after {seconds} s"),
+            None => "became ready".into(),
+        },
+        PodOutcome::Completed => "completed".into(),
+        PodOutcome::Crashed => match (pod.exit_code, pod.terminated.as_deref()) {
+            (Some(code), Some(reason)) => format!("stopped with exit code {code} ({reason})"),
+            (Some(code), None) => format!("stopped with exit code {code}"),
+            (None, Some(reason)) => format!("stopped ({reason})"),
+            (None, None) => "stopped".into(),
+        },
+        PodOutcome::NotReady => "never became ready".into(),
+        PodOutcome::Unscheduled => "was not scheduled".into(),
+        PodOutcome::Blocked => format!("could not start its containers ({})", pod.terminated.as_deref().unwrap_or("unknown reason")),
+        PodOutcome::Missing => "disappeared".into(),
+        PodOutcome::Waiting => "did not settle".into(),
+    }
+}
+
+pub fn verdict(control: &TrialPod, candidate: &TrialPod, new_errors: usize) -> (TrialPhase, String) {
+    if !matches!(control.outcome, PodOutcome::Healthy | PodOutcome::Completed) {
+        return (TrialPhase::Inconclusive, format!("the current version {} in a trial pod, so the trial proves nothing", describe(control)));
+    }
+    if candidate.outcome == PodOutcome::Unscheduled {
+        return (TrialPhase::Inconclusive, "the candidate pod was not scheduled".into());
+    }
+    if candidate.outcome != control.outcome {
+        return (TrialPhase::Failed, format!("the candidate {} while the current version {}", describe(candidate), describe(control)));
+    }
+    if candidate.restarts > control.restarts {
+        return (TrialPhase::Failed, format!("the candidate restarted {} times, the current version {}", candidate.restarts, control.restarts));
+    }
+    if new_errors > 0 {
+        let lines = if new_errors == 1 { "1 new permission error line".to_string() } else { format!("{new_errors} new permission error lines") };
+        return (TrialPhase::Failed, format!("the candidate logged {lines} that the current version did not"));
+    }
+    (TrialPhase::Passed, format!("the candidate {} like the current version", describe(candidate)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn spec(value: Value) -> PodSpec {
+        pod_spec(&value).unwrap()
+    }
+
+    fn template() -> Value {
+        json!({
+            "serviceAccountName": "app",
+            "priorityClassName": "high",
+            "hostname": "fixed",
+            "nodeName": "node-1",
+            "nodeSelector": {"feature.node.kubernetes.io/cpu-cpuid.AVX2": "true"},
+            "tolerations": [{"key": "dedicated", "operator": "Exists"}],
+            "affinity": {
+                "nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{"matchExpressions": [{"key": "zone", "operator": "In", "values": ["a"]}]}]}},
+                "podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{"labelSelector": {"matchLabels": {"app": "app"}}, "topologyKey": "kubernetes.io/hostname"}]}
+            },
+            "topologySpreadConstraints": [{"maxSkew": 1, "topologyKey": "zone", "whenUnsatisfiable": "DoNotSchedule", "labelSelector": {"matchLabels": {"app": "app"}}}],
+            "readinessGates": [{"conditionType": "example.com/ready"}],
+            "restartPolicy": "Always",
+            "initContainers": [{"name": "init", "image": "busybox", "volumeMounts": [{"name": "data", "mountPath": "/data"}]}],
+            "containers": [{
+                "name": "app",
+                "image": "ghcr.io/example/app:1.0.0",
+                "ports": [{"containerPort": 8080, "hostPort": 8080, "hostIP": "0.0.0.0"}],
+                "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"memory": "256Mi"}},
+                "securityContext": {"allowPrivilegeEscalation": false},
+                "volumeMounts": [{"name": "data", "mountPath": "/data"}, {"name": "config", "mountPath": "/config"}, {"name": "token", "mountPath": "/token"}, {"name": "cache", "mountPath": "/cache"}, {"name": "claimed", "mountPath": "/claimed"}, {"name": "nfs", "mountPath": "/media"}, {"name": "tmp", "mountPath": "/tmp"}]
+            }],
+            "volumes": [
+                {"name": "data", "persistentVolumeClaim": {"claimName": "app-data"}},
+                {"name": "config", "configMap": {"name": "app-config"}},
+                {"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}},
+                {"name": "cache", "projected": {"sources": [{"secret": {"name": "app"}}, {"serviceAccountToken": {"path": "token"}}]}},
+                {"name": "nfs", "nfs": {"server": "nas", "path": "/media"}},
+                {"name": "tmp", "emptyDir": {"medium": "Memory"}}
+            ]
+        })
+    }
+
+    #[test]
+    fn trial_pods_keep_the_workload_shape_but_nothing_that_reaches_outside() {
+        let pod = trial_pod(spec(template()), "app-strict-0a1b2c3d4e", Role::Candidate, "media", 420);
+        let value = serde_json::to_value(&pod).unwrap();
+        assert_eq!(value.pointer("/metadata/name"), Some(&json!("app-strict-0a1b2c3d4e-candidate")));
+        assert_eq!(value.pointer("/metadata/namespace"), Some(&json!("media")));
+        assert_eq!(value.pointer("/metadata/labels"), Some(&json!({LABEL_TRIAL: "app-strict-0a1b2c3d4e", LABEL_TRIAL_ROLE: "candidate"})));
+        assert!(value.pointer("/metadata/ownerReferences").is_none());
+        let spec = &value["spec"];
+        assert_eq!((spec["restartPolicy"].as_str(), spec["activeDeadlineSeconds"].as_i64()), (Some("Never"), Some(420)));
+        assert_eq!((spec["automountServiceAccountToken"].as_bool(), spec["enableServiceLinks"].as_bool()), (Some(false), Some(false)));
+        assert_eq!(spec["terminationGracePeriodSeconds"], 5);
+        for dropped in ["priorityClassName", "hostname", "nodeName", "topologySpreadConstraints", "readinessGates"] {
+            assert!(spec.get(dropped).is_none(), "{dropped} is still set");
+        }
+        assert_eq!(spec["serviceAccountName"], "app");
+        assert_eq!(spec["nodeSelector"]["feature.node.kubernetes.io/cpu-cpuid.AVX2"], "true");
+        assert!(spec["affinity"]["nodeAffinity"].is_object() && spec["affinity"].get("podAntiAffinity").is_none());
+        assert_eq!(spec["tolerations"][0]["key"], "dedicated");
+        let container = &spec["containers"][0];
+        assert_eq!(container["ports"], json!([{"containerPort": 8080}]));
+        assert_eq!(container["resources"]["requests"]["memory"], "128Mi");
+        assert_eq!(container["securityContext"]["allowPrivilegeEscalation"], false);
+        let volumes: BTreeMap<&str, &Value> = spec["volumes"].as_array().unwrap().iter().map(|volume| (volume["name"].as_str().unwrap(), volume)).collect();
+        let scratch = json!({"sizeLimit": "1Gi"});
+        assert_eq!(volumes["data"]["emptyDir"], scratch);
+        assert_eq!(volumes["nfs"]["emptyDir"], scratch);
+        assert_eq!(volumes["token"]["emptyDir"], scratch);
+        assert_eq!(volumes["claimed"]["emptyDir"], scratch);
+        assert_eq!(volumes["config"]["configMap"]["name"], "app-config");
+        assert_eq!(volumes["cache"]["projected"]["sources"], json!([{"secret": {"name": "app"}}]));
+        assert_eq!(volumes["tmp"]["emptyDir"], json!({"medium": "Memory", "sizeLimit": "1Gi"}));
+        assert_eq!(volumes.len(), 7);
+        assert_eq!(pod_name("t", Role::Control), "t-control");
+    }
+
+    #[test]
+    fn pods_that_reach_the_host_are_not_tried() {
+        assert_eq!(untrialable(&spec(template())), None);
+        let cases = [
+            (json!({"hostNetwork": true, "containers": [{"name": "app"}]}), "the pod uses the host network"),
+            (json!({"hostPID": true, "containers": [{"name": "app"}]}), "the pod uses the host process namespace"),
+            (json!({"containers": [{"name": "app"}], "volumes": [{"name": "dev", "hostPath": {"path": "/dev/dri"}}]}), "the pod mounts the host path volume dev"),
+            (json!({"containers": [{"name": "app", "securityContext": {"privileged": true}}]}), "app runs privileged"),
+            (json!({"initContainers": [{"name": "setup", "securityContext": {"capabilities": {"add": ["NET_ADMIN"]}}}], "containers": [{"name": "app"}]}), "setup adds the capability NET_ADMIN"),
+            (json!({"containers": [{"name": "app", "resources": {"limits": {"gpu.intel.com/i915": "1"}}}]}), "app requests the extended resource gpu.intel.com/i915"),
+            (json!({"containers": [{"name": "app", "volumeDevices": [{"name": "disk", "devicePath": "/dev/xvda"}]}]}), "app uses a raw block device"),
+        ];
+        for (value, reason) in cases {
+            assert_eq!(untrialable(&spec(value)).as_deref(), Some(reason));
+        }
+        let allowed = json!({"containers": [{"name": "app", "securityContext": {"capabilities": {"drop": ["ALL"], "add": ["cap_chown", "SETUID", "NET_BIND_SERVICE"]}}, "resources": {"limits": {"hugepages-2Mi": "2Mi", "memory": "1Gi"}}}]});
+        assert_eq!(untrialable(&spec(allowed)), None);
+    }
+
+    fn status(phase: &str, conditions: Value, containers: Value) -> Pod {
+        serde_json::from_value(json!({
+            "metadata": {"name": "p", "creationTimestamp": "2026-12-14T10:00:00Z"},
+            "status": {"phase": phase, "conditions": conditions, "containerStatuses": containers}
+        }))
+        .unwrap()
+    }
+
+    fn at(offset: i64) -> i64 {
+        1_797_242_400 + offset
+    }
+
+    fn clock(offset: i64) -> Clock {
+        Clock { now: at(offset), deadline: at(300), ready_seconds: 30 }
+    }
+
+    fn scheduled() -> Value {
+        json!({"type": "PodScheduled", "status": "True", "lastTransitionTime": "2026-12-14T10:00:01Z"})
+    }
+
+    fn running(ready: bool) -> Value {
+        json!([{"name": "app", "image": "app", "imageID": "", "ready": ready, "restartCount": 0, "state": {"running": {"startedAt": "2026-12-14T10:00:05Z"}}}])
+    }
+
+    #[test]
+    fn a_pod_settles_once_ready_long_enough_or_at_the_deadline() {
+        assert_eq!(at(0), 1_797_242_400);
+        let ready = json!([scheduled(), {"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-14T10:00:12Z"}]);
+        let pod = status("Running", ready.clone(), running(true));
+        let (early, settled) = observe("p", Some(&pod), &clock(20));
+        assert!(!settled && early.outcome == PodOutcome::Waiting && early.ready);
+        let (healthy, settled) = observe("p", Some(&pod), &clock(42));
+        assert!(settled);
+        assert_eq!((healthy.outcome, healthy.seconds_to_ready, healthy.scheduled), (PodOutcome::Healthy, Some(12), true));
+        let late = status("Running", json!([scheduled(), {"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-14T10:04:59Z"}]), running(true));
+        assert_eq!(observe("p", Some(&late), &clock(300)).0.outcome, PodOutcome::Healthy);
+        let never = status("Running", json!([scheduled()]), running(false));
+        assert_eq!(observe("p", Some(&never), &clock(100)), (TrialPod { name: "p".into(), scheduled: true, ..TrialPod::default() }, false));
+        assert_eq!(observe("p", Some(&never), &clock(300)).0.outcome, PodOutcome::NotReady);
+        let pending = status("Pending", json!([]), json!([]));
+        assert_eq!(observe("p", Some(&pending), &clock(300)).0.outcome, PodOutcome::Unscheduled);
+        assert_eq!(observe("p", None, &clock(1)), (TrialPod { name: "p".into(), outcome: PodOutcome::Missing, ..TrialPod::default() }, true));
+    }
+
+    #[test]
+    fn crashes_completions_and_stuck_containers_settle_at_once() {
+        let crashed = json!([{"name": "app", "image": "app", "imageID": "", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 1, "reason": "Error"}}}]);
+        let (seen, settled) = observe("p", Some(&status("Running", json!([scheduled()]), crashed)), &clock(10));
+        assert!(settled);
+        assert_eq!((seen.outcome, seen.exit_code, seen.terminated.as_deref()), (PodOutcome::Crashed, Some(1), Some("Error")));
+        let done = json!([{"name": "app", "image": "app", "imageID": "", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}]);
+        assert_eq!(observe("p", Some(&status("Succeeded", json!([scheduled()]), done)), &clock(10)).0.outcome, PodOutcome::Completed);
+        let failed: Pod = serde_json::from_value(json!({"metadata": {"name": "p"}, "status": {"phase": "Failed", "reason": "DeadlineExceeded"}})).unwrap();
+        let (seen, _) = observe("p", Some(&failed), &clock(10));
+        assert_eq!((seen.outcome, seen.terminated.as_deref()), (PodOutcome::Crashed, Some("DeadlineExceeded")));
+        let config = json!([{"name": "app", "image": "app", "imageID": "", "ready": false, "restartCount": 0, "state": {"waiting": {"reason": "CreateContainerConfigError"}}}]);
+        let (seen, settled) = observe("p", Some(&status("Pending", json!([scheduled()]), config)), &clock(10));
+        assert!(settled);
+        assert_eq!((seen.outcome, seen.terminated.as_deref()), (PodOutcome::Blocked, Some("CreateContainerConfigError")));
+        let pulling = json!([{"name": "app", "image": "app", "imageID": "", "ready": false, "restartCount": 0, "state": {"waiting": {"reason": "ImagePullBackOff"}}}]);
+        let pod = status("Pending", json!([scheduled()]), pulling);
+        assert!(!observe("p", Some(&pod), &clock(10)).1);
+        assert_eq!(observe("p", Some(&pod), &clock(300)).0.outcome, PodOutcome::Blocked);
+        let restarted = json!([{"name": "app", "image": "app", "imageID": "", "ready": true, "restartCount": 2, "state": {"running": {}}}]);
+        assert_eq!(observe("p", Some(&status("Running", json!([scheduled()]), restarted)), &clock(10)).0.restarts, 2);
+    }
+
+    fn pod(outcome: PodOutcome) -> TrialPod {
+        TrialPod { name: "p".into(), outcome, scheduled: outcome != PodOutcome::Unscheduled, seconds_to_ready: Some(12), ..TrialPod::default() }
+    }
+
+    #[test]
+    fn the_verdict_compares_the_candidate_with_the_current_version() {
+        let healthy = pod(PodOutcome::Healthy);
+        assert_eq!(verdict(&healthy, &healthy, 0), (TrialPhase::Passed, "the candidate became ready after 12 s like the current version".into()));
+        let done = pod(PodOutcome::Completed);
+        assert_eq!(verdict(&done, &done, 0).0, TrialPhase::Passed);
+        let crashed = TrialPod { exit_code: Some(1), terminated: Some("Error".into()), ..pod(PodOutcome::Crashed) };
+        assert_eq!(verdict(&healthy, &crashed, 0), (TrialPhase::Failed, "the candidate stopped with exit code 1 (Error) while the current version became ready after 12 s".into()));
+        assert_eq!(verdict(&healthy, &pod(PodOutcome::NotReady), 0).0, TrialPhase::Failed);
+        assert_eq!(verdict(&done, &healthy, 0).0, TrialPhase::Failed);
+        assert_eq!(verdict(&healthy, &pod(PodOutcome::Blocked), 0).0, TrialPhase::Failed);
+        let restarted = TrialPod { restarts: 1, ..healthy.clone() };
+        assert_eq!(verdict(&healthy, &restarted, 0), (TrialPhase::Failed, "the candidate restarted 1 times, the current version 0".into()));
+        assert_eq!(verdict(&healthy, &healthy, 2), (TrialPhase::Failed, "the candidate logged 2 new permission error lines that the current version did not".into()));
+        for control in [PodOutcome::NotReady, PodOutcome::Crashed, PodOutcome::Unscheduled, PodOutcome::Blocked, PodOutcome::Missing] {
+            let (phase, reason) = verdict(&pod(control), &healthy, 0);
+            assert_eq!(phase, TrialPhase::Inconclusive, "{control:?}");
+            assert!(reason.starts_with("the current version "), "{reason}");
+        }
+        assert_eq!(verdict(&healthy, &pod(PodOutcome::Unscheduled), 0), (TrialPhase::Inconclusive, "the candidate pod was not scheduled".into()));
+    }
+
+    #[test]
+    fn permission_errors_are_counted_by_new_lines_and_redacted() {
+        let control = permission_lines("starting\n2026-12-14 10:00:01 open /config/a.db: permission denied\nready\n");
+        assert_eq!(control, vec!["2026-12-14 10:00:01 open /config/a.db: permission denied"]);
+        let log = [
+            "2026-12-14 10:00:07 open /config/a.db: permission denied",
+            "chown: changing ownership of '/config': Operation not permitted",
+            "s6-applyuidgid: fatal: unable to set supplementary group list: Operation not permitted",
+            "mkdir /usr/share/nginx: Read-only file system",
+            "Failed to set capabilities on file `/usr/bin/app'",
+            "the capability list is fine",
+            "connect to https://admin:hunter2@db.example:5432 failed: EACCES",
+        ]
+        .join("\n");
+        let candidate = permission_lines(&log);
+        assert_eq!(candidate.len(), 6);
+        let new = new_lines(&control, &candidate);
+        assert_eq!(new.len(), 5);
+        assert!(new.iter().all(|line| !line.contains("a.db")));
+        let shown = excerpts(new.iter().copied().rev());
+        assert_eq!(shown.len(), 3);
+        assert!(shown[0].contains("[redacted]") && !shown[0].contains("hunter2"), "{}", shown[0]);
+        let repeated: Vec<String> = vec!["open /x/1: permission denied".into(), "open /x/22: permission denied".into()];
+        assert_eq!(new_lines(&[], &repeated).len(), 1);
+        assert!(permission_lines(&"y".repeat(10_000)).is_empty());
+        assert_eq!(permission_lines(&format!("{} permission denied", "z".repeat(1_000)))[0].chars().count(), 400);
+    }
+}

@@ -5,6 +5,7 @@ pub mod proposal;
 pub mod remediation;
 pub mod research;
 pub mod sources;
+pub mod trial;
 pub mod verification;
 
 use std::collections::HashMap;
@@ -20,7 +21,7 @@ use tracing::{info, warn};
 use crate::api::Remediation;
 use crate::context::{Context, Error};
 
-pub const ALL: [&str; 8] = ["sources", "policy", "remediation", "research", "analysis", "patch", "proposal", "verification"];
+pub const ALL: [&str; 9] = ["sources", "policy", "remediation", "research", "analysis", "patch", "proposal", "trial", "verification"];
 
 const ERROR_RETRY: Duration = Duration::from_secs(120);
 const ERROR_RETRY_LIMIT: Duration = Duration::from_secs(1800);
@@ -98,6 +99,7 @@ pub async fn run(ctx: Arc<Context>) -> anyhow::Result<()> {
                 "analysis" => analysis::run(ctx).await,
                 "patch" => patch::run(ctx).await,
                 "proposal" => proposal::run(ctx).await,
+                "trial" => trial::run(ctx).await,
                 _ => verification::run(ctx).await,
             }
             name

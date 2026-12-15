@@ -1260,7 +1260,7 @@
       "id": 10,
       "type": "bargauge",
       "title": "Flow in the time range",
-      "description": "Counts of flow events from the operator logs: findings, research, analyst questions and answers, decisions, stored decisions replayed after a policy change and remediation phases.",
+      "description": "Counts of flow events from the operator logs: findings, research, analyst questions and answers, decisions, stored decisions replayed after a policy change, trials and remediation phases.",
       "gridPos": {
         "h": 10,
         "w": 8,
@@ -1351,6 +1351,26 @@
           "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.phase\"` | json event=\"fields.event\", remediation=\"fields.remediation\", to=\"fields.to\", outcome=\"fields.outcome\" | __error__=\"\" | event=\"remediation.phase\" | to=\"Proposing\" | remediation=~\"$remediation\" [$__range])) or vector(0)",
           "queryType": "instant",
           "legendFormat": "Proposing"
+        },
+        {
+          "refId": "L",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"trial.finished\"` | json event=\"fields.event\", remediation=\"fields.remediation\", verdict=\"fields.verdict\" | __error__=\"\" | event=\"trial.finished\" | verdict=\"Passed\" | remediation=~\"$remediation\" [$__range])) or vector(0)",
+          "queryType": "instant",
+          "legendFormat": "Trials passed"
+        },
+        {
+          "refId": "M",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"trial.finished\"` | json event=\"fields.event\", remediation=\"fields.remediation\", verdict=\"fields.verdict\" | __error__=\"\" | event=\"trial.finished\" | verdict=\"Failed\" | remediation=~\"$remediation\" [$__range])) or vector(0)",
+          "queryType": "instant",
+          "legendFormat": "Trials failed"
         },
         {
           "refId": "H",
@@ -4594,6 +4614,280 @@
       }
     },
     {
+      "id": 44,
+      "type": "timeseries",
+      "title": "Trials per hour",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 172
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (result, candidate) (increase(remediator_trials_total{namespace=~\"$namespace\"}[$__interval]))",
+          "legendFormat": "{{candidate}} {{result}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 1,
+            "fillOpacity": 90,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "barAlignment": -1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "axisSoftMin": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "1h",
+      "maxDataPoints": 2200,
+      "description": "Finished in-cluster trials by verdict and candidate. Failed means the current version ran and the candidate did not; Inconclusive means the current version could not run in a trial pod either."
+    },
+    {
+      "id": 45,
+      "type": "table",
+      "title": "Trials",
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 8,
+        "y": 172
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"trial.finished\"` | json event=\"fields.event\", remediation=\"fields.remediation\", target=\"fields.target\", candidate=\"fields.candidate\", workload=\"fields.workload\", verdict=\"fields.verdict\", seconds=\"fields.seconds\", control=\"fields.control\", tried=\"fields.tried\", permission_errors=\"fields.candidate_permission_errors\", detail=\"fields.detail\" | __error__=\"\" | event=\"trial.finished\" | remediation=~\"$remediation\"",
+          "queryType": "range",
+          "maxLines": 500
+        }
+      ],
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "format": "auto",
+            "replace": true,
+            "keepTime": true
+          }
+        },
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "pattern": "^(Time|timestamp|target|candidate|workload|verdict|detail|seconds|control|tried|permission_errors|remediation)$"
+            }
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {},
+            "includeByName": {},
+            "indexByName": {
+              "Time": 0,
+              "timestamp": 0,
+              "target": 1,
+              "candidate": 2,
+              "workload": 3,
+              "verdict": 4,
+              "detail": 5,
+              "seconds": 6,
+              "control": 7,
+              "tried": 8,
+              "permission_errors": 9,
+              "remediation": 10
+            },
+            "renameByName": {
+              "timestamp": "Time",
+              "target": "Target",
+              "candidate": "Candidate",
+              "workload": "Workload",
+              "verdict": "Verdict",
+              "detail": "Detail",
+              "seconds": "Seconds",
+              "control": "Current version",
+              "tried": "Candidate pod",
+              "permission_errors": "Permission errors",
+              "remediation": "Remediation"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "inspect": true,
+            "minWidth": 80,
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Time"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 160
+              },
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Candidate"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 130
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Verdict"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Seconds"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Current version"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 120
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Candidate pod"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 120
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Permission errors"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 130
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "fields": ""
+        },
+        "sortBy": [
+          {
+            "displayName": "Time",
+            "desc": true
+          }
+        ]
+      },
+      "description": "Each finished trial: the candidate, the workload it was tried on, the verdict and how both pods ended."
+    },
+    {
       "id": 105,
       "type": "row",
       "title": "LLM usage",
@@ -4602,7 +4896,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 172
+        "y": 180
       },
       "panels": [
         {
@@ -4613,7 +4907,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 173
+            "y": 181
           },
           "datasource": {
             "type": "prometheus",
@@ -4683,7 +4977,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 173
+            "y": 181
           },
           "datasource": {
             "type": "prometheus",
@@ -4753,7 +5047,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 173
+            "y": 181
           },
           "datasource": {
             "type": "prometheus",
@@ -4834,7 +5128,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 181
+            "y": 189
           },
           "datasource": {
             "type": "prometheus",
@@ -4915,7 +5209,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 181
+            "y": 189
           },
           "datasource": {
             "type": "prometheus",
@@ -4995,7 +5289,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 181
+            "y": 189
           },
           "datasource": {
             "type": "prometheus",
@@ -5070,7 +5364,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 173
+        "y": 181
       },
       "panels": []
     },
@@ -5082,7 +5376,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 174
+        "y": 182
       },
       "datasource": {
         "type": "prometheus",
@@ -5152,7 +5446,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 174
+        "y": 182
       },
       "datasource": {
         "type": "loki",
@@ -5231,7 +5525,7 @@
         "h": 10,
         "w": 24,
         "x": 0,
-        "y": 182
+        "y": 190
       },
       "datasource": {
         "type": "loki",
@@ -5279,7 +5573,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 192
+        "y": 200
       },
       "datasource": {
         "type": "prometheus",
@@ -5370,7 +5664,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 192
+        "y": 200
       },
       "datasource": {
         "type": "prometheus",
