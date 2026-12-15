@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use regex::Regex;
+use sha2::{Digest, Sha256};
 
 use crate::tools::image::ImageRef;
 
@@ -33,6 +34,20 @@ pub struct Occurrence {
 
 pub fn relevant(path: &str, prefix: &str) -> bool {
     path.starts_with(prefix) && (path.ends_with(".yaml") || path.ends_with(".yml"))
+}
+
+pub fn fingerprint<'a>(files: &Files, beside: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let directories: BTreeSet<&str> = beside.into_iter().map(|path| path.rsplit_once('/').map_or("", |(parent, _)| parent)).collect();
+    let inside = |path: &str| directories.iter().any(|directory| directory.is_empty() || path.strip_prefix(directory).is_some_and(|rest| rest.starts_with('/')));
+    if directories.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    for text in files.iter().filter(|(path, _)| inside(path)).flat_map(|(path, content)| [path, content]) {
+        hasher.update(text.len().to_le_bytes());
+        hasher.update(text.as_bytes());
+    }
+    Some(hex::encode(&hasher.finalize()[..8]))
 }
 
 pub fn from_tarball(bytes: &[u8], prefix: &str) -> Result<Files> {
@@ -242,6 +257,21 @@ mod tests {
     }
 
     const APP_TEMPLATE: &str = "spec:\n  values:\n    controllers:\n      prowlarr:\n        containers:\n          app:\n            image:\n              repository: ghcr.io/home-operations/prowlarr\n              tag: 3.1.0.5799\n            env:\n              TZ: Europe/Warsaw\n";
+
+    #[test]
+    fn fingerprints_follow_the_files_beside_a_path() {
+        let beside = ["k8s/apps/web/app/helmrelease.yaml", "k8s/apps/web/app/ocirepository.yaml"];
+        let before = files(&[("k8s/apps/web/app/helmrelease.yaml", "a: 1\n"), ("k8s/apps/web/app/config/rules.yaml", "b: 1\n"), ("k8s/apps/web/application/other.yaml", "c: 1\n")]);
+        let planned = fingerprint(&before, beside);
+        assert_eq!(planned.as_deref().map(str::len), Some(16));
+        for (path, same) in [("k8s/apps/web/app/helmrelease.yaml", false), ("k8s/apps/web/app/config/rules.yaml", false), ("k8s/apps/web/app/new.yaml", false), ("k8s/apps/web/application/other.yaml", true)] {
+            let mut after = before.clone();
+            after.insert(path.into(), "a: 2\n".into());
+            assert_eq!(fingerprint(&after, beside) == planned, same, "{path}");
+        }
+        assert_eq!(fingerprint(&before, []), None);
+        assert_ne!(fingerprint(&before, ["kustomization.yaml"]), planned);
+    }
 
     #[test]
     fn finds_split_app_template_images() {

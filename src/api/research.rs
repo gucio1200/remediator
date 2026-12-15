@@ -46,6 +46,8 @@ pub struct ResearchStatus {
     pub evidence_hash: Option<String>,
     #[serde(default)]
     pub locations: Vec<Location>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_hash: Option<String>,
     #[serde(default)]
     pub options: Vec<RemediationOption>,
     #[serde(default)]
