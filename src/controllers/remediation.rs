@@ -14,6 +14,7 @@ use tracing::{info, warn};
 
 use crate::api::*;
 use crate::context::{Context, Error, child_meta, current, now};
+use crate::controllers::proposal;
 use crate::controllers::proposal::trials::{self, Outcome};
 use crate::controllers::verification;
 use crate::flow::{self, Trigger};
@@ -896,6 +897,12 @@ impl<'a> Orchestrator<'a> {
             return self.refresh(policy, findings, seed, cause).await;
         }
         let reason = status.message.clone().unwrap_or_default();
+        if matches!(status.phase, ProposalPhase::Merged | ProposalPhase::Closed) {
+            self.status.refreshing = false;
+        }
+        if proposal::settled(&status) && status.phase != ProposalPhase::Merged {
+            self.drop_pending_verification().await?;
+        }
         match status.phase {
             ProposalPhase::Blocked | ProposalPhase::DryRun | ProposalPhase::Failed | ProposalPhase::TrialFailed | ProposalPhase::Inconclusive if number.is_some() => {
                 self.transition(Phase::Proposed, reason)
@@ -982,7 +989,6 @@ impl<'a> Orchestrator<'a> {
                 self.transition(Phase::Verifying, format!("{pull} {merged}, checking the rollout"));
             }
             ProposalPhase::Closed => {
-                self.drop_pending_verification().await?;
                 let pull = number.map(|number| format!("PR #{number}")).unwrap_or_else(|| "PR".into());
                 if status.earlier_change {
                     return self.restart(format!("{pull} with an earlier change was closed, checking the findings again")).await;
@@ -1844,9 +1850,13 @@ mod tests {
 
         async fn reconcile(&self, policy: &RemediationPolicy) -> (RemediationStatus, Arc<Repository>) {
             let forge = Arc::new(Repository { files: self.files.clone(), ..Repository::default() });
-            let (ctx, _root) = self.connect(policy, forge.clone()).await;
+            (self.reconcile_on(policy, forge.clone()).await, forge)
+        }
+
+        async fn reconcile_on(&self, policy: &RemediationPolicy, forge: Arc<Repository>) -> RemediationStatus {
+            let (ctx, _root) = self.connect(policy, forge).await;
             self.step(&ctx).await;
-            (self.remediation().status.unwrap_or_default(), forge)
+            self.remediation().status.unwrap_or_default()
         }
 
         fn touched(&self, plural: &str) -> Vec<String> {
@@ -2268,6 +2278,73 @@ mod tests {
         assert_eq!(rejected.verification, None);
     }
 
+    fn rechecked(phase: ProposalPhase, earlier_change: bool) -> Case {
+        let case = Case::hardening();
+        case.open_pull(None);
+        let mut remediation = case.remediation();
+        let status = remediation.status.get_or_insert_default();
+        (status.phase, status.refreshing) = (Some(Phase::Proposing), true);
+        case.cluster.put(&remediation);
+        case.propose(false, 2, followed(phase, earlier_change));
+        case
+    }
+
+    #[tokio::test]
+    async fn a_change_merged_while_its_plan_was_checked_again_is_verified_and_reverted_once() {
+        let allowed = policy(false, |_| {});
+        let forge = Arc::new(Repository { state: Some(PullState::Merged), ..Repository::default() });
+        let verdicts = [(VerificationPhase::Passed, Phase::Verified), (VerificationPhase::Inconclusive, Phase::Unverified), (VerificationPhase::Failed, Phase::Reverted)];
+        for earlier in [false, true] {
+            for (verdict, phase) in verdicts {
+                let case = rechecked(ProposalPhase::Merged, earlier);
+                assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.phase, Some(Phase::Verifying));
+                case.cluster.put(&verified(&case, verdict, "the outcome"));
+                let mut settled = case.reconcile_on(&allowed, forge.clone()).await;
+                if verdict == VerificationPhase::Failed {
+                    let mut revert: Proposal = case.cluster.get(&format!("{}-revert", case.name));
+                    revert.status = Some(ProposalStatus { observed_generation: revert.metadata.generation, phase: ProposalPhase::Merged, ..ProposalStatus::default() });
+                    case.cluster.put(&revert);
+                    settled = case.reconcile_on(&allowed, forge.clone()).await;
+                }
+                assert_eq!(settled.phase, Some(phase), "{:?}", settled.message);
+                assert_eq!(settled.rejected.is_empty(), earlier || verdict != VerificationPhase::Failed, "{:?}", settled.rejected);
+            }
+        }
+        assert!(forge.closed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_closed_while_its_plan_was_checked_again_is_closed_once() {
+        let allowed = policy(false, |_| {});
+        for (earlier, phase, next) in [(false, Phase::Rejected, Phase::Rejected), (true, Phase::Pending, Phase::Researching)] {
+            let forge = Arc::new(Repository { state: Some(PullState::Closed), ..Repository::default() });
+            let case = rechecked(ProposalPhase::Closed, earlier);
+            let ended = case.reconcile_on(&allowed, forge.clone()).await;
+            assert_eq!(ended.phase, Some(phase), "{:?}", ended.message);
+            let after = if earlier { case.reconcile_on(&allowed, forge.clone()).await } else { ended };
+            assert_eq!((after.phase, after.pull_request.is_none()), (Some(next), earlier), "{:?}", after.message);
+            assert!(forge.closed.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_the_operator_closed_leaves_no_pending_verification() {
+        let allowed = policy(false, |_| {});
+        let ended = [ProposalPhase::Blocked, ProposalPhase::DryRun, ProposalPhase::Failed, ProposalPhase::TrialFailed, ProposalPhase::Inconclusive, ProposalPhase::Unneeded];
+        for phase in ended {
+            for merged in [false, true] {
+                let case = Case::hardening();
+                case.open_pull(None);
+                if merged {
+                    case.cluster.put(&verified(&case, VerificationPhase::Passed, "an earlier change"));
+                }
+                case.report(ProposalStatus { observed_generation: Some(1), phase, message: Some("PR #7 was closed".into()), ..ProposalStatus::default() });
+                case.reconcile(&allowed).await;
+                assert_eq!(case.cluster.has::<Verification>(&case.name), merged, "{phase:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn an_open_pull_request_is_checked_again_when_its_findings_change() {
         let mut case = Case::hardening();
@@ -2540,6 +2617,23 @@ mod tests {
                 case.evaluate(&allowed, forge.clone()).await;
                 let status = case.proposal().status.unwrap_or_default();
                 assert_eq!((status.phase, status.earlier_change, status.observed_generation), (ended, true, Some(generation)), "{phase:?}: {:?}", status.message);
+                assert!(forge.proposed.lock().unwrap().is_empty() && forge.closed.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_that_ended_with_the_current_plan_has_no_earlier_change() {
+        let allowed = policy(false, |_| {});
+        for (state, ended) in [(PullState::Merged, ProposalPhase::Merged), (PullState::Closed, ProposalPhase::Closed)] {
+            for (generation, earlier) in [(2, false), (3, true)] {
+                let case = seccomp_only();
+                case.settle(Phase::Proposed, "PR #7 waits for checks");
+                case.propose(false, generation, followed(ProposalPhase::Draft, false));
+                let forge = Arc::new(Repository { files: case.files.clone(), state: Some(state), ..Repository::default() });
+                case.evaluate(&allowed, forge.clone()).await;
+                let status = case.proposal().status.unwrap_or_default();
+                assert_eq!((status.phase, status.earlier_change), (ended, earlier), "{:?}", status.message);
                 assert!(forge.proposed.lock().unwrap().is_empty() && forge.closed.lock().unwrap().is_empty());
             }
         }

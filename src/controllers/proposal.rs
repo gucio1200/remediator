@@ -98,7 +98,7 @@ fn idle(proposal: &Proposal, now: DateTime<Utc>) -> Option<Action> {
     super::remaining(status.retry_at.as_deref(), now).map(Action::requeue)
 }
 
-fn settled(status: &ProposalStatus) -> bool {
+pub(super) fn settled(status: &ProposalStatus) -> bool {
     match status.phase {
         ProposalPhase::Merged | ProposalPhase::Closed => true,
         ProposalPhase::Blocked | ProposalPhase::DryRun | ProposalPhase::Failed | ProposalPhase::TrialFailed | ProposalPhase::Inconclusive | ProposalPhase::Unneeded => {
@@ -278,7 +278,8 @@ async fn attempt(ctx: &Context, proposal: &Proposal, followed: Option<&PullReque
         return Ok(None);
     }
     if let Some(pull) = followed {
-        let mut latest = ProposalStatus { earlier_change: true, ..status.clone() };
+        let delivered = proposal.status.as_ref().is_some_and(|before| current(proposal, before.observed_generation) && !before.earlier_change);
+        let mut latest = ProposalStatus { earlier_change: !delivered, ..status.clone() };
         if watch(ctx, pull, &mut latest).await?.is_none() {
             *status = latest;
             return Ok(None);

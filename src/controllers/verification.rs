@@ -187,9 +187,8 @@ async fn closed(ctx: &Context, spec: &VerificationSpec) -> Option<String> {
         return Some("the proposal is gone, no baseline is recorded".into());
     };
     let status = proposal.status.unwrap_or_default();
-    let number = status.pull_request.as_ref().map(|pull| pull.number);
-    if spec.pull_request.is_some() && number.is_some() && number != spec.pull_request {
-        return Some("the proposal moved to another pull request, no baseline is recorded".into());
+    if spec.pull_request.is_some() && status.pull_request.as_ref().map(|pull| pull.number) != spec.pull_request {
+        return Some("the proposal no longer follows this pull request, no baseline is recorded".into());
     }
     (status.phase == ProposalPhase::Closed).then(|| "the pull request was closed, no baseline is recorded".into())
 }
@@ -1524,10 +1523,11 @@ fn parse_time(text: &str) -> Option<DateTime<Utc>> {
 
 #[cfg(test)]
 mod tests {
+    use kube::Resource;
     use serde_json::json;
 
     use super::*;
-    use crate::api::{FileChange, Platform as PlatformKind, PullRequestRef, RemediationPolicySpec, ValueChange};
+    use crate::api::{FileChange, Platform as PlatformKind, ProposalStatus, PullRequestRef, RemediationPolicySpec, ValueChange};
     use crate::context::tests::{context, with_forge};
     use crate::controllers::proposal::trials::{LABELS, MetadataChange, Pair};
     use crate::modules::forges::{Draft, Forge, PullRequestState};
@@ -1940,6 +1940,28 @@ mod tests {
         assert_eq!(refreshed.problems, [format!("{SEARXNG}: pod {NEW_POD} is not ready"), format!("{SEARXNG}: {NEW_POD} app: CrashLoopBackOff")]);
         let late = recorded(after, Some(PullState::Merged), None).await;
         assert!(!late.before && late.problems.is_empty() && !late.logs, "{late:?}");
+    }
+
+    #[tokio::test]
+    async fn a_baseline_is_recorded_only_while_the_proposal_follows_the_pull_request() {
+        let pull = |number: u64| Some(PullRequestRef { number, ..PullRequestRef::default() });
+        let followed = [
+            (ProposalPhase::Open, pull(5050), true),
+            (ProposalPhase::Trialing, pull(5050), true),
+            (ProposalPhase::Merged, pull(5050), true),
+            (ProposalPhase::Closed, pull(5050), false),
+            (ProposalPhase::Draft, pull(5051), false),
+            (ProposalPhase::Unneeded, None, false),
+        ];
+        let path = format!("{}/searxng", Proposal::url_path(&(), Some("remediator")));
+        for (phase, pull_request, recorded) in followed {
+            let mut proposal = Proposal::new("searxng", ProposalSpec::default());
+            proposal.status = Some(ProposalStatus { phase, pull_request, ..ProposalStatus::default() });
+            let (ctx, _policy, _root) = stage(vec![(path.clone(), serde_json::to_value(&proposal).unwrap())], None).await;
+            assert_eq!(closed(&ctx, &pending().spec).await.is_none(), recorded, "{phase:?}");
+        }
+        let (ctx, _policy, _root) = stage(Vec::new(), None).await;
+        assert!(closed(&ctx, &pending().spec).await.is_some());
     }
 
     #[tokio::test]
