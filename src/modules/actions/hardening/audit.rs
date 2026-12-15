@@ -7,8 +7,10 @@ use serde_json::{Map, Value, json};
 
 use super::{DEFAULT_CAPABILITIES, Node, SETUID_TOOLS, SYSTEM_PATHS, parse_documents, reaches_api, under};
 use crate::api::{AllowedKey, ChartRef, KeyScope, ValueChange};
-use crate::modules::platforms::flux::{Release, dotted, pointer};
+use crate::modules::platforms::flux::{Release, clip, dotted, pointer};
+use crate::tools::image::ImageRef;
 use crate::tools::posture::{self, Check, ContainerEvidence, Gap, Posture, RUNTIME_DEFAULT, Workload};
+use crate::tools::registry::Registry;
 use crate::tools::render::{self, LocalChart};
 use crate::tools::repo::Files;
 use crate::tools::{trial, yamledit};
@@ -32,6 +34,10 @@ const PROBE_LEAVES: [&str; 5] = ["seccompProfile.type", "runAsNonRoot", "allowPr
 const POD_LEAVES: [&str; 2] = ["seccompProfile.type", "runAsNonRoot"];
 const ADD_LEAF: &str = "capabilities.add";
 const MARKER: (&str, &str) = ("seLinuxOptions.type", "remediator_probe_t");
+const MAX_ID: u32 = 2_147_483_647;
+const USER_LIMIT: usize = 32;
+const ERROR_LIMIT: usize = 200;
+const LATEST: &str = "latest";
 const CONTEXT_FIELDS: [&str; 19] = [
     "allowPrivilegeEscalation",
     "appArmorProfile",
@@ -177,6 +183,56 @@ impl Chart for HelmChart {
     }
 }
 
+#[async_trait]
+pub trait Images: Send + Sync {
+    async fn user(&self, image: &str) -> Result<String>;
+}
+
+pub struct RegistryImages {
+    registry: Registry,
+}
+
+impl RegistryImages {
+    pub fn new() -> RegistryImages {
+        RegistryImages { registry: Registry::new() }
+    }
+}
+
+#[async_trait]
+impl Images for RegistryImages {
+    async fn user(&self, image: &str) -> Result<String> {
+        let mut reference = ImageRef::parse(image).with_context(|| format!("{} is not an image reference", clip(image, ERROR_LIMIT)))?;
+        if reference.tag.is_none() && reference.digest.is_none() {
+            reference.tag = Some(LATEST.into());
+        }
+        self.registry.user(&reference).await
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Ids {
+    User(u32),
+    Group(u32),
+    Nothing(String),
+}
+
+impl Ids {
+    fn id(&self) -> Option<u32> {
+        match self {
+            Ids::User(id) | Ids::Group(id) => Some(*id),
+            Ids::Nothing(_) => None,
+        }
+    }
+
+    fn note(&self, who: &str) -> String {
+        match self {
+            Ids::User(id) => format!("{who}: runAsUser and runAsGroup may only be {id}, the numeric USER of its image; set both together"),
+            Ids::Group(id) => format!("{who}: runAsGroup may only be {id}, its runAsUser"),
+            Ids::Nothing(reason) => format!("{who}: no runAsUser, runAsGroup or fsGroup is proposed because {reason}"),
+        }
+    }
+}
+
 pub struct Loaded {
     pub values: Value,
     pub renderers: Vec<Value>,
@@ -200,6 +256,7 @@ pub struct Subject<'a> {
     pub scope: Option<&'a str>,
     pub seccomp_default: bool,
     pub trial: bool,
+    pub images: &'a dyn Images,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -359,6 +416,7 @@ struct Effect {
     extra: bool,
     policies: bool,
     workloads: BTreeSet<String>,
+    contexts: BTreeSet<Slot>,
     changed: BTreeMap<Check, BTreeSet<Slot>>,
     tmp_mounts: BTreeSet<Slot>,
 }
@@ -371,6 +429,7 @@ impl Effect {
         self.extra |= other.extra;
         self.policies |= other.policies;
         self.workloads.extend(other.workloads);
+        self.contexts.extend(other.contexts);
         self.tmp_mounts.extend(other.tmp_mounts);
         for (check, slots) in other.changed {
             self.changed.entry(check).or_default().extend(slots);
@@ -443,6 +502,16 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
         return Ok(audit);
     }
     let mut plan = decide(&baseline, subject.evidence, subject.api_addresses, subject.seccomp_default, subject.trial);
+    let ids = derive_ids(&baseline, subject.images).await;
+    for workload in baseline.workloads.iter().filter(|workload| in_scope(&workload.key())) {
+        for container in workload.containers() {
+            let posture = posture::posture(&workload.pod, container.spec);
+            let slot = (workload.key(), Some(container.name.clone()));
+            if let Some(found) = ids.get(&slot).filter(|_| !posture.compliant(Check::RootGroup)) {
+                audit.notes.push(found.note(&format!("{} in {}", container.name, workload.key())));
+            }
+        }
+    }
     let mut merged = chart.defaults().clone();
     merge(&mut merged, &loaded.values);
     let persistence = persistence_probe(&mut renderer, &loaded.values, &baseline, chart.defaults()).await;
@@ -473,7 +542,7 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
         audit.concern(concern);
     }
     audit.waiting = plan.waiting.iter().any(|slot| in_scope(&slot.0));
-    audit.allowed = allowed_keys(subject, &probes, persistence.then(|| spot(subject, &[PERSISTENCE.to_string()])));
+    audit.allowed = allowed_keys(subject, &probes, persistence.then(|| spot(subject, &[PERSISTENCE.to_string()])), &ids);
     let context = Context { subject, plan: &plan, probes: &probes, baseline: &baseline, merged: &merged, persistence };
     let mut accepted = Bundle::default();
     let mut current: Option<Rendered> = None;
@@ -708,6 +777,86 @@ fn intended(plan: &mut Plan, probes: &[Probed], merged: &Value) {
             }
         }
     }
+}
+
+async fn derive_ids(rendered: &Rendered, images: &dyn Images) -> BTreeMap<Slot, Ids> {
+    let mut users: BTreeMap<String, Result<String, String>> = BTreeMap::new();
+    let mut found = BTreeMap::new();
+    for workload in &rendered.workloads {
+        for container in workload.containers() {
+            let posture = posture::posture(&workload.pod, container.spec);
+            let ids = match spec_ids(&posture) {
+                Some(ids) => ids,
+                None => {
+                    let image = container.spec.get("image").and_then(Value::as_str).unwrap_or_default().to_string();
+                    if !users.contains_key(&image) {
+                        let user = images.user(&image).await.map_err(|error| clip(&format!("{error:#}"), ERROR_LIMIT));
+                        users.insert(image.clone(), user);
+                    }
+                    match &users[&image] {
+                        Ok(user) => image_ids(user),
+                        Err(error) => Ids::Nothing(format!("its image config could not be read: {error}")),
+                    }
+                }
+            };
+            found.insert((workload.key(), Some(container.name.clone())), ids);
+        }
+    }
+    found
+}
+
+fn spec_ids(posture: &Posture) -> Option<Ids> {
+    if let Some(group) = posture.run_as_group {
+        return Some(Ids::Nothing(format!("it already sets runAsGroup {group}")));
+    }
+    let user = posture.run_as_user?;
+    Some(match u32::try_from(user).ok().filter(|id| (1..=MAX_ID).contains(id)) {
+        Some(id) => Ids::Group(id),
+        None => Ids::Nothing(format!("it runs as user {user}")),
+    })
+}
+
+fn image_ids(user: &str) -> Ids {
+    let user = user.trim();
+    if user.is_empty() {
+        return Ids::Nothing("its image sets no USER, so it runs as root".into());
+    }
+    let shown = if user.chars().count() <= USER_LIMIT && user.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | ':')) {
+        format!("USER {user}")
+    } else {
+        "a USER".to_string()
+    };
+    let (name, group) = user.split_once(':').map_or((user, None), |(name, group)| (name, Some(group)));
+    let (Some(uid), Some(gid)) = (numeric(name), group.map_or(Some(0), numeric)) else {
+        return Ids::Nothing(format!("its image sets {shown}, which is not a numeric user and group"));
+    };
+    if !(1..=MAX_ID).contains(&uid) {
+        return Ids::Nothing(format!("its image sets {shown}, which is not a non-root user id"));
+    }
+    if gid > 0 {
+        return Ids::Nothing(format!("its image sets {shown}, which already names a non-zero group"));
+    }
+    Ids::User(uid)
+}
+
+fn numeric(text: &str) -> Option<u32> {
+    (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())).then(|| text.parse().ok()).flatten()
+}
+
+fn common_id(ids: &BTreeMap<Slot, Ids>, slots: &BTreeSet<Slot>) -> Option<u32> {
+    let mut found: Option<u32> = None;
+    for slot in slots {
+        let id = ids.get(slot)?.id()?;
+        if found.is_some_and(|known| known != id) {
+            return None;
+        }
+        found = Some(id);
+    }
+    found
+}
+
+fn leaf_container(leaf: &str) -> Option<&str> {
+    leaf.strip_prefix("container.").and_then(|rest| rest.split_once(".securityContext.")).map(|(name, _)| name)
 }
 
 fn inert(posture: &Posture) -> bool {
@@ -1129,8 +1278,14 @@ fn effect(baseline: &Rendered, probed: &Rendered) -> Effect {
         for leaf in names.into_iter().filter(|leaf| old_leaves.get(*leaf) != new_leaves.get(*leaf)) {
             effect.workloads.insert(key.clone());
             match leaf_kind(leaf) {
-                Leaf::Pod => effect.pod = true,
-                Leaf::Container => effect.container = true,
+                Leaf::Pod => {
+                    effect.pod = true;
+                    effect.contexts.extend(old.containers().into_iter().map(|container| (key.clone(), Some(container.name))));
+                }
+                Leaf::Container => {
+                    effect.container = true;
+                    effect.contexts.extend(leaf_container(leaf).map(|name| (key.clone(), Some(name.to_string()))));
+                }
                 Leaf::Field => effect.field = true,
                 Leaf::Other if benign(leaf, old_leaves.get(leaf), new_leaves.get(leaf), &new_leaves) => {}
                 Leaf::Other => effect.extra = true,
@@ -1185,7 +1340,7 @@ fn shared(files: &Files, release: &Release, spot: &Spot) -> bool {
     document_node(&documents, release, spot.file == release.overrides).is_some_and(|node| node.shared_along(&spot.key))
 }
 
-fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], persistence: Option<Spot>) -> Vec<AllowedKey> {
+fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], persistence: Option<Spot>, ids: &BTreeMap<Slot, Ids>) -> Vec<AllowedKey> {
     let touches = |effect: &Effect| subject.scope.is_none_or(|scope| effect.workloads.contains(scope));
     let mut scoped = Vec::new();
     for probed in probes {
@@ -1215,11 +1370,13 @@ fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], persistence: Option<Sp
         let replaced = probed.shared
             && wanted.iter().all(|want| scoped.iter().any(|(other, others, theirs)| !other.shared && facet(*theirs, *want) && effect.workloads.is_subset(&others.workloads)));
         if !replaced {
-            allowed.insert(AllowedKey { file: probed.spot.file.clone(), document: probed.spot.document.clone(), key: probed.spot.key.clone(), scope: *scope });
+            let contexts = matches!(scope, KeyScope::PodSecurityContext | KeyScope::ContainerSecurityContext | KeyScope::CommonSecurityContext);
+            let run_as_id = if contexts { common_id(ids, &effect.contexts) } else { None };
+            allowed.insert(AllowedKey { file: probed.spot.file.clone(), document: probed.spot.document.clone(), key: probed.spot.key.clone(), scope: *scope, run_as_id });
         }
     }
     if let Some(spot) = persistence {
-        allowed.insert(AllowedKey { file: spot.file, document: spot.document, key: spot.key, scope: KeyScope::Persistence });
+        allowed.insert(AllowedKey { file: spot.file, document: spot.document, key: spot.key, scope: KeyScope::Persistence, run_as_id: None });
     }
     allowed.into_iter().collect()
 }
@@ -1744,7 +1901,35 @@ mod tests {
         audited(chart, files, name, evidence, patching, false).await
     }
 
+    #[derive(Default)]
+    struct Users {
+        known: BTreeMap<String, String>,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Users {
+        fn of(entries: &[(&str, &str)]) -> Users {
+            Users { known: entries.iter().map(|(image, user)| (image.to_string(), user.to_string())).collect(), ..Users::default() }
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().expect("the lookups are recorded").clone()
+        }
+    }
+
+    #[async_trait]
+    impl Images for Users {
+        async fn user(&self, image: &str) -> Result<String> {
+            self.asked.lock().expect("the lookups are recorded").push(image.to_string());
+            self.known.get(image).cloned().ok_or_else(|| anyhow::anyhow!("{image} is not in this test registry"))
+        }
+    }
+
     async fn audited(chart: &Fake, files: &Files, name: &str, evidence: &RuntimeEvidence, patching: Patching, seccomp_default: bool) -> Audit {
+        examined(chart, files, name, evidence, patching, seccomp_default, &Users::default()).await
+    }
+
+    async fn examined(chart: &Fake, files: &Files, name: &str, evidence: &RuntimeEvidence, patching: Patching, seccomp_default: bool, images: &dyn Images) -> Audit {
         let live = json!({"metadata": {"name": name, "namespace": "apps"}});
         let release = flux_release(files, None, &live).expect("the release resolves").release;
         let reload = |files: &Files| flux_release(files, None, &live).map(|found| Loaded { values: found.release.merged(), renderers: Vec::new() });
@@ -1761,6 +1946,7 @@ mod tests {
             scope: None,
             seccomp_default,
             trial: true,
+            images,
         };
         audit(chart, &subject).await.expect("the audit runs")
     }
@@ -1884,6 +2070,64 @@ mod tests {
         Fake { defaults, template: Box::new(template) }
     }
 
+    struct Part {
+        kind: &'static str,
+        name: &'static str,
+        pod: &'static str,
+        containers: Vec<(&'static str, &'static str, &'static str, &'static str)>,
+    }
+
+    fn at<'v>(values: &'v Value, path: &str) -> &'v Value {
+        path.split('.').fold(values, |node, step| &node[step])
+    }
+
+    fn charted(defaults: Value, parts: Vec<Part>) -> Fake {
+        let template = move |values: &Value| -> Result<Vec<Value>> {
+            Ok(parts
+                .iter()
+                .map(|part| {
+                    let mut pod = json!({"automountServiceAccountToken": false, "securityContext": at(values, part.pod)});
+                    for (list, name, image, context) in &part.containers {
+                        let container = json!({"name": name, "image": image, "securityContext": at(values, context), "resources": resources()});
+                        match pod[*list].as_array_mut() {
+                            Some(items) => items.push(container),
+                            None => pod[*list] = json!([container]),
+                        }
+                    }
+                    workload(part.kind, part.name, pod)
+                })
+                .collect())
+        };
+        Fake { defaults, template: Box::new(template) }
+    }
+
+    fn cert_manager() -> Fake {
+        let pod = json!({"runAsNonRoot": true, "seccompProfile": {"type": RUNTIME_DEFAULT}});
+        let container = json!({"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": true});
+        let mut defaults = json!({"securityContext": pod, "containerSecurityContext": container});
+        for component in ["webhook", "cainjector", "startupapicheck"] {
+            defaults[component] = json!({"securityContext": pod, "containerSecurityContext": container});
+        }
+        let part = |kind: &'static str, name: &'static str, root: &'static str, container: &'static str, image: &'static str| {
+            let (pod, context) = match root {
+                "" => ("securityContext", "containerSecurityContext"),
+                "webhook" => ("webhook.securityContext", "webhook.containerSecurityContext"),
+                "cainjector" => ("cainjector.securityContext", "cainjector.containerSecurityContext"),
+                _ => ("startupapicheck.securityContext", "startupapicheck.containerSecurityContext"),
+            };
+            Part { kind, name, pod, containers: vec![("containers", container, image, context)] }
+        };
+        charted(
+            defaults,
+            vec![
+                part("Deployment", "cert-manager", "", "cert-manager-controller", "quay.io/jetstack/cert-manager-controller:v1.21.3"),
+                part("Deployment", "cert-manager-webhook", "webhook", "cert-manager-webhook", "quay.io/jetstack/cert-manager-webhook:v1.21.3"),
+                part("Deployment", "cert-manager-cainjector", "cainjector", "cert-manager-cainjector", "quay.io/jetstack/cert-manager-cainjector:v1.21.3"),
+                part("Job", "cert-manager-startupapicheck", "startupapicheck", "cert-manager-startupapicheck", "quay.io/jetstack/cert-manager-startupapicheck:v1.21.3"),
+            ],
+        )
+    }
+
     fn plain(switching: bool) -> Fake {
         let defaults = json!({"image": {"repository": "example", "tag": "1"}, "securityContext": {}});
         let template = move |values: &Value| -> Result<Vec<Value>> {
@@ -1916,14 +2160,184 @@ mod tests {
         assert!(found.concerns.iter().any(|concern| concern.contains("keda-operator in Deployment/keda-operator reads its service account token")), "{:?}", found.concerns);
         let option = analyst("keda", &found);
         for key in ["spec.values.securityContext.operator.runAsGroup", "spec.values.securityContext.metricServer.runAsGroup", "spec.values.podSecurityContext.webhooks.runAsGroup"] {
+            let error = prompt::check_change(&proposed(key, "1000"), &option).unwrap_err();
+            assert!(error.to_string().contains("the evidence gives none for this key"), "{key}: {error}");
+        }
+        let users = Users::of(&[("keda", "1000")]);
+        let found = examined(&keda(), &release_file("keda", "    enableServiceLinks: false\n"), "keda", &runtime, Patching::Refused("no patches in this test".into()), false, &users).await;
+        let option = analyst("keda", &found);
+        for key in ["spec.values.securityContext.operator.runAsGroup", "spec.values.securityContext.metricServer.runAsGroup", "spec.values.podSecurityContext.webhooks.runAsGroup"] {
             prompt::check_change(&proposed(key, "1000"), &option).unwrap_or_else(|error| panic!("{key}: {error:#}"));
         }
+        assert_eq!(users.asked(), vec!["keda".to_string()]);
         let error = prompt::check_change(&proposed("spec.values.securityContext.webhooks.privileged", "true"), &option).unwrap_err();
         assert!(error.to_string().contains("accepts only"), "{error}");
         let error = prompt::check_change(&proposed("spec.values.securityContext.operator.runAsGroup", "0"), &option).unwrap_err();
         assert!(error.to_string().contains("accepts only"), "{error}");
         let error = prompt::check_change(&proposed("spec.values.image.keda.tag", "latest"), &option).unwrap_err();
         assert!(error.to_string().contains("is not a security context"), "{error}");
+    }
+
+    fn ids_of(found: &Audit) -> Vec<(String, Option<u32>)> {
+        found.allowed.iter().filter(|allowed| allowed.scope != KeyScope::Persistence).map(|allowed| (allowed.key.clone(), allowed.run_as_id)).collect()
+    }
+
+    #[tokio::test]
+    async fn cert_manager_ids_come_from_its_image_user() {
+        let users = Users::of(&[
+            ("quay.io/jetstack/cert-manager-controller:v1.21.3", "65532"),
+            ("quay.io/jetstack/cert-manager-webhook:v1.21.3", "65532"),
+            ("quay.io/jetstack/cert-manager-cainjector:v1.21.3", "65532"),
+            ("quay.io/jetstack/cert-manager-startupapicheck:v1.21.3", "65532"),
+        ]);
+        let files = release_file("cert-manager", "    installCRDs: true\n    replicaCount: 1\n");
+        let found = examined(&cert_manager(), &files, "cert-manager", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &users).await;
+        let keys = ids_of(&found);
+        for key in ["securityContext", "containerSecurityContext", "webhook.containerSecurityContext", "cainjector.containerSecurityContext", "startupapicheck.containerSecurityContext"] {
+            assert!(keys.contains(&(format!("spec.values.{key}"), Some(65532))), "{key}: {keys:?}");
+        }
+        assert!(keys.iter().all(|(_, id)| *id == Some(65532)), "{keys:?}");
+        assert!(
+            found.notes.contains(&"cert-manager-controller in Deployment/cert-manager: runAsUser and runAsGroup may only be 65532, the numeric USER of its image; set both together".to_string()),
+            "{:?}",
+            found.notes
+        );
+        let option = analyst("cert-manager", &found);
+        for key in ["spec.values.containerSecurityContext.runAsGroup", "spec.values.webhook.containerSecurityContext.runAsGroup", "spec.values.cainjector.containerSecurityContext.runAsGroup", "spec.values.startupapicheck.containerSecurityContext.runAsGroup"] {
+            let error = prompt::check_change(&proposed(key, "1000"), &option).unwrap_err();
+            assert_eq!(error.to_string(), format!("{key} accepts only 65532, the id the evidence gives for this key, not 1000"));
+            prompt::check_change(&proposed(key, "65532"), &option).unwrap_or_else(|error| panic!("{key}: {error:#}"));
+        }
+        prompt::check_change(&proposed("spec.values.securityContext.runAsUser", "65532"), &option).expect("runAsUser comes with the group");
+        prompt::check_change(&proposed("spec.values.securityContext.fsGroup", "65532"), &option).expect("fsGroup takes the same id");
+        let mut asked = users.asked();
+        asked.sort();
+        assert_eq!(asked.len(), 4, "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_rendered_run_as_user_decides_the_group_of_toolhive_operator() {
+        let defaults = json!({"operator": {
+            "podSecurityContext": {"runAsNonRoot": true},
+            "containerSecurityContext": {"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": true, "runAsNonRoot": true, "runAsUser": 1000, "seccompProfile": {"type": RUNTIME_DEFAULT}},
+        }});
+        let chart = charted(
+            defaults,
+            vec![Part {
+                kind: "Deployment",
+                name: "toolhive-operator",
+                pod: "operator.podSecurityContext",
+                containers: vec![("containers", "manager", "ghcr.io/stacklok/toolhive/operator:v0.80.0", "operator.containerSecurityContext")],
+            }],
+        );
+        let users = Users::of(&[("ghcr.io/stacklok/toolhive/operator:v0.80.0", "65532")]);
+        let files = release_file("toolhive-operator", "    operator:\n      replicaCount: 1\n");
+        let found = examined(&chart, &files, "toolhive-operator", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &users).await;
+        assert_eq!(ids_of(&found), vec![("spec.values.operator.containerSecurityContext".to_string(), Some(1000)), ("spec.values.operator.podSecurityContext".to_string(), Some(1000))]);
+        assert!(found.notes.contains(&"manager in Deployment/toolhive-operator: runAsGroup may only be 1000, its runAsUser".to_string()), "{:?}", found.notes);
+        assert!(users.asked().is_empty(), "{:?}", users.asked());
+        let option = analyst("toolhive-operator", &found);
+        let error = prompt::check_change(&proposed("spec.values.operator.containerSecurityContext.runAsGroup", "65532"), &option).unwrap_err();
+        assert_eq!(error.to_string(), "spec.values.operator.containerSecurityContext.runAsGroup accepts only 1000, the id the evidence gives for this key, not 65532");
+        prompt::check_change(&proposed("spec.values.operator.containerSecurityContext.runAsGroup", "1000"), &option).expect("the group of the rendered user");
+    }
+
+    #[tokio::test]
+    async fn groups_that_match_the_image_user_stay_allowed() {
+        let litellm = charted(
+            json!({
+                "podSecurityContext": {"runAsNonRoot": true, "seccompProfile": {"type": RUNTIME_DEFAULT}},
+                "securityContext": {"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": true},
+            }),
+            vec![Part {
+                kind: "Deployment",
+                name: "litellm-operator",
+                pod: "podSecurityContext",
+                containers: vec![("containers", "manager", "ghcr.io/home-operations/litellm-operator@sha256:64772ce7edef35bc843ea4c00140eaf37fa524b15a988a3a5320dacf77aa59be", "securityContext")],
+            }],
+        );
+        let users = Users::of(&[("ghcr.io/home-operations/litellm-operator@sha256:64772ce7edef35bc843ea4c00140eaf37fa524b15a988a3a5320dacf77aa59be", "65532")]);
+        let found = examined(&litellm, &release_file("litellm-operator", "    webhook:\n      enabled: true\n"), "litellm-operator", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &users).await;
+        assert_eq!(ids_of(&found), vec![("spec.values.podSecurityContext".to_string(), Some(65532)), ("spec.values.securityContext".to_string(), Some(65532))]);
+        let option = analyst("litellm-operator", &found);
+        prompt::check_change(&proposed("spec.values.securityContext.runAsGroup", "65532"), &option).expect("the group the process already has");
+
+        let hardened = json!({"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": true, "runAsNonRoot": true, "seccompProfile": {"type": RUNTIME_DEFAULT}});
+        let trust = charted(
+            json!({"podSecurityContext": {}, "defaultPackage": {"securityContext": hardened}, "app": {"securityContext": hardened}}),
+            vec![Part {
+                kind: "Deployment",
+                name: "trust-manager",
+                pod: "podSecurityContext",
+                containers: vec![
+                    ("initContainers", "cert-manager-package-debian", "quay.io/jetstack/trust-pkg-debian-trixie:20250419-deb13u1.1", "defaultPackage.securityContext"),
+                    ("containers", "trust-manager", "quay.io/jetstack/trust-manager:v0.26.0", "app.securityContext"),
+                ],
+            }],
+        );
+        let users = Users::of(&[("quay.io/jetstack/trust-pkg-debian-trixie:20250419-deb13u1.1", "65532"), ("quay.io/jetstack/trust-manager:v0.26.0", "65532")]);
+        let found = examined(&trust, &release_file("trust-manager", "    replicaCount: 1\n"), "trust-manager", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &users).await;
+        assert_eq!(
+            ids_of(&found),
+            vec![
+                ("spec.values.app.securityContext".to_string(), Some(65532)),
+                ("spec.values.defaultPackage.securityContext".to_string(), Some(65532)),
+                ("spec.values.podSecurityContext".to_string(), Some(65532)),
+            ]
+        );
+        let option = analyst("trust-manager", &found);
+        prompt::check_change(&proposed("spec.values.app.securityContext.runAsGroup", "65532"), &option).expect("the group the process already has");
+        assert!(prompt::check_change(&proposed("spec.values.app.securityContext.runAsGroup", "1000"), &option).is_err());
+    }
+
+    #[tokio::test]
+    async fn named_or_missing_image_users_propose_no_ids() {
+        let users = Users::of(&[("example:1", "nonroot")]);
+        let found = examined(&single(json!({"allowPrivilegeEscalation": false})), &release_file("named", "    replicas: 1\n"), "named", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &users).await;
+        assert_eq!(ids_of(&found), vec![("spec.values.securityContext".to_string(), None)]);
+        assert_eq!(found.notes, vec!["app in Deployment/single: no runAsUser, runAsGroup or fsGroup is proposed because its image sets USER nonroot, which is not a numeric user and group".to_string()]);
+        let option = analyst("named", &found);
+        let error = prompt::check_change(&proposed("spec.values.securityContext.runAsUser", "65532"), &option).unwrap_err();
+        assert!(error.to_string().contains("the evidence gives none for this key"), "{error}");
+
+        let found = examined(&single(json!({"allowPrivilegeEscalation": false})), &release_file("unknown", "    replicas: 1\n"), "unknown", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &Users::default()).await;
+        assert_eq!(ids_of(&found), vec![("spec.values.securityContext".to_string(), None)]);
+        assert_eq!(found.notes, vec!["app in Deployment/single: no runAsUser, runAsGroup or fsGroup is proposed because its image config could not be read: example:1 is not in this test registry".to_string()]);
+    }
+
+    #[test]
+    fn ids_follow_the_rendered_spec_then_the_image_user() {
+        let spec = |user: Option<i64>, group: Option<i64>| spec_ids(&Posture { run_as_user: user, run_as_group: group, ..Posture::default() });
+        assert_eq!(spec(Some(1000), None), Some(Ids::Group(1000)));
+        assert_eq!(spec(Some(1000), Some(2000)), Some(Ids::Nothing("it already sets runAsGroup 2000".into())));
+        assert_eq!(spec(None, Some(0)), Some(Ids::Nothing("it already sets runAsGroup 0".into())));
+        assert_eq!(spec(Some(0), None), Some(Ids::Nothing("it runs as user 0".into())));
+        assert_eq!(spec(Some(4_294_967_294), None), Some(Ids::Nothing("it runs as user 4294967294".into())));
+        assert_eq!(spec(None, None), None);
+        assert_eq!(image_ids("65532"), Ids::User(65532));
+        assert_eq!(image_ids(" 1000:0 "), Ids::User(1000));
+        assert_eq!(image_ids("65532:65532"), Ids::Nothing("its image sets USER 65532:65532, which already names a non-zero group".into()));
+        assert_eq!(image_ids("0"), Ids::Nothing("its image sets USER 0, which is not a non-root user id".into()));
+        assert_eq!(image_ids("0:1000"), Ids::Nothing("its image sets USER 0:1000, which is not a non-root user id".into()));
+        assert_eq!(image_ids("4294967295"), Ids::Nothing("its image sets USER 4294967295, which is not a non-root user id".into()));
+        assert_eq!(image_ids(""), Ids::Nothing("its image sets no USER, so it runs as root".into()));
+        assert_eq!(image_ids("nonroot"), Ids::Nothing("its image sets USER nonroot, which is not a numeric user and group".into()));
+        assert_eq!(image_ids("1000:app"), Ids::Nothing("its image sets USER 1000:app, which is not a numeric user and group".into()));
+        assert_eq!(image_ids("app user; run as root"), Ids::Nothing("its image sets a USER, which is not a numeric user and group".into()));
+        let slot = |workload: &str, container: &str| (workload.to_string(), Some(container.to_string()));
+        let ids: BTreeMap<Slot, Ids> = [
+            (slot("Deployment/a", "app"), Ids::User(65532)),
+            (slot("Deployment/a", "init"), Ids::Group(65532)),
+            (slot("Deployment/b", "app"), Ids::Group(1000)),
+            (slot("Deployment/c", "app"), Ids::Nothing("its image sets no USER, so it runs as root".into())),
+        ]
+        .into();
+        let slots = |names: &[(&str, &str)]| names.iter().map(|(workload, container)| slot(workload, container)).collect::<BTreeSet<Slot>>();
+        assert_eq!(common_id(&ids, &slots(&[("Deployment/a", "app"), ("Deployment/a", "init")])), Some(65532));
+        assert_eq!(common_id(&ids, &slots(&[("Deployment/a", "app"), ("Deployment/b", "app")])), None);
+        assert_eq!(common_id(&ids, &slots(&[("Deployment/c", "app")])), None);
+        assert_eq!(common_id(&ids, &slots(&[("Deployment/d", "app")])), None);
+        assert_eq!(common_id(&ids, &BTreeSet::new()), None);
     }
 
     #[tokio::test]

@@ -1411,7 +1411,7 @@ mod tests {
                 option: HARDENING.into(),
                 action: ActionKind::Hardening,
                 risk: Risk::Medium,
-                changes: vec![change("allowPrivilegeEscalation", "false"), change("runAsUser", "568")],
+                changes: vec![change("allowPrivilegeEscalation", "false"), change("readOnlyRootFilesystem", "true")],
                 rationale: "The container runs as a fixed user and never escalates".into(),
                 summary: "Tighten the security context".into(),
                 ..Decision::default()
@@ -1764,7 +1764,7 @@ mod tests {
             assert_eq!(drafts.len(), 1);
             assert_eq!((drafts[0].branch.as_str(), drafts[0].title.as_str()), (proposal.spec.branch.as_str(), proposal.spec.title.as_str()));
             let release = drafts[0].files.get(SONARR).cloned().flatten().unwrap_or_default();
-            assert!(release.contains("runAsUser: 568") && release.contains("allowPrivilegeEscalation: false"), "{release}");
+            assert!(release.contains("readOnlyRootFilesystem: true") && release.contains("allowPrivilegeEscalation: false"), "{release}");
 
             let (remediation, _) = case.reconcile(&allowed).await;
             assert_eq!(remediation.phase, Some(Phase::Proposed));

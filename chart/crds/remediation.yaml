@@ -1292,6 +1292,10 @@ spec:
                             type: string
                           key:
                             type: string
+                          runAsId:
+                            minimum: 0.0
+                            nullable: true
+                            type: integer
                           scope:
                             enum:
                             - ContainerSecurityContext
