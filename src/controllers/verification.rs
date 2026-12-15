@@ -449,7 +449,7 @@ async fn render(ctx: &Context, policy: &RemediationPolicy, remediation: &str, sp
         let mut files = snapshot.files.clone();
         files.extend(changed.iter().map(|(path, text)| (path.clone(), text.clone())));
         let templates = rendering::Cluster::new(ctx, remediation).await?;
-        templates.pairs(&snapshot.files, &files, &changed).await
+        templates.renderings(&snapshot.files, &files, &changed).await.map(|renderings| rendering::pairs(&renderings))
     };
     match pairs.await {
         Ok(pairs) => {
