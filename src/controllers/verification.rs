@@ -52,6 +52,7 @@ const LOG_PODS: usize = 6;
 const MARKER_MIN: usize = 6;
 const EVIDENCE: usize = 8;
 const NOT_RENDERED: &str = "not rendered";
+const NO_BASELINE: &str = "no baseline from before the change exists to compare with";
 const DEPENDENTS: [(&str, &str, &str, &str); 4] = [
     ("cert-manager.io", "v1", "Certificate", "certificates"),
     ("cert-manager.io", "v1", "Issuer", "issuers"),
@@ -449,7 +450,7 @@ async fn render(ctx: &Context, policy: &RemediationPolicy, remediation: &str, sp
         let mut files = snapshot.files.clone();
         files.extend(changed.iter().map(|(path, text)| (path.clone(), text.clone())));
         let templates = rendering::Cluster::new(ctx, remediation).await?;
-        templates.pairs(&snapshot.files, &files, &changed).await
+        templates.renderings(&snapshot.files, &files, &changed).await.map(|renderings| rendering::pairs(&renderings))
     };
     match pairs.await {
         Ok(pairs) => {
@@ -968,9 +969,10 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
     if applied && status.applied_at.is_none() {
         status.applied_at = Some(stamp(now));
     }
+    let applied_at = status.applied_at.as_deref().and_then(parse_time);
     let checked = || facts.workloads.iter().filter(|workload| workload.skipped.is_none() && workload.problem.is_none());
     let mut rolled = applied;
-    let mut stuck: Vec<(String, String, bool)> = Vec::new();
+    let mut stuck: Vec<(String, String, bool, bool)> = Vec::new();
     for workload in checked().filter(|workload| workload.job.is_none()) {
         let (progress_ok, progress) = workload.progress.clone().unwrap_or((true, String::new()));
         let old: Vec<&str> = workload.pods.iter().filter(|pod| !pod.carries).map(|pod| pod.name.as_str()).collect();
@@ -986,7 +988,7 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
         checks.push(check(format!("{} pods", workload.label), done, message.clone()));
         if !done {
             rolled = false;
-            stuck.push((workload.label.clone(), message, unready.iter().any(|pod| pod.scheduled)));
+            stuck.push((workload.label.clone(), message, unready.iter().any(|pod| pod.scheduled), workload.touches));
         }
     }
     if rolled && status.live_since.is_none() {
@@ -1004,15 +1006,19 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
     for workload in checked() {
         let problems = baseline_lines(&workload.label, &baseline.problems);
         let earlier_events = baseline_lines(&workload.label, &baseline.events);
-        let healthy = problems.is_empty();
-        let unhealthy = format!("the pods were already failing before the change ({})", problems.join("; "));
+        let healthy = baseline.before && problems.is_empty();
+        let unhealthy = if baseline.before { format!("the pods were already failing before the change ({})", problems.join("; ")) } else { NO_BASELINE.to_string() };
         let cron = workload.job.is_some();
         let errors: Vec<String> = workload.pods.iter().filter(|pod| pod.carries).flat_map(|pod| pod.errors.iter().cloned()).collect();
         let name = format!("{}{CONTAINERS}", workload.label);
         let since = previous.checks.iter().find(|old| old.name == name && !old.passed).and_then(since_of).unwrap_or(now);
         let message = if errors.is_empty() { String::new() } else { stamped(&errors.join("; "), since) };
-        if !cron && !errors.is_empty() && now - since >= PERSISTENT {
-            signals.push(signal(&name, format!("{} for at least a minute", errors.join("; ")), healthy, &unhealthy));
+        if applied && !cron && !errors.is_empty() && now - since >= PERSISTENT {
+            let (attributable, why) = match applied_at.filter(|at| since < *at) {
+                Some(_) => (false, format!("the containers were already failing before the change was applied, since {}", stamp(since))),
+                None => (healthy, unhealthy.clone()),
+            };
+            signals.push(signal(&name, format!("{} for at least a minute", errors.join("; ")), attributable, why));
         }
         checks.push(check(name, errors.is_empty(), message));
         if live.is_some() && workload.job.is_none() {
@@ -1028,9 +1034,10 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
             checks.push(check(format!("{} restarts", workload.label), climbing.is_empty(), climbing.join("; ")));
         }
         if applied {
-            if !cron && !workload.events.is_empty() {
-                let why = format!("the same kind of events were seen before the change ({})", earlier_events.join("; "));
-                signals.push(signal(format!("{} events", workload.label), workload.events.join("; "), earlier_events.is_empty(), why));
+            let failing: Vec<&str> = workload.events.iter().filter(|line| !signals::unscheduled(line)).map(String::as_str).collect();
+            if !cron && !failing.is_empty() {
+                let why = if baseline.before { format!("the same kind of events were seen before the change ({})", earlier_events.join("; ")) } else { NO_BASELINE.to_string() };
+                signals.push(signal(format!("{} events", workload.label), failing.join("; "), baseline.before && earlier_events.is_empty(), why));
             }
             checks.push(check(format!("{} events", workload.label), workload.events.is_empty(), workload.events.join("; ")));
         }
@@ -1040,14 +1047,14 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
             let mut detail = vec![format!("Job {job} failed: {reason}")];
             detail.extend(workload.events.iter().cloned());
             detail.extend(errors.iter().cloned());
-            let why = format!("the last Job before the change failed too ({})", before.join("; "));
-            signals.push(signal(format!("{} job", workload.label), detail.join("; "), !failed_before, why));
+            let why = if baseline.before { format!("the last Job before the change failed too ({})", before.join("; ")) } else { NO_BASELINE.to_string() };
+            signals.push(signal(format!("{} job", workload.label), detail.join("; "), baseline.before && !failed_before, why));
         }
     }
     let stamp_check = |name: &str, problems: &[String], checks: &mut Vec<GateCheck>, signals: &mut Vec<Signal>| {
         let since = previous.checks.iter().find(|old| old.name == name && !old.passed).and_then(since_of).unwrap_or(now);
         if !problems.is_empty() && now - since >= PERSISTENT {
-            signals.push(signal(name, problems.join("; "), true, ""));
+            signals.push(signal(name, problems.join("; "), baseline.before, NO_BASELINE));
         }
         let message = if problems.is_empty() { String::new() } else { stamped(&problems.join("; "), since) };
         checks.push(check(name, problems.is_empty(), message));
@@ -1072,8 +1079,8 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
         checks.push(check(LOGS_CHECK, logs.fresh == 0, message));
     }
     if let Some((owner, involved)) = &facts.involved {
-        let why = format!("the owners were already failing before the change ({})", baseline.owners.join("; "));
-        signals.push(signal(owner, format!("the change could not be applied: {involved}"), baseline.owners.is_empty(), why));
+        let why = if baseline.before { format!("the owners were already failing before the change ({})", baseline.owners.join("; ")) } else { NO_BASELINE.to_string() };
+        signals.push(signal(owner, format!("the change could not be applied: {involved}"), baseline.before && baseline.owners.is_empty(), why));
     }
     status.checks = checks;
     if let Some(found) = signals.iter().find(|found| found.attributable) {
@@ -1095,13 +1102,14 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
         return running(status, format!("waiting for the change to go live: {waiting}"));
     }
     let Some(live) = live else {
-        let (label, message, scheduled) = stuck.first().cloned().unwrap_or_default();
+        let (label, message, _, _) = stuck.first().cloned().unwrap_or_default();
         if now >= deadline_at {
-            status.evidence = evidence(&baseline, &status, &message, &facts.notes);
-            let problems = baseline_lines(&label, &baseline.problems);
-            if scheduled && problems.is_empty() {
+            let culprit = stuck.iter().find(|(label, _, scheduled, touches)| *scheduled && *touches && baseline.before && baseline_lines(label, &baseline.problems).is_empty());
+            if let Some((label, message, _, _)) = culprit {
+                status.evidence = evidence(&baseline, &status, message, &facts.notes);
                 return finish(status, VerificationPhase::Failed, format!("after the change: {label} pods did not become ready within {minutes} minutes: {message}"), now);
             }
+            status.evidence = evidence(&baseline, &status, &message, &facts.notes);
             return finish(status, VerificationPhase::Inconclusive, format!("{label} pods did not finish rolling out within {minutes} minutes: {message}"), now);
         }
         return running(status, format!("waiting for {label} pods: {message}"));
@@ -1909,6 +1917,111 @@ mod tests {
         let inconclusive = judge(&first, failed_job(), &spec(), minutes(7));
         assert_eq!(inconclusive.phase, VerificationPhase::Inconclusive);
         assert!(message(&inconclusive).contains(", but the last Job before the change failed too"), "{}", message(&inconclusive));
+    }
+
+    #[test]
+    fn review_unscheduled_new_pod_is_inconclusive_not_failed() {
+        let note = "0/6 nodes are available: 6 Insufficient memory. preemption: 0/6 nodes are available: 6 No preemption victims found for incoming pod.";
+        let event = signals::Seen { kind: "Pod".into(), name: NEW_POD.into(), reason: "FailedScheduling".into(), note: note.into(), count: 1, at: Some(minutes(5)) };
+        let starts = BTreeMap::from([(NEW_POD.to_string(), Some(minutes(1) + STARTUP_GRACE))]);
+        let events = signals::failures(&[event], &starts, &BTreeSet::new(), Some(minutes(1)));
+        assert_eq!(events.len(), 1, "{events:?}");
+        let pending = PodFacts { name: NEW_POD.into(), carries: true, ready: false, scheduled: false, ..PodFacts::default() };
+        let mut workload = rollout(&[], vec![pending]);
+        workload.progress = Some((false, "1/1 updated, 0 ready, 0 available".into()));
+        workload.events = events;
+        let verdict = judge(&started(baseline()), applied(vec![workload]), &spec(), minutes(5));
+        assert_ne!(verdict.phase, VerificationPhase::Failed, "{}", message(&verdict));
+    }
+
+    #[test]
+    fn unscheduled_events_are_listed_but_other_failure_events_still_count() {
+        let unscheduled = format!("FailedScheduling on Pod {NEW_POD}: 0/6 nodes are available: 6 Insufficient memory.");
+        let crashing = format!("BackOff on Pod {NEW_POD} (x3): Back-off restarting failed container app");
+        assert!(signals::unscheduled(&unscheduled));
+        assert!(!signals::unscheduled(&crashing));
+        assert!(!signals::unscheduled("FailedSchedulingPolicy on Pod x: y"));
+        let warned = |events: Vec<String>| {
+            let mut workload = live();
+            workload.events = events;
+            applied(vec![workload])
+        };
+        let listed = judge(&started(baseline()), warned(vec![unscheduled.clone()]), &spec(), minutes(4));
+        assert_eq!(listed.phase, VerificationPhase::Running, "{}", message(&listed));
+        assert!(listed.checks.iter().any(|check| check.name == format!("{SEARXNG} events") && !check.passed));
+        let failed = judge(&started(baseline()), warned(vec![unscheduled, crashing.clone()]), &spec(), minutes(4));
+        assert_eq!(message(&failed), format!("after the change: {SEARXNG} events: {crashing}"));
+    }
+
+    #[test]
+    fn containers_failing_before_the_change_was_applied_are_not_blamed_on_it() {
+        let unrendered = Baseline { fields: Vec::new(), rendered: "0 changed pod template fields in 0 workloads".into(), ..baseline() };
+        let crashing = |owner: Rollout| {
+            let pod = PodFacts { name: OLD_POD.into(), carries: true, ready: false, scheduled: true, errors: vec![format!("{OLD_POD} app: CrashLoopBackOff")], ..PodFacts::default() };
+            let workload = WorkloadFacts { label: SEARXNG.into(), touches: false, progress: Some((true, "1/1 updated, 1 ready, 1 available".into())), pods: vec![pod], ..WorkloadFacts::default() };
+            facts(owner, vec![workload])
+        };
+        let pending = judge(&started(unrendered), crashing(Rollout::Pending(STUCK.into())), &spec(), minutes(1));
+        let later = judge(&pending, crashing(Rollout::Applied), &spec(), minutes(3));
+        assert_eq!(later.applied_at.as_deref(), Some(stamp(minutes(3)).as_str()));
+        assert_eq!(later.phase, VerificationPhase::Inconclusive, "{}", message(&later));
+        assert!(message(&later).contains("but the containers were already failing before the change was applied"), "{}", message(&later));
+    }
+
+    #[test]
+    fn without_a_baseline_from_before_the_change_nothing_is_reverted() {
+        let after_merge = Baseline { before: false, ..baseline() };
+        let warned = || {
+            let mut workload = live();
+            workload.events = vec![format!("BackOff on Pod {NEW_POD} (x3): Back-off restarting failed container app")];
+            let mut found = applied(vec![workload]);
+            found.dependents = vec!["Certificate selfhosted/searxng is no longer ready: Issuing: the issuer is not ready".into()];
+            found
+        };
+        let first = judge(&started(after_merge), warned(), &spec(), minutes(3));
+        assert_eq!(first.phase, VerificationPhase::Inconclusive, "{}", message(&first));
+        assert!(message(&first).ends_with(&format!(", but {NO_BASELINE}")), "{}", message(&first));
+    }
+
+    #[test]
+    fn review_container_errors_before_the_change_is_applied_do_not_fail() {
+        let unrendered = Baseline { fields: Vec::new(), rendered: "0 changed pod template fields in 0 workloads".into(), ..baseline() };
+        let crashing = || {
+            let pod = PodFacts { name: OLD_POD.into(), carries: true, ready: false, scheduled: true, errors: vec![format!("{OLD_POD} app: CrashLoopBackOff")], ..PodFacts::default() };
+            let workload = WorkloadFacts { label: SEARXNG.into(), touches: false, progress: Some((true, "1/1 updated, 1 ready, 1 available".into())), pods: vec![pod], ..WorkloadFacts::default() };
+            facts(Rollout::Pending(STUCK.into()), vec![workload])
+        };
+        let first = judge(&started(unrendered), crashing(), &spec(), minutes(1));
+        let second = judge(&first, crashing(), &spec(), minutes(2));
+        assert_eq!(second.applied_at, None);
+        assert_ne!(second.phase, VerificationPhase::Failed, "{}", message(&second));
+    }
+
+    #[test]
+    fn review_unknown_health_before_the_change_is_not_attributable() {
+        let after_merge = Baseline { before: false, fields: Vec::new(), pods: Vec::new(), logs: false, permission_errors: Vec::new(), rendered: format!("{NOT_RENDERED}: the merge came before the baseline"), ..baseline() };
+        let crashing = || {
+            let mut workload = live();
+            workload.pods[0].ready = false;
+            workload.pods[0].errors = vec![format!("{NEW_POD} app: CrashLoopBackOff")];
+            applied(vec![workload])
+        };
+        let first = judge(&started(after_merge), crashing(), &spec(), minutes(3));
+        let second = judge(&first, crashing(), &spec(), minutes(4));
+        assert_ne!(second.phase, VerificationPhase::Failed, "{} / {:?}", message(&second), second.evidence);
+    }
+
+    #[test]
+    fn review_an_untouched_workload_does_not_decide_the_deadline_verdict() {
+        const OTHER_LABEL: &str = "Deployment selfhosted/a-redis";
+        let untouched = || {
+            let flaky = PodFacts { name: "a-redis-0".into(), carries: true, ready: false, scheduled: true, ..PodFacts::default() };
+            WorkloadFacts { label: OTHER_LABEL.into(), touches: false, progress: Some((true, "1/1 updated, 0 ready, 0 available".into())), pods: vec![flaky], ..WorkloadFacts::default() }
+        };
+        let found = || applied(vec![untouched(), live()]);
+        let first = judge(&started(baseline()), found(), &spec(), minutes(2));
+        let late = judge(&first, found(), &spec(), minutes(30));
+        assert_ne!(late.phase, VerificationPhase::Failed, "{}", message(&late));
     }
 
     #[test]

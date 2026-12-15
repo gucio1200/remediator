@@ -15,8 +15,8 @@ use crate::controllers::trial::FINALIZER;
 use crate::modules::actions::hardening::audit::{Chart, HelmChart};
 use crate::modules::platforms::flux;
 use crate::tools::posture::{self, Workload};
-use crate::tools::render;
 use crate::tools::repo::Files;
+use crate::tools::{render, schema};
 
 pub const MAX_WORKLOADS: usize = 10;
 const NAME_LIMIT: usize = 63;
@@ -29,9 +29,41 @@ pub struct Pair {
     pub candidate: Value,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rendering {
+    pub source: String,
+    pub namespace: Option<String>,
+    pub control: String,
+    pub candidate: String,
+}
+
 #[async_trait]
 pub trait Templates: Send + Sync {
-    async fn pairs(&self, base: &Files, files: &Files, changed: &Files) -> Result<Vec<Pair>>;
+    async fn renderings(&self, base: &Files, files: &Files, changed: &Files) -> Result<Vec<Rendering>>;
+}
+
+pub fn pairs(renderings: &[Rendering]) -> Vec<Pair> {
+    let mut unique: Vec<Pair> = Vec::new();
+    for pair in renderings.iter().flat_map(|rendering| pair_workloads(&rendering.control, &rendering.candidate, rendering.namespace.as_deref())) {
+        if !unique.iter().any(|known| known.workload == pair.workload) {
+            unique.push(pair);
+        }
+    }
+    unique
+}
+
+pub fn invalid(renderings: &[Rendering]) -> Vec<String> {
+    let mut found = Vec::new();
+    for rendering in renderings {
+        let known = schema::problems(&rendering.control);
+        for problem in schema::problems(&rendering.candidate).into_iter().filter(|problem| !known.contains(problem)) {
+            let problem = format!("{}: {problem}", rendering.source);
+            if !found.contains(&problem) {
+                found.push(problem);
+            }
+        }
+    }
+    found
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,8 +218,8 @@ async fn materialize(workdir: &Path, files: &Files) -> Result<tempfile::TempDir>
 
 #[async_trait]
 impl Templates for Cluster {
-    async fn pairs(&self, base: &Files, files: &Files, changed: &Files) -> Result<Vec<Pair>> {
-        let mut pairs = Vec::new();
+    async fn renderings(&self, base: &Files, files: &Files, changed: &Files) -> Result<Vec<Rendering>> {
+        let mut renderings = Vec::new();
         for key in &self.releases {
             let Some(resolved) = flux::resolve(&self.client, base, key).await? else {
                 continue;
@@ -206,11 +238,12 @@ impl Templates for Cluster {
             let candidate_chart = after.release.chart.as_ref().with_context(unknown)?;
             let control = helm(control_chart, &before.name, &resolved.namespace, &control_values, &control_renderers).await?;
             let candidate = helm(candidate_chart, &after.release.name, &resolved.namespace, &candidate_values, &candidate_renderers).await?;
-            pairs.extend(pair_workloads(&control, &candidate, Some(&resolved.namespace)));
+            let source = format!("HelmRelease {}/{}", resolved.namespace, key.name);
+            renderings.push(Rendering { source, namespace: Some(resolved.namespace.clone()), control, candidate });
         }
         let directories: Vec<String> = changed.keys().filter_map(|path| nearest_kustomization(files, path)).filter(|directory| has_kustomization(base, directory)).collect();
         if directories.is_empty() {
-            return Ok(pairs);
+            return Ok(renderings);
         }
         let control_tree = materialize(&self.workdir, base).await?;
         let candidate_tree = materialize(&self.workdir, files).await?;
@@ -221,16 +254,10 @@ impl Templates for Cluster {
             }
             let control = render::kustomize_build(control_tree.path(), &directory).await?;
             let candidate = render::kustomize_build(candidate_tree.path(), &directory).await?;
-            pairs.extend(pair_workloads(&control, &candidate, self.namespace.as_deref()));
+            renderings.push(Rendering { source: format!("kustomize build {directory}"), namespace: self.namespace.clone(), control, candidate });
             seen.push(directory);
         }
-        let mut unique: Vec<Pair> = Vec::new();
-        for pair in pairs {
-            if !unique.iter().any(|known| known.workload == pair.workload) {
-                unique.push(pair);
-            }
-        }
-        Ok(unique)
+        Ok(renderings)
     }
 }
 
@@ -256,6 +283,22 @@ mod tests {
         assert!(pair_workloads(CONTROL, CONTROL, Some("web")).is_empty());
         let moved = CONTROL.replace("postgres:17", "postgres:18");
         assert_eq!(pair_workloads(CONTROL, &moved, None).iter().map(|pair| describe(&pair.workload)).collect::<Vec<_>>(), vec!["StatefulSet data/db"]);
+    }
+
+    #[test]
+    fn renders_pair_each_workload_once_and_report_only_new_schema_problems() {
+        let bumped = CONTROL.replace("nginx:1", "nginx:2");
+        let helm = Rendering { source: "HelmRelease web/web".into(), namespace: Some("web".into()), control: CONTROL.into(), candidate: bumped.clone() };
+        let kustomize = Rendering { source: "kustomize build k8s/apps/web".into(), ..helm.clone() };
+        let paired = pairs(&[helm.clone(), kustomize]);
+        assert_eq!(paired.iter().map(|pair| describe(&pair.workload)).collect::<Vec<_>>(), vec!["Deployment web/web"]);
+        assert!(invalid(std::slice::from_ref(&helm)).is_empty());
+        let misplaced = bumped.replacen("    spec:\n      containers:", "    spec:\n      securityContext:\n        privileged: false\n      containers:", 1);
+        let broken = Rendering { candidate: misplaced.clone(), ..helm.clone() };
+        let problem = "HelmRelease web/web: Deployment/web: /spec/template/spec/securityContext has unknown fields privileged".to_string();
+        assert_eq!(invalid(&[broken.clone(), broken]), vec![problem]);
+        let inherited = Rendering { control: misplaced.clone(), candidate: misplaced.replace("postgres:17", "postgres:18"), ..helm };
+        assert!(invalid(&[inherited]).is_empty());
     }
 
     #[test]

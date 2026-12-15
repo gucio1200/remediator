@@ -13,7 +13,8 @@ use crate::tools::trial;
 
 pub const STARTUP_GRACE: TimeDelta = TimeDelta::seconds(120);
 pub const FIELD_LIMIT: usize = 40;
-const FAILURE_REASONS: [&str; 8] = ["BackOff", "CrashLoopBackOff", "Failed", "FailedMount", "OOMKilling", "Unhealthy", "FailedCreate", "FailedScheduling"];
+const UNSCHEDULED: &str = "FailedScheduling";
+const FAILURE_REASONS: [&str; 8] = ["BackOff", "CrashLoopBackOff", "Failed", "FailedMount", "OOMKilling", "Unhealthy", "FailedCreate", UNSCHEDULED];
 const TRANSIENT_NOTES: [&str; 2] = ["waiting for ephemeral volume controller", "unbound immediate persistentvolumeclaims"];
 const UNHEALTHY_REPEATS: i32 = 3;
 const NOTE_LIMIT: usize = 160;
@@ -105,6 +106,10 @@ pub fn failures(events: &[Seen], pods: &BTreeMap<String, Option<DateTime<Utc>>>,
         }
     }
     found
+}
+
+pub fn unscheduled(line: &str) -> bool {
+    line.strip_prefix(UNSCHEDULED).is_some_and(|rest| rest.starts_with(" on "))
 }
 
 pub fn webhook_failures(events: &[Seen], webhook: &str, since: DateTime<Utc>) -> Vec<String> {

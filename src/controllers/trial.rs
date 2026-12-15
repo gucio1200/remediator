@@ -75,6 +75,9 @@ async fn step(ctx: &Context, cached: &Trial) -> Result<Action> {
 async fn start(ctx: &Context, trial: &Trial, mut status: TrialStatus) -> Result<Action> {
     let spec = &trial.spec;
     let name = trial.name_any();
+    if let Some(problem) = trial::added_problems(&spec.control_pod, &spec.candidate_pod) {
+        return conclude(ctx, trial, status, TrialPhase::Failed, format!("the candidate: {problem}"), 0).await;
+    }
     let parsed = trial::pod_spec(&spec.control_pod).and_then(|control| Ok((control, trial::pod_spec(&spec.candidate_pod)?)));
     let (control, candidate) = match parsed {
         Ok(parsed) => parsed,
