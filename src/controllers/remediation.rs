@@ -1693,6 +1693,7 @@ mod tests {
         files: Files,
         own: Option<PullRequestRef>,
         state: Option<PullState>,
+        states: Mutex<Vec<PullState>>,
         proposed: Mutex<Vec<Draft>>,
         closed: Mutex<Vec<(u64, String)>>,
         unmerged: BTreeMap<u64, Closed>,
@@ -1722,7 +1723,7 @@ mod tests {
         async fn pull_request(&self, number: u64) -> anyhow::Result<PullRequestState> {
             anyhow::ensure!(number == 7, "pull request {number} is not known");
             let url = "https://github.com/example/gitops/pull/7".into();
-            let state = self.state.unwrap_or(PullState::Open);
+            let state = self.states.lock().unwrap().pop().or(self.state).unwrap_or(PullState::Open);
             let merged_sha = (state == PullState::Merged).then(|| "c0ffee".into());
             Ok(PullRequestState { number, url, state, draft: true, head_sha: "c0ffee".into(), merged_sha, checks: Checks::Pending })
         }
@@ -3536,6 +3537,26 @@ mod tests {
             assert!(forge.proposed.lock().unwrap().is_empty());
             assert_eq!(forge.closed.lock().unwrap().len(), closed);
         }
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_merged_just_before_the_operator_closes_it_is_verified() {
+        let allowed = policy(false, |_| {});
+        let mut case = Case::hardening();
+        case.files = [(SONARR.to_string(), UNHARDENED.to_string())].into();
+        case.decision.changes = vec![change("capabilities.drop", "ALL"), change("allowPrivilegeEscalation", "false")];
+        superseded(&case, followed(ProposalPhase::Draft, false));
+        let mut proposal = case.proposal();
+        proposal.spec.failed_candidates = vec!["strict".into()];
+        case.cluster.put(&proposal);
+        closed_elsewhere(&case, Some(vec![closed_with(5, &HARDENED)]));
+        let states = Mutex::new(vec![PullState::Open]);
+        let forge = Arc::new(Repository { files: case.files.clone(), own: Some(opened()), states, state: Some(PullState::Merged), ..Repository::default() });
+        case.evaluate(&allowed, forge.clone()).await;
+        let status = case.proposal().status.unwrap_or_default();
+        assert_eq!((status.phase, status.earlier_change), (ProposalPhase::Merged, true), "{:?}", status.message);
+        assert!(forge.states.lock().unwrap().is_empty() && forge.closed.lock().unwrap().is_empty());
+        assert_eq!(case.reconcile_on(&allowed, forge).await.phase, Some(Phase::Verifying));
     }
 
     #[tokio::test]

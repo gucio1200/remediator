@@ -167,13 +167,6 @@ async fn evaluate(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatu
             retire(ctx, pull, status, wait, WITHDRAWN, "with a candidate that failed its trial was closed").await
         }
         Some(pull) if status.phase == ProposalPhase::Unneeded => {
-            let mut latest = status.clone();
-            if let Ok(None) = track(ctx, &pull, &mut latest).await
-                && latest.phase == ProposalPhase::Merged
-            {
-                *status = latest;
-                return None;
-            }
             let comment = format!("{}.", status.message.as_deref().unwrap_or(DROPPED));
             retire(ctx, pull, status, wait, &comment, "was closed").await
         }
@@ -225,6 +218,13 @@ fn failed_before(proposal: &Proposal, status: &ProposalStatus) -> bool {
 }
 
 async fn retire(ctx: &Context, pull: PullRequestRef, status: &mut ProposalStatus, wait: Option<Duration>, comment: &str, ended: &str) -> Option<Duration> {
+    let mut latest = ProposalStatus { earlier_change: status.phase != ProposalPhase::Unneeded, ..status.clone() };
+    if let Ok(None) = track(ctx, &pull, &mut latest).await
+        && latest.phase == ProposalPhase::Merged
+    {
+        *status = latest;
+        return None;
+    }
     let reason = status.message.take().unwrap_or_default();
     match close(ctx, pull.number, comment).await {
         Ok(()) => {
