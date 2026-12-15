@@ -16,6 +16,7 @@ use crate::api::{
 };
 use crate::context::Context;
 use crate::modules::analysts::prompt;
+use crate::modules::forges::Merged;
 use crate::modules::platforms::flux;
 use crate::research::runtime;
 use crate::tools::posture::{self, Check};
@@ -25,10 +26,12 @@ use crate::tools::{sanitize, trial, yamledit};
 pub mod audit;
 pub mod ladder;
 pub mod node_defaults;
+pub mod provenance;
 
 const APP_TEMPLATE: &str = "app-template";
 const WORKLOAD_TITLE: &str = "Set the security context of ";
 const RELEASE_TITLE: &str = "Harden the Helm values of ";
+const CORRECTION_TITLE: &str = "Correct the run-as ids of ";
 const PLACEHOLDER: &str = "YOUR_VALUE";
 const RUNTIME_DEFAULT: &str = "RuntimeDefault";
 const CONTAINER_LISTS: [&str; 3] = ["containers", "initContainers", "ephemeralContainers"];
@@ -56,6 +59,8 @@ const API_ENTITIES: [&str; 2] = ["host", "remote-node"];
 const EVIDENCE_LIMIT: usize = 30;
 const MAX_BULLETS: usize = 3;
 const NOTE_LIMIT: usize = 12;
+const ERROR_LIMIT: usize = 200;
+const CORRECTED: &str = "corrected-ids";
 const RELEASE_GUIDANCE: &str = "allowedKeys lists the values keys that a render of the chart showed to change the pod or container securityContext, the service account token, the persistence or the network policy of this release; change only fields under those keys";
 const REFUSED_PATCHES: &str = "the live HelmRelease has post-renderers that its Git file does not have, so a new post-renderer could replace them";
 
@@ -123,7 +128,7 @@ impl ActionModule for Hardening {
         if !input.policy.spec.trial.enabled {
             return Ok(strict);
         }
-        let describe = |changes: &[ValueChange]| if release { release_body(name, changes) } else { body(name, changes) };
+        let describe = |changes: &[ValueChange]| if release { release_body(name, changes, &option.changes) } else { body(name, changes) };
         Ok(laddered(strict, &input.snapshot.files, describe))
     }
 }
@@ -161,8 +166,31 @@ async fn release_options(input: &Input<'_>) -> anyhow::Result<Vec<RemediationOpt
     let workloads: BTreeSet<WorkloadRef> = input.findings.iter().flat_map(|finding| finding.spec.workloads.iter().cloned()).collect();
     let evidence = collect_evidence(&input.ctx.client, workloads.iter()).await;
     let addresses = api_server_addresses(&input.ctx.client).await.ok();
-    let found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), None, input.policy.spec.sources.seccomp_default, input.policy.spec.trial.enabled).await?;
+    let (merged, unread) = merged_pulls(input, &resolved.found.release).await;
+    let mut found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), None, mode(input), &merged).await?;
+    found.notes.extend(unread);
     Ok(audit_options(&reference.name, &found))
+}
+
+fn mode(input: &Input<'_>) -> Mode {
+    Mode { seccomp_default: input.policy.spec.sources.seccomp_default, trial: input.policy.spec.trial.enabled }
+}
+
+async fn merged_pulls(input: &Input<'_>, release: &flux::Release) -> (Vec<Merged>, Option<String>) {
+    let prefix = &input.policy.spec.repository.branch_prefix;
+    let paths: Vec<String> = release.sources.iter().map(|source| source.path.clone()).collect();
+    if prefix.is_empty() || paths.is_empty() {
+        return (Vec::new(), None);
+    }
+    let branch = format!("{prefix}{}", input.name);
+    let read = async { input.ctx.forge(input.policy).await?.merged(&branch, &paths).await };
+    match read.await {
+        Ok(merged) => (merged, None),
+        Err(error) => {
+            let reason = prompt::clip(&format!("{error:#}"), ERROR_LIMIT);
+            (Vec::new(), Some(format!("The pull requests merged from {branch} could not be read, so no run-as id they set is corrected: {reason}")))
+        }
+    }
 }
 
 async fn scoped_options(input: &Input<'_>, owner: &ObjectRef, workload: &WorkloadRef) -> anyhow::Result<Vec<RemediationOption>> {
@@ -171,8 +199,10 @@ async fn scoped_options(input: &Input<'_>, owner: &ObjectRef, workload: &Workloa
     let evidence = collect_evidence(&input.ctx.client, std::iter::once(workload)).await;
     let addresses = api_server_addresses(&input.ctx.client).await.ok();
     let scope = format!("{}/{}", workload.kind, workload.name);
-    let found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), Some(&scope), input.policy.spec.sources.seccomp_default, input.policy.spec.trial.enabled).await?;
+    let (merged, unread) = merged_pulls(input, &resolved.found.release).await;
+    let mut found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), Some(&scope), mode(input), &merged).await?;
     ensure!(!found.workloads.is_empty(), "the chart renders no {scope}");
+    found.notes.extend(unread);
     Ok(audit_options(&workload.name, &found))
 }
 
@@ -187,14 +217,20 @@ pub async fn collect_evidence<'w>(client: &kube::Client, workloads: impl Iterato
     evidence
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mode {
+    pub seccomp_default: bool,
+    pub trial: bool,
+}
+
 pub async fn audit_release(
     resolved: &flux::Resolved,
     files: &Files,
     evidence: &audit::RuntimeEvidence,
     addresses: Option<&[String]>,
     scope: Option<&str>,
-    seccomp_default: bool,
-    trial: bool,
+    mode: Mode,
+    merged: &[Merged],
 ) -> anyhow::Result<audit::Audit> {
     let release = &resolved.found.release;
     let chart = release.chart.as_ref().with_context(|| format!("the chart of HelmRelease {} is not known", release.owner.name))?;
@@ -209,6 +245,7 @@ pub async fn audit_release(
         })
     };
     let images = audit::RegistryImages::new();
+    let owned = provenance::owned(release, merged);
     let subject = audit::Subject {
         files,
         release,
@@ -219,9 +256,10 @@ pub async fn audit_release(
         evidence,
         api_addresses: addresses,
         scope,
-        seccomp_default,
-        trial,
+        seccomp_default: mode.seccomp_default,
+        trial: mode.trial,
         images: &images,
+        owned: &owned,
     };
     audit::audit(&helm, &subject).await
 }
@@ -234,6 +272,20 @@ fn document_selector(files: &Files, release: &flux::Release) -> Option<String> {
 fn check_ids(checks: impl IntoIterator<Item = Check>) -> String {
     let ids: BTreeSet<&str> = checks.into_iter().map(Check::id).collect();
     ids.into_iter().collect::<Vec<_>>().join("+")
+}
+
+fn option_ids(checks: impl IntoIterator<Item = Check>, corrected: bool) -> String {
+    let checks = check_ids(checks);
+    match (checks.is_empty(), corrected) {
+        (_, false) => checks,
+        (true, true) => CORRECTED.to_string(),
+        (false, true) => format!("{checks}+{CORRECTED}"),
+    }
+}
+
+fn describe_correction(correction: &audit::Correction) -> String {
+    let key = correction.key.strip_prefix("spec.values.").unwrap_or(&correction.key);
+    format!("Sets {key} from {} to {}, the id its evidence gives, as a correction of PR #{}", correction.from, correction.to, correction.pull)
 }
 
 fn describe_fixed(fixed: &audit::Fixed) -> String {
@@ -255,10 +307,14 @@ pub fn audit_options(name: &str, found: &audit::Audit) -> Vec<RemediationOption>
     if !found.changes.is_empty() {
         let checks = found.checks();
         let fields: Vec<&str> = checks.iter().filter_map(|check| check.field()).collect();
-        let mut notes = vec![format!("Sets {} for {name} without an analyst; a render of the chart with the new values confirmed every setting", fields.join(", "))];
+        let mut notes = Vec::new();
+        if !fields.is_empty() {
+            notes.push(format!("Sets {} for {name} without an analyst; a render of the chart with the new values confirmed every setting", fields.join(", ")));
+        }
+        notes.extend(found.corrections.iter().take(NOTE_LIMIT).map(describe_correction));
         notes.extend(found.fixed.iter().take(NOTE_LIMIT).map(describe_fixed));
         options.push(RemediationOption {
-            id: format!("harden:{}", check_ids(checks)),
+            id: format!("harden:{}", option_ids(checks, !found.corrections.is_empty())),
             action: ActionKind::Hardening,
             changes: found.changes.clone(),
             notes,
@@ -276,7 +332,7 @@ pub fn audit_options(name: &str, found: &audit::Audit) -> Vec<RemediationOption>
         notes.extend(found.notes.iter().cloned());
         let checks: BTreeSet<Check> = open.iter().map(|item| item.gap.check).chain(found.checks()).collect();
         options.push(RemediationOption {
-            id: format!("harden-review:{}", check_ids(checks)),
+            id: format!("harden-review:{}", option_ids(checks, !found.corrections.is_empty())),
             action: ActionKind::Hardening,
             requires_analyst: true,
             changes: found.changes.clone(),
@@ -308,12 +364,37 @@ fn release_rendered(name: &str, option: &RemediationOption, decision: Option<&De
         prompt::check_change(change, option)?;
     }
     ensure!(sanitize::name(name), "the name {} cannot be published", prompt::clip(name, 80));
-    Ok(Rendered { title: format!("{RELEASE_TITLE}{name}"), body: release_body(name, &changes)?, changes, ..Rendered::default() })
+    let title = if changes.iter().all(|change| correction(change, &option.changes).is_some()) {
+        format!("{CORRECTION_TITLE}{name}")
+    } else {
+        format!("{RELEASE_TITLE}{name}")
+    };
+    Ok(Rendered { title, body: release_body(name, &changes, &option.changes)?, changes, ..Rendered::default() })
 }
 
-fn release_body(name: &str, changes: &[ValueChange]) -> anyhow::Result<String> {
+fn correction(change: &ValueChange, offered: &[ValueChange]) -> Option<u64> {
+    offered
+        .iter()
+        .find(|own| own.file == change.file && own.document == change.document && own.key == change.key && own.value.trim() == change.value.trim())
+        .and_then(audit::corrected_pull)
+}
+
+fn release_body(name: &str, changes: &[ValueChange], offered: &[ValueChange]) -> anyhow::Result<String> {
     let mut items: Vec<String> = Vec::new();
+    let mut corrected: Vec<(u64, String, Vec<String>)> = Vec::new();
     for change in changes {
+        if let Some(pull) = correction(change, offered) {
+            let key = change.key.strip_prefix("spec.values.").unwrap_or(&change.key);
+            let value = change.value.trim();
+            ensure!(sanitize::key(key) && sanitize::value(value), "the change of {key} cannot be published");
+            let key = sanitize::code(key);
+            match corrected.iter_mut().find(|(known, set, _)| *known == pull && set == value) {
+                Some((_, _, keys)) if keys.contains(&key) => {}
+                Some((_, _, keys)) => keys.push(key),
+                None => corrected.push((pull, value.to_string(), vec![key])),
+            }
+            continue;
+        }
         let item = if change.key == audit::POST_RENDERERS {
             let (kind, workload, settings) = audit::describe_patch(&change.value).with_context(|| format!("the post-renderer for {} cannot be described", change.file))?;
             ensure!(sanitize::name(&workload) && sanitize::name(&kind.to_ascii_lowercase()), "the post-renderer target cannot be published");
@@ -336,9 +417,19 @@ fn release_body(name: &str, changes: &[ValueChange]) -> anyhow::Result<String> {
             items.push(item);
         }
     }
+    let mut issues = Vec::new();
+    if !items.is_empty() {
+        issues.push(format!("- {name} leaves pod and container settings unset that its chart can tighten"));
+    }
+    if !corrected.is_empty() {
+        let pulls: BTreeSet<u64> = corrected.iter().map(|(pull, _, _)| *pull).collect();
+        let named: Vec<String> = pulls.iter().map(|pull| format!("PR #{pull}")).collect();
+        issues.push(format!("- {} set run-as ids for {name} that differ from the ids its evidence gives", listed(&named)));
+    }
+    items.extend(corrected.iter().map(|(pull, value, keys)| format!("set {} to {} as a correction of PR #{pull}", listed(keys), sanitize::code(value))));
     let per_bullet = items.len().div_ceil(MAX_BULLETS).max(1);
     let bullets: Vec<String> = items.chunks(per_bullet).map(|chunk| format!("- {}", capitalized(&listed(chunk)))).collect();
-    Ok(format!("Issue:\n- {name} leaves pod and container settings unset that its chart can tighten\n\nSolution:\n{}", bullets.join("\n")))
+    Ok(format!("Issue:\n{}\n\nSolution:\n{}", issues.join("\n"), bullets.join("\n")))
 }
 
 pub(super) async fn live_workload(ctx: &Context, workload: &WorkloadRef) -> anyhow::Result<Option<DynamicObject>> {
@@ -1871,6 +1962,41 @@ spec:
         );
         assert!(sanitize::public_text(&text).is_empty(), "{:?}", sanitize::public_text(&text));
         assert!(body("web", &[change(&container_key("app", "runAsUser"), "1`2")]).is_err());
+    }
+
+    #[test]
+    fn corrections_are_labelled_only_when_the_option_offers_them() {
+        let change = |key: &str, value: &str, reason: &str| ValueChange { file: RELEASE_PATH.into(), key: format!("spec.values.{key}"), value: value.into(), reason: reason.into(), ..ValueChange::default() };
+        let webhook = change("webhook.containerSecurityContext.runAsGroup", "65532", "correction of PR #5077");
+        let cainjector = change("cainjector.containerSecurityContext.runAsGroup", "65532", "correction of PR #5077");
+        let tighten = change("webhook.containerSecurityContext.readOnlyRootFilesystem", "true", "");
+        let offered = vec![webhook.clone(), cainjector.clone(), tighten.clone()];
+        let issue = "Issue:\n- PR #5077 set run-as ids for cert-manager that differ from the ids its evidence gives\n\nSolution:\n";
+        assert_eq!(
+            release_body("cert-manager", &[webhook.clone(), cainjector.clone()], &offered).unwrap(),
+            format!("{issue}- Set `webhook.containerSecurityContext.runAsGroup` and `cainjector.containerSecurityContext.runAsGroup` to `65532` as a correction of PR #5077")
+        );
+        assert_eq!(
+            release_body("cert-manager", &[tighten.clone(), webhook.clone()], &offered).unwrap(),
+            "Issue:\n- cert-manager leaves pod and container settings unset that its chart can tighten\n- PR #5077 set run-as ids for cert-manager that differ from the ids its evidence gives\n\nSolution:\n- Set `webhook.containerSecurityContext.readOnlyRootFilesystem` to `true`\n- Set `webhook.containerSecurityContext.runAsGroup` to `65532` as a correction of PR #5077"
+        );
+        let copied = ValueChange { reason: "the analyst kept it".into(), ..webhook.clone() };
+        assert_eq!(release_body("cert-manager", &[copied], &offered).unwrap(), format!("{issue}- Set `webhook.containerSecurityContext.runAsGroup` to `65532` as a correction of PR #5077"));
+        let forged = change("containerSecurityContext.runAsGroup", "65532", "correction of PR #5077");
+        let moved = ValueChange { value: "1000".into(), ..webhook.clone() };
+        assert_eq!(
+            release_body("cert-manager", &[forged, moved], &offered).unwrap(),
+            "Issue:\n- cert-manager leaves pod and container settings unset that its chart can tighten\n\nSolution:\n- Set `containerSecurityContext.runAsGroup` to `65532`\n- Set `webhook.containerSecurityContext.runAsGroup` to `1000`"
+        );
+        let option = RemediationOption { id: "harden:corrected-ids".into(), action: ActionKind::Hardening, changes: vec![webhook.clone(), cainjector.clone()], ..RemediationOption::default() };
+        let (title, _) = preview("cert-manager", &option).unwrap();
+        assert_eq!(title, "Correct the run-as ids of cert-manager");
+        let option = RemediationOption { changes: offered, ..option };
+        let (title, _) = preview("cert-manager", &option).unwrap();
+        assert_eq!(title, "Harden the Helm values of cert-manager");
+        assert_eq!(option_ids([Check::ReadOnlyRoot], true), "read-only-root+corrected-ids");
+        assert_eq!(option_ids([], true), "corrected-ids");
+        assert_eq!(option_ids([Check::ReadOnlyRoot], false), "read-only-root");
     }
 
     #[test]

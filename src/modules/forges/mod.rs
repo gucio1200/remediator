@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use secrecy::SecretString;
 use serde::Deserialize;
 
-use crate::api::{PullRequestRef, RemediationPolicy};
+use crate::api::{PullRequestRef, RemediationPolicy, RepositorySpec};
 use crate::context::Context;
 use crate::tools::repo::Files;
 
@@ -57,6 +58,20 @@ pub struct Release {
     pub prerelease: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MergedFile {
+    pub path: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Merged {
+    pub number: u64,
+    pub merged_at: String,
+    pub files: Vec<MergedFile>,
+}
+
 #[derive(Debug)]
 pub struct Refused(pub String);
 
@@ -92,12 +107,22 @@ pub trait Forge: Send + Sync {
     async fn close(&self, number: u64, _comment: &str) -> anyhow::Result<()> {
         anyhow::bail!("this repository provider cannot close PR #{number}")
     }
+    async fn merged(&self, _branch: &str, _paths: &[String]) -> anyhow::Result<Vec<Merged>> {
+        anyhow::bail!("this repository provider cannot read merged pull requests")
+    }
 }
 
 pub async fn build(ctx: &Context, policy: &RemediationPolicy) -> anyhow::Result<Arc<dyn Forge>> {
     let repository = &policy.spec.repository;
     match repository.provider.as_str() {
         "github" => Ok(Arc::new(github::GitHub::connect(ctx, repository).await?)),
+        other => anyhow::bail!("repository provider {other} is not supported"),
+    }
+}
+
+pub fn reading(repository: &RepositorySpec, token: Option<SecretString>) -> anyhow::Result<Arc<dyn Forge>> {
+    match repository.provider.as_str() {
+        "github" => Ok(Arc::new(github::GitHub::reading(repository, token)?)),
         other => anyhow::bail!("repository provider {other} is not supported"),
     }
 }

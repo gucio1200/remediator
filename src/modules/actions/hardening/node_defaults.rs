@@ -1,7 +1,7 @@
 use serde_json::{Map, Value};
 
 use super::audit::{self, POST_RENDERERS};
-use super::{RELEASE_TITLE, WORKLOAD_TITLE, body, release_body};
+use super::{CORRECTION_TITLE, RELEASE_TITLE, WORKLOAD_TITLE, body, release_body};
 use crate::api::{Candidate, ProposalSpec, ValueChange};
 
 const SECCOMP: &str = "seccompProfile";
@@ -78,8 +78,8 @@ fn described(title: &str, changes: &[ValueChange]) -> Option<String> {
     if changes.is_empty() {
         return None;
     }
-    match title.strip_prefix(RELEASE_TITLE) {
-        Some(name) => release_body(name, changes).ok(),
+    match title.strip_prefix(RELEASE_TITLE).or_else(|| title.strip_prefix(CORRECTION_TITLE)) {
+        Some(name) => release_body(name, changes, changes).ok(),
         None => body(title.strip_prefix(WORKLOAD_TITLE)?, changes).ok(),
     }
 }
@@ -105,7 +105,7 @@ mod tests {
     }
 
     fn candidate(name: &str, changes: Vec<ValueChange>) -> Candidate {
-        Candidate { name: name.into(), body: release_body("loki", &changes).unwrap(), changes, ..Candidate::default() }
+        Candidate { name: name.into(), body: release_body("loki", &changes, &changes).unwrap(), changes, ..Candidate::default() }
     }
 
     fn spec(strict: Vec<ValueChange>, fallbacks: Vec<Candidate>) -> ProposalSpec {
@@ -142,7 +142,7 @@ mod tests {
         let policed = without_seccomp(&planned).unwrap();
         let strict = vec![escalation.clone(), narrowed];
         assert_eq!((policed.candidate.as_str(), &policed.changes), ("strict", &strict));
-        assert_eq!(policed.body, release_body("loki", &strict).unwrap());
+        assert_eq!(policed.body, release_body("loki", &strict, &strict).unwrap());
         assert_eq!(policed.fallbacks, vec![candidate("keep-startup-caps", vec![escalation, added])]);
         assert_eq!((policed.title.as_str(), policed.branch.as_str()), (planned.title.as_str(), planned.branch.as_str()));
         for candidate in policed.candidates() {
