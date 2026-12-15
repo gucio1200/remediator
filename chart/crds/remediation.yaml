@@ -1211,6 +1211,9 @@ spec:
               evidenceHash:
                 nullable: true
                 type: string
+              filesHash:
+                nullable: true
+                type: string
               locations:
                 default: []
                 items:
@@ -2037,6 +2040,7 @@ spec:
                 default: Pending
                 enum:
                 - Pending
+                - Outdated
                 - Gated
                 - Blocked
                 - DryRun

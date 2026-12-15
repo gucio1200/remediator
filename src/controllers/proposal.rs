@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +20,7 @@ use crate::api::{
     RepositorySpec, Trial, TrialPhase, TrialResult, TrialSettings, ValueChange,
 };
 use crate::context::{Context, Error, current};
+use crate::controllers::remediation::{self, Plan};
 use crate::flow;
 use crate::metrics::{CheckLabels, TransitionLabels};
 use crate::modules::actions::hardening::node_defaults;
@@ -47,8 +49,11 @@ const TRIAL_POLL: Duration = Duration::from_secs(30);
 const REVERT_POLL: Duration = Duration::from_secs(60);
 const WITHDRAWN: &str = "The operator tried this change in the cluster next to the current version and could not confirm that the workload keeps running with it, so it withdraws this pull request.";
 const INVALID: &str = "The operator rendered this change and found manifests that Kubernetes would reject, so it withdraws this pull request.";
+const REPLAN_POLL: Duration = Duration::from_secs(30);
 pub(super) const UNNEEDED: &str = "The nodes already apply the default seccomp profile, so nothing is left to change";
-pub(super) const SUPERFLUOUS: &str = "The nodes already apply the default seccomp profile, so this pull request has nothing left to change.";
+pub(super) const APPLIED: &str = "The repository already has this change, so nothing is left to change";
+pub(super) const DROPPED: &str = "The remediation no longer proposes this change";
+pub(super) const OUTDATED: &str = "The findings, files, policy or operator changed since this change was planned, so it is planned again first";
 
 pub async fn run(ctx: Arc<Context>) {
     Controller::new(ctx.api::<Proposal>(), watcher::Config::default())
@@ -107,7 +112,12 @@ pub(super) async fn step(ctx: &Context, proposal: &Proposal) -> Result<Action> {
     let before = proposal.status.clone().unwrap_or_default();
     let fresh = current(proposal, before.observed_generation);
     let mut status = before.clone();
+    let ended = match (before.phase, &before.pull_request) {
+        (ProposalPhase::Outdated, Some(pull)) if fresh => watch(ctx, pull, &mut status).await?.is_none(),
+        _ => false,
+    };
     let wait = match (before.phase, &before.pull_request) {
+        _ if ended => None,
         (ProposalPhase::Draft | ProposalPhase::Open, Some(pull)) if (fresh || proposal.spec.dry_run) && !repoliced(ctx, proposal, &before).await => {
             status.observed_generation = proposal.metadata.generation;
             follow(ctx, proposal, pull, &mut status).await
@@ -145,7 +155,17 @@ async fn evaluate(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatu
         Some(pull) if status.pull_request.is_none() && failed_before(proposal, status) => {
             retire(ctx, pull, status, wait, WITHDRAWN, "with a candidate that failed its trial was closed").await
         }
-        Some(pull) if status.phase == ProposalPhase::Unneeded => retire(ctx, pull, status, wait, SUPERFLUOUS, "was closed").await,
+        Some(pull) if status.phase == ProposalPhase::Unneeded => {
+            let mut latest = status.clone();
+            if let Ok(None) = track(ctx, &pull, &mut latest).await
+                && latest.phase == ProposalPhase::Merged
+            {
+                *status = latest;
+                return None;
+            }
+            let comment = format!("{}.", status.message.as_deref().unwrap_or(DROPPED));
+            retire(ctx, pull, status, wait, &comment, "was closed").await
+        }
         Some(pull) if status.pull_request.is_none() => keep(status, pull, wait),
         _ => wait,
     }
@@ -236,14 +256,22 @@ async fn attempt(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatus
         return Ok(None);
     };
     let spec = &policed;
+    let opening = Opening { ctx, proposal, policy: &policy, forge: forge.as_ref() };
+    let waits = proposal.status.as_ref().is_some_and(|before| before.phase == ProposalPhase::Outdated && current(proposal, before.observed_generation));
+    if waits && let ControlFlow::Break(wait) = opening.planned(status).await? {
+        return Ok(wait);
+    }
     let snapshot = ctx.snapshot(&policy).await?;
+    if applied(spec, &snapshot.files) {
+        settle(status, ProposalPhase::Unneeded, APPLIED.into());
+        return Ok(None);
+    }
     let renderer = Kustomize { workdir: ctx.settings.workdir.join("proposals") };
-    let limit = policy.spec.limits.max_open_pull_requests;
     let templates = trials::Cluster::new(ctx, &spec.remediation).await?;
     if !tried(spec, &policy) {
         let gate = checked(ctx, spec, &snapshot.files, &policy, &renderer).await?;
         let (gate, _) = validated(ctx, gate, &templates, &snapshot.files).await?;
-        let wait = submit(spec, &gate, &snapshot.sha, limit, forge.as_ref(), status).await?;
+        let wait = opening.submit(spec, &gate, &snapshot.sha, status).await?;
         if held.is_some() && status.phase == ProposalPhase::DryRun {
             settle(status, ProposalPhase::DryRun, format!("Dry run: the policy does not allow {:?} pull requests, the change passed every check", spec.action));
         }
@@ -252,15 +280,18 @@ async fn attempt(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatus
     let mut failures = Vec::new();
     for candidate in spec.candidates() {
         let content = spec.with_candidate(&candidate);
+        if applied(&content, &snapshot.files) {
+            continue;
+        }
         let gate = checked(ctx, &content, &snapshot.files, &policy, &renderer).await?;
         let (gate, renderings) = validated(ctx, gate, &templates, &snapshot.files).await?;
         if !gate.passed() {
-            return submit(&content, &gate, &snapshot.sha, limit, forge.as_ref(), status).await;
+            return opening.submit(&content, &gate, &snapshot.sha, status).await;
         }
         status.candidate = Some(candidate.name.clone());
         let trial = Attempt { ctx, proposal, settings: &policy.spec.trial, candidate: &candidate.name };
         match trial.run(&renderings, &mut status.trials).await? {
-            Outcome::NotNeeded | Outcome::Passed => return submit(&content, &gate, &snapshot.sha, limit, forge.as_ref(), status).await,
+            Outcome::NotNeeded | Outcome::Passed => return opening.submit(&content, &gate, &snapshot.sha, status).await,
             Outcome::Running => {
                 status.gate = gate.checks.clone();
                 status.diff = gate.diff.clone();
@@ -278,6 +309,40 @@ async fn attempt(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatus
     }
     settle(status, ProposalPhase::TrialFailed, format!("No candidate passed its trial in the cluster ({})", failures.join("; ")));
     Ok(None)
+}
+
+struct Opening<'a> {
+    ctx: &'a Context,
+    proposal: &'a Proposal,
+    policy: &'a RemediationPolicy,
+    forge: &'a dyn Forge,
+}
+
+impl Opening<'_> {
+    async fn planned(&self, status: &mut ProposalStatus) -> Result<ControlFlow<Option<Duration>>> {
+        Ok(match remediation::plan(self.ctx, self.policy, self.proposal).await? {
+            Plan::Current => ControlFlow::Continue(()),
+            Plan::Outdated => {
+                settle(status, ProposalPhase::Outdated, OUTDATED.into());
+                ControlFlow::Break(Some(REPLAN_POLL))
+            }
+            Plan::Dropped => {
+                settle(status, ProposalPhase::Unneeded, DROPPED.into());
+                ControlFlow::Break(None)
+            }
+        })
+    }
+
+    async fn submit(&self, spec: &ProposalSpec, gate: &Gate, base: &str, status: &mut ProposalStatus) -> Result<Option<Duration>> {
+        let limit = self.policy.spec.limits.max_open_pull_requests;
+        if let ControlFlow::Break(wait) = admit(spec, gate, base, limit, self.forge, status).await? {
+            return Ok(wait);
+        }
+        match self.planned(status).await? {
+            ControlFlow::Break(wait) => Ok(wait),
+            ControlFlow::Continue(()) => open(spec, gate, base, self.forge, status).await,
+        }
+    }
 }
 
 fn tried(spec: &ProposalSpec, policy: &RemediationPolicy) -> bool {
@@ -502,26 +567,30 @@ async fn save(ctx: &Context, proposal: &Proposal, before: &ProposalStatus, statu
     Ok(())
 }
 
-pub async fn submit(spec: &ProposalSpec, gate: &Gate, base: &str, limit: u32, forge: &dyn Forge, status: &mut ProposalStatus) -> Result<Option<Duration>> {
+async fn admit(spec: &ProposalSpec, gate: &Gate, base: &str, limit: u32, forge: &dyn Forge, status: &mut ProposalStatus) -> Result<ControlFlow<Option<Duration>>> {
     status.gate = gate.checks.clone();
     status.diff = gate.diff.clone();
     if !gate.passed() {
         settle(status, ProposalPhase::Blocked, gate.problems());
-        return Ok(None);
+        return Ok(ControlFlow::Break(None));
     }
     if spec.dry_run {
         settle(status, ProposalPhase::DryRun, "Dry run: the change passed every check, no pull request was opened".into());
-        return Ok(None);
+        return Ok(ControlFlow::Break(None));
     }
     let own = forge.open_pull_request(&spec.branch).await?;
     if own.is_none() && forge.open_pull_requests().await? >= limit {
         settle(status, ProposalPhase::Gated, "Waiting for a free pull request slot".into());
-        return Ok(Some(SLOT_WAIT));
+        return Ok(ControlFlow::Break(Some(SLOT_WAIT)));
     }
     if forge.head().await? != base {
         settle(status, ProposalPhase::Pending, "The base branch moved, checking the change again".into());
-        return Ok(Some(RECHECK));
+        return Ok(ControlFlow::Break(Some(RECHECK)));
     }
+    Ok(ControlFlow::Continue(()))
+}
+
+async fn open(spec: &ProposalSpec, gate: &Gate, base: &str, forge: &dyn Forge, status: &mut ProposalStatus) -> Result<Option<Duration>> {
     let pull = forge.propose(&gate.draft(spec, base)).await?;
     let message = format!("PR #{} waits for checks", pull.number);
     status.pull_request = Some(PullRequestRef { checks: label(Checks::Pending).into(), ..pull });
@@ -657,6 +726,21 @@ pub async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec
     }
     let diff = (!leaks).then(|| diff(base, &changed));
     Ok(Gate { checks, changed, diff, note: shared_note(&overrides) })
+}
+
+fn applied(spec: &ProposalSpec, base: &Files) -> bool {
+    let text = |path: &str| base.get(path).map(String::as_str);
+    let replaced = spec.replacements.iter().all(|change| {
+        let content = text(&change.file).unwrap_or_default();
+        !change.find.is_empty() && !content.contains(&change.find) && !change.replace.is_empty() && content.matches(change.replace.as_str()).count() == change.count as usize
+    });
+    let created = spec.files.iter().all(|file| file.content.is_some() && file.content.as_deref() == text(&file.path));
+    let planned = !(spec.replacements.is_empty() && spec.changes.is_empty() && spec.files.is_empty());
+    if !(planned && replaced && created) {
+        return false;
+    }
+    let mut files = base.clone();
+    set_values(&mut files, &spec.changes, &mut Vec::new()).is_empty() && files == *base
 }
 
 pub fn changed_files(spec: &ProposalSpec, base: &Files) -> Files {
@@ -1159,12 +1243,19 @@ fn tail(text: &str, limit: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Mutex;
 
     use super::*;
     use crate::api::{ActionKind, ActionsSpec};
     use crate::modules::forges::PullRequestState;
+
+    pub async fn submit(spec: &ProposalSpec, gate: &Gate, base: &str, limit: u32, forge: &dyn Forge, status: &mut ProposalStatus) -> Result<Option<Duration>> {
+        match admit(spec, gate, base, limit, forge, status).await? {
+            ControlFlow::Break(wait) => Ok(wait),
+            ControlFlow::Continue(()) => open(spec, gate, base, forge, status).await,
+        }
+    }
 
     const APP: &str = "k8s/apps/media/sonarr/app";
     const HELMRELEASE: &str = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: sonarr\nspec:\n  values:\n    image:\n      repository: ghcr.io/home-operations/sonarr\n      tag: 4.0.11\n";
@@ -1332,6 +1423,27 @@ mod tests {
 
     fn rendering(control: &str, candidate: &str) -> Rendering {
         Rendering { source: "HelmRelease media/sonarr".into(), namespace: Some("media".into()), control: control.into(), candidate: candidate.into() }
+    }
+
+    #[test]
+    fn a_change_counts_as_applied_only_when_every_part_is_in_the_files() {
+        let release = format!("{APP}/helmrelease.yaml");
+        let bumped: Files = [(release.clone(), HELMRELEASE.replace("tag: 4.0.11", "tag: 4.0.12"))].into();
+        assert!(!applied(&bump(), &base()));
+        assert!(applied(&bump(), &bumped));
+        assert!(!applied(&bump(), &[(release.clone(), HELMRELEASE.replace("tag: 4.0.11", "tag: 4.0.13"))].into()));
+        let value = |value: &str| ValueChange { file: release.clone(), document: Some("HelmRelease/sonarr".into()), key: "spec.values.image.tag".into(), value: value.into(), reason: String::new() };
+        let set = |value: ValueChange| ProposalSpec { changes: vec![value], ..bump() };
+        assert!(applied(&set(value("4.0.12")), &bumped));
+        assert!(!applied(&set(value("4.0.13")), &bumped));
+        assert!(!applied(&set(ValueChange { file: "k8s/missing.yaml".into(), ..value("4.0.12") }), &bumped));
+        let file = FileChange { path: "k8s/policy.yaml".into(), content: Some("a: 1\n".into()) };
+        let created = ProposalSpec { files: vec![file], ..bump() };
+        assert!(!applied(&created, &bumped));
+        let mut written = bumped.clone();
+        written.insert("k8s/policy.yaml".into(), "a: 1\n".into());
+        assert!(applied(&created, &written));
+        assert!(!applied(&ProposalSpec { replacements: Vec::new(), ..bump() }, &bumped));
     }
 
     #[tokio::test]

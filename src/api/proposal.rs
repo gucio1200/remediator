@@ -108,6 +108,7 @@ impl ProposalSpec {
 pub enum ProposalPhase {
     #[default]
     Pending,
+    Outdated,
     Gated,
     Blocked,
     DryRun,
