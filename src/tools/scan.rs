@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use tokio::process::Command;
 
 use crate::api::{Advisory, ScanSummary};
@@ -17,6 +17,9 @@ const SUMMARY_LENGTH: usize = 240;
 const ERROR_LENGTH: usize = 600;
 const MAX_REPORT: usize = 256 << 20;
 const MAX_UPDATE_OUTPUT: usize = 1 << 20;
+const REGISTRY_SOURCE: &str = "- oci-registry:";
+const MANIFESTS: &str = "/manifests/";
+const MISSING: [&str; 2] = [": MANIFEST_UNKNOWN", ": unexpected status code 404 Not Found"];
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Finding {
@@ -143,9 +146,18 @@ fn count(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
+impl<'de> Deserialize<'de> for Report {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Report, D::Error> {
+        Document::deserialize(deserializer).map(Report::from_document)
+    }
+}
+
 impl Report {
     pub fn from_json(text: &str) -> Result<Report> {
-        let document: Document = serde_json::from_str(text).context("parse grype json")?;
+        serde_json::from_str(text).context("parse grype json")
+    }
+
+    fn from_document(document: Document) -> Report {
         let mut report = Report::default();
         for found in document.matches {
             let detail = detail(&found);
@@ -159,7 +171,7 @@ impl Report {
                 severity: vulnerability.severity,
             });
         }
-        Ok(report)
+        report
     }
 
     pub fn serious(&self) -> BTreeSet<(String, String)> {
@@ -243,6 +255,26 @@ pub fn unavailable(error: &anyhow::Error) -> Option<&Unavailable> {
     error.chain().find_map(|cause| cause.downcast_ref::<Unavailable>())
 }
 
+#[derive(Debug)]
+pub struct Gone(pub String);
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Gone {}
+
+pub fn gone(error: &anyhow::Error) -> Option<&Gone> {
+    error.chain().find_map(|cause| cause.downcast_ref::<Gone>())
+}
+
+fn missing(stderr: &str) -> bool {
+    let registry = stderr.lines().find_map(|line| line.trim_start().strip_prefix(REGISTRY_SOURCE)).unwrap_or(stderr);
+    registry.split_once(MANIFESTS).is_some_and(|(_, answer)| MISSING.iter().any(|marker| answer.contains(marker)))
+}
+
 #[derive(Clone)]
 pub struct Scanner {
     pub binary: PathBuf,
@@ -274,7 +306,11 @@ impl Scanner {
             bail!("grype printed more than {} for {reference}", endpoint::size(MAX_REPORT));
         }
         if !output.status.success() {
-            bail!("grype failed on {reference}: {}", one_line(&process::redact(&output.stderr), ERROR_LENGTH));
+            let message = format!("grype failed on {reference}: {}", one_line(&process::redact(&output.stderr), ERROR_LENGTH));
+            if missing(&output.stderr) {
+                return Err(Gone(message).into());
+            }
+            bail!(message);
         }
         Report::from_json(&String::from_utf8_lossy(&output.stdout))
     }
@@ -498,6 +534,83 @@ echo '{"matches":[]}'"#,
         assert!(unavailable(&anyhow::anyhow!("grype failed on ghcr.io/example/app:1: manifest unknown")).is_none());
     }
 
+    pub const GONE: &str = "[0002] ERROR failed to catalog: errors occurred attempting to resolve 'ghcr.io/nginxinc/nginx-unprivileged:1.27.4-alpine@sha256:c0b9a4ee62daf4e8b59c39215d0d5184859a0e0e169dd73bd1f057e3e70d0f73':
+  - oci-registry: failed to get image descriptor from registry: GET https://ghcr.io/v2/nginxinc/nginx-unprivileged/manifests/sha256:c0b9a4ee62daf4e8b59c39215d0d5184859a0e0e169dd73bd1f057e3e70d0f73: MANIFEST_UNKNOWN: manifest unknown
+  - oci-model: failed to fetch descriptor: GET https://ghcr.io/v2/nginxinc/nginx-unprivileged/manifests/sha256:c0b9a4ee62daf4e8b59c39215d0d5184859a0e0e169dd73bd1f057e3e70d0f73: MANIFEST_UNKNOWN: manifest unknown
+";
+
+    pub const UNREACHABLE: &str = "[0008] ERROR failed to catalog: errors occurred attempting to resolve 'ghcr.io/nginxinc/nginx-unprivileged:1.27.4-alpine@sha256:c0b9a4ee62daf4e8b59c39215d0d5184859a0e0e169dd73bd1f057e3e70d0f73':
+  - oci-registry: failed to get image descriptor from registry: Get \"https://ghcr.io/v2/\": dial tcp: lookup ghcr.io on api-address: dial udp api-address: connect: network is unreachable
+  - oci-model: failed to fetch descriptor: Get \"https://ghcr.io/v2/\": dial tcp: lookup ghcr.io on api-address: dial udp api-address: connect: network is unreachable
+";
+
+    fn failed(sources: &[(&str, String)]) -> String {
+        let listed: Vec<String> = sources.iter().map(|(name, detail)| format!("  - {name}: {detail}\n")).collect();
+        format!("[0001] ERROR failed to catalog: errors occurred attempting to resolve 'image':\n{}", listed.concat())
+    }
+
+    fn registry(url: &str, answer: &str) -> String {
+        failed(&[("oci-registry", format!("failed to get image descriptor from registry: GET {url}: {answer}"))])
+    }
+
+    #[test]
+    fn only_a_missing_manifest_counts_as_gone() {
+        let digest = "sha256:e3823ae9fd269faf39c4a0e22bcde2fd8537ddb473e28bf16ae663184a256618";
+        assert!(missing(GONE));
+        assert!(missing(&format!("grype failed on image: {}", one_line(GONE, ERROR_LENGTH))));
+        let answers = [
+            ("https://index.docker.io/v2/library/alpine", format!("MANIFEST_UNKNOWN: manifest unknown; unknown manifest name=library/alpine revision={digest}")),
+            ("https://quay.io/v2/prometheus/node-exporter", "MANIFEST_UNKNOWN: manifest unknown; map[]".to_string()),
+            ("https://gcr.io/v2/distroless/static", "MANIFEST_UNKNOWN: Requested entity was not found.".to_string()),
+            ("https://public.ecr.aws/v2/docker/library/alpine", "MANIFEST_UNKNOWN: Requested image not found".to_string()),
+            ("https://codeberg.org/v2/forgejo/forgejo", "MANIFEST_UNKNOWN: ".to_string()),
+            ("https://registry.example.com/v2/team/app", "unexpected status code 404 Not Found".to_string()),
+        ];
+        for (repository, answer) in &answers {
+            assert!(missing(&registry(&format!("{repository}/manifests/{digest}"), answer)), "{answer}");
+        }
+        assert!(!missing(UNREACHABLE));
+        let failures = [
+            ("https://ghcr.io/token?scope=repository%3Anginxinc%2Fno-such-repo%3Apull&service=ghcr.io", "DENIED: requested access to the resource is denied"),
+            ("https://index.docker.io/v2/library/alpine/manifests/3.21", "TOOMANYREQUESTS: You have reached your pull rate limit. You may increase the limit by authenticating and upgrading: https://www.docker.com/increase-rate-limit"),
+            ("https://ghcr.io/v2/nginxinc/nginx-unprivileged/manifests/1.27.4-alpine", "unexpected status code 503 Service Unavailable"),
+            ("https://ghcr.io/v2/nginxinc/nginx-unprivileged/manifests/1.27.4-alpine", "UNAUTHORIZED: authentication required"),
+            ("https://ghcr.io/v2/", "unexpected status code 404 Not Found"),
+        ];
+        for (url, answer) in failures {
+            assert!(!missing(&registry(url, answer)), "{answer}");
+        }
+        let model_only = failed(&[
+            ("oci-registry", "failed to get image descriptor from registry: Get \"https://ghcr.io/v2/\": dial tcp: lookup ghcr.io on api-address: i/o timeout".to_string()),
+            ("oci-model", format!("failed to fetch descriptor: GET https://ghcr.io/v2/x/app/manifests/{digest}: MANIFEST_UNKNOWN: manifest unknown")),
+        ]);
+        assert!(!missing(&model_only));
+    }
+
+    #[tokio::test]
+    async fn gone_digests_keep_the_grype_message() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("gone"), GONE).unwrap();
+        std::fs::write(root.path().join("offline"), UNREACHABLE).unwrap();
+        let binary = tool(root.path(), r#"cat "$(dirname "$0")/$(cat "$(dirname "$0")/mode")" >&2
+exit 1"#);
+        let scanner = Scanner { binary, timeout: Duration::from_secs(10), scratch: root.path().join("scans") };
+        let reference = "ghcr.io/nginxinc/nginx-unprivileged:1.27.4-alpine@sha256:c0b9a4ee62daf4e8b59c39215d0d5184859a0e0e169dd73bd1f057e3e70d0f73";
+        std::fs::write(root.path().join("mode"), "gone").unwrap();
+        let error = scanner.scan(reference).await.unwrap_err();
+        assert!(gone(&error).is_some());
+        assert!(unavailable(&error).is_none());
+        assert_eq!(
+            error.to_string(),
+            "grype failed on ghcr.io/nginxinc/nginx-unprivileged:1.27.4-alpine@sha256:c0b9a4ee62daf4e8b59c39215d0d5184859a0e0e169dd73bd1f057e3e70d0f73: [0002] ERROR failed to catalog: errors occurred attempting to resolve 'ghcr.io/nginxinc/nginx-unprivileged:1.27.4-alpine@sha256:c0b9a4ee62daf4e8b59c39215d0d5184859a0e0e169dd73bd1f057e3e70d0f73': - oci-registry: failed to get image descriptor from registry: GET https://ghcr.io/v2/nginxinc/nginx-unprivileged/manifests/sha256:c0b9a4ee62daf4e8b59c39215d0d5184859a0e0e169dd73bd1f057e3e70d0f73: MANIFEST_UNKNOWN: manifest unknown - oci-model: failed to fetch descriptor: GET https://ghcr.io/v2/nginxinc/nginx-unprivileged/manifests/sha256:c0b9a4ee62daf4e8b59c39215d0d5184859a0e0e169dd73bd1f057e3e70d0f73…"
+        );
+        assert!(gone(&error.context("ImageBump options")).is_some());
+        std::fs::write(root.path().join("mode"), "offline").unwrap();
+        let error = scanner.scan(reference).await.unwrap_err();
+        assert!(gone(&error).is_none());
+        assert!(error.to_string().ends_with("connect: network is unreachable - oci-model: failed to fetch descriptor: Get \"https://ghcr.io/v2/\": dial tcp: lookup ghcr.io on api-address: dial udp api-address: connect: network is unreachable"), "{error}");
+    }
+
     #[tokio::test]
     async fn failed_scans_report_the_grype_error() {
         let root = tempfile::tempdir().unwrap();
@@ -513,6 +626,7 @@ exit 1"#,
             error.to_string(),
             "grype failed on ghcr.io/example/private:1: [0002] ERROR failed to catalog: - oci-registry: UNAUTHORIZED: authentication required"
         );
+        assert!(gone(&error).is_none());
     }
 
     #[tokio::test]

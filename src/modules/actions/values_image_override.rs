@@ -34,7 +34,7 @@ impl ActionModule for ValuesImageOverride {
             return Ok(Vec::new());
         };
         let current = Current::new(image, None);
-        let baseline = input.scan("current", &engine::reference(&current.image), current.image.tag.as_deref()).await?;
+        let baseline = input.baseline(&current.image).await?;
         let scanned = scan_candidates(input, &current, |candidate| worth_overriding(candidate, input.rejected)).await?;
         let preferred = plan::preferred(&baseline, scanned, false);
         let Some(first) = preferred.first() else {

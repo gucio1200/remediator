@@ -1,4 +1,4 @@
-mod kubescape;
+pub(crate) mod kubescape;
 mod values_audit;
 
 pub use values_audit::inventory;
