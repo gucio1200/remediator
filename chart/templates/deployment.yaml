@@ -55,6 +55,8 @@ spec:
                   fieldPath: metadata.name
             - name: POLICY
               value: {{ .Values.policyName | quote }}
+            - name: BUILD
+              value: {{ include "remediator.image" . | quote }}
             {{- with .Values.controllers }}
             - name: CONTROLLERS
               value: {{ join "," . | quote }}

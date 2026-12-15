@@ -18,11 +18,13 @@ use crate::controllers::proposal::trials::{self, Outcome};
 use crate::flow::{self, Trigger};
 use crate::metrics::{DecisionLabels, ReasonLabel, TransitionLabels};
 use crate::modules::actions::{self, Input};
+use crate::modules::forges::PullState;
 use crate::modules::notifiers::{self, Message};
 
 const HISTORY: usize = 20;
 const SOON: Duration = Duration::from_secs(5);
 const FORGET_DAYS: i64 = 7;
+const REFRESHED: &str = "The operator checked this change again and has nothing left to propose here, so it closes this pull request.";
 
 pub async fn run(ctx: Arc<Context>) {
     let config = watcher::Config::default();
@@ -116,6 +118,7 @@ enum Cause {
     Missing,
     Changed,
     Due,
+    Rebuilt,
 }
 
 fn trigger(cause: Cause, before: &RemediationStatus, previous: Option<&ResearchSpec>, findings: &[Finding], rejected: &[String]) -> Trigger {
@@ -140,6 +143,7 @@ fn trigger(cause: Cause, before: &RemediationStatus, previous: Option<&ResearchS
                 None => "no evaluation was planned".into(),
             },
         ),
+        Cause::Rebuilt => ("operator-updated", "another operator build wrote the open pull request".into()),
         Cause::Changed if before.seed.is_none() => ("new", format!("{} findings name this target", names.len())),
         Cause::Changed if !newly_rejected.is_empty() => ("option-rejected", format!("rejected {}", newly_rejected.join(", "))),
         Cause::Changed if !added.is_empty() || !removed.is_empty() => ("findings-changed", format!("{} findings added, {} removed", added.len(), removed.len())),
@@ -203,13 +207,16 @@ impl<'a> Orchestrator<'a> {
             Phase::Researching => self.researching(&policy, &findings, &seed).await?,
             Phase::Analyzing => self.analyzing(&policy, &findings).await?,
             Phase::Patching => self.patching(&policy, &findings).await?,
-            Phase::Proposing | Phase::Proposed => self.proposing(&policy, &findings).await?,
+            Phase::Proposing | Phase::Proposed => self.proposing(&policy, &findings, &seed).await?,
             Phase::Verifying => self.verifying(&policy).await?,
             Phase::Reverting => self.reverting(&policy).await?,
             _ if self.status.seed.as_deref() != Some(seed.as_str()) => self.research(&findings, &seed, Cause::Changed).await?,
             _ if self.due() => self.research(&findings, &seed, Cause::Due).await?,
             _ => self.revisit(&policy, &findings).await?,
         };
+        if self.status.refreshing {
+            self.refreshed(&policy).await?;
+        }
         self.save(Some(&policy), wait).await
     }
 
@@ -321,10 +328,73 @@ impl<'a> Orchestrator<'a> {
         self.status.seed = Some(seed.to_string());
         self.status.research = Some(self.name.clone());
         self.status.decision = None;
-        self.status.pull_request = None;
-        self.status.pull_request_url = None;
-        self.transition(Phase::Researching, "Collecting evidence and remediation options");
+        let message = match self.status.pull_request.filter(|_| self.status.refreshing) {
+            Some(number) => format!("Checking PR #{number} again: collecting evidence and remediation options"),
+            None => {
+                self.status.pull_request = None;
+                self.status.pull_request_url = None;
+                "Collecting evidence and remediation options".to_string()
+            }
+        };
+        self.transition(Phase::Researching, message);
         Ok(None)
+    }
+
+    fn stale(&self, findings: &[Finding], seed: &str) -> bool {
+        let rebuilt = self.ctx.settings.build.as_ref().is_some_and(|build| self.status.build.as_ref() != Some(build));
+        !findings.is_empty() && (rebuilt || self.status.seed.as_deref() != Some(seed))
+    }
+
+    async fn refresh(&mut self, findings: &[Finding], seed: &str) -> Result<Option<Duration>> {
+        let cause = if self.status.seed.as_deref() == Some(seed) { Cause::Rebuilt } else { Cause::Changed };
+        self.status.refreshing = true;
+        self.research(findings, seed, cause).await
+    }
+
+    fn resume(&mut self, message: String) {
+        self.status.refreshing = false;
+        self.status.build = self.ctx.settings.build.clone();
+        self.transition(Phase::Proposed, message);
+    }
+
+    fn keep(&mut self, reason: &str) {
+        let pull = self.status.pull_request.map(|number| format!("PR #{number}")).unwrap_or_else(|| "The pull request".into());
+        self.resume(format!("{pull} keeps its change: {reason}"));
+    }
+
+    fn setback(&mut self, option: &str, message: String) {
+        if self.status.refreshing {
+            self.keep(&message);
+        } else {
+            self.reject(option);
+            self.transition(Phase::Pending, message);
+        }
+    }
+
+    fn held(&mut self, policy: &RemediationPolicy, message: String) {
+        if self.status.refreshing {
+            self.keep(&message);
+        } else {
+            self.settle(policy, Phase::Waiting, message);
+        }
+    }
+
+    async fn refreshed(&mut self, policy: &RemediationPolicy) -> Result<()> {
+        let phase = self.phase();
+        match (phase, self.status.pull_request) {
+            (Phase::Proposed, _) | (_, None) => self.status.refreshing = false,
+            (Phase::Failed, Some(_)) => {
+                let reason = self.status.message.clone().unwrap_or_default();
+                self.keep(&reason);
+            }
+            (_, Some(number)) if phase.settled() => {
+                self.ctx.forge(policy).await?.close(number, REFRESHED).await?;
+                self.status.refreshing = false;
+                self.explain(&format!("PR #{number} was closed"));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     async fn researching(&mut self, policy: &RemediationPolicy, findings: &[Finding], seed: &str) -> Result<Option<Duration>> {
@@ -400,7 +470,7 @@ impl<'a> Orchestrator<'a> {
         match options.into_iter().find(|option| !option.requires_analyst) {
             Some(option) => self.decide(policy, research, findings, option, Choice::Fallback(why)).await,
             None => {
-                self.settle(policy, Phase::Waiting, "The options need an analyst and none is configured");
+                self.held(policy, "The options need an analyst and none is configured".into());
                 Ok(())
             }
         }
@@ -485,7 +555,7 @@ impl<'a> Orchestrator<'a> {
         }
         let mode = policy.spec.mode(action);
         if mode == Mode::Disabled {
-            self.settle(policy, Phase::Waiting, format!("{action:?} is disabled in the policy"));
+            self.held(policy, format!("{action:?} is disabled in the policy"));
             return Ok(());
         }
         if let Some(module) = actions::find(action).filter(|module| module.in_cluster()) {
@@ -512,17 +582,13 @@ impl<'a> Orchestrator<'a> {
                     let phase = if action == ActionKind::Exception { Phase::Excepted } else { Phase::Verified };
                     self.settle(policy, phase, message);
                 }
-                Err(error) => {
-                    self.reject(&option.id);
-                    self.transition(Phase::Pending, format!("Option {} could not be applied: {error:#}", option.id));
-                }
+                Err(error) => self.setback(&option.id, format!("Option {} could not be applied: {error:#}", option.id)),
             }
             return Ok(());
         }
         if action == ActionKind::ImagePatch && mode == Mode::Propose {
             let (Some(base), Some(target)) = (option.base.clone(), option.target.clone()) else {
-                self.reject(&option.id);
-                self.transition(Phase::Pending, "The patch option has no base or target image");
+                self.setback(&option.id, "The patch option has no base or target image".into());
                 return Ok(());
             };
             let patch = Patch {
@@ -551,6 +617,14 @@ impl<'a> Orchestrator<'a> {
             self.settle(policy, Phase::Failed, format!("No module handles {:?}", option.action));
             return Ok(());
         };
+        if let Some(number) = self.status.pull_request.filter(|_| self.status.refreshing) {
+            let state = self.ctx.forge(policy).await?.pull_request(number).await?.state;
+            if state != PullState::Open {
+                let ended = if state == PullState::Merged { "merged" } else { "closed" };
+                self.resume(format!("PR #{number} was {ended} while it was checked again"));
+                return Ok(());
+            }
+        }
         let snapshot = self.ctx.snapshot(policy).await?;
         let status = research.status.clone().unwrap_or_default();
         let input = Input {
@@ -567,8 +641,7 @@ impl<'a> Orchestrator<'a> {
         let rendered = match module.render(&input, &option, decision.as_ref()).await {
             Ok(rendered) => rendered,
             Err(error) => {
-                self.reject(&option.id);
-                self.transition(Phase::Pending, format!("Option {} could not be rendered: {error:#}", option.id));
+                self.setback(&option.id, format!("Option {} could not be rendered: {error:#}", option.id));
                 return Ok(());
             }
         };
@@ -595,6 +668,7 @@ impl<'a> Orchestrator<'a> {
         self.clear_stale_proposal(&self.name).await?;
         self.ctx.apply(&proposal).await?;
         self.status.proposal = Some(self.name.clone());
+        self.status.build = self.ctx.settings.build.clone();
         self.transition(Phase::Proposing, if dry_run { "Checking the change (dry run)" } else { "Checking the change before opening a pull request" });
         Ok(())
     }
@@ -617,27 +691,27 @@ impl<'a> Orchestrator<'a> {
                     (Some(mut option), Some(patched)) => {
                         option.target = Some(patched);
                         match policy.spec.mode(ActionKind::ImagePatch) {
-                            Mode::Disabled => self.settle(policy, Phase::Waiting, format!("{:?} is disabled in the policy", ActionKind::ImagePatch)),
+                            Mode::Disabled => self.held(policy, format!("{:?} is disabled in the policy", ActionKind::ImagePatch)),
                             mode => self.propose(policy, &research, findings, option, decision, mode == Mode::DryRun).await?,
                         }
                     }
                     _ => {
-                        self.reject(&chosen);
-                        return self.restart("The patched image is missing, trying another option".into()).await;
+                        self.setback(&chosen, "The patched image is missing, trying another option".into());
+                        return Ok(Some(SOON));
                     }
                 }
             }
             PatchPhase::NothingToPatch | PatchPhase::Failed => {
-                self.reject(&self.chosen());
                 let reason = status.message.unwrap_or_else(|| format!("{:?}", status.phase));
-                return self.restart(format!("Patching did not help: {reason}")).await;
+                self.setback(&self.chosen(), format!("Patching did not help: {reason}"));
+                return Ok(Some(SOON));
             }
             _ => return Ok(Some(Duration::from_secs(300))),
         }
         Ok(None)
     }
 
-    async fn proposing(&mut self, policy: &RemediationPolicy, findings: &[Finding]) -> Result<Option<Duration>> {
+    async fn proposing(&mut self, policy: &RemediationPolicy, findings: &[Finding], seed: &str) -> Result<Option<Duration>> {
         let Some(proposal) = self.ctx.api::<Proposal>().get_opt(&self.name).await? else {
             return self.restart("The proposal disappeared, starting again".into()).await;
         };
@@ -651,6 +725,10 @@ impl<'a> Orchestrator<'a> {
         if let Some(pull) = &status.pull_request {
             self.status.pull_request = Some(pull.number);
             self.status.pull_request_url = Some(pull.url.clone());
+        }
+        let busy = matches!(status.phase, ProposalPhase::Pending | ProposalPhase::Gated | ProposalPhase::Trialing | ProposalPhase::Merged | ProposalPhase::Closed);
+        if self.phase() == Phase::Proposed && number.is_some() && !busy && self.stale(findings, seed) {
+            return self.refresh(findings, seed).await;
         }
         let reason = status.message.clone().unwrap_or_default();
         match status.phase {
@@ -677,7 +755,7 @@ impl<'a> Orchestrator<'a> {
                     return Ok(None);
                 }
                 let state = if status.phase == ProposalPhase::Draft { "waits for checks" } else { "is ready for review" };
-                if self.phase() != Phase::Proposed {
+                if self.phase() != Phase::Proposed && self.before.pull_request != number {
                     self.announce(format!("{pull} opened: {}", proposal.spec.title), vec![format!("Remediation {}", self.name)]);
                 }
                 if let Some(number) = number
@@ -1112,10 +1190,11 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::context::Settings;
     use crate::context::tests::{context, with_forge};
     use crate::controllers::proposal::{self, Gate, submit};
     use crate::flow::tests::{captured, named};
-    use crate::modules::forges::{Checks, Draft, Forge, PullRequestState, PullState};
+    use crate::modules::forges::{Checks, Draft, Forge, PullRequestState};
     use crate::tools::repo::Files;
 
     const NAMESPACE: &str = "remediator";
@@ -1403,6 +1482,7 @@ mod tests {
         name: String,
         decision: Decision,
         files: Files,
+        build: Option<String>,
     }
 
     impl Case {
@@ -1449,7 +1529,7 @@ mod tests {
             cluster.put(&research);
             cluster.put(&analysis);
             cluster.put(&remediation);
-            Case { cluster, name, decision, files: Files::new() }
+            Case { cluster, name, decision, files: Files::new(), build: None }
         }
 
         fn hardening() -> Case {
@@ -1459,7 +1539,7 @@ mod tests {
                 option: HARDENING.into(),
                 action: ActionKind::Hardening,
                 risk: Risk::Medium,
-                changes: vec![change("allowPrivilegeEscalation", "false"), change("runAsUser", "568")],
+                changes: vec![change("allowPrivilegeEscalation", "false"), change("readOnlyRootFilesystem", "true")],
                 rationale: "The container runs as a fixed user and never escalates".into(),
                 summary: "Tighten the security context".into(),
                 ..Decision::default()
@@ -1540,7 +1620,8 @@ mod tests {
             self.cluster.put(policy);
             let root = tempfile::tempdir().unwrap();
             let base = context(root.path(), "exit 0");
-            let ctx = Context::new(serve(self.cluster.clone()).await, base.settings.clone(), base.metrics.clone());
+            let settings = Settings { build: self.build.clone(), ..base.settings.clone() };
+            let ctx = Context::new(serve(self.cluster.clone()).await, settings, base.metrics.clone());
             with_forge(&ctx, policy, forge).await;
             (ctx, root)
         }
@@ -1569,6 +1650,60 @@ mod tests {
         fn touched(&self, plural: &str) -> Vec<String> {
             self.cluster.requests().into_iter().filter(|request| request.contains(&format!("/{plural}/"))).collect()
         }
+
+        fn open_pull(&self, build: Option<&str>) {
+            self.settle(Phase::Proposed, "PR #7 waits for checks");
+            let mut remediation = self.remediation();
+            let status = remediation.status.get_or_insert_default();
+            status.pull_request = Some(7);
+            status.pull_request_url = Some(opened().url);
+            status.proposal = Some(self.name.clone());
+            status.build = build.map(String::from);
+            self.cluster.put(&remediation);
+            let message = Some("PR #7 waits for checks".into());
+            self.propose(false, 1, ProposalStatus { phase: ProposalPhase::Draft, message, pull_request: Some(opened()), ..ProposalStatus::default() });
+        }
+
+        fn option(&self) -> RemediationOption {
+            let research: Research = self.cluster.get(&self.name);
+            research.status.unwrap_or_default().options.remove(0)
+        }
+
+        fn researched(&self, status: ResearchStatus) {
+            let mut research: Research = self.cluster.get(&self.name);
+            research.status = Some(ResearchStatus { observed_generation: research.metadata.generation, ..status });
+            self.cluster.put(&research);
+        }
+
+        fn analysed(&self, decision: Decision) {
+            let mut analysis: Analysis = self.cluster.get(&self.name);
+            let status = AnalysisStatus { observed_generation: analysis.metadata.generation, phase: StepPhase::Completed, decision: Some(decision), attempts: 1, ..AnalysisStatus::default() };
+            analysis.status = Some(AnalysisStatus { analyst: Some("litellm".into()), ..status });
+            self.cluster.put(&analysis);
+        }
+
+        async fn check_again(&self, policy: &RemediationPolicy, research: ResearchStatus) -> (Vec<Value>, RemediationStatus, Arc<Repository>) {
+            let ((researching, _), logs) = captured(self.reconcile(policy)).await;
+            assert_eq!(researching.message.as_deref(), Some("Checking PR #7 again: collecting evidence and remediation options"));
+            assert_eq!((researching.phase, researching.pull_request, researching.refreshing), (Some(Phase::Researching), Some(7), true));
+            self.researched(research);
+            let (status, forge) = self.reconcile(policy).await;
+            (named(&logs, "research.requested").into_iter().cloned().collect(), status, forge)
+        }
+    }
+
+    const EVIDENCE: &str = "0123456789abcdef";
+
+    fn analysed() -> RemediationPolicy {
+        let mut allowed = policy(false, |_| {});
+        allowed.spec.analysts = vec![AnalystSpec { name: "litellm".into(), endpoint: "http://litellm.ai.svc:4000".into(), ..AnalystSpec::default() }];
+        allowed
+    }
+
+    fn completed(clean: bool, options: Vec<RemediationOption>, evidence_hash: &str) -> ResearchStatus {
+        let location = Location { platform: "flux".into(), path: SONARR.into(), ..Location::default() };
+        let option_count = u32::try_from(options.len()).unwrap_or_default();
+        ResearchStatus { phase: StepPhase::Completed, clean, evidence_hash: Some(evidence_hash.into()), locations: vec![location], options, option_count, ..ResearchStatus::default() }
     }
 
     #[tokio::test]
@@ -1812,7 +1947,7 @@ mod tests {
             assert_eq!(drafts.len(), 1);
             assert_eq!((drafts[0].branch.as_str(), drafts[0].title.as_str()), (proposal.spec.branch.as_str(), proposal.spec.title.as_str()));
             let release = drafts[0].files.get(SONARR).cloned().flatten().unwrap_or_default();
-            assert!(release.contains("runAsUser: 568") && release.contains("allowPrivilegeEscalation: false"), "{release}");
+            assert!(release.contains("readOnlyRootFilesystem: true") && release.contains("allowPrivilegeEscalation: false"), "{release}");
 
             let (remediation, _) = case.reconcile(&allowed).await;
             assert_eq!(remediation.phase, Some(Phase::Proposed));
@@ -1898,6 +2033,149 @@ mod tests {
         assert_eq!(rejected.message, Some(format!("PR #7 was closed, option {HARDENING} will not be proposed again")));
         assert_eq!(rejected.rejected, vec![HARDENING.to_string()]);
         assert_eq!(rejected.verification, None);
+    }
+
+    #[tokio::test]
+    async fn an_open_pull_request_is_checked_again_when_its_findings_change() {
+        let mut case = Case::hardening();
+        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+        case.open_pull(None);
+        let option = case.option();
+        let mut finding: Finding = case.cluster.get(&format!("{}-kubescape", case.name));
+        finding.spec.severities.high = 3;
+        case.cluster.put(&finding);
+        let allowed = analysed();
+
+        let (requested, analyzing, _) = case.check_again(&allowed, completed(false, vec![option], "fedcba9876543210")).await;
+        assert_eq!(requested.len(), 1);
+        assert_eq!(requested[0]["fields"]["reason"], "scan-changed");
+        assert_eq!((analyzing.phase, analyzing.pull_request, analyzing.refreshing), (Some(Phase::Analyzing), Some(7), true));
+        let decision = Decision { changes: vec![change("allowPrivilegeEscalation", "false"), change("runAsUser", "1000")], ..case.decision.clone() };
+        case.analysed(decision.clone());
+        let (proposing, _) = case.reconcile(&allowed).await;
+        assert_eq!(proposing.phase, Some(Phase::Proposing), "{:?}", proposing.message);
+        let proposal = case.proposal();
+        assert_eq!((proposal.metadata.generation, proposal.spec.changes), (Some(2), decision.changes));
+
+        let forge = Arc::new(Repository { files: case.files.clone(), own: Some(opened()), ..Repository::default() });
+        case.evaluate(&allowed, forge.clone()).await;
+        let drafts = forge.proposed.lock().unwrap().clone();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].branch, format!("remediation/{}", case.name));
+        let release = drafts[0].files.get(SONARR).cloned().flatten().unwrap_or_default();
+        assert!(release.contains("runAsUser: 1000"), "{release}");
+
+        let (ctx, _root) = case.connect(&allowed, forge.clone()).await;
+        let remediation = case.remediation();
+        let mut orchestrator = Orchestrator::new(&ctx, &remediation);
+        let findings = orchestrator.findings().await.unwrap();
+        orchestrator.proposing(&allowed, &findings, &seed(&findings, &[])).await.unwrap();
+        assert_eq!(orchestrator.phase(), Phase::Proposed);
+        assert!(orchestrator.notice.is_none());
+        let (proposed, forge) = case.reconcile(&allowed).await;
+        assert_eq!(proposed.phase, Some(Phase::Proposed));
+        assert_eq!(proposed.message.as_deref(), Some("PR #7 waits for checks"));
+        assert_eq!((proposed.pull_request, proposed.refreshing), (Some(7), false));
+        assert!(proposed.rejected.is_empty(), "{:?}", proposed.rejected);
+        assert!(forge.closed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_open_pull_request_is_checked_again_after_an_operator_update() {
+        let mut case = Case::hardening();
+        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+        case.open_pull(Some("b0"));
+        let option = case.option();
+        let allowed = analysed();
+
+        case.build = Some("b0".into());
+        case.reconcile(&allowed).await;
+        assert!(case.cluster.writes().is_empty(), "{:?}", case.cluster.writes());
+
+        let mut upserts = Vec::new();
+        for build in ["b1", "b2"] {
+            case.build = Some(build.into());
+            let (requested, analyzing, _) = case.check_again(&allowed, completed(false, vec![option.clone()], EVIDENCE)).await;
+            assert_eq!(requested[0]["fields"]["reason"], "operator-updated");
+            assert_eq!(analyzing.phase, Some(Phase::Analyzing));
+            let (proposing, _) = case.reconcile(&allowed).await;
+            assert_eq!((proposing.phase, proposing.build.as_deref()), (Some(Phase::Proposing), Some(build)));
+            let forge = Arc::new(Repository { files: case.files.clone(), own: Some(opened()), ..Repository::default() });
+            case.evaluate(&allowed, forge.clone()).await;
+            upserts.push((case.proposal().metadata.generation, forge.proposed.lock().unwrap().len()));
+            let (proposed, _) = case.reconcile(&allowed).await;
+            assert_eq!((proposed.phase, proposed.pull_request, proposed.refreshing), (Some(Phase::Proposed), Some(7), false));
+            assert_eq!(proposed.message.as_deref(), Some("PR #7 waits for checks"));
+            assert!(proposed.rejected.is_empty(), "{:?}", proposed.rejected);
+        }
+        assert_eq!(upserts, vec![(Some(2), 1), (Some(2), 0)]);
+
+        let writes = case.cluster.writes();
+        let (unchanged, _) = case.reconcile(&allowed).await;
+        assert_eq!(unchanged.phase, Some(Phase::Proposed));
+        assert_eq!(case.cluster.writes(), writes);
+
+        case.build = Some("b3".into());
+        let (ctx, _root) = case.connect(&allowed, Arc::new(Repository::default())).await;
+        let remediation = case.remediation();
+        let orchestrator = Orchestrator::new(&ctx, &remediation);
+        let findings = orchestrator.findings().await.unwrap();
+        assert!(orchestrator.stale(&findings, &seed(&findings, &[])));
+        assert!(!orchestrator.stale(&[], &seed(&[], &[])));
+    }
+
+    #[tokio::test]
+    async fn a_check_that_finds_nothing_left_closes_the_pull_request_without_rejecting_it() {
+        let ends = [(true, Phase::Clean, "PR #7 was closed; No serious findings remain"), (false, Phase::Waiting, "PR #7 was closed; No remediation option is available yet")];
+        for (clean, phase, message) in ends {
+            let mut case = Case::hardening();
+            case.open_pull(Some("b1"));
+            case.build = Some("b2".into());
+            let (_, status, forge) = case.check_again(&analysed(), completed(clean, Vec::new(), EVIDENCE)).await;
+            assert_eq!((status.phase, status.message.as_deref()), (Some(phase), Some(message)));
+            assert_eq!(*forge.closed.lock().unwrap(), vec![(7, REFRESHED.to_string())]);
+            assert_eq!((status.pull_request, status.refreshing), (Some(7), false));
+            assert!(status.rejected.is_empty(), "{:?}", status.rejected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_that_fails_or_meets_a_merged_pull_request_keeps_following_it() {
+        let failed = ResearchStatus { phase: StepPhase::Failed, message: Some("The repository could not be read".into()), ..ResearchStatus::default() };
+        let mut disabled = analysed();
+        disabled.spec.actions.hardening = Mode::Disabled;
+        let held = [
+            (analysed(), failed, "PR #7 keeps its change: The repository could not be read"),
+            (policy(false, |_| {}), completed(false, vec![Case::hardening().option()], EVIDENCE), "PR #7 keeps its change: The options need an analyst and none is configured"),
+            (disabled, completed(false, vec![Case::hardening().option()], EVIDENCE), "PR #7 keeps its change: Hardening is disabled in the policy"),
+        ];
+        for (policy, research, message) in held {
+            let mut case = Case::hardening();
+            case.open_pull(Some("b1"));
+            case.build = Some("b2".into());
+            let (_, status, forge) = case.check_again(&policy, research).await;
+            let status = if status.phase == Some(Phase::Analyzing) { case.reconcile(&policy).await.0 } else { status };
+            assert_eq!((status.phase, status.message.as_deref()), (Some(Phase::Proposed), Some(message)));
+            assert_eq!((status.pull_request, status.refreshing, status.build.as_deref()), (Some(7), false, Some("b2")));
+            assert!(forge.closed.lock().unwrap().is_empty());
+            assert!(status.rejected.is_empty(), "{:?}", status.rejected);
+        }
+
+        let mut case = Case::hardening();
+        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+        case.open_pull(Some("b1"));
+        case.build = Some("b2".into());
+        let option = case.option();
+        let (_, analyzing, _) = case.check_again(&analysed(), completed(false, vec![option], EVIDENCE)).await;
+        assert_eq!(analyzing.phase, Some(Phase::Analyzing));
+        let merged = Arc::new(Repository { files: case.files.clone(), state: Some(PullState::Merged), ..Repository::default() });
+        let (ctx, _root) = case.connect(&analysed(), merged.clone()).await;
+        case.step(&ctx).await;
+        let status = case.remediation().status.unwrap_or_default();
+        assert_eq!((status.phase, status.message.as_deref()), (Some(Phase::Proposed), Some("PR #7 was merged while it was checked again")));
+        assert_eq!((status.pull_request, status.refreshing, status.build.as_deref()), (Some(7), false, Some("b2")));
+        assert_eq!(case.proposal().metadata.generation, Some(1));
+        assert!(merged.closed.lock().unwrap().is_empty() && merged.proposed.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

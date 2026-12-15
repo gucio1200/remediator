@@ -260,6 +260,11 @@ impl Registry {
         let config = bounded(self.config(image)).await.with_context(|| format!("read the image config of {image}"))?;
         config_labels(&config).with_context(|| format!("the image config of {image} is not JSON"))
     }
+
+    pub async fn user(&self, image: &ImageRef) -> Result<String> {
+        let config = bounded(self.config(image)).await.with_context(|| format!("read the image config of {image}"))?;
+        config_user(&config).with_context(|| format!("the image config of {image} is not JSON"))
+    }
 }
 
 async fn bounded<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
@@ -365,6 +370,11 @@ async fn failure(response: Response) -> anyhow::Error {
     }
 }
 
+fn config_user(config: &str) -> Result<String> {
+    let value: serde_json::Value = serde_json::from_str(config)?;
+    Ok(value.pointer("/config/User").and_then(serde_json::Value::as_str).unwrap_or_default().to_string())
+}
+
 fn config_labels(config: &str) -> Result<BTreeMap<String, String>> {
     let value: serde_json::Value = serde_json::from_str(config)?;
     let labels = value.pointer("/config/Labels").and_then(serde_json::Value::as_object);
@@ -380,6 +390,15 @@ mod tests {
     use super::*;
 
     const DIGEST: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
+
+    #[test]
+    fn reads_the_user_from_the_image_config() {
+        assert_eq!(config_user(r#"{"architecture":"amd64","os":"linux","config":{"User":"65532","Env":["PATH=/bin"]}}"#).unwrap(), "65532");
+        assert_eq!(config_user(r#"{"config":{"User":"nonroot:nonroot"}}"#).unwrap(), "nonroot:nonroot");
+        assert_eq!(config_user(r#"{"config":{"Env":["PATH=/bin"]}}"#).unwrap(), "");
+        assert_eq!(config_user(r#"{"config":null}"#).unwrap(), "");
+        assert!(config_user("not json").is_err());
+    }
 
     #[test]
     fn reads_labels_from_the_image_config() {

@@ -77,9 +77,8 @@ impl GitHub {
         format!("/repos/{}/{}/{path}", self.owner, self.name)
     }
 
-    async fn commit(&self, base: &str, draft: &Draft) -> Result<String> {
+    async fn entries(&self, draft: &Draft) -> Result<Vec<Value>> {
         let git = self.client.git(&self.owner, &self.name);
-        let parent = retried!(format!("read commit {base}"), git.get_commit(base))?;
         let mut entries = Vec::new();
         for (path, content) in &draft.files {
             let sha = match content {
@@ -88,14 +87,37 @@ impl GitHub {
             };
             entries.push(json!({"path": path, "mode": "100644", "type": "blob", "sha": sha}));
         }
-        let tree: Created = self
-            .client
-            .post(self.route("git/trees"), Some(&json!({"base_tree": parent.tree.sha, "tree": entries})))
-            .await
-            .map_err(explain("create the tree"))?;
+        Ok(entries)
+    }
+
+    async fn git_commit(&self, sha: &str) -> Result<GitCommit> {
+        retried!(format!("read commit {sha}"), self.client.get(self.route(&format!("git/commits/{sha}")), None::<&()>))
+    }
+
+    async fn tree(&self, base: &str, entries: &[Value]) -> Result<String> {
+        let tree: Created = self.client.post(self.route("git/trees"), Some(&json!({"base_tree": base, "tree": entries}))).await.map_err(explain("create the tree"))?;
+        Ok(tree.sha)
+    }
+
+    async fn commit(&self, base: &str, draft: &Draft, entries: &[Value]) -> Result<String> {
+        let parent = self.git_commit(base).await?;
+        let tree = self.tree(&parent.tree.sha, entries).await?;
         let message = format!("{}\n\n{}\n", draft.title.trim(), draft.body.trim());
-        let commit = git.create_commit(message, tree.sha).parents(vec![base.to_string()]).send().await.map_err(explain("create the commit"))?;
+        let commit: Created = self
+            .client
+            .post(self.route("git/commits"), Some(&json!({"message": message, "tree": tree, "parents": [base]})))
+            .await
+            .map_err(explain("create the commit"))?;
         Ok(commit.sha)
+    }
+
+    async fn unchanged(&self, head: &str, entries: &[Value]) -> Result<bool> {
+        let commit = self.git_commit(head).await?;
+        let [parent] = commit.parents.as_slice() else {
+            return Ok(false);
+        };
+        let parent = self.git_commit(&parent.sha).await?;
+        Ok(self.tree(&parent.tree.sha, entries).await? == commit.tree.sha)
     }
 
     async fn point_branch(&self, branch: &str, sha: &str) -> Result<()> {
@@ -133,9 +155,10 @@ impl GitHub {
         bail!("list the open pull requests: there are more than {} open pull requests", PULL_PAGES * u32::from(PULLS_PER_PAGE))
     }
 
-    async fn upsert_pull(&self, draft: &Draft) -> Result<PullRequest> {
+    async fn upsert_pull(&self, draft: &Draft, found: Option<PullRequest>) -> Result<PullRequest> {
         let pulls = self.client.pulls(&self.owner, &self.name);
-        match self.find_pull(&draft.branch).await? {
+        match found {
+            Some(pull) if pull.title.as_deref() == Some(draft.title.as_str()) && pull.body.as_deref() == Some(draft.body.as_str()) => Ok(pull),
             Some(pull) => pulls
                 .update(pull.number)
                 .title(draft.title.clone())
@@ -232,9 +255,21 @@ impl Forge for GitHub {
         if draft.base.is_empty() {
             bail!("the change for {} names no base commit", draft.branch);
         }
-        let commit = self.commit(&draft.base, draft).await?;
-        self.point_branch(&draft.branch, &commit).await?;
-        let pull = self.upsert_pull(draft).await?;
+        let found = self.find_pull(&draft.branch).await?;
+        let entries = self.entries(draft).await?;
+        let kept = match &found {
+            Some(pull) => self.unchanged(&pull.head.sha, &entries).await?.then(|| pull.head.sha.clone()),
+            None => None,
+        };
+        let commit = match kept {
+            Some(head) => head,
+            None => {
+                let commit = self.commit(&draft.base, draft, &entries).await?;
+                self.point_branch(&draft.branch, &commit).await?;
+                commit
+            }
+        };
+        let pull = self.upsert_pull(draft, found).await?;
         if !draft.labels.is_empty() {
             self.client
                 .issues(&self.owner, &self.name)
@@ -331,6 +366,13 @@ impl Forge for GitHub {
 #[derive(Deserialize)]
 struct Created {
     sha: String,
+}
+
+#[derive(Deserialize)]
+struct GitCommit {
+    tree: Created,
+    #[serde(default)]
+    parents: Vec<Created>,
 }
 
 #[derive(Deserialize)]
@@ -622,16 +664,21 @@ mod tests {
     }
 
     async fn forge(responses: Vec<String>) -> GitHub {
+        recording(responses).await.0
+    }
+
+    async fn recording(responses: Vec<String>) -> (GitHub, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let address = crate::tools::endpoint::tests::serve(responses).await;
-        GitHub {
+        let (address, requests) = crate::tools::endpoint::tests::recorded(responses).await;
+        let github = GitHub {
             client: client_at(Credentials::Anonymous, Some(&format!("http://{address}"))).unwrap(),
             owner: "o".into(),
             name: "n".into(),
             base: "main".into(),
             prefix: String::new(),
             branch_prefix: "remediation/".into(),
-        }
+        };
+        (github, requests)
     }
 
     fn draft() -> Draft {
@@ -643,13 +690,70 @@ mod tests {
         use crate::tools::endpoint::tests::reply;
         let json = [("content-type", "application/json")];
         let failed = reply("502 Bad Gateway", &json, r#"{"message":"Server Error"}"#);
-        let github = forge(vec![reply("200 OK", &json, "[]"), failed, reply("200 OK", &json, &format!("[{}]", pull_json(7)))]).await;
-        assert_eq!(github.upsert_pull(&draft()).await.unwrap().number, 7);
+        let github = forge(vec![failed, reply("200 OK", &json, &format!("[{}]", pull_json(7)))]).await;
+        assert_eq!(github.upsert_pull(&draft(), None).await.unwrap().number, 7);
         let refused = reply("422 Unprocessable Entity", &json, r#"{"message":"Validation Failed"}"#);
-        let github = forge(vec![reply("200 OK", &json, "[]"), refused, reply("200 OK", &json, "[]")]).await;
-        let error = github.upsert_pull(&draft()).await.unwrap_err();
+        let github = forge(vec![refused, reply("200 OK", &json, "[]")]).await;
+        let error = github.upsert_pull(&draft(), None).await.unwrap_err();
         assert!(error.downcast_ref::<Refused>().is_some());
         assert_eq!(format!("{error:#}"), "GitHub refused to open the pull request: 422 Validation Failed");
+    }
+
+    #[tokio::test]
+    async fn a_change_the_pull_request_already_has_makes_no_commit() {
+        use crate::tools::endpoint::tests::reply;
+        let json = [("content-type", "application/json")];
+        let draft = Draft { files: [("app.yaml".to_string(), Some("a: 1\n".to_string()))].into(), ..draft() };
+        let open = |title: &str| {
+            let mut pull: Value = serde_json::from_str(&pull_json(7)).unwrap();
+            pull["head"]["sha"] = json!("head1");
+            pull["title"] = json!(title);
+            pull["body"] = json!("Body");
+            reply("200 OK", &json, &json!([pull]).to_string())
+        };
+        let blob = || reply("201 Created", &json, r#"{"url":"https://api.github.com/repos/o/n/git/blobs/b1","sha":"b1"}"#);
+        let commit = |sha: &str, tree: &str, parents: &[&str]| {
+            let parents: Vec<Value> = parents.iter().map(|parent| json!({"sha": parent})).collect();
+            reply("200 OK", &json, &json!({"sha": sha, "tree": {"sha": tree}, "parents": parents}).to_string())
+        };
+        let tree = |sha: &str| reply("201 Created", &json, &json!({"sha": sha}).to_string());
+        let compared = ["GET /repos/o/n/pulls", "POST /repos/o/n/git/blobs", "GET /repos/o/n/git/commits/head1", "GET /repos/o/n/git/commits/base0", "POST /repos/o/n/git/trees"];
+
+        let (github, requests) = recording(vec![open("Bump app"), blob(), commit("head1", "t1", &["base0"]), commit("base0", "t0", &[]), tree("t1")]).await;
+        let pull = github.propose(&draft).await.unwrap();
+        assert_eq!((pull.number, pull.head_sha.as_str()), (7, "head1"));
+        assert_eq!(*requests.lock().unwrap(), compared);
+
+        let reference = |sha: &str| {
+            let url = format!("https://api.github.com/repos/o/n/git/commits/{sha}");
+            json!({"ref": "refs/heads/remediation/app", "node_id": "r1", "url": "https://api.github.com/repos/o/n/git/refs/heads/remediation/app", "object": {"type": "commit", "sha": sha, "url": url}})
+        };
+        let responses = vec![
+            open("Old title"),
+            blob(),
+            commit("head1", "t1", &["base0"]),
+            commit("base0", "t0", &[]),
+            tree("t2"),
+            commit("abc", "t3", &["base0"]),
+            tree("t4"),
+            reply("201 Created", &json, r#"{"sha":"c5"}"#),
+            reply("200 OK", &json, &json!([reference("head1")]).to_string()),
+            reply("200 OK", &json, &reference("c5").to_string()),
+            reply("200 OK", &json, &pull_json(7)),
+        ];
+        let (github, requests) = recording(responses).await;
+        let pull = github.propose(&draft).await.unwrap();
+        assert_eq!((pull.number, pull.head_sha.as_str()), (7, "c5"));
+        let requests = requests.lock().unwrap().clone();
+        let moved = [
+            "GET /repos/o/n/git/commits/abc",
+            "POST /repos/o/n/git/trees",
+            "POST /repos/o/n/git/commits",
+            "GET /repos/o/n/git/matching-refs/heads/remediation/app",
+            "PATCH /repos/o/n/git/refs/heads/remediation/app",
+            "PATCH /repos/o/n/pulls/7",
+        ];
+        assert_eq!(requests, compared.iter().chain(&moved).map(|request| request.to_string()).collect::<Vec<_>>());
     }
 
     #[tokio::test]

@@ -63,6 +63,7 @@ pub async fn read_limited(mut response: reqwest::Response, limit: usize) -> anyh
 #[cfg(test)]
 pub mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::{Arc, Mutex};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -70,20 +71,31 @@ pub mod tests {
     use super::*;
 
     pub async fn serve(responses: Vec<String>) -> SocketAddr {
+        recorded(responses).await.0
+    }
+
+    pub async fn recorded(responses: Vec<String>) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
         tokio::spawn(async move {
             for response in responses {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
                 let mut request = [0u8; 8192];
-                let _ = stream.read(&mut request).await;
+                let read = stream.read(&mut request).await.unwrap_or_default();
+                let text = String::from_utf8_lossy(&request[..read]);
+                let mut words = text.lines().next().unwrap_or_default().split_whitespace();
+                let method = words.next().unwrap_or_default();
+                let path = words.next().unwrap_or_default().split('?').next().unwrap_or_default();
+                seen.lock().unwrap().push(format!("{method} {path}"));
                 let _ = stream.write_all(response.as_bytes()).await;
                 let _ = stream.shutdown().await;
             }
         });
-        address
+        (address, requests)
     }
 
     pub fn reply(status: &str, headers: &[(&str, &str)], body: &str) -> String {

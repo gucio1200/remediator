@@ -759,6 +759,9 @@ spec:
               analysis:
                 nullable: true
                 type: string
+              build:
+                nullable: true
+                type: string
               decision:
                 nullable: true
                 properties:
@@ -849,6 +852,8 @@ spec:
               pullRequestUrl:
                 nullable: true
                 type: string
+              refreshing:
+                type: boolean
               rejected:
                 default: []
                 items:
@@ -1292,6 +1297,10 @@ spec:
                             type: string
                           key:
                             type: string
+                          runAsId:
+                            minimum: 0.0
+                            nullable: true
+                            type: integer
                           scope:
                             enum:
                             - ContainerSecurityContext
