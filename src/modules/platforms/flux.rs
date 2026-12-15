@@ -100,6 +100,21 @@ impl Platform for Flux {
         }
         Ok(combine(upgraded))
     }
+
+    async fn health(&self, ctx: &Context, workloads: &[WorkloadRef]) -> Result<Vec<String>> {
+        let owners = owners(ctx, workloads).await?;
+        let mut failing = Vec::new();
+        for (kind, resource, keys) in [("Kustomization", kustomizations(), &owners.kustomizations), ("HelmRelease", helm_releases(), &owners.releases)] {
+            for key in keys {
+                if let Some(object) = fetch(ctx, &resource, key).await?
+                    && let Some(failure) = failure(&object)
+                {
+                    failing.push(format!("{kind} {}/{}: {failure}", key.namespace, key.name));
+                }
+            }
+        }
+        Ok(failing)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1084,8 +1099,7 @@ fn kustomization_state(kustomization: &Value, source: &SourceState, wanted: &Wan
     if let Some(failure) = failure(kustomization) {
         return Rollout::Failed(format!("{name}: {failure}"));
     }
-    let origin = text(kustomization, "/status/lastAppliedOriginRevision").and_then(revision_sha);
-    let applied = text(kustomization, "/status/lastAppliedRevision") == Some(revision) && origin.is_none_or(|origin| same_sha(&origin, sha));
+    let applied = text(kustomization, "/status/lastAppliedRevision") == Some(revision);
     if applied && condition_status(kustomization, "Ready") == Some("True") {
         return Rollout::Applied;
     }
@@ -1574,6 +1588,28 @@ spec:
         assert_eq!(commits.compared.lock().unwrap().len(), 1);
     }
 
+    #[tokio::test]
+    async fn a_burst_of_merges_counts_each_app_applied_once_its_own_digest_is() {
+        let burst = [(MERGED, "searxng", "1a"), (BETWEEN, "ghostfolio", "2b"), (HEAD, "litellm-operator", "3c")];
+        for (index, (merged, app, digest)) in burst.into_iter().enumerate() {
+            let later: Vec<&'static str> = burst[index + 1..].iter().map(|(sha, _, _)| *sha).collect();
+            let mut wanted = Wanted { forge: Some(Arc::new(Commits { descendants: later, ..Commits::default() })), ..Wanted::new(merged, None) };
+            let revision = format!("latest@sha256:{digest}{}", &ARTIFACT[16..]);
+            let mut moved = artifact(HEAD);
+            moved["status"]["artifact"]["revision"] = json!(revision);
+            let source = source_state(format!("ExternalArtifact flux-system/{app}"), &moved);
+            wanted.learn(source.sha.as_deref().unwrap()).await;
+            let named = |mut kustomization: Value| {
+                kustomization["metadata"]["name"] = json!(app);
+                kustomization
+            };
+            let applied = named(kustomization(&revision, &revision, merged, ("True", "ReconciliationSucceeded", "Applied revision")));
+            assert_eq!(kustomization_state(&applied, &source, &wanted), Rollout::Applied, "{app}");
+            let applying = named(kustomization(&revision, ARTIFACT, OLDER, ("Unknown", "Progressing", "Reconciliation in progress")));
+            assert_eq!(kustomization_state(&applying, &source, &wanted), Rollout::Pending(format!("Kustomization flux-system/{app} is applying 3333333")));
+        }
+    }
+
     #[test]
     fn kustomizations_follow_the_merged_commit() {
         let wanted = Wanted::new(MERGED, None);
@@ -1587,11 +1623,13 @@ spec:
             kustomization_state(&done, &behind, &wanted),
             Rollout::Pending("ExternalArtifact flux-system/ai-kodi-mcp is at 1111111, waiting for 4c4a620".into())
         );
-        assert_eq!(kustomization_state(&done, &behind, &Wanted::new(MERGED, Some(OLDER))), Rollout::Pending("Kustomization flux-system/kodi-mcp is applying 1111111".into()));
+        assert_eq!(kustomization_state(&done, &behind, &Wanted::new(MERGED, Some(OLDER))), Rollout::Applied);
         let stale = kustomization("latest@sha256:old", "latest@sha256:old", OLDER, ready);
         assert_eq!(kustomization_state(&stale, &current, &wanted), Rollout::Pending("Kustomization flux-system/kodi-mcp has not reconciled 4c4a620 yet".into()));
         let origin_behind = kustomization(ARTIFACT, ARTIFACT, OLDER, ready);
-        assert_eq!(kustomization_state(&origin_behind, &current, &wanted), Rollout::Pending("Kustomization flux-system/kodi-mcp is applying 4c4a620".into()));
+        assert_eq!(kustomization_state(&origin_behind, &current, &wanted), Rollout::Applied);
+        let applying = kustomization(ARTIFACT, "latest@sha256:old", OLDER, ("Unknown", "Progressing", "Reconciliation in progress"));
+        assert_eq!(kustomization_state(&applying, &current, &wanted), Rollout::Pending("Kustomization flux-system/kodi-mcp is applying 4c4a620".into()));
         let failed = kustomization(ARTIFACT, "latest@sha256:old", OLDER, ("False", "HealthCheckFailed", "Deployment/ai/kodi-mcp\n  status: 'InProgress'"));
         assert_eq!(
             kustomization_state(&failed, &current, &wanted),

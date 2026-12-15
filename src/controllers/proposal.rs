@@ -571,6 +571,14 @@ pub async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec
     Ok(Gate { checks, changed, diff, note: shared_note(&overrides) })
 }
 
+pub fn changed_files(spec: &ProposalSpec, base: &Files) -> Files {
+    let mut files = base.clone();
+    replace(&mut files, &spec.replacements);
+    set_values(&mut files, &spec.changes, &mut Vec::new());
+    create(&mut files, &spec.files);
+    files.into_iter().filter(|(path, content)| base.get(path) != Some(content)).collect()
+}
+
 pub fn screen(spec: &ProposalSpec) -> GateCheck {
     let problems = [("title", &spec.title), ("body", &spec.body), ("branch", &spec.branch)]
         .into_iter()

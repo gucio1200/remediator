@@ -558,6 +558,42 @@ pub fn verification_phase(target: &str, verification: &Verification, from: Optio
     );
 }
 
+pub fn verification_check(target: &str, verification: &Verification, check: &GateCheck) {
+    let result = if check.passed { "passed" } else { "failed" };
+    info!(
+        event = "verification.check",
+        remediation = %verification.spec.remediation,
+        target,
+        check = %check.name,
+        result,
+        detail = %text(&check.message, TEXT_LIMIT),
+        "verification of {target}: {} {result}",
+        check.name
+    );
+}
+
+pub fn verification_verdict(target: &str, verification: &Verification, status: &VerificationStatus) {
+    let spec = &verification.spec;
+    let baseline = status.baseline.as_ref();
+    info!(
+        event = "verification.verdict",
+        remediation = %spec.remediation,
+        target,
+        verdict = ?status.phase,
+        pull_request = spec.pull_request.unwrap_or_default(),
+        merged_sha = %spec.merged_sha,
+        baseline_before_change = baseline.is_some_and(|baseline| baseline.before),
+        baseline_at = %baseline.map(|baseline| baseline.at.as_str()).unwrap_or_default(),
+        applied_at = %status.applied_at.as_deref().unwrap_or_default(),
+        live_since = %status.live_since.as_deref().unwrap_or_default(),
+        failed_checks = %list(status.checks.iter().filter(|check| !check.passed).map(check_line)),
+        evidence = %list(status.evidence.iter()),
+        detail = %text(status.message.as_deref().unwrap_or_default(), TEXT_LIMIT),
+        "verification of {target}: {:?}",
+        status.phase
+    );
+}
+
 #[cfg(test)]
 pub mod tests {
     use std::future::Future;
@@ -569,7 +605,7 @@ pub mod tests {
 
     use super::*;
     use crate::api::{
-        ActionKind, AnalystType, GateCheck, PatchSpec, PodOutcome, ProposalSpec, PullRequestRef, ResearchSpec, Risk, StepPhase, TrialPhase, TrialSpec, ValueChange,
+        ActionKind, AnalystType, Baseline, GateCheck, PatchSpec, PodOutcome, ProposalSpec, PullRequestRef, ResearchSpec, Risk, StepPhase, TrialPhase, TrialSpec, ValueChange,
         VerificationSpec, WorkloadRef,
     };
     use crate::modules::analysts::Usage;
@@ -656,9 +692,16 @@ pub mod tests {
         let base = ImageTarget { name: IMAGE.into(), tag: Some("1.0.0".into()), digest: None };
         let patch = Patch::new(NAME, PatchSpec { remediation: NAME.into(), base, target: "ghcr.io/example/patched/app:1.0.0-patched".into() });
         let patched = PatchStatus { phase: PatchPhase::Succeeded, ..PatchStatus::default() };
-        let spec = VerificationSpec { remediation: NAME.into(), proposal: NAME.into(), merged_sha: "abc".into(), expected_images: Vec::new(), workloads: vec![workload()], deadline_minutes: 30 };
+        let spec = VerificationSpec { remediation: NAME.into(), proposal: NAME.into(), merged_sha: "abc".into(), workloads: vec![workload()], deadline_minutes: 30, ..VerificationSpec::default() };
         let verification = Verification::new(NAME, spec);
-        let verified = VerificationStatus { phase: VerificationPhase::Passed, ..VerificationStatus::default() };
+        let verified = VerificationStatus {
+            phase: VerificationPhase::Inconclusive,
+            message: Some("the change never became live within 30 minutes: flux rollout: Kustomization flux-system/app is applying abc".into()),
+            checks: vec![GateCheck { name: "flux rollout".into(), passed: false, message: "Kustomization flux-system/app is applying abc".into() }],
+            evidence: vec!["baseline at 2026-12-13T22:40:00Z (before the change): owners and pods healthy".into(), "the change never reached the workloads".into()],
+            baseline: Some(Baseline { at: "2026-12-13T22:40:00Z".into(), before: true, ..Baseline::default() }),
+            ..VerificationStatus::default()
+        };
         let trial = Trial::new(
             "app-0a1b2c3d4e",
             TrialSpec { remediation: NAME.into(), proposal: NAME.into(), candidate: "strict".into(), workload: workload(), timeout_seconds: 300, ready_seconds: 30, ..TrialSpec::default() },
@@ -685,6 +728,8 @@ pub mod tests {
             trial_started(IMAGE, &trial);
             trial_finished(IMAGE, &trial, &tried, 95);
             verification_phase(IMAGE, &verification, Some(VerificationPhase::Running), &verified);
+            verification_check(IMAGE, &verification, &verified.checks[0]);
+            verification_verdict(IMAGE, &verification, &verified);
         });
         let names: Vec<&str> = events.iter().map(|event| event["fields"]["event"].as_str().unwrap()).collect();
         assert_eq!(
@@ -702,7 +747,9 @@ pub mod tests {
                 "patch.phase",
                 "trial.started",
                 "trial.finished",
-                "verification.phase"
+                "verification.phase",
+                "verification.check",
+                "verification.verdict"
             ]
         );
         for event in &events {
@@ -728,6 +775,12 @@ pub mod tests {
         assert_eq!((finished["verdict"].as_str(), finished["seconds"].as_u64()), (Some("Failed"), Some(95)));
         assert_eq!((finished["control"].as_str(), finished["tried"].as_str(), finished["candidate_permission_errors"].as_u64()), (Some("Healthy"), Some("Crashed"), Some(2)));
         assert!(!finished["detail"].as_str().unwrap().contains("abcdefghijklmnopqrstuvwxyz"), "{finished}");
+        let checked = &events[13]["fields"];
+        assert_eq!((checked["check"].as_str(), checked["result"].as_str()), (Some("flux rollout"), Some("failed")));
+        let verdict = &events[14]["fields"];
+        assert_eq!((verdict["verdict"].as_str(), verdict["baseline_before_change"].as_bool()), (Some("Inconclusive"), Some(true)));
+        assert_eq!(verdict["failed_checks"], "flux rollout failed: Kustomization flux-system/app is applying abc");
+        assert!(verdict["evidence"].as_str().unwrap().starts_with("baseline at 2026-12-13T22:40:00Z (before the change)"), "{verdict}");
     }
 
     #[test]

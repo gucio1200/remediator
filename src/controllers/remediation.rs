@@ -680,6 +680,11 @@ impl<'a> Orchestrator<'a> {
                 if self.phase() != Phase::Proposed {
                     self.announce(format!("{pull} opened: {}", proposal.spec.title), vec![format!("Remediation {}", self.name)]);
                 }
+                if let Some(number) = number
+                    && !proposal.spec.dry_run
+                {
+                    self.prepare_verification(policy, findings, number).await?;
+                }
                 self.transition(Phase::Proposed, format!("{pull} {state}"));
             }
             ProposalPhase::Merged | ProposalPhase::Closed if status.earlier_change => {
@@ -717,9 +722,11 @@ impl<'a> Orchestrator<'a> {
                         remediation: self.name.clone(),
                         proposal: self.name.clone(),
                         merged_sha: status.pull_request.as_ref().and_then(|pull| pull.merged_sha.clone()).unwrap_or_default(),
+                        pull_request: number,
                         expected_images: expected,
                         workloads: findings.iter().flat_map(|finding| finding.spec.workloads.clone()).collect(),
                         deadline_minutes: policy.spec.limits.verification_minutes,
+                        soak_minutes: policy.spec.limits.verification_soak_minutes,
                     },
                     status: None,
                 };
@@ -731,6 +738,7 @@ impl<'a> Orchestrator<'a> {
             ProposalPhase::Closed => {
                 let chosen = self.chosen();
                 self.reject(&chosen);
+                self.drop_pending_verification().await?;
                 let pull = number.map(|number| format!("PR #{number}")).unwrap_or_else(|| "PR".into());
                 self.settle(policy, Phase::Rejected, format!("{pull} was closed, option {chosen} will not be proposed again"));
             }
@@ -811,6 +819,36 @@ impl<'a> Orchestrator<'a> {
             fallbacks: rendered.fallbacks,
             ..spec.clone()
         }))
+    }
+
+    async fn prepare_verification(&self, policy: &RemediationPolicy, findings: &[Finding], number: u64) -> Result<()> {
+        let api = self.ctx.api::<Verification>();
+        if api.get_opt(&self.name).await?.is_some_and(|existing| existing.spec.pull_request == Some(number) && existing.spec.merged_sha.is_empty()) {
+            return Ok(());
+        }
+        let verification = Verification {
+            metadata: child_meta(self.remediation, &self.name),
+            spec: VerificationSpec {
+                remediation: self.name.clone(),
+                proposal: self.name.clone(),
+                pull_request: Some(number),
+                workloads: findings.iter().flat_map(|finding| finding.spec.workloads.clone()).collect(),
+                deadline_minutes: policy.spec.limits.verification_minutes,
+                soak_minutes: policy.spec.limits.verification_soak_minutes,
+                ..VerificationSpec::default()
+            },
+            status: None,
+        };
+        self.ctx.apply(&verification).await?;
+        Ok(())
+    }
+
+    async fn drop_pending_verification(&self) -> Result<()> {
+        let api = self.ctx.api::<Verification>();
+        if api.get_opt(&self.name).await?.is_some_and(|existing| existing.spec.merged_sha.is_empty()) {
+            api.delete(&self.name, &DeleteParams::default()).await?;
+        }
+        Ok(())
     }
 
     async fn clear_stale_proposal(&self, name: &str) -> Result<()> {
@@ -948,8 +986,16 @@ impl<'a> Orchestrator<'a> {
             VerificationPhase::Passed => {
                 let excepted = self.status.decision.as_ref().is_some_and(|decision| decision.action == ActionKind::Exception);
                 let phase = if excepted { Phase::Excepted } else { Phase::Verified };
-                self.announce(format!("{} verified", self.name), vec!["The rollout is healthy".into()]);
-                self.settle(policy, phase, "The rollout is healthy");
+                let reason = status.message.clone().unwrap_or_else(|| "the rollout is healthy".into());
+                self.announce(format!("{} verified", self.name), vec![reason.clone()]);
+                self.settle(policy, phase, format!("Verified: {reason}"));
+            }
+            VerificationPhase::Inconclusive => {
+                let reason = status.message.clone().unwrap_or_else(|| "the rollout could not be judged".into());
+                let mut lines = vec![reason.clone(), "No revert: the problem is not attributable to the change".into()];
+                lines.extend(status.evidence.iter().take(4).cloned());
+                self.announce(format!("{} could not be verified", self.name), lines);
+                self.settle(policy, Phase::Unverified, format!("Not verified, no revert: {reason}"));
             }
             VerificationPhase::Failed => {
                 let reason = status.message.unwrap_or_else(|| "rollout check failed".into());
@@ -971,7 +1017,9 @@ impl<'a> Orchestrator<'a> {
                 self.ctx.apply(&revert).await?;
                 self.reject(&self.chosen());
                 self.status.revert_pull_request = None;
-                self.announce(format!("{} rollout failed", self.name), vec![reason.clone(), "A revert pull request is being opened".into()]);
+                let mut lines = vec![reason.clone(), "A revert pull request is being opened".into()];
+                lines.extend(status.evidence.iter().take(4).cloned());
+                self.announce(format!("{} rollout failed", self.name), lines);
                 self.transition(Phase::Reverting, format!("Rollout failed ({reason}), opening a revert"));
             }
             _ => return Ok(Some(Duration::from_secs(120))),
@@ -1019,7 +1067,7 @@ impl<'a> Orchestrator<'a> {
             self.status.updated_at = Some(now());
             self.ctx.apply_status::<Remediation, _>(&self.name, &self.status).await?;
             if self.before.phase != Some(phase) {
-                let warning = matches!(phase, Phase::Failed | Phase::Reverting | Phase::Reverted | Phase::Rejected);
+                let warning = matches!(phase, Phase::Failed | Phase::Reverting | Phase::Reverted | Phase::Rejected | Phase::Unverified);
                 let message = self.status.message.clone().unwrap_or_default();
                 flow::phase_changed(&self.name, &self.remediation.spec.target, self.before.phase, &self.status);
                 self.ctx.event(self.remediation, warning, &format!("{phase:?}"), &message).await;

@@ -44,6 +44,7 @@ pub enum Phase {
     Verifying,
     Reverting,
     Verified,
+    Unverified,
     Reverted,
     Rejected,
     Excepted,
@@ -63,6 +64,7 @@ impl Phase {
             self,
             Phase::DryRun
                 | Phase::Verified
+                | Phase::Unverified
                 | Phase::Reverted
                 | Phase::Rejected
                 | Phase::Excepted
