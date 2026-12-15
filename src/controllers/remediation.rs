@@ -247,7 +247,11 @@ impl<'a> Orchestrator<'a> {
         let reread = self.look_up_closings(&policy).await;
         let findings = self.findings().await?;
         if findings.is_empty() && !active {
-            return self.unobserved(&policy).await;
+            if !self.status.refreshing {
+                return self.unobserved(&policy).await;
+            }
+            self.keep("No finding names this target any more");
+            self.status.seed = None;
         }
         self.status.unobserved_since = None;
         self.forget_origin_wait(&policy, &findings).await;
@@ -3635,6 +3639,45 @@ mod tests {
             assert_eq!(verifying.phase, Some(Phase::Verifying));
             let verification: Verification = case.cluster.get(&case.name);
             assert_eq!((verification.spec.pull_request, verification.spec.workloads), (Some(7), workloads));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_whose_findings_disappear_leaves_the_pull_request_followed() {
+        let allowed = analysed();
+        for (state, analyzing) in [(PullState::Open, false), (PullState::Open, true), (PullState::Merged, false), (PullState::Merged, true)] {
+            let mut case = Case::hardening();
+            case.open_pull(Some("b1"));
+            case.build = Some("b2".into());
+            let option = case.option();
+            let workload = case.remediation().spec.target.workload.unwrap();
+            let mut pending: Verification = case.cluster.get(&case.name);
+            pending.spec.workloads = vec![workload.clone()];
+            case.cluster.put(&pending);
+            let forge = Arc::new(Repository { state: Some(state), ..Repository::default() });
+            assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.phase, Some(Phase::Researching));
+            if analyzing {
+                case.researched(completed(false, vec![option], EVIDENCE));
+                assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.phase, Some(Phase::Analyzing));
+            }
+            let finding: Finding = case.cluster.get(&format!("{}-kubescape", case.name));
+            case.cluster.remove::<Finding>(&finding.name_any());
+            for _ in 0..2 {
+                let kept = case.reconcile_on(&allowed, forge.clone()).await;
+                assert_eq!((kept.phase, kept.refreshing, kept.pull_request), (Some(Phase::Proposed), false, Some(7)), "{:?}", kept.message);
+                assert_eq!((kept.unobserved_since, kept.decision.map(|decision| decision.option).as_deref()), (None, Some(HARDENING)));
+            }
+            assert!(forge.closed.lock().unwrap().is_empty());
+            if state == PullState::Open {
+                case.cluster.put(&finding);
+                let again = case.reconcile_on(&allowed, forge).await;
+                assert_eq!((again.phase, again.refreshing, again.pull_request), (Some(Phase::Researching), true, Some(7)));
+                continue;
+            }
+            case.evaluate(&allowed, forge.clone()).await;
+            assert_eq!(case.reconcile_on(&allowed, forge).await.phase, Some(Phase::Verifying));
+            let verification: Verification = case.cluster.get(&case.name);
+            assert_eq!((verification.spec.merged_sha.as_str(), verification.spec.workloads), ("c0ffee", vec![workload]));
         }
     }
 
