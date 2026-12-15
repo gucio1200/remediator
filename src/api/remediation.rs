@@ -90,6 +90,27 @@ pub struct DecisionSummary {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct RejectedChange {
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<String>,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Rejection {
+    pub pull_request: u64,
+    #[serde(default)]
+    pub changes: Vec<RejectedChange>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct RemediationStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<Phase>,
@@ -123,6 +144,8 @@ pub struct RemediationStatus {
     pub refreshing: bool,
     #[serde(default)]
     pub rejected: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejections: Option<Vec<Rejection>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_evaluation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

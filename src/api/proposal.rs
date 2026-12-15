@@ -116,6 +116,7 @@ pub enum ProposalPhase {
     TrialFailed,
     Inconclusive,
     Unneeded,
+    Repeated,
     Draft,
     Open,
     Merged,
