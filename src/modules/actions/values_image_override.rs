@@ -1,17 +1,17 @@
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
+use serde_json::Value;
 use tracing::debug;
 
 use super::chart_bump::{Release, release_of};
 use super::image_bump::{disabled, from, image_of, public_fields, release_notes, running_images, scan_candidates, tagged};
 use super::{ActionModule, Input, Rendered};
 use crate::api::{ActionKind, Decision, ImageTarget, Location, LocationForm, ReleaseNote, RemediationOption, ValueChange};
-use crate::controllers::verification::deployed_as;
+use crate::tools::chart::{self, ChartDefaults, ImageTemplates};
 use crate::tools::engine::{self, Candidate, Current};
 use crate::tools::image::ImageRef;
 use crate::tools::plan::{self, Scanned};
 use crate::tools::repo::Files;
-use crate::tools::render;
 use crate::tools::version::Jump;
 use crate::tools::yamledit;
 
@@ -37,11 +37,14 @@ impl ActionModule for ValuesImageOverride {
         let baseline = input.scan("current", &engine::reference(&current.image), current.image.tag.as_deref()).await?;
         let scanned = scan_candidates(input, &current, |candidate| worth_overriding(candidate, input.rejected)).await?;
         let preferred = plan::preferred(&baseline, scanned, false);
-        let pin = match preferred.first() {
-            Some(first) => pin_for(input, &site, &current, first).await,
-            None => Pin::Tag,
+        let Some(first) = preferred.first() else {
+            return Ok(Vec::new());
         };
-        Ok(override_options(&site, &current, preferred, pin))
+        let chart = site.location.chart.as_ref().context("the release names no chart to render the override with")?;
+        let content = input.snapshot.files.get(&site.file).with_context(|| format!("{} is missing from the repository snapshot", site.file))?;
+        let loaded = ChartDefaults::load(chart).await?;
+        let shape = shape_for(&loaded, loaded.values(), &site, content, &current, first).await?;
+        Ok(override_options(&site, &current, preferred, &shape))
     }
 
     async fn render(&self, input: &Input<'_>, option: &RemediationOption, _decision: Option<&Decision>) -> Result<Rendered> {
@@ -70,6 +73,12 @@ enum Pin {
     Digest,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Shape {
+    pin: Pin,
+    name: Vec<(String, String)>,
+}
+
 fn chart_default(locations: &[Location]) -> Option<Site> {
     locations.iter().filter(|location| location.form == LocationForm::ChartDefault).find_map(|location| {
         let owner = location.owner.as_ref().filter(|owner| owner.kind == "HelmRelease")?;
@@ -83,48 +92,80 @@ fn chart_default(locations: &[Location]) -> Option<Site> {
     })
 }
 
-async fn pin_for(input: &Input<'_>, site: &Site, current: &Current, candidate: &Scanned) -> Pin {
-    let (Some(chart), Some(content)) = (site.location.chart.as_ref(), input.snapshot.files.get(&site.file)) else {
-        return Pin::Tag;
-    };
-    let target = target_of(current, candidate, true);
-    for pin in [Pin::InTag, Pin::Digest] {
-        let Some(release) = overridden(site, content, &current.image, &target, pin) else {
-            continue;
-        };
-        match render::helm_template(chart, &release.values, &release.name, &release.namespace).await {
-            Ok(manifests) if pinned(&manifests, &target) => return pin,
-            Ok(_) => {}
-            Err(error) => {
-                debug!(chart = %chart.name, error = %format!("{error:#}"), "the chart could not be rendered with a pinned image");
-                return Pin::Tag;
+async fn shape_for(templates: &dyn ImageTemplates, defaults: &Value, site: &Site, content: &str, current: &Current, candidate: &Scanned) -> Result<Shape> {
+    let release = release_of(&Files::from([(site.file.clone(), content.to_string())]), &site.location).with_context(|| format!("{} holds no HelmRelease to override", site.file))?;
+    let values = values_of(&release).context("the release values could not be read")?;
+    let before = templates.images(&values, &release.name, &release.namespace).await.context("the chart could not be rendered with the release values")?;
+    let empty = Value::Null;
+    let settings = chart::coalesce(yamledit::lookup(&values, &site.values_path).unwrap_or(&empty), yamledit::lookup(defaults, &site.values_path).unwrap_or(&empty));
+    let wanted = target_of(current, candidate, false);
+    let names = name_layouts(&settings, &current.image, &wanted.name);
+    for pin in [Pin::InTag, Pin::Digest, Pin::Tag] {
+        let target = target_of(current, candidate, pin != Pin::Tag);
+        for name in &names {
+            let shape = Shape { pin, name: name.clone() };
+            let Some((release, values)) = overridden(site, content, &target, &shape).and_then(|release| values_of(&release).map(|values| (release, values))) else {
+                continue;
+            };
+            match templates.images(&values, &release.name, &release.namespace).await {
+                Ok(after) if renders_exactly(&before, &after, &current.image, &target) => return Ok(shape),
+                Ok(_) => {}
+                Err(error) => debug!(values_path = %site.values_path, error = %format!("{error:#}"), "the chart could not be rendered with an override"),
             }
         }
     }
-    Pin::Tag
+    bail!("no values under {} make the chart render {}:{} exactly, so the chart default image is not overridden", site.values_path, wanted.name, candidate.tag)
 }
 
-fn overridden(site: &Site, content: &str, current: &ImageRef, target: &ImageTarget, pin: Pin) -> Option<Release> {
+fn values_of(release: &Release) -> Option<Value> {
+    serde_saphyr::from_str::<Value>(&release.values).ok().filter(Value::is_object)
+}
+
+fn name_layouts(settings: &Value, current: &ImageRef, name: &str) -> Vec<Vec<(String, String)>> {
+    let Some(target) = ImageRef::parse(name) else {
+        return Vec::new();
+    };
+    if target.name() == current.name() {
+        return vec![Vec::new()];
+    }
+    let (registry, path) = (target.registry.as_str(), target.repository.as_str());
+    let mut layouts = vec![vec![("repository", target.name())], vec![("registry", registry.to_string()), ("repository", path.to_string())], vec![("registry", registry.to_string()), ("image", path.to_string())]];
+    if let Some((namespace, last)) = path.rsplit_once('/') {
+        for field in ["repository", "name"] {
+            layouts.push(vec![("registry", registry.to_string()), ("namespace", namespace.to_string()), (field, last.to_string())]);
+        }
+    }
+    let known = settings.as_object();
+    layouts
+        .into_iter()
+        .filter(|layout| known.is_none_or(|map| layout.iter().all(|(field, _)| map.contains_key(*field))))
+        .map(|layout| layout.into_iter().map(|(field, value)| (field.to_string(), value)).collect())
+        .collect()
+}
+
+fn renders_exactly(before: &[String], after: &[String], current: &ImageRef, target: &ImageTarget) -> bool {
+    let apart = |images: &[String], other: &[String]| images.iter().filter(|image| !other.contains(image)).map(|image| ImageRef::parse(image)).collect::<Vec<_>>();
+    let (gone, new) = (apart(before, after), apart(after, before));
+    (!gone.is_empty() || !new.is_empty())
+        && after.iter().filter_map(|image| ImageRef::parse(image)).any(|image| exact(target, &image))
+        && new.iter().all(|image| image.as_ref().is_some_and(|image| exact(target, image)))
+        && gone.iter().all(|image| image.as_ref().is_some_and(|image| image.name() == current.name()))
+}
+
+fn exact(target: &ImageTarget, image: &ImageRef) -> bool {
+    ImageRef::parse(&target.name).is_some_and(|wanted| wanted.name() == image.name())
+        && match &target.digest {
+            Some(digest) => image.digest.as_ref() == Some(digest) && (image.tag.is_none() || image.tag == target.tag),
+            None => image.digest.is_none() && image.tag == target.tag,
+        }
+}
+
+fn overridden(site: &Site, content: &str, target: &ImageTarget, shape: &Shape) -> Option<Release> {
     let mut text = content.to_string();
-    for change in changes(site, current, target, pin) {
+    for change in changes(site, target, shape) {
         text = yamledit::set(&text, change.document.as_deref(), &change.key, &change.value).ok()?;
     }
     release_of(&Files::from([(site.file.clone(), text)]), &site.location)
-}
-
-fn pinned(manifests: &str, target: &ImageTarget) -> bool {
-    let (Some(tag), Some(digest)) = (target.tag.as_deref(), target.digest.as_deref()) else {
-        return false;
-    };
-    let marker = format!("{tag}@");
-    let mut lines = manifests.lines().filter(|line| line.contains(digest) || line.contains(&marker)).peekable();
-    lines.peek().is_some() && lines.all(|line| image_line(line).is_some_and(|image| deployed_as(target, &image)))
-}
-
-fn image_line(line: &str) -> Option<ImageRef> {
-    let line = line.trim_start();
-    let value = line.strip_prefix("- ").unwrap_or(line).trim_start().strip_prefix("image:")?;
-    ImageRef::parse(value.trim().trim_matches(['"', '\'']))
 }
 
 fn target_of(current: &Current, candidate: &Scanned, digest: bool) -> ImageTarget {
@@ -139,17 +180,17 @@ fn worth_overriding(candidate: &Candidate, rejected: &[String]) -> bool {
     candidate.jump != Jump::Rebuild && !rejected.contains(&override_id(&candidate.tag))
 }
 
-fn override_options(site: &Site, current: &Current, preferred: Vec<Scanned>, pin: Pin) -> Vec<RemediationOption> {
+fn override_options(site: &Site, current: &Current, preferred: Vec<Scanned>, shape: &Shape) -> Vec<RemediationOption> {
     preferred
         .into_iter()
         .enumerate()
         .map(|(position, candidate)| {
-            let target = target_of(current, &candidate, pin != Pin::Tag);
+            let target = target_of(current, &candidate, shape.pin != Pin::Tag);
             RemediationOption {
                 id: override_id(&candidate.tag),
                 action: ActionKind::ValuesImageOverride,
                 base: Some(engine::image_target(&current.image)),
-                changes: changes(site, &current.image, &target, pin),
+                changes: changes(site, &target, shape),
                 target: Some(target),
                 requires_analyst: candidate.jump == Jump::Major,
                 scan: Some(candidate.report.summary()),
@@ -161,7 +202,7 @@ fn override_options(site: &Site, current: &Current, preferred: Vec<Scanned>, pin
         .collect()
 }
 
-fn changes(site: &Site, current: &ImageRef, target: &ImageTarget, pin: Pin) -> Vec<ValueChange> {
+fn changes(site: &Site, target: &ImageTarget, shape: &Shape) -> Vec<ValueChange> {
     let change = |field: &str, value: &str| ValueChange {
         file: site.file.clone(),
         document: Some(site.document.clone()),
@@ -170,14 +211,12 @@ fn changes(site: &Site, current: &ImageRef, target: &ImageTarget, pin: Pin) -> V
         reason: String::new(),
     };
     let tag = target.tag.as_deref().unwrap_or_default();
-    let mut changes = match (pin, target.digest.as_deref()) {
+    let mut changes = match (shape.pin, target.digest.as_deref()) {
         (Pin::InTag, Some(digest)) => vec![change("tag", &format!("{tag}@{digest}"))],
         (Pin::Digest, Some(digest)) => vec![change("tag", tag), change("digest", digest)],
         _ => vec![change("tag", tag)],
     };
-    if target.name != current.name() {
-        changes.push(change("repository", &target.name));
-    }
+    changes.extend(shape.name.iter().map(|(field, value)| change(field, value)));
     changes
 }
 
@@ -200,9 +239,13 @@ fn override_text(base: &ImageRef, target: &ImageRef, releases: &[ReleaseNote]) -
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::api::ObjectRef;
-    use crate::modules::actions::image_bump::tests::{NEW, OLD, assert_public};
+    use crate::controllers::verification::deployed_as;
+    use crate::modules::actions::image_bump::tests::{NEW, OLD, PREFIX, assert_public};
+    use crate::tools::chart::tests::{Broken, Rendered, cert_manager, kyverno};
     use crate::tools::plan::tests::{report, scanned};
 
     fn location(form: LocationForm, kind: &str, values_path: Option<&str>) -> Location {
@@ -220,6 +263,81 @@ mod tests {
         Current::new(ImageRef::parse(&format!("ghcr.io/emqx/emqx-operator:2.2.29@{OLD}")).unwrap(), None)
     }
 
+    fn tag_only() -> Shape {
+        Shape { pin: Pin::Tag, name: Vec::new() }
+    }
+
+    fn site_of(name: &str, values_path: &str) -> Site {
+        let location = Location {
+            platform: "flux".into(),
+            form: LocationForm::ChartDefault,
+            path: format!("k8s/apps/{name}/{name}/app/helmrelease.yaml"),
+            owner: Some(ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: "HelmRelease".into(), namespace: Some(name.into()), name: name.into() }),
+            values_path: Some(values_path.into()),
+            chart: None,
+        };
+        chart_default(&[location]).unwrap()
+    }
+
+    fn helm_release(name: &str, values: &str) -> String {
+        format!("apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: {name}\n  namespace: {name}\nspec:\n  values:\n{values}")
+    }
+
+    fn moved(image: &str, target: &str) -> Current {
+        let image = ImageRef::parse(image).unwrap();
+        Current { upstream: ImageRef::parse(target).unwrap(), image, patched: false }
+    }
+
+    fn candidate() -> Scanned {
+        Scanned { digest: NEW.into(), ..scanned("1.0.1", Jump::Patch, report(&[])) }
+    }
+
+    fn written(site: &Site, current: &Current, shape: &Shape) -> Vec<(String, String)> {
+        let target = target_of(current, &candidate(), shape.pin != Pin::Tag);
+        let prefix = format!("spec.values.{}.", site.values_path);
+        changes(site, &target, shape).into_iter().map(|change| (change.key.trim_start_matches(&prefix).to_string(), change.value)).collect()
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected.iter().map(|(field, value)| (field.to_string(), value.to_string())).collect()
+    }
+
+    fn text<'a>(map: &'a Value, key: &str) -> Option<&'a str> {
+        map.get(key).and_then(Value::as_str).filter(|text| !text.is_empty())
+    }
+
+    fn reference(name: &str, image: &Value) -> String {
+        match (text(image, "tag"), text(image, "digest")) {
+            (Some(tag), Some(digest)) => format!("{name}:{tag}@{digest}"),
+            (Some(tag), None) => format!("{name}:{tag}"),
+            (None, Some(digest)) => format!("{name}@{digest}"),
+            (None, None) => format!("{name}:1.0.0"),
+        }
+    }
+
+    fn plain(values: &Value) -> Vec<String> {
+        let image = &values["image"];
+        vec![reference(text(image, "repository").unwrap_or_default(), image)]
+    }
+
+    fn bitnami(values: &Value) -> Vec<String> {
+        let image = &values["image"];
+        let registry = values.pointer("/global/imageRegistry").and_then(Value::as_str).filter(|registry| !registry.is_empty()).or(text(image, "registry"));
+        let repository = text(image, "repository").unwrap_or_default();
+        vec![reference(&registry.map_or_else(|| repository.to_string(), |registry| format!("{registry}/{repository}")), image)]
+    }
+
+    fn kyverno_defaults() -> Value {
+        json!({
+            "global": {"image": {"registry": null}},
+            "admissionController": {
+                "initContainer": {"image": {"registry": null, "defaultRegistry": "reg.kyverno.io", "repository": "kyverno/kyvernopre", "tag": "v1.20.0", "pullPolicy": null}},
+                "container": {"image": {"registry": null, "defaultRegistry": "reg.kyverno.io", "repository": "kyverno/kyverno", "tag": "v1.20.0", "pullPolicy": "IfNotPresent"}}
+            },
+            "backgroundController": {"image": {"registry": null, "defaultRegistry": "reg.kyverno.io", "repository": "kyverno/background-controller", "tag": "v1.20.0", "pullPolicy": "IfNotPresent"}}
+        })
+    }
+
     #[test]
     fn only_chart_defaults_of_helm_releases_are_overridden() {
         assert!(chart_default(&[location(LocationForm::ImageSplit, "HelmRelease", Some("image"))]).is_none());
@@ -235,7 +353,7 @@ mod tests {
         let site = chart_default(&[location(LocationForm::ChartDefault, "HelmRelease", Some("image"))]).unwrap();
         let baseline = report(&[("A", "apk", true), ("B", "go-module", true)]);
         let candidates = vec![scanned("3.0.1", Jump::Major, report(&[])), scanned("2.2.30", Jump::Patch, report(&[("B", "go-module", true)]))];
-        let options = override_options(&site, &current(), plan::preferred(&baseline, candidates, false), Pin::Tag);
+        let options = override_options(&site, &current(), plan::preferred(&baseline, candidates, false), &tag_only());
         let ids: Vec<&str> = options.iter().map(|option| option.id.as_str()).collect();
         assert_eq!(ids, vec!["override:3.0.1", "override:2.2.30"]);
         assert!(options[0].requires_analyst);
@@ -258,7 +376,7 @@ mod tests {
     fn an_override_counts_as_deployed() {
         let site = chart_default(&[location(LocationForm::ChartDefault, "HelmRelease", Some("image"))]).unwrap();
         let baseline = report(&[("A", "apk", true)]);
-        let options = override_options(&site, &current(), plan::preferred(&baseline, vec![scanned("2.2.30", Jump::Patch, report(&[]))], false), Pin::Tag);
+        let options = override_options(&site, &current(), plan::preferred(&baseline, vec![scanned("2.2.30", Jump::Patch, report(&[]))], false), &tag_only());
         let option = &options[0];
         let target = option.target.clone().unwrap();
         let tag = &option.changes.iter().find(|change| change.key.ends_with(".tag")).unwrap().value;
@@ -271,28 +389,34 @@ mod tests {
         let site = chart_default(&[location(LocationForm::ChartDefault, "HelmRelease", Some("image"))]).unwrap();
         let candidate = Scanned { digest: NEW.into(), ..scanned("2.2.30", Jump::Patch, report(&[])) };
         let value = |option: &RemediationOption, field: &str| option.changes.iter().find(|change| change.key.ends_with(field)).map(|change| change.value.clone());
-        let in_tag = override_options(&site, &current(), vec![candidate.clone()], Pin::InTag).remove(0);
+        let in_tag = override_options(&site, &current(), vec![candidate.clone()], &Shape { pin: Pin::InTag, name: Vec::new() }).remove(0);
         let target = in_tag.target.clone().unwrap();
         assert_eq!(target.digest.as_deref(), Some(NEW));
         assert_eq!(value(&in_tag, ".tag"), Some(format!("2.2.30@{NEW}")));
         assert!(deployed_as(&target, &ImageRef::parse(&format!("{}:{}", target.name, value(&in_tag, ".tag").unwrap())).unwrap()));
-        let split = override_options(&site, &current(), vec![candidate], Pin::Digest).remove(0);
+        let split = override_options(&site, &current(), vec![candidate], &Shape { pin: Pin::Digest, name: Vec::new() }).remove(0);
         assert_eq!(value(&split, ".tag").as_deref(), Some("2.2.30"));
         assert_eq!(value(&split, ".digest").as_deref(), Some(NEW));
         assert!(deployed_as(&target, &ImageRef::parse(&format!("{}@{NEW}", target.name)).unwrap()));
     }
 
     #[test]
-    fn pinning_needs_the_digest_in_the_image_fields_only() {
+    fn only_the_exact_target_counts_as_rendered() {
         let target = ImageTarget { name: "ghcr.io/emqx/emqx-operator".into(), tag: Some("2.2.30".into()), digest: Some(NEW.into()) };
-        let image = format!("ghcr.io/emqx/emqx-operator:2.2.30@{NEW}");
-        assert!(pinned(&format!("spec:\n  containers:\n    - name: manager\n      image: \"{image}\"\n"), &target));
-        assert!(pinned(&format!("containers:\n- image: {image}\n  name: manager\n"), &target));
-        assert!(!pinned("containers:\n- image: ghcr.io/emqx/emqx-operator:2.2.30\n", &target));
-        let label = format!("metadata:\n  labels:\n    app.kubernetes.io/version: \"{}\"\n", &format!("2.2.30@{NEW}")[..63]);
-        assert!(!pinned(&format!("{label}spec:\n  containers:\n    - image: {image}\n"), &target));
-        assert!(!pinned(&format!("containers:\n- image: ghcr.io/emqx/other:2.2.30@{NEW}\n"), &target));
-        assert!(!pinned(&format!("containers:\n- image: {image}\n"), &ImageTarget { digest: None, ..target }));
+        let current = current().image;
+        let before = vec!["ghcr.io/emqx/emqx-operator:2.2.29".to_string(), "ghcr.io/emqx/sidecar:1.0".to_string()];
+        let after = |image: &str| vec![image.to_string(), "ghcr.io/emqx/sidecar:1.0".to_string()];
+        assert!(renders_exactly(&before, &after(&format!("ghcr.io/emqx/emqx-operator:2.2.30@{NEW}")), &current, &target));
+        assert!(renders_exactly(&before, &after(&format!("ghcr.io/emqx/emqx-operator@{NEW}")), &current, &target));
+        assert!(!renders_exactly(&before, &after("ghcr.io/emqx/emqx-operator:2.2.30"), &current, &target));
+        assert!(!renders_exactly(&before, &after(&format!("ghcr.io/emqx/emqx-operator:2.2.29@{NEW}")), &current, &target));
+        assert!(!renders_exactly(&before, &after(&format!("docker.io/ghcr.io/emqx/emqx-operator:2.2.30@{NEW}")), &current, &target));
+        assert!(!renders_exactly(&before, &before, &current, &target));
+        let shared = vec![format!("ghcr.io/emqx/emqx-operator:2.2.30@{NEW}"), "ghcr.io/emqx/sidecar:2.2.30".to_string()];
+        assert!(!renders_exactly(&before, &shared, &current, &target));
+        let tagged = ImageTarget { digest: None, ..target };
+        assert!(renders_exactly(&before, &after("ghcr.io/emqx/emqx-operator:2.2.30"), &current, &tagged));
+        assert!(!renders_exactly(&before, &after(&format!("ghcr.io/emqx/emqx-operator:2.2.30@{OLD}")), &current, &tagged));
     }
 
     #[test]
@@ -300,22 +424,84 @@ mod tests {
         let site = chart_default(&[location(LocationForm::ChartDefault, "HelmRelease", Some("image"))]).unwrap();
         let release = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: emqx-operator\n  namespace: database\nspec:\n  values:\n    replicaCount: 1\n";
         let target = ImageTarget { name: "ghcr.io/emqx/emqx-operator".into(), tag: Some("2.2.30".into()), digest: Some(NEW.into()) };
-        let rendered = overridden(&site, release, &current().image, &target, Pin::InTag).unwrap();
+        let rendered = overridden(&site, release, &target, &Shape { pin: Pin::InTag, name: Vec::new() }).unwrap();
         assert_eq!((rendered.name.as_str(), rendered.namespace.as_str()), ("emqx-operator", "database"));
         assert!(rendered.values.contains(&format!("2.2.30@{NEW}")), "{}", rendered.values);
         assert!(rendered.values.contains("replicaCount: 1"), "{}", rendered.values);
-        let split = overridden(&site, release, &current().image, &target, Pin::Digest).unwrap();
+        let split = overridden(&site, release, &target, &Shape { pin: Pin::Digest, name: Vec::new() }).unwrap();
         assert!(split.values.contains(&format!("digest: {NEW}")), "{}", split.values);
     }
 
     #[test]
-    fn repository_changes_only_with_a_new_name() {
-        let site = Site { file: "f.yaml".into(), document: "HelmRelease/app".into(), values_path: "image".into(), location: Location::default() };
-        let same = ImageTarget { name: "ghcr.io/emqx/emqx-operator".into(), tag: Some("2.2.30".into()), digest: Some(NEW.into()) };
-        assert_eq!(changes(&site, &current().image, &same, Pin::Tag).len(), 1);
-        let renamed = ImageTarget { name: "ghcr.io/gucio1200/patched/ghcr.io/emqx/emqx-operator".into(), ..same };
-        let keys: Vec<String> = changes(&site, &current().image, &renamed, Pin::Tag).into_iter().map(|change| change.key).collect();
-        assert_eq!(keys, vec!["spec.values.image.tag", "spec.values.image.repository"]);
+    fn name_layouts_follow_the_fields_the_chart_has() {
+        let target = format!("{PREFIX}/reg.kyverno.io/kyverno/kyverno");
+        let running = ImageRef::parse("reg.kyverno.io/kyverno/kyverno:v1.20.0").unwrap();
+        assert_eq!(name_layouts(&json!({"repository": "kyverno/kyverno"}), &running, "reg.kyverno.io/kyverno/kyverno"), vec![Vec::<(String, String)>::new()]);
+        let fields = |settings: Value| name_layouts(&settings, &running, &target).into_iter().map(|layout| layout.into_iter().map(|(field, _)| field).collect::<Vec<_>>().join("+")).collect::<Vec<_>>();
+        assert_eq!(fields(json!({"registry": null, "defaultRegistry": "reg.kyverno.io", "repository": "kyverno/kyverno", "tag": "v1.20.0"})), ["repository", "registry+repository"]);
+        assert_eq!(fields(json!({"name": "cert-manager-controller", "repository": "", "pullPolicy": "IfNotPresent"})), ["repository"]);
+        assert_eq!(fields(json!({"registry": "registry.k8s.io", "image": "ingress-nginx/controller", "tag": "v1.13.0"})), ["registry+image"]);
+        assert_eq!(fields(json!({"registry": "docker.io", "namespace": "library", "name": "nginx"})), ["registry+namespace+name"]);
+        assert_eq!(fields(Value::Null).len(), 5);
+        let layouts = name_layouts(&json!({"registry": null, "repository": "kyverno/kyverno"}), &running, &target);
+        assert_eq!(layouts[1], pairs(&[("registry", "ghcr.io"), ("repository", "gucio1200/patched/reg.kyverno.io/kyverno/kyverno")]));
+        assert!(name_layouts(&json!({}), &running, "not a valid image name").is_empty());
+    }
+
+    #[tokio::test]
+    async fn renamed_images_are_written_in_the_layout_the_chart_renders() {
+        let defaults = kyverno_defaults();
+        let site = site_of("kyverno", "admissionController.container.image");
+        let content = helm_release("kyverno", "    admissionController:\n      replicas: 1\n");
+        let current = moved("reg.kyverno.io/kyverno/kyverno:v1.20.0", &format!("{PREFIX}/reg.kyverno.io/kyverno/kyverno"));
+        let shape = shape_for(&Rendered(kyverno, defaults.clone()), &defaults, &site, &content, &current, &candidate()).await.unwrap();
+        assert_eq!(written(&site, &current, &shape), pairs(&[("tag", &format!("1.0.1@{NEW}")), ("registry", "ghcr.io"), ("repository", "gucio1200/patched/reg.kyverno.io/kyverno/kyverno")]));
+
+        let mirrored = helm_release("kyverno", "    global:\n      image:\n        registry: registry.example.com\n");
+        let current = moved("registry.example.com/kyverno/kyverno:v1.20.0", &format!("{PREFIX}/registry.example.com/kyverno/kyverno"));
+        let shape = shape_for(&Rendered(kyverno, defaults.clone()), &defaults, &site, &mirrored, &current, &candidate()).await.unwrap();
+        assert_eq!(shape.name, pairs(&[("registry", "ghcr.io"), ("repository", "gucio1200/patched/registry.example.com/kyverno/kyverno")]));
+
+        let defaults = json!({
+            "imageRegistry": "quay.io",
+            "imageNamespace": "jetstack",
+            "image": {"name": "cert-manager-controller", "repository": "", "pullPolicy": "IfNotPresent"},
+            "webhook": {"image": {"name": "cert-manager-webhook", "repository": "", "pullPolicy": "IfNotPresent"}}
+        });
+        let site = site_of("cert-manager", "image");
+        let content = helm_release("cert-manager", "    replicaCount: 1\n");
+        let current = moved("quay.io/jetstack/cert-manager-controller:v1.21.3", &format!("{PREFIX}/quay.io/jetstack/cert-manager-controller"));
+        let shape = shape_for(&Rendered(cert_manager, defaults.clone()), &defaults, &site, &content, &current, &candidate()).await.unwrap();
+        assert_eq!(written(&site, &current, &shape), pairs(&[("tag", &format!("1.0.1@{NEW}")), ("repository", &format!("{PREFIX}/quay.io/jetstack/cert-manager-controller"))]));
+
+        let defaults = json!({"image": {"repository": "ghcr.io/emqx/emqx-operator", "tag": "2.2.29"}});
+        let site = site_of("emqx-operator", "image");
+        let content = helm_release("emqx-operator", "    replicaCount: 1\n");
+        let current = moved("ghcr.io/emqx/emqx-operator:2.2.29", &format!("{PREFIX}/ghcr.io/emqx/emqx-operator"));
+        let shape = shape_for(&Rendered(plain, defaults.clone()), &defaults, &site, &content, &current, &candidate()).await.unwrap();
+        assert_eq!(written(&site, &current, &shape), pairs(&[("tag", &format!("1.0.1@{NEW}")), ("repository", &format!("{PREFIX}/ghcr.io/emqx/emqx-operator"))]));
+        let same = Current::new(ImageRef::parse("ghcr.io/emqx/emqx-operator:2.2.29").unwrap(), None);
+        let shape = shape_for(&Rendered(plain, defaults.clone()), &defaults, &site, &content, &same, &candidate()).await.unwrap();
+        assert_eq!(written(&site, &same, &shape), pairs(&[("tag", &format!("1.0.1@{NEW}"))]));
+    }
+
+    #[tokio::test]
+    async fn overrides_the_chart_cannot_render_exactly_are_refused() {
+        let defaults = json!({"global": {"imageRegistry": ""}, "image": {"registry": "docker.io", "repository": "bitnami/redis", "tag": "8.0.2"}});
+        let site = site_of("redis", "image");
+        let current = moved("docker.io/bitnami/redis:8.0.2", &format!("{PREFIX}/docker.io/bitnami/redis"));
+        let open = helm_release("redis", "    replicaCount: 1\n");
+        let shape = shape_for(&Rendered(bitnami, defaults.clone()), &defaults, &site, &open, &current, &candidate()).await.unwrap();
+        assert_eq!(shape.name, pairs(&[("registry", "ghcr.io"), ("repository", "gucio1200/patched/docker.io/bitnami/redis")]));
+        let mirrored = helm_release("redis", "    global:\n      imageRegistry: registry.example.com\n");
+        let current = moved("registry.example.com/bitnami/redis:8.0.2", &format!("{PREFIX}/registry.example.com/bitnami/redis"));
+        let refused = shape_for(&Rendered(bitnami, defaults.clone()), &defaults, &site, &mirrored, &current, &candidate()).await.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            format!("no values under image make the chart render {PREFIX}/registry.example.com/bitnami/redis:1.0.1 exactly, so the chart default image is not overridden")
+        );
+        let broken = shape_for(&Broken, &defaults, &site, &open, &current, &candidate()).await.unwrap_err();
+        assert_eq!(broken.to_string(), "the chart could not be rendered with the release values");
     }
 
     #[test]

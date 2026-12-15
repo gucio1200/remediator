@@ -15,8 +15,9 @@ use crate::api::{ChartRef, Location, LocationForm, ObjectRef, Target, WorkloadRe
 use crate::context::Context;
 use crate::modules::Snapshot;
 use crate::modules::forges::Forge;
+use crate::tools::chart::ChartDefaults;
 use crate::tools::image::ImageRef;
-use crate::tools::render;
+use crate::tools::render::{self, ValuesPath};
 use crate::tools::repo::Files;
 use crate::tools::yamledit;
 
@@ -36,7 +37,7 @@ const MESSAGE_LIMIT: usize = 300;
 const NAME_LIMIT: usize = 63;
 
 pub type Labels = BTreeMap<String, String>;
-pub type Defaults = HashMap<ChartRef, Option<Value>>;
+pub type Defaults = HashMap<ChartRef, Option<ChartDefaults>>;
 
 pub struct Flux;
 
@@ -412,8 +413,8 @@ pub async fn release_locations(release: &Release, workload: &WorkloadRef, labels
         return Vec::new();
     };
     if !defaults.contains_key(chart) {
-        let loaded = match render::helm_default_values(chart).await {
-            Ok(text) => serde_saphyr::from_str::<Value>(&text).ok(),
+        let loaded = match ChartDefaults::load(chart).await {
+            Ok(loaded) => Some(loaded),
             Err(error) => {
                 warn!(chart = %chart.name, version = %chart.version, error = %format!("{error:#}"), "chart default values are not available");
                 None
@@ -421,7 +422,10 @@ pub async fn release_locations(release: &Release, workload: &WorkloadRef, labels
         };
         defaults.insert(chart.clone(), loaded);
     }
-    defaults.get(chart).and_then(Option::as_ref).map(|values| default_locations(release, values, image)).unwrap_or_default()
+    let Some(loaded) = defaults.get(chart).and_then(Option::as_ref) else {
+        return Vec::new();
+    };
+    default_locations(release, loaded.image_paths(&release.merged(), &release.name, &workload.namespace, image).await)
 }
 
 fn configured_locations(release: &Release, image: &ImageRef) -> Vec<Location> {
@@ -439,8 +443,8 @@ fn configured_locations(release: &Release, image: &ImageRef) -> Vec<Location> {
         .unwrap_or_default()
 }
 
-fn default_locations(release: &Release, defaults: &Value, image: &ImageRef) -> Vec<Location> {
-    render::image_paths(defaults, image).into_iter().map(|path| release.location(LocationForm::ChartDefault, &release.overrides, Some(path.key))).collect()
+fn default_locations(release: &Release, paths: Vec<ValuesPath>) -> Vec<Location> {
+    paths.into_iter().map(|path| release.location(LocationForm::ChartDefault, &release.overrides, Some(path.key))).collect()
 }
 
 struct Container {
@@ -1381,7 +1385,7 @@ spec:
         assert_eq!(values_paths(&relay), [(format!("{directory}/helmrelease.yaml").as_str(), "hubble.relay.image")]);
         assert!(configured_locations(&release, &image("quay.io/cilium/certgen")).is_empty());
         let defaults = json!({"certgen": {"image": {"repository": "quay.io/cilium/certgen"}}});
-        let fallback = default_locations(&release, &defaults, &image("quay.io/cilium/certgen"));
+        let fallback = default_locations(&release, render::image_paths(&defaults, &image("quay.io/cilium/certgen")));
         assert_eq!(values_paths(&fallback), [(format!("{directory}/helmrelease.yaml").as_str(), "certgen.image")]);
         assert_eq!(fallback[0].form, LocationForm::ChartDefault);
         let release_file = format!("{directory}/helmrelease.yaml");
@@ -1390,7 +1394,7 @@ spec:
         values_only.insert(release_file.clone(), without_values);
         let release = flux_release(&values_only, Some(directory), &live_release("kube-system", "cilium")).unwrap().release;
         assert_eq!(release.fallback, format!("{directory}/values.yaml"));
-        let overridden = default_locations(&release, &defaults, &image("quay.io/cilium/certgen"));
+        let overridden = default_locations(&release, render::image_paths(&defaults, &image("quay.io/cilium/certgen")));
         assert_eq!(values_paths(&overridden), [(release_file.as_str(), "certgen.image")]);
         assert_eq!(generated_values(&repo, directory, "cilium-values", "other.yaml"), None);
         let plain = files(&[("k8s/a/kustomization.yaml", "configMapGenerator:\n  - name: v\n    files:\n      - values.yaml\n      - extra=../b/extra.yaml\n")]);

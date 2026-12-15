@@ -1859,6 +1859,10 @@ spec:
               dryRun:
                 default: false
                 type: boolean
+              failedCandidates:
+                items:
+                  type: string
+                type: array
               fallbacks:
                 items:
                   properties:
@@ -1987,6 +1991,8 @@ spec:
               diff:
                 nullable: true
                 type: string
+              earlierChange:
+                type: boolean
               gate:
                 default: []
                 items:

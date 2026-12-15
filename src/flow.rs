@@ -7,9 +7,9 @@ use sha2::{Digest, Sha256};
 use tracing::info;
 
 use crate::api::{
-    Advisory, AnalystSpec, Decision, FailedControl, Finding, FindingSpec, GateCheck, ImageTarget, Patch, PatchPhase, PatchStatus, Phase, Proposal,
-    ProposalPhase, ProposalStatus, RemediationOption, RemediationPolicy, RemediationStatus, Research, ResearchStatus, ScanSummary, Severities, Target,
-    Trial, TrialPod, TrialStatus, Verification, VerificationPhase, VerificationStatus,
+    Advisory, AnalystSpec, Decision, DecisionSummary, FailedControl, Finding, FindingSpec, GateCheck, ImageTarget, Mode, Patch, PatchPhase, PatchStatus, Phase,
+    Proposal, ProposalPhase, ProposalStatus, RemediationOption, RemediationPolicy, RemediationStatus, Research, ResearchStatus, ScanSummary, Severities,
+    Target, Trial, TrialPod, TrialStatus, Verification, VerificationPhase, VerificationStatus,
 };
 use crate::context::Context;
 use crate::modules::analysts::{Request, Response, prompt};
@@ -419,6 +419,27 @@ pub fn decided(remediation: &str, target: &Target, option: &RemediationOption, d
     );
 }
 
+pub fn replayed(remediation: &str, target: &Target, decided: &DecisionSummary, mode: Mode, from: Phase, status: &RemediationStatus, note: Option<&str>) {
+    let decided_by = if decided.analyst.is_some() { "analyst" } else { "ranking" };
+    let to = status.phase.unwrap_or_default();
+    info!(
+        event = "remediation.replayed",
+        remediation,
+        target = %target,
+        decided_by,
+        option = %decided.option,
+        action = ?decided.action,
+        mode = ?mode,
+        analyst = decided.analyst.as_deref(),
+        from = ?from,
+        to = ?to,
+        note = note.map(|note| text(note, TEXT_LIMIT)),
+        "{target}: the policy set {:?} to {mode:?}, the stored choice {} of the {decided_by} applies again",
+        decided.action,
+        decided.option
+    );
+}
+
 pub fn proposal_phase(target: &str, proposal: &Proposal, from: ProposalPhase, status: &ProposalStatus) {
     let spec = &proposal.spec;
     let files: BTreeSet<&str> = spec
@@ -538,11 +559,13 @@ pub fn verification_phase(target: &str, verification: &Verification, from: Optio
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
+    use std::future::Future;
     use std::io;
     use std::sync::{Mutex, Once};
 
     use serde_json::{Value, json};
+    use tracing::instrument::WithSubscriber;
 
     use super::*;
     use crate::api::{
@@ -567,17 +590,35 @@ mod tests {
         }
     }
 
-    fn capture(emit: impl FnOnce()) -> Vec<Value> {
+    fn recorder() -> (Arc<Mutex<Vec<u8>>>, impl tracing::Subscriber + Send + Sync + 'static) {
         static GLOBAL: Once = Once::new();
         GLOBAL.call_once(|| {
             let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
         });
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let sink = buffer.clone();
-        let subscriber = tracing_subscriber::fmt().json().with_writer(move || Sink(sink.clone())).finish();
-        tracing::subscriber::with_default(subscriber, emit);
+        (buffer, tracing_subscriber::fmt().json().with_writer(move || Sink(sink.clone())).finish())
+    }
+
+    fn recorded(buffer: &Mutex<Vec<u8>>) -> Vec<Value> {
         let output = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
         output.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
+    fn capture(emit: impl FnOnce()) -> Vec<Value> {
+        let (buffer, subscriber) = recorder();
+        tracing::subscriber::with_default(subscriber, emit);
+        recorded(&buffer)
+    }
+
+    pub async fn captured<F: Future>(future: F) -> (F::Output, Vec<Value>) {
+        let (buffer, subscriber) = recorder();
+        let output = future.with_subscriber(subscriber).await;
+        (output, recorded(&buffer))
+    }
+
+    pub fn named<'a>(events: &'a [Value], name: &str) -> Vec<&'a Value> {
+        events.iter().filter(|event| event["fields"]["event"] == name).collect()
     }
 
     fn target() -> Target {
@@ -687,6 +728,21 @@ mod tests {
         assert_eq!((finished["verdict"].as_str(), finished["seconds"].as_u64()), (Some("Failed"), Some(95)));
         assert_eq!((finished["control"].as_str(), finished["tried"].as_str(), finished["candidate_permission_errors"].as_u64()), (Some("Healthy"), Some("Crashed"), Some(2)));
         assert!(!finished["detail"].as_str().unwrap().contains("abcdefghijklmnopqrstuvwxyz"), "{finished}");
+    }
+
+    #[test]
+    fn replays_name_the_mode_and_the_stored_choice() {
+        let decided = DecisionSummary { action: ActionKind::ImageBump, option: "bump-1.1.0".into(), risk: Risk::Low, target: None, analyst: Some("litellm".into()) };
+        let status = RemediationStatus { phase: Some(Phase::Proposing), ..RemediationStatus::default() };
+        let events = capture(|| replayed(NAME, &target(), &decided, Mode::Propose, Phase::DryRun, &status, Some("Policy now allows ImageBump pull requests")));
+        assert_eq!(events.len(), 1);
+        let fields = &events[0]["fields"];
+        assert_eq!(events[0]["level"], "INFO");
+        assert_eq!((fields["event"].as_str(), fields["remediation"].as_str(), fields["target"].as_str()), (Some("remediation.replayed"), Some(NAME), Some(IMAGE)));
+        assert_eq!((fields["decided_by"].as_str(), fields["option"].as_str(), fields["action"].as_str()), (Some("analyst"), Some("bump-1.1.0"), Some("ImageBump")));
+        assert_eq!((fields["mode"].as_str(), fields["from"].as_str(), fields["to"].as_str()), (Some("Propose"), Some("DryRun"), Some("Proposing")));
+        assert_eq!(fields["note"], "Policy now allows ImageBump pull requests");
+        assert_eq!(fields["message"], format!("{IMAGE}: the policy set ImageBump to Propose, the stored choice bump-1.1.0 of the analyst applies again"));
     }
 
     #[test]

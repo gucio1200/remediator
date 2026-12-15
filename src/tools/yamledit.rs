@@ -61,6 +61,19 @@ pub fn get(content: &str, document: Option<&str>, key: &str) -> Option<String> {
     parsed.value(node)
 }
 
+pub fn lookup<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    let mut current = value;
+    for segment in parse_path(key).ok()? {
+        current = match segment {
+            Segment::Key(name) => current.get(name.as_str())?,
+            Segment::Index(index) => current.get(index)?,
+            Segment::Select(field, wanted) => current.as_array()?.iter().find(|item| item.get(field.as_str()).and_then(Value::as_str) == Some(wanted.as_str()))?,
+            Segment::Append => return None,
+        };
+    }
+    Some(current)
+}
+
 pub fn documents(content: &str) -> Vec<&str> {
     split(content)
         .unwrap_or_default()
@@ -2686,5 +2699,17 @@ scalars:
         assert!(serde_saphyr::from_multiple::<serde::de::IgnoredAny>("a: 1\n---\nb: *missing\n").is_err());
         assert!(serde_saphyr::from_multiple::<serde::de::IgnoredAny>("--- # c\na: 1\n---\nb: 2\n").is_ok());
         assert!(serde_saphyr::from_multiple::<serde::de::IgnoredAny>("a: 1\n---#b\nc: 2\n").is_err());
+    }
+
+    #[test]
+    fn lookup_follows_keys_indexes_and_selectors() {
+        let values = serde_json::json!({"controller": {"image": {"tag": "1"}}, "sidecars": [{"name": "helper", "image": {"tag": "2"}}], "app.kubernetes.io/part": {"image": {"tag": "3"}}});
+        assert_eq!(lookup(&values, "controller.image.tag"), Some(&Value::String("1".into())));
+        assert_eq!(lookup(&values, "sidecars[name=helper].image").and_then(|image| image.get("tag")), Some(&Value::String("2".into())));
+        assert_eq!(lookup(&values, "sidecars[0].image.tag"), Some(&Value::String("2".into())));
+        assert_eq!(lookup(&values, "\"app.kubernetes.io/part\".image.tag"), Some(&Value::String("3".into())));
+        assert_eq!(lookup(&values, "sidecars[name=other].image"), None);
+        assert_eq!(lookup(&values, "sidecars[+]"), None);
+        assert_eq!(lookup(&values, ""), None);
     }
 }

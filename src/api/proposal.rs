@@ -46,6 +46,8 @@ pub struct ProposalSpec {
     pub candidate: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallbacks: Vec<Candidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_candidates: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -94,9 +96,11 @@ impl ProposalSpec {
     pub fn promoted(&self, name: &str) -> Option<ProposalSpec> {
         let candidates = self.candidates();
         let position = candidates.iter().position(|candidate| candidate.name == name).filter(|position| *position > 0)?;
+        let mut failed = self.failed_candidates.clone();
+        failed.extend(candidates.iter().take(position).map(|candidate| candidate.name.clone()).filter(|name| !self.failed_candidates.contains(name)));
         let mut rest = candidates.into_iter().skip(position);
         let top = rest.next()?;
-        Some(ProposalSpec { fallbacks: rest.collect(), ..self.with_candidate(&top) })
+        Some(ProposalSpec { fallbacks: rest.collect(), failed_candidates: failed, ..self.with_candidate(&top) })
     }
 }
 
@@ -145,6 +149,8 @@ pub struct ProposalStatus {
     pub diff: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<PullRequestRef>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub earlier_change: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
