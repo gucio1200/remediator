@@ -113,6 +113,10 @@ pub struct RemediationStatus {
     pub pull_request_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revert_pull_request: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refreshing: bool,
     #[serde(default)]
     pub rejected: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

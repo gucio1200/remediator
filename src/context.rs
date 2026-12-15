@@ -54,6 +54,7 @@ pub struct Settings {
     pub resync: Duration,
     pub metrics_port: u16,
     pub controllers: Vec<String>,
+    pub build: Option<String>,
 }
 
 const MIN_RESYNC_SECONDS: u64 = 60;
@@ -93,6 +94,7 @@ impl Settings {
             controllers: var("CONTROLLERS")
                 .map(|value| value.split(',').map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect())
                 .unwrap_or_default(),
+            build: var("BUILD"),
         })
     }
 
@@ -406,6 +408,7 @@ exit 1"#;
             resync: Duration::from_secs(900),
             metrics_port: 0,
             controllers: Vec::new(),
+            build: None,
         };
         let client = Client::try_from(kube::Config::new("http://127.0.0.1:9".parse().unwrap())).unwrap();
         Context::new(client, settings, Arc::new(Metrics::new()))
@@ -477,9 +480,11 @@ exit 1"#;
         let defaults = settings(&[]).unwrap();
         assert_eq!(defaults.metrics_port, 8080);
         assert_eq!(defaults.resync, Duration::from_secs(900));
-        let set = settings(&[("METRICS_PORT", " 9090 "), ("RESYNC_SECONDS", "60")]).unwrap();
+        assert_eq!(defaults.build, None);
+        let set = settings(&[("METRICS_PORT", " 9090 "), ("RESYNC_SECONDS", "60"), ("BUILD", "ghcr.io/example/remediator:abc1234")]).unwrap();
         assert_eq!(set.metrics_port, 9090);
         assert_eq!(set.resync, Duration::from_secs(60));
+        assert_eq!(set.build.as_deref(), Some("ghcr.io/example/remediator:abc1234"));
         for port in ["65536", "0", "-1", "http"] {
             let error = settings(&[("METRICS_PORT", port)]).unwrap_err();
             assert!(error.to_string().starts_with("METRICS_PORT must be a port from 1 to 65535"), "{error}");
