@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
+use axum::http::header::ACCEPT;
+use axum::http::{HeaderMap, HeaderValue};
 use chrono::Utc;
 use octocrab::models::pulls::PullRequest;
 use octocrab::models::repos::Object;
@@ -15,7 +17,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Checks, Draft, Forge, PullRequestState, PullState, Refused, Release};
+use super::{Checks, Draft, Forge, Merged, MergedFile, PullRequestState, PullState, Refused, Release};
 use crate::api::{PullRequestRef, RepositorySpec};
 use crate::context::Context;
 use crate::tools::repo::{self, Files};
@@ -29,6 +31,9 @@ const BACKOFF: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
 const PULL_PAGES: u32 = 10;
 const PULLS_PER_PAGE: u8 = 100;
+const FILE_PAGES: u32 = 30;
+const MAX_FILE: usize = 2 * 1024 * 1024;
+const RAW: &str = "application/vnd.github.raw";
 
 macro_rules! retried {
     ($action:expr, $call:expr) => {{
@@ -63,6 +68,14 @@ impl GitHub {
             Some(secret) => credentials(ctx, secret).await?,
             None => Credentials::Anonymous,
         };
+        GitHub::with(credentials, repository)
+    }
+
+    pub fn reading(repository: &RepositorySpec, token: Option<SecretString>) -> Result<GitHub> {
+        GitHub::with(token.map_or(Credentials::Anonymous, Credentials::Token), repository)
+    }
+
+    fn with(credentials: Credentials, repository: &RepositorySpec) -> Result<GitHub> {
         Ok(GitHub {
             client: client(credentials)?,
             owner: repository.owner.clone(),
@@ -153,6 +166,63 @@ impl GitHub {
             }
         }
         bail!("list the open pull requests: there are more than {} open pull requests", PULL_PAGES * u32::from(PULLS_PER_PAGE))
+    }
+
+    async fn merged_pulls(&self, branch: &str) -> Result<Vec<PullRequest>> {
+        let mut pulls = Vec::new();
+        for number in 1..=PULL_PAGES {
+            let mut page = retried!(
+                format!("list the merged pull requests of {branch}"),
+                self.client.pulls(&self.owner, &self.name).list().state(State::Closed).head(format!("{}:{branch}", self.owner)).per_page(PULLS_PER_PAGE).page(number).send()
+            )?;
+            pulls.append(&mut page.items);
+            if page.next.is_none() {
+                pulls.retain(|pull| pull.merged_at.is_some() && own_branch(pull.head.label.as_deref(), &pull.head.ref_field, &self.owner, branch));
+                pulls.sort_by_key(|pull| (pull.merged_at, pull.number));
+                return Ok(pulls);
+            }
+        }
+        bail!("list the merged pull requests of {branch}: there are more than {} closed pull requests", PULL_PAGES * u32::from(PULLS_PER_PAGE))
+    }
+
+    async fn changed_files(&self, number: u64) -> Result<Vec<ChangedFile>> {
+        let mut files = Vec::new();
+        for page in 1..=FILE_PAGES {
+            let query = [("per_page", PULLS_PER_PAGE.to_string()), ("page", page.to_string())];
+            let mut found: Vec<ChangedFile> = retried!(format!("list the files of PR #{number}"), self.client.get(self.route(&format!("pulls/{number}/files")), Some(&query[..])))?;
+            let last = found.len() < usize::from(PULLS_PER_PAGE);
+            files.append(&mut found);
+            if last {
+                return Ok(files);
+            }
+        }
+        bail!("list the files of PR #{number}: it changes more than {} files", FILE_PAGES * u32::from(PULLS_PER_PAGE))
+    }
+
+    async fn file_at(&self, path: &str, sha: &str) -> Result<String> {
+        let action = format!("read {path} at {sha}");
+        let route = format!("{}?ref={}", self.route(&format!("contents/{}", escaped(path))), escaped(sha));
+        let response = retried!(&action, async {
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT, HeaderValue::from_static(RAW));
+            let response = self.client._get_with_headers(route.as_str(), Some(headers)).await?;
+            octocrab::map_github_error(response).await
+        })?;
+        let bytes = axum::body::to_bytes(axum::body::Body::new(response.into_body()), MAX_FILE)
+            .await
+            .map_err(|error| anyhow!("{action}: the file could not be read: {error}"))?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| anyhow!("{action}: the file is not UTF-8 text"))
+    }
+
+    async fn merged_file(&self, pull: &PullRequest, changed: &ChangedFile) -> Result<MergedFile> {
+        let (number, path) = (pull.number, &changed.filename);
+        let patch = changed.patch.as_deref().with_context(|| format!("PR #{number} shows no diff of {path}"))?;
+        let after = match changed.status.as_str() {
+            "removed" => None,
+            _ => Some(self.file_at(path, &pull.head.sha).await?),
+        };
+        let before = unpatch(after.as_deref().unwrap_or_default(), patch).with_context(|| format!("the diff of {path} in PR #{number} does not match the file"))?;
+        Ok(MergedFile { path: path.clone(), before: (changed.status != "added").then_some(before), after })
     }
 
     async fn upsert_pull(&self, draft: &Draft, found: Option<PullRequest>) -> Result<PullRequest> {
@@ -361,11 +431,31 @@ impl Forge for GitHub {
         };
         comparison["behind_by"].as_u64().map(|behind| behind == 0).with_context(|| format!("GitHub did not compare {ancestor} with {sha}"))
     }
+
+    async fn merged(&self, branch: &str, paths: &[String]) -> Result<Vec<Merged>> {
+        let mut merged = Vec::new();
+        for pull in self.merged_pulls(branch).await? {
+            let mut files = Vec::new();
+            for changed in self.changed_files(pull.number).await?.iter().filter(|changed| paths.contains(&changed.filename)) {
+                files.push(self.merged_file(&pull, changed).await?);
+            }
+            merged.push(Merged { number: pull.number, merged_at: pull.merged_at.map(|at| at.to_string()).unwrap_or_default(), files });
+        }
+        Ok(merged)
+    }
 }
 
 #[derive(Deserialize)]
 struct Created {
     sha: String,
+}
+
+#[derive(Deserialize)]
+struct ChangedFile {
+    filename: String,
+    #[serde(default)]
+    status: String,
+    patch: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -557,6 +647,84 @@ fn operator_branch(label: Option<&str>, branch: &str, owner: &str, prefix: &str)
 
 fn reverts(label: Option<&str>, branch: &str, owner: &str, number: u64) -> bool {
     same_owner(label, owner) && branch.starts_with(&format!("revert-{number}-"))
+}
+
+fn own_branch(label: Option<&str>, branch: &str, owner: &str, wanted: &str) -> bool {
+    same_owner(label, owner) && branch == wanted && !branch.starts_with("revert-") && !branch.ends_with("-revert")
+}
+
+fn escaped(text: &str) -> String {
+    text.bytes()
+        .map(|byte| if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') { char::from(byte).to_string() } else { format!("%{byte:02X}") })
+        .collect()
+}
+
+fn span(text: &str) -> Option<(usize, usize)> {
+    match text.split_once(',') {
+        Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+        None => Some((text.parse().ok()?, 1)),
+    }
+}
+
+fn hunk(header: &str) -> Option<((usize, usize), (usize, usize))> {
+    let (ranges, _) = header.strip_prefix("@@ -")?.split_once(" @@")?;
+    let (old, new) = ranges.split_once(" +")?;
+    Some((span(old)?, span(new)?))
+}
+
+fn unpatch(after: &str, patch: &str) -> Option<String> {
+    let lines: Vec<&str> = after.lines().collect();
+    let mut before: Vec<&str> = Vec::new();
+    let mut next = 0;
+    let mut rows = patch.lines().peekable();
+    while let Some(header) = rows.next() {
+        let ((old_start, old_count), (new_start, new_count)) = hunk(header)?;
+        let at = if new_count == 0 { new_start } else { new_start.checked_sub(1)? };
+        if at < next || at > lines.len() {
+            return None;
+        }
+        before.extend_from_slice(&lines[next..at]);
+        next = at;
+        let starts = if old_count == 0 { old_start } else { old_start.checked_sub(1)? };
+        if before.len() != starts {
+            return None;
+        }
+        let (mut old_seen, mut new_seen) = (0, 0);
+        while let Some(row) = rows.next_if(|row| !row.starts_with("@@")) {
+            let mut characters = row.chars();
+            let mark = characters.next();
+            let text = characters.as_str();
+            match mark {
+                Some(' ') | None => {
+                    if lines.get(next) != Some(&text) {
+                        return None;
+                    }
+                    before.push(text);
+                    next += 1;
+                    old_seen += 1;
+                    new_seen += 1;
+                }
+                Some('+') => {
+                    if lines.get(next) != Some(&text) {
+                        return None;
+                    }
+                    next += 1;
+                    new_seen += 1;
+                }
+                Some('-') => {
+                    before.push(text);
+                    old_seen += 1;
+                }
+                Some('\\') => {}
+                Some(_) => return None,
+            }
+        }
+        if old_seen != old_count || new_seen != new_count {
+            return None;
+        }
+    }
+    before.extend_from_slice(&lines[next..]);
+    Some(if before.is_empty() { String::new() } else { format!("{}\n", before.join("\n")) })
 }
 
 fn run_result(status: &str, conclusion: Option<&str>) -> Checks {
@@ -816,5 +984,88 @@ mod tests {
         assert!(!reverts(Some("gucio1200:revert-55-remediation/sonarr-0a1b"), "revert-55-remediation/sonarr-0a1b", "gucio1200", 5));
         assert!(!reverts(Some("someone:revert-5-remediation/sonarr-0a1b"), "revert-5-remediation/sonarr-0a1b", "gucio1200", 5));
         assert!(!reverts(Some("gucio1200:remediation/sonarr-0a1b"), "remediation/sonarr-0a1b", "gucio1200", 5));
+    }
+
+    const BEFORE: &str = "kind: HelmRelease\nspec:\n  values:\n    webhook:\n      replicaCount: 1\n    cainjector:\n      replicaCount: 1\n    prometheus:\n      enabled: false\n";
+    const AFTER: &str = "kind: HelmRelease\nspec:\n  values:\n    webhook:\n      replicaCount: 1\n      containerSecurityContext:\n        runAsGroup: 1000\n    cainjector:\n      replicaCount: 1\n    prometheus:\n      enabled: true\n";
+    const PATCH: &str = "@@ -3,4 +3,6 @@ spec:\n   values:\n     webhook:\n       replicaCount: 1\n+      containerSecurityContext:\n+        runAsGroup: 1000\n     cainjector:\n@@ -8,2 +10,2 @@ spec:\n     prometheus:\n-      enabled: false\n+      enabled: true";
+
+    #[test]
+    fn diffs_are_undone_on_the_file_they_produced() {
+        assert_eq!(unpatch(AFTER, PATCH).as_deref(), Some(BEFORE));
+        assert_eq!(unpatch("a: 1\nb: 2\n", "@@ -0,0 +1,2 @@\n+a: 1\n+b: 2").as_deref(), Some(""));
+        assert_eq!(unpatch("", "@@ -1,2 +0,0 @@\n-a: 1\n-b: 2\n\\ No newline at end of file").as_deref(), Some("a: 1\nb: 2\n"));
+        assert_eq!(unpatch("a: 1\n\nc: 3\n", "@@ -1,3 +1,3 @@\n a: 1\n\n-c: 2\n+c: 3").as_deref(), Some("a: 1\n\nc: 2\n"));
+        assert_eq!(unpatch(&AFTER.replace("runAsGroup: 1000", "runAsGroup: 2000"), PATCH), None);
+        assert_eq!(unpatch(AFTER, &PATCH.replace("+3,6", "+3,7")), None);
+        assert_eq!(unpatch(AFTER, &PATCH.replace("-8,2", "-9,2")), None);
+        assert_eq!(unpatch(AFTER, "diff --git a/x b/x"), None);
+        assert_eq!(unpatch(AFTER, &PATCH.replace("@@ -8,2 +10,2 @@", "@@ -1,2 +1,2 @@")), None);
+    }
+
+    #[test]
+    fn only_merges_from_the_own_branch_count() {
+        assert!(own_branch(Some("gucio1200:remediation/app-0a1b"), "remediation/app-0a1b", "Gucio1200", "remediation/app-0a1b"));
+        assert!(!own_branch(Some("someone:remediation/app-0a1b"), "remediation/app-0a1b", "gucio1200", "remediation/app-0a1b"));
+        assert!(!own_branch(Some("gucio1200:remediation/app-0a1b-other"), "remediation/app-0a1b-other", "gucio1200", "remediation/app-0a1b"));
+        assert!(!own_branch(Some("gucio1200:revert-5-remediation/app-0a1b"), "revert-5-remediation/app-0a1b", "gucio1200", "revert-5-remediation/app-0a1b"));
+        assert!(!own_branch(Some("gucio1200:remediation/app-0a1b-revert"), "remediation/app-0a1b-revert", "gucio1200", "remediation/app-0a1b-revert"));
+        assert_eq!(escaped("k8s/apps/a b/values.yaml"), "k8s/apps/a%20b/values.yaml");
+    }
+
+    fn closed(number: u64, label: &str, merged: Option<&str>) -> Value {
+        let mut pull: Value = serde_json::from_str(&pull_json(number)).unwrap();
+        let branch = label.split_once(':').map_or(label, |(_, branch)| branch);
+        pull["head"] = json!({"label": label, "ref": branch, "sha": format!("head{number}")});
+        pull["state"] = json!("closed");
+        pull["merged_at"] = json!(merged);
+        pull
+    }
+
+    #[tokio::test]
+    async fn merged_pull_requests_of_the_branch_bring_their_files_before_and_after() {
+        use crate::tools::endpoint::tests::reply;
+        let json = [("content-type", "application/json")];
+        let pulls = json!([
+            closed(9, "o:remediation/app", Some("2026-12-15T00:40:00Z")),
+            closed(7, "o:remediation/app", Some("2026-12-15T00:30:00Z")),
+            closed(8, "o:remediation/app", None),
+            closed(6, "someone:remediation/app", Some("2026-12-15T00:20:00Z")),
+            closed(5, "o:revert-7-remediation/app", Some("2026-12-15T00:50:00Z")),
+        ]);
+        let files = json!([
+            {"filename": "k8s/app/helmrelease.yaml", "status": "modified", "patch": PATCH},
+            {"filename": "k8s/app/kustomization.yaml", "status": "modified", "patch": "@@ -1 +1 @@\n-a\n+b"},
+        ]);
+        let (github, requests) = recording(vec![
+            reply("200 OK", &json, &pulls.to_string()),
+            reply("200 OK", &json, &files.to_string()),
+            reply("200 OK", &[("content-type", "text/plain")], AFTER),
+            reply("200 OK", &json, "[]"),
+        ])
+        .await;
+        let merged = github.merged("remediation/app", &["k8s/app/helmrelease.yaml".to_string()]).await.unwrap();
+        let file = MergedFile { path: "k8s/app/helmrelease.yaml".into(), before: Some(BEFORE.into()), after: Some(AFTER.into()) };
+        assert_eq!(
+            merged,
+            vec![
+                Merged { number: 7, merged_at: "2026-12-15T00:30:00Z".into(), files: vec![file] },
+                Merged { number: 9, merged_at: "2026-12-15T00:40:00Z".into(), files: Vec::new() },
+            ]
+        );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec!["GET /repos/o/n/pulls", "GET /repos/o/n/pulls/7/files", "GET /repos/o/n/contents/k8s/app/helmrelease.yaml", "GET /repos/o/n/pulls/9/files"]
+        );
+
+        let changed = AFTER.replace("runAsGroup: 1000", "runAsGroup: 2000");
+        let github = forge(vec![
+            reply("200 OK", &json, &json!([closed(7, "o:remediation/app", Some("2026-12-15T00:30:00Z"))]).to_string()),
+            reply("200 OK", &json, &files.to_string()),
+            reply("200 OK", &[("content-type", "text/plain")], &changed),
+        ])
+        .await;
+        let error = github.merged("remediation/app", &["k8s/app/helmrelease.yaml".to_string()]).await.unwrap_err();
+        assert_eq!(format!("{error:#}"), "the diff of k8s/app/helmrelease.yaml in PR #7 does not match the file");
     }
 }

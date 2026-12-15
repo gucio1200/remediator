@@ -5,6 +5,7 @@ use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
+use super::provenance::Owned;
 use super::{DEFAULT_CAPABILITIES, Node, SETUID_TOOLS, SYSTEM_PATHS, parse_documents, reaches_api, under};
 use crate::api::{AllowedKey, ChartRef, KeyScope, ValueChange};
 use crate::modules::platforms::flux::{Release, clip, dotted, pointer};
@@ -16,6 +17,7 @@ use crate::tools::repo::Files;
 use crate::tools::{schema, trial, yamledit};
 
 pub const POST_RENDERERS: &str = "spec.postRenderers[+]";
+pub const CORRECTION: &str = "correction of PR #";
 const MAX_PROBES: usize = 60;
 const MAX_DEPTH: usize = 12;
 const MAX_VISITS: usize = 20_000;
@@ -38,6 +40,8 @@ const MAX_ID: u32 = 2_147_483_647;
 const USER_LIMIT: usize = 32;
 const ERROR_LIMIT: usize = 200;
 const LATEST: &str = "latest";
+const ID_FIELDS: [&str; 3] = ["runAsUser", "runAsGroup", "fsGroup"];
+const FS_GROUP: &str = "fsGroup";
 const CONTEXT_FIELDS: [&str; 19] = [
     "allowPrivilegeEscalation",
     "appArmorProfile",
@@ -257,6 +261,7 @@ pub struct Subject<'a> {
     pub seccomp_default: bool,
     pub trial: bool,
     pub images: &'a dyn Images,
+    pub owned: &'a [Owned],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -272,12 +277,26 @@ pub struct Fixed {
     pub check: Check,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Correction {
+    pub pull: u64,
+    pub file: String,
+    pub key: String,
+    pub from: String,
+    pub to: u32,
+}
+
+pub fn corrected_pull(change: &ValueChange) -> Option<u64> {
+    change.reason.strip_prefix(CORRECTION)?.parse().ok()
+}
+
 #[derive(Debug, Default)]
 pub struct Audit {
     pub workloads: Vec<String>,
     pub gaps: Vec<Found>,
     pub fixed: Vec<Fixed>,
     pub changes: Vec<ValueChange>,
+    pub corrections: Vec<Correction>,
     pub concerns: Vec<String>,
     pub notes: Vec<String>,
     pub allowed: Vec<AllowedKey>,
@@ -513,6 +532,7 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
             }
         }
     }
+    let corrected = corrections(&renderer, subject, &mut audit).await;
     let mut merged = chart.defaults().clone();
     merge(&mut merged, &loaded.values);
     let persistence = persistence_probe(&mut renderer, &loaded.values, &baseline, chart.defaults()).await;
@@ -544,7 +564,7 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
     }
     audit.waiting = plan.waiting.iter().any(|slot| in_scope(&slot.0));
     audit.allowed = allowed_keys(subject, &probes, persistence.then(|| spot(subject, &[PERSISTENCE.to_string()])), &ids);
-    let context = Context { subject, plan: &plan, probes: &probes, baseline: &baseline, merged: &merged, persistence };
+    let context = Context { subject, plan: &plan, probes: &probes, baseline: &baseline, merged: &merged, persistence, corrected: &corrected.leaves };
     let mut accepted = Bundle::default();
     let mut current: Option<Rendered> = None;
     let mut leftovers = Leftovers::new();
@@ -592,11 +612,191 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
             }
         }
     }
+    if !corrected.bundle.changes.is_empty() {
+        let trial = accepted.merged(&corrected.bundle);
+        match verify(&renderer, &context, &trial).await {
+            Ok(_) => {
+                accepted = trial;
+                audit.corrections = corrected.found;
+            }
+            Err(violations) => {
+                for violation in violations {
+                    audit.concern(violation);
+                }
+            }
+        }
+    }
     accepted.fixed.sort();
     accepted.fixed.dedup();
     audit.changes = accepted.changes;
     audit.fixed = accepted.fixed;
     Ok(audit)
+}
+
+#[derive(Default)]
+struct Corrected {
+    bundle: Bundle,
+    leaves: BTreeMap<(String, String), String>,
+    found: Vec<Correction>,
+}
+
+async fn corrections(renderer: &Renderer<'_>, subject: &Subject<'_>, audit: &mut Audit) -> Corrected {
+    let mut corrected = Corrected::default();
+    let own: Vec<&Owned> = subject.owned.iter().filter(|owned| id_field(owned).is_some() && current(subject.release, owned) == Some(&owned.value)).collect();
+    if own.is_empty() {
+        return corrected;
+    }
+    let bare = match renderer.rendered(&restored(subject.release, &own, None), &[]).await {
+        Ok(bare) => bare,
+        Err(error) => {
+            audit.notes.push(format!("No run-as id an earlier pull request set is corrected because the chart could not be rendered without them: {}", clip(&format!("{error:#}"), ERROR_LIMIT)));
+            return corrected;
+        }
+    };
+    let ids = derive_ids(&bare, subject.images).await;
+    for (index, owned) in own.iter().enumerate() {
+        let field = id_field(owned).unwrap_or_default();
+        let spot = owned_spot(subject, owned);
+        let from = scalar(&owned.value);
+        let shown = spot.key.strip_prefix("spec.values.").unwrap_or(&spot.key).to_string();
+        let kept = |reason: String| format!("{shown} keeps {from}, which PR #{} set, because {reason}", owned.pull);
+        let alone = match renderer.rendered(&restored(subject.release, &own, Some(index)), &[]).await {
+            Ok(alone) => alone,
+            Err(error) => {
+                audit.notes.push(kept(format!("the chart could not be rendered with it alone: {}", clip(&format!("{error:#}"), ERROR_LIMIT))));
+                continue;
+            }
+        };
+        let Some(Reach { slots, leaves }) = id_slots(&bare, &alone, field) else {
+            audit.notes.push(kept(format!("it changes more than {field}")));
+            continue;
+        };
+        if slots.iter().any(|slot| subject.scope.is_some_and(|scope| scope != slot.0)) {
+            continue;
+        }
+        if slots.is_empty() {
+            audit.notes.push(kept("no container takes its value".into()));
+            continue;
+        }
+        let Some(id) = common_id(&ids, &slots) else {
+            audit.notes.push(kept(missing_id(&ids, &slots)));
+            continue;
+        };
+        let value = id.to_string();
+        if from == value {
+            continue;
+        }
+        corrected.leaves.extend(leaves.into_iter().map(|leaf| (leaf, value.clone())));
+        corrected.bundle.push(ValueChange { file: spot.file.clone(), document: spot.document.clone(), key: spot.key.clone(), value, reason: format!("{CORRECTION}{}", owned.pull) });
+        corrected.found.push(Correction { pull: owned.pull, file: spot.file, key: spot.key, from, to: id });
+    }
+    corrected
+}
+
+fn id_field(owned: &Owned) -> Option<&'static str> {
+    let field = ID_FIELDS.into_iter().find(|field| owned.path.last().is_some_and(|last| last == field))?;
+    numeric(&scalar(&owned.value)).map(|_| field)
+}
+
+fn scalar(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn current<'r>(release: &'r Release, owned: &Owned) -> Option<&'r Value> {
+    release.sources.iter().rev().find(|source| source.path == owned.file)?.values.pointer(&pointer(&owned.path))
+}
+
+fn restored(release: &Release, own: &[&Owned], keep: Option<usize>) -> Value {
+    let mut merged = Value::Object(Map::new());
+    for source in &release.sources {
+        let mut values = source.values.clone();
+        for (_, owned) in own.iter().enumerate().filter(|(index, owned)| keep != Some(*index) && owned.file == source.path) {
+            match &owned.before {
+                Some(before) => set_at(&mut values, &owned.path, before.clone()),
+                None => remove_at(&mut values, &owned.path),
+            }
+        }
+        merge(&mut merged, &values);
+    }
+    merged
+}
+
+fn remove_at(values: &mut Value, path: &[String]) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
+    if let Some(Value::Object(map)) = parents.iter().try_fold(values, |node, step| node.get_mut(step.as_str())) {
+        map.remove(last);
+    }
+}
+
+fn owned_spot(subject: &Subject<'_>, owned: &Owned) -> Spot {
+    if owned.file == subject.release.overrides {
+        Spot { file: owned.file.clone(), document: subject.document.clone(), key: format!("spec.values.{}", dotted(&owned.path)) }
+    } else {
+        Spot { file: owned.file.clone(), document: None, key: dotted(&owned.path) }
+    }
+}
+
+fn id_value(field: &str, posture: &Posture) -> Option<i64> {
+    if field == "runAsUser" { posture.run_as_user } else { posture.run_as_group }
+}
+
+struct Reach {
+    slots: BTreeSet<Slot>,
+    leaves: BTreeSet<(String, String)>,
+}
+
+fn id_slots(bare: &Rendered, alone: &Rendered, field: &str) -> Option<Reach> {
+    let before: BTreeSet<String> = bare.workloads.iter().map(Workload::key).collect();
+    let after: BTreeSet<String> = alone.workloads.iter().map(Workload::key).collect();
+    if before != after {
+        return None;
+    }
+    let pod_leaf = format!("pod.securityContext.{field}");
+    let container_leaf = |leaf: &str| leaf.strip_prefix("container.").and_then(|rest| rest.strip_suffix(&format!(".securityContext.{field}"))).is_some_and(|name| !name.contains('.'));
+    let mut slots = BTreeSet::new();
+    let mut leaves = BTreeSet::new();
+    for old in &bare.workloads {
+        let key = old.key();
+        let new = alone.workload(&key)?;
+        let old_leaves = old.signature(&bare.accounts);
+        let new_leaves = new.signature(&alone.accounts);
+        if !stray(old, new, &old_leaves, &new_leaves).is_empty() {
+            return None;
+        }
+        let names: BTreeSet<&String> = old_leaves.keys().chain(new_leaves.keys()).collect();
+        for leaf in names.into_iter().filter(|leaf| old_leaves.get(*leaf) != new_leaves.get(*leaf)) {
+            if *leaf != pod_leaf && !container_leaf(leaf) {
+                return None;
+            }
+            leaves.insert((key.clone(), leaf.clone()));
+        }
+        for container in old.containers() {
+            let reached = if field == FS_GROUP {
+                old_leaves.get(&pod_leaf) != new_leaves.get(&pod_leaf)
+            } else {
+                id_value(field, &posture::posture(&old.pod, container.spec)) != id_value(field, &new.posture(&container.name)?)
+            };
+            if reached {
+                slots.insert((key.clone(), Some(container.name.clone())));
+            }
+        }
+    }
+    Some(Reach { slots, leaves })
+}
+
+fn missing_id(ids: &BTreeMap<Slot, Ids>, slots: &BTreeSet<Slot>) -> String {
+    for slot in slots {
+        if let Some(Ids::Nothing(reason)) = ids.get(slot) {
+            let who = slot.1.as_deref().map_or_else(|| slot.0.clone(), |name| format!("{name} in {}", slot.0));
+            return format!("the evidence gives no id for {who}: {reason}");
+        }
+    }
+    "the containers it reaches have different ids".into()
 }
 
 fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, api: Option<&[String]>, seccomp_default: bool, tried: bool) -> Plan {
@@ -1389,6 +1589,7 @@ struct Context<'a> {
     baseline: &'a Rendered,
     merged: &'a Value,
     persistence: bool,
+    corrected: &'a BTreeMap<(String, String), String>,
 }
 
 impl Context<'_> {
@@ -1719,7 +1920,8 @@ async fn verify(renderer: &Renderer<'_>, context: &Context<'_>, bundle: &Bundle)
         }
         let names: BTreeSet<&String> = old_leaves.keys().chain(new_leaves.keys()).collect();
         for leaf in names.into_iter().filter(|leaf| old_leaves.get(*leaf) != new_leaves.get(*leaf)) {
-            if !expected(leaf) && !benign(leaf, old_leaves.get(leaf), new_leaves.get(leaf), &new_leaves) {
+            let corrected = context.corrected.get(&(key.clone(), leaf.clone())).is_some_and(|id| new_leaves.get(leaf) == Some(id));
+            if !expected(leaf) && !benign(leaf, old_leaves.get(leaf), new_leaves.get(leaf), &new_leaves) && !corrected {
                 violations.push(format!("the proposed change also changes {leaf} of {key}"));
             }
         }
@@ -1797,6 +1999,7 @@ mod tests {
     use super::*;
     use crate::api::RemediationOption;
     use crate::modules::analysts::prompt;
+    use crate::modules::forges::{Merged, MergedFile};
     use crate::modules::platforms::flux::flux_release;
 
     type Template = dyn Fn(&Value) -> Result<Vec<Value>> + Send + Sync;
@@ -1934,7 +2137,23 @@ mod tests {
     }
 
     async fn examined(chart: &Fake, files: &Files, name: &str, evidence: &RuntimeEvidence, patching: Patching, seccomp_default: bool, images: &dyn Images) -> Audit {
-        let live = json!({"metadata": {"name": name, "namespace": "apps"}});
+        set_up(chart, files, name, Setup { evidence, patching, seccomp_default, images, owned: &[] }).await
+    }
+
+    struct Setup<'s> {
+        evidence: &'s RuntimeEvidence,
+        patching: Patching,
+        seccomp_default: bool,
+        images: &'s dyn Images,
+        owned: &'s [Owned],
+    }
+
+    fn live(name: &str) -> Value {
+        json!({"metadata": {"name": name, "namespace": "apps"}})
+    }
+
+    async fn set_up(chart: &Fake, files: &Files, name: &str, setup: Setup<'_>) -> Audit {
+        let live = live(name);
         let release = flux_release(files, None, &live).expect("the release resolves").release;
         let reload = |files: &Files| flux_release(files, None, &live).map(|found| Loaded { values: found.release.merged(), renderers: Vec::new() });
         let addresses = vec!["api-address".to_string()];
@@ -1944,13 +2163,14 @@ mod tests {
             document: None,
             reload: &reload,
             live_renderers: Some(&[]),
-            patching,
-            evidence,
+            patching: setup.patching,
+            evidence: setup.evidence,
             api_addresses: Some(&addresses),
             scope: None,
-            seccomp_default,
+            seccomp_default: setup.seccomp_default,
             trial: true,
-            images,
+            images: setup.images,
+            owned: setup.owned,
         };
         audit(chart, &subject).await.expect("the audit runs")
     }
@@ -2386,6 +2606,125 @@ mod tests {
         let found = examined(&single(json!({"allowPrivilegeEscalation": false})), &release_file("unknown", "    replicas: 1\n"), "unknown", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &Users::default()).await;
         assert_eq!(ids_of(&found), vec![("spec.values.securityContext".to_string(), None)]);
         assert_eq!(found.notes, vec!["app in Deployment/single: no runAsUser, runAsGroup or fsGroup is proposed because its image config could not be read: example:1 is not in this test registry".to_string()]);
+    }
+
+    const CERT_MANAGER_VALUES: &str = "    installCRDs: true\n    webhook:\n      containerSecurityContext:\n        runAsGroup: 1000\n    cainjector:\n      containerSecurityContext:\n        runAsGroup: 1000\n    containerSecurityContext:\n      runAsGroup: 1000\n    startupapicheck:\n      containerSecurityContext:\n        runAsGroup: 1000\n";
+    const CERT_MANAGER_KEYS: [&str; 4] = ["webhook.containerSecurityContext.runAsGroup", "cainjector.containerSecurityContext.runAsGroup", "containerSecurityContext.runAsGroup", "startupapicheck.containerSecurityContext.runAsGroup"];
+
+    fn cert_manager_users(user: &str) -> Users {
+        let images: Vec<String> = ["controller", "webhook", "cainjector", "startupapicheck"].iter().map(|part| format!("quay.io/jetstack/cert-manager-{part}:v1.21.3")).collect();
+        Users::of(&images.iter().map(|image| (image.as_str(), user)).collect::<Vec<_>>())
+    }
+
+    fn owned_by(pull: u64, keys: &[&str], value: Value) -> Vec<Owned> {
+        keys.iter().map(|key| Owned { pull, file: RELEASE_FILE.into(), path: key.split('.').map(String::from).collect(), value: value.clone(), before: None }).collect()
+    }
+
+    async fn corrected(chart: &Fake, files: &Files, name: &str, images: &dyn Images, owned: &[Owned]) -> Audit {
+        set_up(chart, files, name, Setup { evidence: &RuntimeEvidence::new(), patching: Patching::Refused("patches are off".into()), seccomp_default: false, images, owned }).await
+    }
+
+    #[tokio::test]
+    async fn own_run_as_groups_are_corrected_to_the_id_of_the_image_user() {
+        let files = release_file("cert-manager", CERT_MANAGER_VALUES);
+        let owned = owned_by(5077, &CERT_MANAGER_KEYS, json!(1000));
+        let found = corrected(&cert_manager(), &files, "cert-manager", &cert_manager_users("65532"), &owned).await;
+        let expected: Vec<Correction> = CERT_MANAGER_KEYS
+            .iter()
+            .map(|key| Correction { pull: 5077, file: RELEASE_FILE.into(), key: format!("spec.values.{key}"), from: "1000".into(), to: 65532 })
+            .collect();
+        assert_eq!(found.corrections.len(), 4, "{:?} {:?} {:?}", found.corrections, found.notes, found.concerns);
+        for correction in &expected {
+            assert!(found.corrections.contains(correction), "{correction:?}: {:?}", found.corrections);
+        }
+        assert!(found.concerns.is_empty(), "{:?}", found.concerns);
+        let labels: BTreeSet<(String, String, String)> = found.changes.iter().map(|change| (change.key.clone(), change.value.clone(), change.reason.clone())).collect();
+        let wanted: BTreeSet<(String, String, String)> = CERT_MANAGER_KEYS.iter().map(|key| (format!("spec.values.{key}"), "65532".to_string(), "correction of PR #5077".to_string())).collect();
+        assert_eq!(labels, wanted);
+        let option = super::super::audit_options("cert-manager", &found).into_iter().find(|option| !option.requires_analyst).expect("a deterministic option");
+        assert_eq!(option.id, "harden:corrected-ids");
+        assert!(option.notes.contains(&"Sets webhook.containerSecurityContext.runAsGroup from 1000 to 65532, the id its evidence gives, as a correction of PR #5077".to_string()), "{:?}", option.notes);
+        let (title, body) = super::super::preview("cert-manager", &option).expect("the correction renders");
+        assert_eq!(title, "Correct the run-as ids of cert-manager");
+        assert!(body.starts_with("Issue:\n- PR #5077 set run-as ids for cert-manager that differ from the ids its evidence gives\n\nSolution:\n- Set `"), "{body}");
+        assert!(body.ends_with("to `65532` as a correction of PR #5077"), "{body}");
+        for key in CERT_MANAGER_KEYS {
+            assert!(body.contains(&format!("`{key}`")), "{key}: {body}");
+        }
+        let mut written = files.clone();
+        for change in &found.changes {
+            let content = yamledit::set(&written[&change.file], change.document.as_deref(), &change.key, &change.value).expect("the correction is written");
+            written.insert(change.file.clone(), content);
+        }
+        assert_eq!(written[RELEASE_FILE].matches("runAsGroup: 65532").count(), 4, "{}", written[RELEASE_FILE]);
+        assert!(!written[RELEASE_FILE].contains("1000"), "{}", written[RELEASE_FILE]);
+    }
+
+    #[tokio::test]
+    async fn a_rendered_run_as_user_corrects_the_own_group_of_toolhive_operator() {
+        let defaults = json!({"operator": {
+            "podSecurityContext": {"runAsNonRoot": true},
+            "containerSecurityContext": {"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": true, "runAsNonRoot": true, "runAsUser": 1000, "seccompProfile": {"type": RUNTIME_DEFAULT}},
+        }});
+        let chart = charted(
+            defaults,
+            vec![Part {
+                kind: "Deployment",
+                name: "toolhive-operator",
+                pod: "operator.podSecurityContext",
+                containers: vec![("containers", "manager", "ghcr.io/stacklok/toolhive/operator:v0.80.0", "operator.containerSecurityContext")],
+            }],
+        );
+        let before = "    operator:\n      replicaCount: 1\n";
+        let after = "    operator:\n      replicaCount: 1\n      containerSecurityContext:\n        runAsGroup: 65532\n        allowPrivilegeEscalation: false\n        capabilities:\n          drop:\n            - ALL\n        seccompProfile:\n          type: RuntimeDefault\n";
+        let files = release_file("toolhive-operator", after);
+        let release = flux_release(&files, None, &live("toolhive-operator")).expect("the release resolves").release;
+        let merged = Merged { number: 5076, merged_at: "2026-12-15T00:34:16+00:00".into(), files: vec![MergedFile { path: RELEASE_FILE.into(), before: Some(release_file("toolhive-operator", before)[RELEASE_FILE].clone()), after: Some(files[RELEASE_FILE].clone()) }] };
+        let owned = super::super::provenance::owned(&release, &[merged]);
+        assert_eq!(owned.len(), 4, "{owned:?}");
+        let users = Users::of(&[("ghcr.io/stacklok/toolhive/operator:v0.80.0", "65532")]);
+        let found = corrected(&chart, &files, "toolhive-operator", &users, &owned).await;
+        assert_eq!(found.corrections, vec![Correction { pull: 5076, file: RELEASE_FILE.into(), key: "spec.values.operator.containerSecurityContext.runAsGroup".into(), from: "65532".into(), to: 1000 }]);
+        assert_eq!(changes(&found), [("spec.values.operator.containerSecurityContext.runAsGroup".to_string(), "1000".to_string())].into());
+        assert!(users.asked().is_empty(), "{:?}", users.asked());
+    }
+
+    #[tokio::test]
+    async fn ids_the_owner_set_or_changed_stay() {
+        let files = release_file("cert-manager", CERT_MANAGER_VALUES);
+        let users = cert_manager_users("65532");
+        let found = corrected(&cert_manager(), &files, "cert-manager", &users, &[]).await;
+        assert!(found.corrections.is_empty() && found.changes.is_empty(), "{:?}", found.changes);
+        assert!(users.asked().is_empty(), "{:?}", users.asked());
+        let changed = owned_by(5077, &CERT_MANAGER_KEYS, json!(2000));
+        let found = corrected(&cert_manager(), &files, "cert-manager", &users, &changed).await;
+        assert!(found.corrections.is_empty() && found.changes.is_empty(), "{:?}", found.changes);
+        let elsewhere = owned_by(5077, &["webhook.replicaCount", "webhook.securityContext.runAsGroup"], json!(1000));
+        let found = corrected(&cert_manager(), &files, "cert-manager", &users, &elsewhere).await;
+        assert!(found.corrections.is_empty() && found.changes.is_empty(), "{:?}", found.changes);
+        assert!(found.notes.is_empty(), "{:?}", found.notes);
+        let right = owned_by(5077, &CERT_MANAGER_KEYS, json!(65532));
+        let files = release_file("cert-manager", &CERT_MANAGER_VALUES.replace("1000", "65532"));
+        let found = corrected(&cert_manager(), &files, "cert-manager", &users, &right).await;
+        assert!(found.corrections.is_empty() && found.changes.is_empty(), "{:?}", found.changes);
+        assert!(found.notes.is_empty(), "{:?}", found.notes);
+    }
+
+    #[tokio::test]
+    async fn no_evidence_means_no_correction() {
+        let files = release_file("cert-manager", CERT_MANAGER_VALUES);
+        let owned = owned_by(5077, &CERT_MANAGER_KEYS, json!(1000));
+        let found = corrected(&cert_manager(), &files, "cert-manager", &cert_manager_users("nonroot"), &owned).await;
+        assert!(found.corrections.is_empty() && found.changes.is_empty(), "{:?}", found.changes);
+        assert!(
+            found.notes.contains(&"webhook.containerSecurityContext.runAsGroup keeps 1000, which PR #5077 set, because the evidence gives no id for cert-manager-webhook in Deployment/cert-manager-webhook: its image sets USER nonroot, which is not a numeric user and group".to_string()),
+            "{:?}",
+            found.notes
+        );
+        let found = corrected(&cert_manager(), &files, "cert-manager", &Users::default(), &owned).await;
+        assert!(found.corrections.is_empty() && found.changes.is_empty(), "{:?}", found.changes);
+        assert_eq!(found.notes.len(), 4, "{:?}", found.notes);
+        assert!(found.notes.iter().all(|note| note.contains("its image config could not be read")), "{:?}", found.notes);
     }
 
     #[test]
