@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
         Some("audit") => audit(&args[1..]).await,
         Some("patch-image") => tools::copa::run(&args[1..]).await,
         _ => bail!(
-            "usage: remediator <run | crds | plan --image REF --repo DIR [--prefix k8s/] [--patched-prefix PREFIX] | audit --repo DIR --release NAMESPACE/NAME... [--prefix k8s/] [--cluster] [--seccomp-default] | patch-image --image REF@DIGEST --target REF:TAG [--platform OS/ARCH] [--source URL] [--key FILE]>"
+            "usage: remediator <run | crds | plan --image REF --repo DIR [--prefix k8s/] [--patched-prefix PREFIX] | audit --repo DIR --release NAMESPACE/NAME... [--prefix k8s/] [--cluster] [--seccomp-default] [--github OWNER/NAME [--branch-prefix remediation/]] | patch-image --image REF@DIGEST --target REF:TAG [--platform OS/ARCH] [--source URL] [--key FILE]>"
         ),
     }
 }
@@ -129,6 +129,16 @@ async fn audit(args: &[String]) -> Result<()> {
         Some(client) => hardening::api_server_addresses(client).await.ok(),
         None => None,
     };
+    let forge = match option("--github") {
+        Some(repository) => {
+            let (owner, name) = repository.split_once('/').context("--github takes OWNER/NAME")?;
+            let branch_prefix = option("--branch-prefix").unwrap_or_else(|| "remediation/".into());
+            let spec = api::RepositorySpec { provider: "github".into(), owner: owner.into(), name: name.into(), branch_prefix, ..api::RepositorySpec::default() };
+            let token = std::env::var("GITHUB_TOKEN").ok().filter(|token| !token.trim().is_empty()).map(|token| secrecy::SecretString::from(token.trim()));
+            Some((modules::forges::reading(&spec, token)?, spec.branch_prefix))
+        }
+        None => None,
+    };
     for release in releases {
         let (namespace, name) = release.split_once('/').context("--release takes NAMESPACE/NAME")?;
         let key = flux::Key::new(namespace, name);
@@ -154,8 +164,28 @@ async fn audit(args: &[String]) -> Result<()> {
                 println!("evidence  {workload} {container} complete={} syscalls={} writes={} capabilities={}", found.complete, found.syscalls.len(), found.writes.len(), found.capabilities.len());
             }
         }
-        let seccomp_default = args.iter().any(|arg| arg == "--seccomp-default");
-        let found = match hardening::audit_release(&resolved, &files, &evidence, addresses.as_deref(), None, seccomp_default, true).await {
+        let merged = match &forge {
+            Some((forge, prefix)) => {
+                let branch = format!("{prefix}{}", api::Target::release(resolved.found.release.owner.clone()).slug());
+                let paths: Vec<String> = resolved.found.release.sources.iter().map(|source| source.path.clone()).collect();
+                match forge.merged(&branch, &paths).await {
+                    Ok(merged) => {
+                        println!("branch    {branch} merged={}", merged.len());
+                        merged
+                    }
+                    Err(error) => {
+                        println!("unread    {branch}: {error:#}");
+                        Vec::new()
+                    }
+                }
+            }
+            None => Vec::new(),
+        };
+        for owned in hardening::provenance::owned(&resolved.found.release, &merged) {
+            println!("owned     PR #{} {} {} = {}", owned.pull, owned.file, modules::platforms::flux::dotted(&owned.path), owned.value);
+        }
+        let mode = hardening::Mode { seccomp_default: args.iter().any(|arg| arg == "--seccomp-default"), trial: true };
+        let found = match hardening::audit_release(&resolved, &files, &evidence, addresses.as_deref(), None, mode, &merged).await {
             Ok(found) => found,
             Err(error) => {
                 println!("failed    {error:#}");
@@ -170,6 +200,9 @@ async fn audit(args: &[String]) -> Result<()> {
         }
         for change in &found.changes {
             println!("change    {} [{}] {} = {}", change.file, change.document.as_deref().unwrap_or("-"), change.key, change.value);
+        }
+        for correction in &found.corrections {
+            println!("correct   {} {} {} -> {} (PR #{})", correction.file, correction.key, correction.from, correction.to, correction.pull);
         }
         for allowed in &found.allowed {
             let id = allowed.run_as_id.map(|id| format!(" runAsId={id}")).unwrap_or_default();
