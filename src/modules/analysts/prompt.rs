@@ -99,12 +99,24 @@ pub fn validate(mut decision: Decision, research: &Research, policy: &Remediatio
         option.action
     );
     check_changes(&decision, option, research)?;
+    if unprivileged(research) && !decision.changes.is_empty() {
+        decision.changes.retain(|change| !keeps_unprivileged(change));
+        ensure!(!decision.changes.is_empty(), "the answer only sets privileged to false, but nothing here runs privileged");
+    }
     let limit = policy.spec.limits.exception_max_days;
     if let Some(days) = decision.exception_days {
         ensure!(days <= limit, "the answer asks for an exception of {days} days, the policy allows at most {limit}");
     }
     decision.summary = clip(&decision.summary.split_whitespace().collect::<Vec<_>>().join(" "), SUMMARY_LIMIT);
     Ok(decision)
+}
+
+fn unprivileged(research: &Research) -> bool {
+    research.status.as_ref().and_then(|status| status.evidence.workload.as_ref()).is_some_and(|workload| !workload.privileged)
+}
+
+fn keeps_unprivileged(change: &ValueChange) -> bool {
+    change.key.rsplit('.').next() == Some("privileged") && change.value.trim() == "false"
 }
 
 fn check_changes(decision: &Decision, option: &RemediationOption, research: &Research) -> anyhow::Result<()> {
@@ -445,6 +457,7 @@ fn system(policy: &RemediationPolicy) -> String {
         format!("- Only an option with requiresAnalyst takes changes: propose concrete changes limited to that option's files, which must be location paths, at most {MAX_CHANGES} of them. key is a dot path such as spec.values.securityContext.runAsNonRoot, with [N] for a list item by position, [name=x] for the list item named x and a trailing [+] to append to a list. value is the new YAML value as text, at most {MAX_VALUE} characters. document is null unless the option's own changes name one. Every other option gets an empty changes list."),
         "- When the chosen option lists its own changes and no allowedKeys, use only those changes and copy each one you keep with its file, document, key and value unchanged.".to_string(),
         "- When the chosen option lists allowedKeys, a render of the chart proved that each of those keys controls a setting. Keep any of the option's own changes unchanged and add changes only below an allowed key, in its file and document: below a ContainerSecurityContext key allowPrivilegeEscalation false, privileged false, readOnlyRootFilesystem true, runAsNonRoot true, runAsUser and runAsGroup the key's runAsId, seccompProfile.type RuntimeDefault, capabilities.drop a list that contains ALL, capabilities.add [] and enabled true; below a PodSecurityContext key runAsNonRoot true, runAsUser, runAsGroup and fsGroup the key's runAsId, seccompProfile.type RuntimeDefault and enabled true; below a CommonSecurityContext key, which the chart copies into both the pod and its containers, the same without fsGroup; a PodField key itself false; below a Persistence key <name>.type emptyDir and the mount fields below; below a NetworkPolicy key enabled true. runAsId comes from the rendered runAsUser or the numeric USER of the image; a key without runAsId takes no runAsUser, runAsGroup or fsGroup, and the notes say why. Set readOnlyRootFilesystem, capabilities and seccompProfile only where the runtime facts and the notes show the workload does not need what they take away.".to_string(),
+        "- The notes of an option with allowedKeys name the settings that are still open. A setting they do not name is already in place or is the default, so never propose it, except a persistence or enabled change that an open setting needs. When every open setting is too risky to change now, choose Wait.".to_string(),
         "- Otherwise change only these settings and only to these values: securityContext allowPrivilegeEscalation false, privileged false, readOnlyRootFilesystem true, runAsNonRoot true, capabilities.drop a list that contains ALL or one capability name appended with [+], capabilities.add [], seccompProfile.type RuntimeDefault; automountServiceAccountToken, hostNetwork, hostPID and hostIPC false; persistence.<name>.type emptyDir and, for globalMounts[N] or advancedMounts.<controller>.<container>[N] of a persistence entry, path an absolute path and readOnly true. Never set a whole mapping.".to_string(),
         "- risk is how likely the change is to break the workload: Low, Medium or High.".to_string(),
         "- breakingChanges lists the breaking changes from the release notes that affect this target.".to_string(),
@@ -668,7 +681,7 @@ fn blank(value: &Value) -> bool {
 mod tests {
     use super::*;
     use crate::api::{
-        ImageTarget, LocationForm, ReleaseNote, RemediationPolicySpec, ResearchSpec, ResearchStatus, ScanSummary, StepPhase, Target, ValueChange,
+        ImageTarget, LocationForm, ReleaseNote, RemediationPolicySpec, ResearchSpec, ResearchStatus, ScanSummary, StepPhase, Target, ValueChange, WorkloadFacts,
     };
 
     const VALUES: &str = "k8s/apps/media/prowlarr/app/helmrelease.yaml";
@@ -1092,6 +1105,7 @@ mod tests {
         assert_eq!(prompt["options"][0]["allowedKeys"][2]["runAsId"], 10001);
         assert!(request.system.contains("the key's runAsId") && !request.system.contains("a numeric id from 1"), "{}", request.system);
         assert!(request.system.contains("allowedKeys"));
+        assert!(request.system.contains("When every open setting is too risky to change now, choose Wait."));
     }
 
     #[test]
@@ -1131,6 +1145,23 @@ mod tests {
         let free = option("hardening", ActionKind::Hardening, true, 2);
         let error = check_change(&ValueChange { value: "568".into(), ..change("spec.values.controllers.app.pod.securityContext.runAsUser") }, &free).unwrap_err();
         assert!(format!("{error:#}").contains("the evidence gives none"), "{error:#}");
+    }
+
+    #[test]
+    fn privileged_false_is_dropped_where_nothing_runs_privileged() {
+        let answer = |fields: &[(&str, &str)]| Decision {
+            changes: fields.iter().map(|(field, value)| ValueChange { value: (*value).into(), ..change(&format!("spec.values.controllers.app.containers.app.securityContext.{field}")) }).collect(),
+            ..decision("hardening", ActionKind::Hardening)
+        };
+        for (privileged, kept) in [(Some(false), false), (Some(true), true), (None, true)] {
+            let mut research = standard();
+            research.status.get_or_insert_default().evidence.workload = privileged.map(|privileged| WorkloadFacts { privileged, ..WorkloadFacts::default() });
+            let mixed = validate(answer(&[("privileged", "false"), ("readOnlyRootFilesystem", "true")]), &research, &policy()).unwrap();
+            assert_eq!(mixed.changes.iter().any(|change| change.key.ends_with(".privileged")), kept, "{privileged:?}");
+            assert!(mixed.changes.iter().any(|change| change.key.ends_with(".readOnlyRootFilesystem")));
+            assert_eq!(validate(answer(&[("privileged", "false")]), &research, &policy()).is_ok(), kept, "{privileged:?}");
+            assert!(validate(decision("wait", ActionKind::Wait), &research, &policy()).is_ok());
+        }
     }
 
     #[test]
