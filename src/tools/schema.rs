@@ -46,14 +46,22 @@ pub fn problems(manifests: &str) -> Vec<String> {
 pub fn problems_in(documents: &[Value]) -> Vec<String> {
     let mut found = Vec::new();
     for document in documents {
-        let Some(problems) = CHECKS.iter().find_map(|check| check(document)) else {
+        let Some(mut problems) = CHECKS.iter().find_map(|check| check(document)) else {
             continue;
         };
+        problems.extend(lone_group(document));
         let text = |pointer: &str| clipped(document.pointer(pointer).and_then(Value::as_str).unwrap_or_default());
         let object = format!("{}/{}", text("/kind"), text("/metadata/name"));
         found.extend(problems.into_iter().map(|problem| format!("{object}: {problem}")));
     }
     found
+}
+
+fn lone_group(document: &Value) -> Option<String> {
+    let path = crate::tools::posture::pod_path(document.get("kind")?.as_str()?);
+    let context = path.iter().try_fold(document, |node, step| node.get(step))?.get("securityContext")?;
+    let sets = |field: &str| context.get(field).is_some_and(|value| !value.is_null());
+    (sets("runAsGroup") && !sets("runAsUser")).then(|| format!("/{}/securityContext sets runAsGroup without runAsUser, so the container runtime refuses the pod", path.join("/")))
 }
 
 fn checked<T: Resource + DeserializeOwned + Serialize>(document: &Value) -> Option<Vec<String>> {
@@ -153,6 +161,20 @@ mod tests {
             problems(&misplaced),
             vec!["Deployment/snmp-exporter: /spec/template/spec/securityContext has unknown fields allowPrivilegeEscalation, capabilities, privileged, readOnlyRootFilesystem".to_string()]
         );
+    }
+
+    #[test]
+    fn a_pod_with_a_group_needs_a_user_of_its_own() {
+        let refused = |object: &str, pod: &str| vec![format!("{object}: {pod}/securityContext sets runAsGroup without runAsUser, so the container runtime refuses the pod")];
+        let lone = deployment("        runAsGroup: 1000\n");
+        assert_eq!(problems(&lone), refused("Deployment/snmp-exporter", "/spec/template/spec"));
+        assert!(problems(&deployment("        runAsGroup: 1000\n        runAsUser: 1000\n")).is_empty());
+        let beside = deployment("        runAsNonRoot: true\n").replace("            runAsUser: 1000\n", "            runAsGroup: 1000\n            runAsUser: 1000\n");
+        assert!(problems(&beside).is_empty(), "{:?}", problems(&beside));
+        let pod = json!({"restartPolicy": "Never", "containers": [{"name": "app", "image": "example:1"}], "securityContext": {"runAsGroup": 1000}});
+        let cron = json!({"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": "a"}, "spec": {"schedule": "@daily", "jobTemplate": {"spec": {"template": {"spec": pod}}}}});
+        let bare = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "b"}, "spec": pod});
+        assert_eq!(problems_in(&[cron, bare]), [refused("CronJob/a", "/spec/jobTemplate/spec/template/spec"), refused("Pod/b", "/spec")].concat());
     }
 
     #[test]

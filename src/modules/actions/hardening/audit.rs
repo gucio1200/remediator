@@ -231,7 +231,7 @@ impl Ids {
     fn note(&self, who: &str) -> String {
         match self {
             Ids::User(id) => format!("{who}: runAsUser and runAsGroup may only be {id}, the numeric USER of its image; set both together"),
-            Ids::Group(id) => format!("{who}: runAsGroup may only be {id}, its runAsUser"),
+            Ids::Group(id) => format!("{who}: runAsGroup may only be {id}, its runAsUser; set it next to that runAsUser"),
             Ids::Nothing(reason) => format!("{who}: no runAsUser, runAsGroup or fsGroup is proposed because {reason}"),
         }
     }
@@ -563,7 +563,7 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
         audit.concern(concern);
     }
     audit.waiting = plan.waiting.iter().any(|slot| in_scope(&slot.0));
-    audit.allowed = allowed_keys(subject, &probes, persistence.then(|| spot(subject, &[PERSISTENCE.to_string()])), &ids);
+    audit.allowed = allowed_keys(subject, &probes, persistence.then(|| spot(subject, &[PERSISTENCE.to_string()])), &baseline, &ids);
     let context = Context { subject, plan: &plan, probes: &probes, baseline: &baseline, merged: &merged, persistence, corrected: &corrected.leaves };
     let mut accepted = Bundle::default();
     let mut current: Option<Rendered> = None;
@@ -1541,7 +1541,7 @@ fn shared(files: &Files, release: &Release, spot: &Spot) -> bool {
     document_node(&documents, release, spot.file == release.overrides).is_some_and(|node| node.shared_along(&spot.key))
 }
 
-fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], persistence: Option<Spot>, ids: &BTreeMap<Slot, Ids>) -> Vec<AllowedKey> {
+fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], persistence: Option<Spot>, baseline: &Rendered, ids: &BTreeMap<Slot, Ids>) -> Vec<AllowedKey> {
     let touches = |effect: &Effect| subject.scope.is_none_or(|scope| effect.workloads.contains(scope));
     let mut scoped = Vec::new();
     for probed in probes {
@@ -1562,6 +1562,9 @@ fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], persistence: Option<Sp
         }
     }
     let facet = |scope: KeyScope, wanted: KeyScope| scope == wanted || (scope == KeyScope::CommonSecurityContext && matches!(wanted, KeyScope::PodSecurityContext | KeyScope::ContainerSecurityContext));
+    let pod_user = |slot: &Slot| {
+        matches!(ids.get(slot), Some(Ids::User(_))) || baseline.workload(&slot.0).is_some_and(|workload| workload.pod.pointer("/securityContext/runAsUser").is_some_and(Value::is_number))
+    };
     let mut allowed = BTreeSet::new();
     for (probed, effect, scope) in &scoped {
         let wanted = match scope {
@@ -1572,7 +1575,7 @@ fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], persistence: Option<Sp
             && wanted.iter().all(|want| scoped.iter().any(|(other, others, theirs)| !other.shared && facet(*theirs, *want) && effect.workloads.is_subset(&others.workloads)));
         if !replaced {
             let contexts = matches!(scope, KeyScope::PodSecurityContext | KeyScope::ContainerSecurityContext | KeyScope::CommonSecurityContext);
-            let run_as_id = if contexts { common_id(ids, &effect.contexts) } else { None };
+            let run_as_id = common_id(ids, &effect.contexts).filter(|_| contexts && (!effect.pod || effect.contexts.iter().all(pod_user)));
             allowed.insert(AllowedKey { file: probed.spot.file.clone(), document: probed.spot.document.clone(), key: probed.spot.key.clone(), scope: *scope, run_as_id });
         }
     }
@@ -2540,13 +2543,30 @@ mod tests {
         let users = Users::of(&[("ghcr.io/stacklok/toolhive/operator:v0.80.0", "65532")]);
         let files = release_file("toolhive-operator", "    operator:\n      replicaCount: 1\n");
         let found = examined(&chart, &files, "toolhive-operator", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &users).await;
-        assert_eq!(ids_of(&found), vec![("spec.values.operator.containerSecurityContext".to_string(), Some(1000)), ("spec.values.operator.podSecurityContext".to_string(), Some(1000))]);
-        assert!(found.notes.contains(&"manager in Deployment/toolhive-operator: runAsGroup may only be 1000, its runAsUser".to_string()), "{:?}", found.notes);
+        assert_eq!(ids_of(&found), vec![("spec.values.operator.containerSecurityContext".to_string(), Some(1000)), ("spec.values.operator.podSecurityContext".to_string(), None)]);
+        assert!(found.notes.contains(&"manager in Deployment/toolhive-operator: runAsGroup may only be 1000, its runAsUser; set it next to that runAsUser".to_string()), "{:?}", found.notes);
         assert!(users.asked().is_empty(), "{:?}", users.asked());
         let option = analyst("toolhive-operator", &found);
         let error = prompt::check_change(&proposed("spec.values.operator.containerSecurityContext.runAsGroup", "65532"), &option).unwrap_err();
         assert_eq!(error.to_string(), "spec.values.operator.containerSecurityContext.runAsGroup accepts only 1000, the id the evidence gives for this key, not 65532");
         prompt::check_change(&proposed("spec.values.operator.containerSecurityContext.runAsGroup", "1000"), &option).expect("the group of the rendered user");
+    }
+
+    #[tokio::test]
+    async fn a_pod_group_is_offered_only_next_to_a_pod_user() {
+        let container = json!({"readOnlyRootFilesystem": true, "runAsNonRoot": true, "runAsUser": 1000});
+        for (pod, id) in [(json!({"runAsNonRoot": true}), None), (json!({"runAsNonRoot": true, "runAsUser": 1000}), Some(1000))] {
+            let chart = charted(
+                json!({"securityContext": pod, "containerSecurityContext": container}),
+                vec![Part { kind: "Deployment", name: "snmp-exporter", pod: "securityContext", containers: vec![("containers", "snmp-exporter", "example:1", "containerSecurityContext")] }],
+            );
+            let files = release_file("snmp-exporter", "    replicas: 1\n");
+            let found = examined(&chart, &files, "snmp-exporter", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &Users::default()).await;
+            assert_eq!(ids_of(&found), vec![("spec.values.containerSecurityContext".to_string(), Some(1000)), ("spec.values.securityContext".to_string(), id)]);
+            let option = analyst("snmp-exporter", &found);
+            assert_eq!(prompt::check_change(&proposed("spec.values.securityContext.runAsGroup", "1000"), &option).is_ok(), id.is_some());
+            prompt::check_change(&proposed("spec.values.containerSecurityContext.runAsGroup", "1000"), &option).expect("the group next to its user");
+        }
     }
 
     #[tokio::test]
