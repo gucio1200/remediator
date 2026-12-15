@@ -47,7 +47,7 @@ pub struct Report {
 
 #[derive(Deserialize)]
 struct Document {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     matches: Vec<Match>,
 }
 
@@ -64,7 +64,7 @@ struct Vulnerability {
     id: String,
     #[serde(default)]
     severity: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     fix: Fix,
     #[serde(default)]
     description: Option<String>,
@@ -94,10 +94,18 @@ struct Epss {
 
 #[derive(Deserialize, Default)]
 struct Fix {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     state: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     versions: Vec<String>,
+}
+
+fn nullable<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 #[derive(Deserialize)]
@@ -435,7 +443,23 @@ pub mod tests {
     fn empty_document() {
         let report = Report::from_json(r#"{"matches":[]}"#).unwrap();
         assert!(report.serious().is_empty());
+        assert!(Report::from_json(r#"{"matches":null}"#).unwrap().findings.is_empty());
         assert!(Report::from_json("not json").is_err());
+    }
+
+    #[test]
+    fn empty_lists_written_as_null_are_read() {
+        let report = Report::from_json(
+            r#"{"matches":[
+            {"vulnerability":{"id":"VULN-1","severity":"High","fix":{"versions":null,"state":"unknown"},"advisories":null,"urls":null},"relatedVulnerabilities":null,"artifact":{"name":"libexpat","type":"apk"}},
+            {"vulnerability":{"id":"VULN-2","severity":"Critical","fix":null},"artifact":{"name":"busybox","type":"apk"}},
+            {"vulnerability":{"id":"VULN-3","severity":"High","fix":{"versions":["2.13.4-r4"],"state":"fixed"}},"artifact":{"name":"libxml2","type":"apk"}}
+        ]}"#,
+        )
+        .unwrap();
+        assert_eq!(report.serious().len(), 3);
+        assert_eq!(report.serious_fixable(), 1);
+        assert!(report.details[&("VULN-1".to_string(), "libexpat".to_string())].fixed_in.is_empty());
     }
 
     #[test]

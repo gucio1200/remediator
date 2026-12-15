@@ -1068,18 +1068,22 @@ pub(crate) mod tests {
     }
 
     fn found(id: &str, severity: &str, package: &str, version: &str, fix: Value) -> Value {
+        let related = match fix["versions"] {
+            Value::Null => Value::Null,
+            _ => json!([{"id": id, "dataSource": "https://nvd.nist.gov/vuln/detail", "namespace": "nvd:cpe", "severity": severity, "urls": null, "description": format!("{package} reads out of bounds"), "cvss": []}]),
+        };
         json!({
             "vulnerability": {
                 "id": id,
                 "dataSource": format!("https://security.alpinelinux.org/vuln/{id}"),
                 "namespace": "alpine:distro:alpine:3.21",
                 "severity": severity,
-                "urls": [],
+                "urls": null,
                 "cvss": [],
                 "fix": fix,
-                "advisories": []
+                "advisories": null
             },
-            "relatedVulnerabilities": [{"id": id, "dataSource": "https://nvd.nist.gov/vuln/detail", "namespace": "nvd:cpe", "severity": severity, "urls": [], "description": format!("{package} reads out of bounds"), "cvss": []}],
+            "relatedVulnerabilities": related,
             "matchDetails": [{"type": "exact-indirect-match", "matcher": "apk-matcher", "searchedBy": {"distro": {"type": "alpine", "version": "3.21.2"}, "package": {"name": package, "version": version}, "namespace": "alpine:distro:alpine:3.21"}, "found": {"versionConstraint": "< 9 (apk)", "vulnerabilityID": id}}],
             "artifact": {
                 "name": package,
@@ -1115,8 +1119,8 @@ pub(crate) mod tests {
                     "matches": [
                         found("VULN-1", "Critical", "brotli-libs", "1.1.0-r2", json!({"versions": ["1.1.1-r0"], "state": "fixed"})),
                         found("VULN-2", "High", "libxml2", "2.13.4-r3", json!({"versions": ["2.13.4-r4"], "state": "fixed"})),
-                        found("VULN-3", "High", "libexpat", "2.6.4-r0", json!({"versions": [], "state": "unknown"})),
-                        found("VULN-4", "Medium", "busybox", "1.37.0-r12", json!({"versions": [], "state": ""}))
+                        found("VULN-3", "High", "libexpat", "2.6.4-r0", json!({"versions": null, "state": "unknown"})),
+                        found("VULN-4", "Medium", "busybox", "1.37.0-r12", json!({"versions": null, "state": ""}))
                     ],
                     "source": {"type": "image", "target": {"userInput": format!("{NGINX}@{digest}"), "repoDigests": [format!("{NGINX}@{digest}")], "tags": [format!("{NGINX}:1.27.4-alpine")]}},
                     "distro": {"name": "alpine", "version": "3.21.2", "idLike": null},
