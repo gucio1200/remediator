@@ -43,6 +43,7 @@ const RENDER_TAIL: usize = 400;
 const KUSTOMIZATIONS: [&str; 2] = ["kustomization.yaml", "kustomization.yml"];
 const NOTED_PATHS: usize = 3;
 const TRIAL_POLL: Duration = Duration::from_secs(30);
+const REVERT_POLL: Duration = Duration::from_secs(60);
 const WITHDRAWN: &str = "The operator tried this change in the cluster next to the current version and could not confirm that the workload keeps running with it, so it withdraws this pull request.";
 pub(super) const UNNEEDED: &str = "The nodes already apply the default seccomp profile, so nothing is left to change";
 pub(super) const SUPERFLUOUS: &str = "The nodes already apply the default seccomp profile, so this pull request has nothing left to change.";
@@ -117,6 +118,7 @@ pub(super) async fn step(ctx: &Context, proposal: &Proposal) -> Result<Action> {
         _ if fresh && settled(&before) => None,
         _ => evaluate(ctx, proposal, &mut status).await,
     };
+    let wait = if proposal.spec.revert_of.is_some() { wait.map(|wait| wait.min(REVERT_POLL)) } else { wait };
     if let Some(status) = changed(&before, status, wait, Utc::now()) {
         save(ctx, proposal, &before, &status).await?;
     }
@@ -620,6 +622,14 @@ pub async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec
     }
     let diff = (!leaks).then(|| diff(base, &changed));
     Ok(Gate { checks, changed, diff, note: shared_note(&overrides) })
+}
+
+pub fn changed_files(spec: &ProposalSpec, base: &Files) -> Files {
+    let mut files = base.clone();
+    replace(&mut files, &spec.replacements);
+    set_values(&mut files, &spec.changes, &mut Vec::new());
+    create(&mut files, &spec.files);
+    files.into_iter().filter(|(path, content)| base.get(path) != Some(content)).collect()
 }
 
 pub fn screen(spec: &ProposalSpec) -> GateCheck {
