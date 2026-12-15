@@ -371,11 +371,11 @@ impl<'a> Orchestrator<'a> {
         }
     }
 
-    fn held(&mut self, policy: &RemediationPolicy, message: String) {
+    fn held(&mut self, policy: &RemediationPolicy, phase: Phase, message: String) {
         if self.status.refreshing {
             self.keep(&message);
         } else {
-            self.settle(policy, Phase::Waiting, message);
+            self.settle(policy, phase, message);
         }
     }
 
@@ -410,7 +410,7 @@ impl<'a> Orchestrator<'a> {
         match status.phase {
             StepPhase::Completed if status.clean => self.settle(policy, Phase::Clean, "No serious findings remain"),
             StepPhase::Completed if status.locations.is_empty() => {
-                self.settle(policy, Phase::Unmanaged, "The target was not found in the repository")
+                self.held(policy, Phase::Unmanaged, "The target was not found in the repository".into())
             }
             StepPhase::Completed => self.choose(policy, &research, findings).await?,
             StepPhase::Failed => self.settle(policy, Phase::Failed, status.message.unwrap_or_else(|| "Research failed".into())),
@@ -470,7 +470,7 @@ impl<'a> Orchestrator<'a> {
         match options.into_iter().find(|option| !option.requires_analyst) {
             Some(option) => self.decide(policy, research, findings, option, Choice::Fallback(why)).await,
             None => {
-                self.held(policy, "The options need an analyst and none is configured".into());
+                self.held(policy, Phase::Waiting, "The options need an analyst and none is configured".into());
                 Ok(())
             }
         }
@@ -555,7 +555,7 @@ impl<'a> Orchestrator<'a> {
         }
         let mode = policy.spec.mode(action);
         if mode == Mode::Disabled {
-            self.held(policy, format!("{action:?} is disabled in the policy"));
+            self.held(policy, Phase::Waiting, format!("{action:?} is disabled in the policy"));
             return Ok(());
         }
         if let Some(module) = actions::find(action).filter(|module| module.in_cluster()) {
@@ -691,7 +691,7 @@ impl<'a> Orchestrator<'a> {
                     (Some(mut option), Some(patched)) => {
                         option.target = Some(patched);
                         match policy.spec.mode(ActionKind::ImagePatch) {
-                            Mode::Disabled => self.held(policy, format!("{:?} is disabled in the policy", ActionKind::ImagePatch)),
+                            Mode::Disabled => self.held(policy, Phase::Waiting, format!("{:?} is disabled in the policy", ActionKind::ImagePatch)),
                             mode => self.propose(policy, &research, findings, option, decision, mode == Mode::DryRun).await?,
                         }
                     }
@@ -2002,7 +2002,7 @@ mod tests {
         assert_eq!(requested.len(), 1);
         assert_eq!(requested[0]["fields"]["reason"], "scan-changed");
         assert_eq!((analyzing.phase, analyzing.pull_request, analyzing.refreshing), (Some(Phase::Analyzing), Some(7), true));
-        let decision = Decision { changes: vec![change("allowPrivilegeEscalation", "false"), change("runAsUser", "1000")], ..case.decision.clone() };
+        let decision = Decision { changes: vec![change("allowPrivilegeEscalation", "false")], ..case.decision.clone() };
         case.analysed(decision.clone());
         let (proposing, _) = case.reconcile(&allowed).await;
         assert_eq!(proposing.phase, Some(Phase::Proposing), "{:?}", proposing.message);
@@ -2015,7 +2015,7 @@ mod tests {
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].branch, format!("remediation/{}", case.name));
         let release = drafts[0].files.get(SONARR).cloned().flatten().unwrap_or_default();
-        assert!(release.contains("runAsUser: 1000"), "{release}");
+        assert!(release.contains("allowPrivilegeEscalation: false") && !release.contains("runAsUser"), "{release}");
 
         let (ctx, _root) = case.connect(&allowed, forge.clone()).await;
         let remediation = case.remediation();
@@ -2096,8 +2096,10 @@ mod tests {
         let failed = ResearchStatus { phase: StepPhase::Failed, message: Some("The repository could not be read".into()), ..ResearchStatus::default() };
         let mut disabled = analysed();
         disabled.spec.actions.hardening = Mode::Disabled;
+        let unmanaged = ResearchStatus { locations: Vec::new(), ..completed(false, vec![Case::hardening().option()], EVIDENCE) };
         let held = [
             (analysed(), failed, "PR #7 keeps its change: The repository could not be read"),
+            (analysed(), unmanaged, "PR #7 keeps its change: The target was not found in the repository"),
             (policy(false, |_| {}), completed(false, vec![Case::hardening().option()], EVIDENCE), "PR #7 keeps its change: The options need an analyst and none is configured"),
             (disabled, completed(false, vec![Case::hardening().option()], EVIDENCE), "PR #7 keeps its change: Hardening is disabled in the policy"),
         ];
@@ -2128,6 +2130,12 @@ mod tests {
         assert_eq!((status.pull_request, status.refreshing, status.build.as_deref()), (Some(7), false, Some("b2")));
         assert_eq!(case.proposal().metadata.generation, Some(1));
         assert!(merged.closed.lock().unwrap().is_empty() && merged.proposed.lock().unwrap().is_empty());
+
+        let case = Case::hardening();
+        case.settle(Phase::Researching, "Collecting evidence and remediation options");
+        let (status, forge) = case.reconcile(&analysed()).await;
+        assert_eq!((status.phase, status.message.as_deref()), (Some(Phase::Unmanaged), Some("The target was not found in the repository")));
+        assert!(forge.closed.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
