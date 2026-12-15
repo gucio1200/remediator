@@ -1,15 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 use anyhow::{Context as _, Result};
 use k8s_openapi::api::core::v1::{Container, EmptyDirVolumeSource, Pod, PodSpec, Volume};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
+use regex::Regex;
 use serde_json::Value;
 
 use crate::api::{LABEL_TRIAL, LABEL_TRIAL_ROLE, PodOutcome, TrialPhase, TrialPod};
 use crate::modules::analysts::prompt;
 use crate::tools::posture::normalize_capability;
 use crate::tools::{process, schema};
+
+pub mod volumes;
 
 pub const STARTUP_CAPABILITIES: [&str; 5] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"];
 pub const ALLOWED_ADDITIONS: [&str; 6] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID", "NET_BIND_SERVICE"];
@@ -21,11 +25,29 @@ const CREDENTIAL_PROJECTIONS: [&str; 2] = ["serviceAccountToken", "podCertificat
 const NATIVE_RESOURCES: [&str; 3] = ["cpu", "memory", "ephemeral-storage"];
 const STUCK: [&str; 4] = ["InvalidImageName", "CreateContainerConfigError", "CreateContainerError", "RunContainerError"];
 const PULLING: [&str; 2] = ["ErrImagePull", "ImagePullBackOff"];
-const PERMISSION_MARKERS: [&str; 5] = ["permission denied", "operation not permitted", "read-only file system", "eacces", "eperm"];
+const PERMISSION_MARKERS: [&str; 9] = [
+    "permission denied",
+    "operation not permitted",
+    "read-only file system",
+    "eacces",
+    "eperm",
+    "readonly database",
+    "unable to open database file",
+    "access to the path",
+    "accessdeniedexception",
+];
 const CAPABILITY_TROUBLE: [&str; 8] = ["fail", "unable", "cannot", "can't", "denied", "missing", "not permitted", "required"];
 const LINE_LIMIT: usize = 400;
 const EXCERPT_LIMIT: usize = 200;
 const EXCERPTS: usize = 3;
+const SCHEDULING_LIMIT: usize = 120;
+
+static VOLATILE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [r"\b0x[0-9a-f]+\b", r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", r"\b[0-9a-f]*[0-9][0-9a-f]*[a-f][0-9a-f]*\b"]
+        .into_iter()
+        .filter_map(|pattern| Regex::new(pattern).ok())
+        .collect()
+});
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -135,7 +157,8 @@ pub fn pod_name(trial: &str, role: Role) -> String {
     format!("{trial}-{}", role.label())
 }
 
-pub fn trial_pod(mut spec: PodSpec, trial: &str, role: Role, namespace: &str, deadline_seconds: u32) -> Pod {
+pub fn trial_pod(mut spec: PodSpec, trial: &str, role: Role, namespace: &str, deadline_seconds: u32, real: &BTreeMap<String, Volume>) -> Pod {
+    let labels = BTreeMap::from([(LABEL_TRIAL.to_string(), trial.to_string()), (LABEL_TRIAL_ROLE.to_string(), role.label().to_string())]);
     spec.restart_policy = Some("Never".into());
     spec.active_deadline_seconds = Some(i64::from(deadline_seconds));
     spec.automount_service_account_token = Some(false);
@@ -159,21 +182,28 @@ pub fn trial_pod(mut spec: PodSpec, trial: &str, role: Role, namespace: &str, de
         affinity.pod_affinity = None;
         affinity.pod_anti_affinity = None;
     }
-    let mut volumes: Vec<Volume> = spec.volumes.take().unwrap_or_default().into_iter().map(sanitized_volume).collect();
+    let mut volumes: Vec<Volume> =
+        spec.volumes.take().unwrap_or_default().into_iter().map(|volume| real.get(&volume.name).cloned().unwrap_or_else(|| sanitized_volume(volume))).collect();
     let mounted: BTreeSet<String> = containers(&spec).flat_map(|container| container.volume_mounts.iter().flatten()).map(|mount| mount.name.clone()).collect();
     for name in mounted {
         if !volumes.iter().any(|volume| volume.name == name) {
-            volumes.push(scratch(name));
+            volumes.push(real.get(&name).cloned().unwrap_or_else(|| scratch(name)));
         }
     }
+    for template in volumes.iter_mut().filter_map(|volume| volume.ephemeral.as_mut()?.volume_claim_template.as_mut()) {
+        template.metadata = Some(ObjectMeta { labels: Some(labels.clone()), ..ObjectMeta::default() });
+    }
+    let read_only: BTreeSet<String> = volumes.iter().filter(|volume| volume.nfs.as_ref().is_some_and(|nfs| nfs.read_only == Some(true))).map(|volume| volume.name.clone()).collect();
     spec.volumes = (!volumes.is_empty()).then_some(volumes);
     for container in containers_mut(&mut spec) {
+        for mount in container.volume_mounts.iter_mut().flatten().filter(|mount| read_only.contains(&mount.name)) {
+            mount.read_only = Some(true);
+        }
         for port in container.ports.iter_mut().flatten() {
             port.host_port = None;
             port.host_ip = None;
         }
     }
-    let labels = BTreeMap::from([(LABEL_TRIAL.to_string(), trial.to_string()), (LABEL_TRIAL_ROLE.to_string(), role.label().to_string())]);
     Pod {
         metadata: ObjectMeta { name: Some(pod_name(trial, role)), namespace: Some(namespace.to_string()), labels: Some(labels), ..ObjectMeta::default() },
         spec: Some(spec),
@@ -240,7 +270,11 @@ pub fn observe(name: &str, pod: Option<&Pod>, clock: &Clock) -> (TrialPod, bool)
         }
         _ if seen.ready && ready_since.is_some_and(|since| clock.now - since >= i64::from(clock.ready_seconds)) => (PodOutcome::Healthy, true),
         _ if clock.now < clock.deadline => (PodOutcome::Waiting, false),
-        _ if !seen.scheduled => (PodOutcome::Unscheduled, true),
+        _ if !seen.scheduled => {
+            let waiting = status.conditions.iter().flatten().find(|condition| condition.type_ == "PodScheduled").and_then(|condition| condition.message.as_deref());
+            seen.terminated = waiting.map(|message| prompt::clip(message, SCHEDULING_LIMIT));
+            (PodOutcome::Unscheduled, true)
+        }
         _ if seen.ready => (PodOutcome::Healthy, true),
         _ if waiting.iter().any(|reason| PULLING.contains(reason)) => {
             seen.terminated = waiting.iter().find(|reason| PULLING.contains(reason)).map(|reason| reason.to_string());
@@ -263,7 +297,10 @@ pub fn permission_lines(log: &str) -> Vec<String> {
 }
 
 pub fn signature(line: &str) -> String {
-    let lower = line.to_ascii_lowercase();
+    let mut lower = line.to_ascii_lowercase();
+    for pattern in VOLATILE.iter() {
+        lower = pattern.replace_all(&lower, "#").into_owned();
+    }
     let mut out = String::with_capacity(lower.len());
     let mut last = ' ';
     for character in lower.chars() {
@@ -307,7 +344,10 @@ fn describe(pod: &TrialPod) -> String {
             (None, None) => "stopped".into(),
         },
         PodOutcome::NotReady => "never became ready".into(),
-        PodOutcome::Unscheduled => "was not scheduled".into(),
+        PodOutcome::Unscheduled => match pod.terminated.as_deref() {
+            Some(message) => format!("was not scheduled ({message})"),
+            None => "was not scheduled".into(),
+        },
         PodOutcome::Blocked => format!("could not start its containers ({})", pod.terminated.as_deref().unwrap_or("unknown reason")),
         PodOutcome::Missing => "disappeared".into(),
         PodOutcome::Waiting => "did not settle".into(),
@@ -319,7 +359,7 @@ pub fn verdict(control: &TrialPod, candidate: &TrialPod, new_errors: usize) -> (
         return (TrialPhase::Inconclusive, format!("the current version {} in a trial pod, so the trial proves nothing", describe(control)));
     }
     if candidate.outcome == PodOutcome::Unscheduled {
-        return (TrialPhase::Inconclusive, "the candidate pod was not scheduled".into());
+        return (TrialPhase::Inconclusive, format!("the candidate {}", describe(candidate)));
     }
     if candidate.outcome != control.outcome {
         return (TrialPhase::Failed, format!("the candidate {} while the current version {}", describe(candidate), describe(control)));
@@ -392,7 +432,7 @@ mod tests {
 
     #[test]
     fn trial_pods_keep_the_workload_shape_but_nothing_that_reaches_outside() {
-        let pod = trial_pod(spec(template()), "app-strict-0a1b2c3d4e", Role::Candidate, "media", 420);
+        let pod = trial_pod(spec(template()), "app-strict-0a1b2c3d4e", Role::Candidate, "media", 420, &BTreeMap::new());
         let value = serde_json::to_value(&pod).unwrap();
         assert_eq!(value.pointer("/metadata/name"), Some(&json!("app-strict-0a1b2c3d4e-candidate")));
         assert_eq!(value.pointer("/metadata/namespace"), Some(&json!("media")));
@@ -535,7 +575,7 @@ mod tests {
             assert_eq!(phase, TrialPhase::Inconclusive, "{control:?}");
             assert!(reason.starts_with("the current version "), "{reason}");
         }
-        assert_eq!(verdict(&healthy, &pod(PodOutcome::Unscheduled), 0), (TrialPhase::Inconclusive, "the candidate pod was not scheduled".into()));
+        assert_eq!(verdict(&healthy, &pod(PodOutcome::Unscheduled), 0), (TrialPhase::Inconclusive, "the candidate was not scheduled".into()));
     }
 
     #[test]

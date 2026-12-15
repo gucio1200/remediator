@@ -286,7 +286,7 @@ async fn attempt(ctx: &Context, proposal: &Proposal, followed: Option<&PullReque
     }
     let renderer = Kustomize { workdir: ctx.settings.workdir.join("proposals") };
     let templates = trials::Cluster::new(ctx, &spec.remediation).await?;
-    if !tried(spec, &policy) {
+    if spec.dry_run {
         let gate = checked(ctx, spec, &snapshot.files, &policy, &renderer).await?;
         let (gate, _) = validated(ctx, gate, &templates, &snapshot.files).await?;
         let wait = opening.submit(spec, &gate, &snapshot.sha, status).await?;
@@ -295,21 +295,24 @@ async fn attempt(ctx: &Context, proposal: &Proposal, followed: Option<&PullReque
         }
         return Ok(wait);
     }
-    let mut failures = Vec::new();
+    let mut ended = Vec::new();
     for candidate in spec.candidates() {
         let content = spec.with_candidate(&candidate);
         if applied(&content, &snapshot.files) {
             continue;
         }
         let gate = checked(ctx, &content, &snapshot.files, &policy, &renderer).await?;
-        let (gate, pairs) = validated(ctx, gate, &templates, &snapshot.files).await?;
+        let (mut gate, pairs) = validated(ctx, gate, &templates, &snapshot.files).await?;
         if !gate.passed() {
             return opening.submit(&content, &gate, &snapshot.sha, status).await;
         }
         status.candidate = Some(candidate.name.clone());
         let trial = Attempt { ctx, proposal, settings: &policy.spec.trial, candidate: &candidate.name };
         match trial.run(pairs, &mut status.trials).await? {
-            Outcome::NotNeeded | Outcome::Passed => return opening.submit(&content, &gate, &snapshot.sha, status).await,
+            Outcome::NotNeeded | Outcome::Passed => {
+                gate.notes.extend(trials::notes(&status.trials, &candidate.name));
+                return opening.submit(&content, &gate, &snapshot.sha, status).await;
+            }
             Outcome::Running => {
                 status.gate = gate.checks.clone();
                 status.diff = gate.diff.clone();
@@ -322,11 +325,25 @@ async fn attempt(ctx: &Context, proposal: &Proposal, followed: Option<&PullReque
                 settle(status, ProposalPhase::Inconclusive, format!("Candidate {} could not be tried in the cluster: {reason}", candidate.name));
                 return Ok(None);
             }
-            Outcome::Failed(reason) => failures.push(format!("{}: {reason}", candidate.name)),
+            outcome => ended.push((candidate.name, outcome)),
         }
     }
-    settle(status, ProposalPhase::TrialFailed, format!("No candidate passed its trial in the cluster ({})", failures.join("; ")));
+    let (phase, message) = exhausted(&ended);
+    settle(status, phase, message);
     Ok(None)
+}
+
+fn exhausted(ended: &[(String, Outcome)]) -> (ProposalPhase, String) {
+    let (mut phase, mut reasons) = (ProposalPhase::TrialFailed, Vec::new());
+    for (candidate, outcome) in ended {
+        if let Outcome::Untested(_) = outcome {
+            phase = ProposalPhase::Inconclusive;
+        }
+        if let Outcome::Failed(reason) | Outcome::Untested(reason) = outcome {
+            reasons.push(format!("{candidate}: {reason}"));
+        }
+    }
+    (phase, format!("No candidate passed its trial in the cluster ({})", reasons.join("; ")))
 }
 
 struct Opening<'a> {
@@ -412,13 +429,16 @@ struct Attempt<'a> {
 
 impl Attempt<'_> {
     async fn run(&self, pairs: Vec<Pair>, records: &mut Vec<TrialResult>) -> Result<Outcome> {
+        if !self.settings.enabled {
+            return Ok(trials::unproven(&pairs).map_or(Outcome::NotNeeded, Outcome::Untested));
+        }
         let results = match pairs.len() {
             0 => vec![self.noted(TrialPhase::Passed, "the change does not touch a pod template".into())],
             count if count > MAX_WORKLOADS => vec![self.noted(TrialPhase::Inconclusive, format!("the change touches {count} workloads and at most {MAX_WORKLOADS} are tried"))],
             _ => {
                 let mut results = Vec::new();
                 for pair in pairs {
-                    let trial = trials::trial_object(self.proposal, self.settings, self.candidate, pair);
+                    let trial = trials::trial_object(self.proposal, self.settings, self.ctx.settings.volume_copies, self.candidate, pair);
                     let found = trials::ensure(self.ctx, &trial).await?;
                     results.push(TrialResult { candidate: self.candidate.to_string(), ..trials::result_of(&found) });
                 }
@@ -431,7 +451,7 @@ impl Attempt<'_> {
     }
 
     fn noted(&self, phase: TrialPhase, reason: String) -> TrialResult {
-        TrialResult { candidate: self.candidate.to_string(), workload: String::new(), trial: String::new(), phase, reason: Some(reason) }
+        TrialResult { candidate: self.candidate.to_string(), workload: String::new(), trial: String::new(), phase, reason: Some(reason), untested: Some(Vec::new()) }
     }
 }
 
@@ -442,6 +462,7 @@ async fn running(ctx: &Context, records: &mut [TrialResult]) -> bool {
                 let found = trials::result_of(&trial);
                 record.phase = found.phase;
                 record.reason = found.reason;
+                record.untested = found.untested;
             }
             Ok(None) => return false,
             Err(_) => return true,
@@ -499,13 +520,19 @@ async fn review(ctx: &Context, proposal: &Proposal, number: u64, status: &mut Pr
     let Some(candidate) = spec.candidates().into_iter().find(|candidate| candidate.name == name) else {
         return Ok(None);
     };
-    let recorded = |status: &ProposalStatus| status.trials.iter().filter(|record| record.candidate == name).cloned().collect::<Vec<_>>();
+    let recorded = |status: &ProposalStatus| status.trials.iter().filter(|record| record.candidate == name && !trials::unmeasured(record)).cloned().collect::<Vec<_>>();
     let outcome = match trials::combine(&recorded(status)) {
         Outcome::Passed | Outcome::Inconclusive(_) => return Ok(None),
         Outcome::Failed(reason) => {
             close(ctx, number, WITHDRAWN).await?;
             status.pull_request = None;
             settle(status, ProposalPhase::TrialFailed, format!("Candidate {name} failed its trial in the cluster ({reason}); PR #{number} was closed"));
+            return Ok(None);
+        }
+        Outcome::Untested(reason) => {
+            close(ctx, number, WITHDRAWN).await?;
+            status.pull_request = None;
+            settle(status, ProposalPhase::Inconclusive, format!("Candidate {name} could not be tested ({reason}); PR #{number} was closed"));
             return Ok(None);
         }
         Outcome::Running if running(ctx, &mut status.trials).await => return Ok(Some(TRIAL_POLL)),
@@ -543,6 +570,11 @@ async fn review(ctx: &Context, proposal: &Proposal, number: u64, status: &mut Pr
             status.message = Some(short(&format!("Candidate {name} in PR #{number} failed its trial in the cluster: {reason}")));
             Ok(Some(POLL))
         }
+        Outcome::Untested(reason) => {
+            status.message = Some(short(&format!("Candidate {name} in PR #{number} could not be tested: {reason}")));
+            Ok(Some(POLL))
+        }
+        Outcome::Passed if !trials::notes(&status.trials, &name).is_empty() => Ok(evaluate(ctx, proposal, status).await),
         _ => Ok(None),
     }
 }
@@ -684,7 +716,7 @@ pub struct Gate {
     pub checks: Vec<GateCheck>,
     pub changed: Files,
     pub diff: Option<String>,
-    pub note: Option<String>,
+    pub notes: Vec<String>,
 }
 
 impl Gate {
@@ -701,7 +733,7 @@ impl Gate {
             branch: spec.branch.clone(),
             base: base.to_string(),
             title: spec.title.clone(),
-            body: noted(&spec.body, self.note.as_deref()),
+            body: self.notes.iter().fold(spec.body.clone(), |body, note| noted(&body, note)),
             files: self.changed.iter().map(|(path, content)| (path.clone(), Some(content.clone()))).collect(),
             labels: spec.labels.clone(),
         }
@@ -742,7 +774,7 @@ pub async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec
         checks.push(render_check(renderer, base, &files, &changed).await?);
     }
     let diff = (!leaks).then(|| diff(base, &changed));
-    Ok(Gate { checks, changed, diff, note: shared_note(&overrides) })
+    Ok(Gate { checks, changed, diff, notes: shared_note(&overrides).into_iter().collect() })
 }
 
 fn applied(spec: &ProposalSpec, base: &Files) -> bool {
@@ -917,10 +949,7 @@ fn shared_note(paths: &[String]) -> Option<String> {
     Some(if paths.len() == 1 { "a value shared through a YAML anchor is now overridden locally" } else { "values shared through a YAML anchor are now overridden locally" }.into())
 }
 
-fn noted(body: &str, note: Option<&str>) -> String {
-    let Some(note) = note else {
-        return body.to_string();
-    };
+fn noted(body: &str, note: &str) -> String {
     let mut characters = note.chars();
     let capitalized: String = characters.next().map(|first| first.to_uppercase().chain(characters).collect()).unwrap_or_default();
     let ending = if body.ends_with('\n') { "\n" } else { "" };
@@ -1447,6 +1476,25 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_change_that_could_not_be_tested_is_held_and_one_that_failed_is_rejected() {
+        let ended = |outcomes: &[(&str, Outcome)]| exhausted(&outcomes.iter().map(|(name, outcome)| (name.to_string(), outcome.clone())).collect::<Vec<_>>());
+        let failed = Outcome::Failed("it crashed".into());
+        let untested = Outcome::Untested("no trial copied its data".into());
+        assert_eq!(ended(&[("strict", failed.clone())]), (ProposalPhase::TrialFailed, "No candidate passed its trial in the cluster (strict: it crashed)".into()));
+        let held = (ProposalPhase::Inconclusive, "No candidate passed its trial in the cluster (strict: no trial copied its data; minimal: it crashed)".to_string());
+        assert_eq!(ended(&[("strict", untested.clone()), ("minimal", failed.clone())]), held);
+        assert_eq!(ended(&[("strict", failed), ("minimal", untested)]).0, ProposalPhase::Inconclusive);
+    }
+
+    #[tokio::test]
+    async fn the_pull_request_body_says_what_was_not_tested() {
+        let mut gate = run_gate(&bump()).await;
+        assert_eq!(gate.draft(&bump(), "base").body, bump().body);
+        gate.notes = vec!["not tested: whether `app` can still use its volume `media` with the new `capabilities`".into(), "a second note".into()];
+        assert_eq!(gate.draft(&bump(), "base").body, format!("{}- Not tested: whether `app` can still use its volume `media` with the new `capabilities`\n- A second note\n", bump().body));
+    }
+
+    #[test]
     fn a_change_counts_as_applied_only_when_every_part_is_in_the_files() {
         let release = format!("{APP}/helmrelease.yaml");
         let bumped: Files = [(release.clone(), HELMRELEASE.replace("tag: 4.0.11", "tag: 4.0.12"))].into();
@@ -1691,8 +1739,8 @@ pub(super) mod tests {
         );
         assert_eq!(shared_note(&paths(&["spec.values.app.internal"])).as_deref(), Some("a value shared through a YAML anchor is now overridden locally"));
         assert_eq!(shared_note(&paths(&["a", "\"b.c/d\""])).as_deref(), Some("values shared through a YAML anchor are now overridden locally"));
-        assert_eq!(noted("Solution:\n- Set it", Some("a value shared through a YAML anchor is now overridden locally")), "Solution:\n- Set it\n- A value shared through a YAML anchor is now overridden locally");
-        assert_eq!(noted("Solution:\n- Set it\n", None), "Solution:\n- Set it\n");
+        assert_eq!(noted("Solution:\n- Set it", "a value shared through a YAML anchor is now overridden locally"), "Solution:\n- Set it\n- A value shared through a YAML anchor is now overridden locally");
+        assert_eq!(noted("Solution:\n- Set it\n", "a second line"), "Solution:\n- Set it\n- A second line\n");
     }
 
     #[tokio::test]

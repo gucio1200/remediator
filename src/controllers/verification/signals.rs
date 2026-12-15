@@ -1,16 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
 
 use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::events::v1::Event;
-use regex::Regex;
 use serde_json::Value;
 
 use crate::api::ExpectedField;
 use crate::controllers::proposal::trials::{ANNOTATIONS, LABELS};
 use crate::flow;
-use crate::tools::trial;
+use crate::tools::{quantity, trial};
 
 pub const STARTUP_GRACE: TimeDelta = TimeDelta::seconds(120);
 pub const FIELD_LIMIT: usize = 40;
@@ -23,30 +21,6 @@ const FAILURE_REASONS: [&str; 8] = ["BackOff", "CrashLoopBackOff", "Failed", "Fa
 const TRANSIENT_NOTES: [&str; 2] = ["waiting for ephemeral volume controller", "unbound immediate persistentvolumeclaims"];
 const UNHEALTHY_REPEATS: i32 = 3;
 const NOTE_LIMIT: usize = 160;
-const QUANTITY_SUFFIXES: [(&str, f64); 13] = [
-    ("Ki", 1024.0),
-    ("Mi", 1_048_576.0),
-    ("Gi", 1_073_741_824.0),
-    ("Ti", 1_099_511_627_776.0),
-    ("Pi", 1_125_899_906_842_624.0),
-    ("Ei", 1_152_921_504_606_846_976.0),
-    ("m", 0.001),
-    ("k", 1e3),
-    ("M", 1e6),
-    ("G", 1e9),
-    ("T", 1e12),
-    ("P", 1e15),
-    ("E", 1e18),
-];
-
-static VOLATILE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    [r"(?i)\b0x[0-9a-f]+\b", r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", r"(?i)\b[0-9a-f]*[0-9][0-9a-f]*[a-f][0-9a-f]*\b"]
-        .into_iter()
-        .filter_map(|pattern| Regex::new(pattern).ok())
-        .collect()
-});
-
-static NUMBER: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?").ok());
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Seen {
@@ -131,16 +105,8 @@ pub fn webhook_failures(events: &[Seen], webhook: &str) -> FailedCalls {
     FailedCalls { count: failed.iter().fold(0, |total, event| total.saturating_add(event.count)), last: latest.and_then(|event| event.at), line: latest.map(|event| describe(event)).unwrap_or_default() }
 }
 
-fn normalized(line: &str) -> String {
-    let mut text = line.to_string();
-    for pattern in VOLATILE.iter() {
-        text = pattern.replace_all(&text, "#").into_owned();
-    }
-    trial::signature(&text)
-}
-
 pub fn signatures(lines: &[String]) -> Vec<String> {
-    let known: BTreeSet<String> = lines.iter().map(|line| flow::fingerprint(&normalized(line))).collect();
+    let known: BTreeSet<String> = lines.iter().map(|line| flow::fingerprint(&trial::signature(line))).collect();
     known.into_iter().collect()
 }
 
@@ -149,7 +115,7 @@ pub fn fresh<'a>(known: &[String], lines: &'a [String]) -> Vec<&'a String> {
     lines
         .iter()
         .filter(|line| {
-            let id = flow::fingerprint(&normalized(line));
+            let id = flow::fingerprint(&trial::signature(line));
             !known.contains(&id) && seen.insert(id)
         })
         .collect()
@@ -441,16 +407,7 @@ fn same(expected: &Value, actual: Option<&Value>) -> bool {
 fn quantity(value: &Value) -> Option<f64> {
     match value {
         Value::Number(number) => number.as_f64(),
-        Value::String(text) => {
-            let text = text.trim();
-            let digits = NUMBER.as_ref()?.find(text)?;
-            let base: f64 = digits.as_str().parse().ok()?;
-            let suffix = &text[digits.end()..];
-            if suffix.is_empty() {
-                return Some(base);
-            }
-            QUANTITY_SUFFIXES.iter().find(|(name, _)| *name == suffix).map(|(_, factor)| base * factor)
-        }
+        Value::String(text) => quantity::parse(text),
         _ => None,
     }
 }

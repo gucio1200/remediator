@@ -48,6 +48,14 @@ rules:
       - create
       - delete
   {{- end }}
+  {{- if include "remediator.trialCopies" . }}
+  - apiGroups:
+      - ""
+    resources:
+      - persistentvolumeclaims
+    verbs:
+      - get
+  {{- end }}
   - apiGroups:
       - ""
     resources:

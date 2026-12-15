@@ -77,6 +77,10 @@ spec:
               value: {{ include "remediator.image" . | quote }}
             - name: PATCH_BUILDKIT_IMAGE
               value: {{ .Values.patchJobs.buildkitImage | quote }}
+            {{- if include "remediator.trialCopies" . }}
+            - name: TRIAL_VOLUME_COPIES
+              value: "true"
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

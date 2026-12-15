@@ -6,6 +6,7 @@ pub mod image;
 pub mod plan;
 pub mod posture;
 pub mod process;
+pub mod quantity;
 pub mod registry;
 pub mod render;
 pub mod repo;
