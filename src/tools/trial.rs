@@ -262,7 +262,7 @@ pub fn permission_lines(log: &str) -> Vec<String> {
         .collect()
 }
 
-fn signature(line: &str) -> String {
+pub fn signature(line: &str) -> String {
     let lower = line.to_ascii_lowercase();
     let mut out = String::with_capacity(lower.len());
     let mut last = ' ';

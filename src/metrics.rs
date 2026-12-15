@@ -78,6 +78,11 @@ pub struct CheckLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct ResultLabel {
+    pub result: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct TrialLabels {
     pub result: String,
     pub candidate: String,
@@ -117,6 +122,7 @@ pub struct Metrics {
     pub proposal_transitions: Family<TransitionLabels, Counter>,
     pub gate_checks: Family<CheckLabels, Counter>,
     pub trials: Family<TrialLabels, Counter>,
+    pub verifications: Family<ResultLabel, Counter>,
 }
 
 impl Metrics {
@@ -145,6 +151,7 @@ impl Metrics {
         let proposal_transitions = Family::<TransitionLabels, Counter>::default();
         let gate_checks = Family::<CheckLabels, Counter>::default();
         let trials = Family::<TrialLabels, Counter>::default();
+        let verifications = Family::<ResultLabel, Counter>::default();
         registry.register("finding_changes", "Findings that appeared, changed or were resolved, by source, type and change", finding_changes.clone());
         registry.register("research_requests", "Research runs requested by the reason that triggered them", research_requests.clone());
         registry.register_with_unit("research_duration", "Duration of research runs by outcome", Unit::Seconds, research_duration.clone());
@@ -158,6 +165,7 @@ impl Metrics {
         registry.register("proposal_transitions", "Proposal phase changes by phase and action", proposal_transitions.clone());
         registry.register("gate_checks", "Proposal gate check results by check and result", gate_checks.clone());
         registry.register("trials", "Finished in-cluster trials by result and candidate", trials.clone());
+        registry.register("verifications", "Finished rollout verifications by result: Passed, Failed or Inconclusive", verifications.clone());
         Metrics {
             registry,
             remediations,
@@ -178,6 +186,7 @@ impl Metrics {
             proposal_transitions,
             gate_checks,
             trials,
+            verifications,
         }
     }
 
@@ -243,6 +252,7 @@ mod tests {
         metrics.decisions.get_or_create(&DecisionLabels { action: "ImageBump".into(), risk: "Low".into(), decided_by: "analyst".into() }).inc();
         metrics.gate_checks.get_or_create(&CheckLabels { check: "yaml".into(), result: "passed".into() }).inc();
         metrics.trials.get_or_create(&TrialLabels { result: "Failed".into(), candidate: "strict".into() }).inc();
+        metrics.verifications.get_or_create(&ResultLabel { result: "Inconclusive".into() }).inc();
         metrics.proposal_transitions.get_or_create(&TransitionLabels { phase: "DryRun".into(), action: "Hardening".into() }).inc();
         metrics.finding_changes.get_or_create(&ChangeLabels { source: "kubescape".into(), kind: "Posture".into(), change: "new".into() }).inc();
         metrics.research_active.inc();
@@ -259,6 +269,7 @@ mod tests {
             "remediator_decisions_total{action=\"ImageBump\",risk=\"Low\",decided_by=\"analyst\"} 1",
             "remediator_gate_checks_total{check=\"yaml\",result=\"passed\"} 1",
             "remediator_trials_total{result=\"Failed\",candidate=\"strict\"} 1",
+            "remediator_verifications_total{result=\"Inconclusive\"} 1",
             "remediator_proposal_transitions_total{phase=\"DryRun\",action=\"Hardening\"} 1",
             "remediator_finding_changes_total{source=\"kubescape\",kind=\"Posture\",change=\"new\"} 1",
             "remediator_research_active 1",

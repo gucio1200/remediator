@@ -100,6 +100,21 @@ impl Platform for Flux {
         }
         Ok(combine(upgraded))
     }
+
+    async fn health(&self, ctx: &Context, workloads: &[WorkloadRef]) -> Result<Vec<String>> {
+        let owners = owners(ctx, workloads).await?;
+        let mut failing = Vec::new();
+        for (kind, resource, keys) in [("Kustomization", kustomizations(), &owners.kustomizations), ("HelmRelease", helm_releases(), &owners.releases)] {
+            for key in keys {
+                if let Some(object) = fetch(ctx, &resource, key).await?
+                    && let Some(failure) = failure(&object)
+                {
+                    failing.push(format!("{kind} {}/{}: {failure}", key.namespace, key.name));
+                }
+            }
+        }
+        Ok(failing)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

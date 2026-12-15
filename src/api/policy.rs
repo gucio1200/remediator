@@ -317,6 +317,8 @@ pub struct LimitsSpec {
     pub scan_timeout_seconds: u32,
     #[serde(default = "verification")]
     pub verification_minutes: u32,
+    #[serde(default = "soak")]
+    pub verification_soak_minutes: u32,
     #[serde(default = "exception_days")]
     pub exception_max_days: u32,
     #[serde(default = "patch_timeout")]
@@ -339,6 +341,10 @@ fn verification() -> u32 {
     30
 }
 
+fn soak() -> u32 {
+    10
+}
+
 fn exception_days() -> u32 {
     30
 }
@@ -354,6 +360,7 @@ impl Default for LimitsSpec {
             evaluation_interval_hours: interval(),
             scan_timeout_seconds: scan_timeout(),
             verification_minutes: verification(),
+            verification_soak_minutes: soak(),
             exception_max_days: exception_days(),
             patch_timeout_minutes: patch_timeout(),
         }
