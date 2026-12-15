@@ -256,7 +256,7 @@ async fn validated(ctx: &Context, gate: Gate, templates: &dyn Templates, base: &
     Ok((gate, renderings))
 }
 
-pub async fn schema_gate(mut gate: Gate, templates: &dyn Templates, base: &Files) -> Result<(Gate, Vec<Rendering>)> {
+async fn schema_gate(mut gate: Gate, templates: &dyn Templates, base: &Files) -> Result<(Gate, Vec<Rendering>)> {
     if !gate.passed() {
         return Ok((gate, Vec::new()));
     }

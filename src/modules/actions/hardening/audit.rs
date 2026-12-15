@@ -2353,7 +2353,7 @@ mod tests {
     }
 
     const SNMP_IMAGE: &str = "quay.io/prometheus/snmp-exporter:v0.29.0";
-    const SNMP_5103: [(&str, &str); 8] = [
+    const SNMP_HARDENING: [(&str, &str); 8] = [
         ("allowPrivilegeEscalation", "false"),
         ("privileged", "false"),
         ("capabilities.drop", "[ALL]"),
@@ -2402,7 +2402,7 @@ mod tests {
         }
         assert!(found.concerns.iter().all(|concern| !concern.contains("Kubernetes rejects")), "{:?}", found.concerns);
         let option = RemediationOption { requires_analyst: true, allowed_keys: found.allowed.clone(), ..RemediationOption::default() };
-        for (field, value) in SNMP_5103 {
+        for (field, value) in SNMP_HARDENING {
             let pod = proposed(&format!("spec.values.securityContext.{field}"), value);
             let container = proposed(&format!("spec.values.containerSecurityContext.{field}"), value);
             let only = CONTAINER_ONLY.iter().any(|only| field.starts_with(only));
@@ -2415,7 +2415,7 @@ mod tests {
             }
         }
         let mut misplaced = json!({"replicas": 1, "securityContext": {}});
-        for (field, value) in SNMP_5103 {
+        for (field, value) in SNMP_HARDENING {
             let path: Vec<String> = field.split('.').map(String::from).collect();
             set_at(&mut misplaced["securityContext"], &path, serde_saphyr::from_str::<Value>(value).expect("a YAML value"));
         }
@@ -2424,11 +2424,15 @@ mod tests {
             schema::problems(&manifests),
             vec!["Deployment/snmp-exporter: /spec/template/spec/securityContext has unknown fields allowPrivilegeEscalation, capabilities, privileged, readOnlyRootFilesystem".to_string()]
         );
-        let pod = posture::documents(&manifests)[0].pointer("/spec/template/spec").cloned().expect("a pod template");
+        let defaults = snmp_exporter().render(&json!({"replicas": 1})).await.expect("the chart renders");
+        assert!(schema::problems(&defaults).is_empty());
+        let template = |manifests: &str| posture::documents(manifests)[0].pointer("/spec/template/spec").cloned().expect("a pod template");
+        let pod = template(&manifests);
         assert!(trial::pod_spec(&pod).is_ok());
-        let error = trial::strict_pod_spec(&pod).expect_err("the trial refuses the pod");
-        assert_eq!(format!("{error:#}"), "the pod template is not a valid pod spec: /securityContext has unknown fields allowPrivilegeEscalation, capabilities, privileged, readOnlyRootFilesystem");
-        assert!(schema::problems(&snmp_exporter().render(&json!({})).await.expect("the chart renders")).is_empty());
+        assert_eq!(
+            trial::added_problems(&template(&defaults), &pod).as_deref(),
+            Some("the pod template is not a valid pod spec: /securityContext has unknown fields allowPrivilegeEscalation, capabilities, privileged, readOnlyRootFilesystem")
+        );
     }
 
     fn plain(switching: bool) -> Fake {

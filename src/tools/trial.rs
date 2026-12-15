@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result};
 use k8s_openapi::api::core::v1::{Container, EmptyDirVolumeSource, Pod, PodSpec, Volume};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
@@ -44,10 +44,6 @@ impl Role {
 
 pub fn pod_spec(template: &Value) -> Result<PodSpec> {
     serde_json::from_value(template.clone()).context("the pod template is not a pod spec")
-}
-
-pub fn strict_pod_spec(template: &Value) -> Result<PodSpec> {
-    schema::strict(template).map_err(|problems| anyhow!("the pod template is not a valid pod spec: {}", problems.join("; ")))
 }
 
 pub fn added_problems(control: &Value, candidate: &Value) -> Option<String> {
@@ -355,7 +351,6 @@ mod tests {
         assert!(pod_spec(&candidate).is_ok());
         let expected = "the pod template is not a valid pod spec: /securityContext has unknown fields privileged";
         assert_eq!(added_problems(&control, &candidate).as_deref(), Some(expected));
-        assert_eq!(format!("{:#}", strict_pod_spec(&candidate).unwrap_err()), expected);
         assert_eq!(added_problems(&candidate, &candidate), None);
         assert_eq!(added_problems(&control, &control), None);
     }

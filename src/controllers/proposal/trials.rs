@@ -292,7 +292,7 @@ mod tests {
         let kustomize = Rendering { source: "kustomize build k8s/apps/web".into(), ..helm.clone() };
         let paired = pairs(&[helm.clone(), kustomize]);
         assert_eq!(paired.iter().map(|pair| describe(&pair.workload)).collect::<Vec<_>>(), vec!["Deployment web/web"]);
-        assert!(invalid(&[helm.clone()]).is_empty());
+        assert!(invalid(std::slice::from_ref(&helm)).is_empty());
         let misplaced = bumped.replacen("    spec:\n      containers:", "    spec:\n      securityContext:\n        privileged: false\n      containers:", 1);
         let broken = Rendering { candidate: misplaced.clone(), ..helm.clone() };
         let problem = "HelmRelease web/web: Deployment/web: /spec/template/spec/securityContext has unknown fields privileged".to_string();

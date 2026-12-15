@@ -73,10 +73,15 @@ pub fn strict<T: DeserializeOwned + Serialize>(value: &Value) -> Result<T, Vec<S
 fn unknown(original: &Value, known: &Value, pointer: &str, found: &mut Vec<String>) {
     match (original, known) {
         (Value::Object(fields), Value::Object(kept)) => {
+            let shown = if pointer.is_empty() { "/" } else { pointer };
             let extra: Vec<String> = fields.iter().filter(|(name, value)| !value.is_null() && !kept.contains_key(*name)).map(|(name, _)| clipped(name)).collect();
             if !extra.is_empty() {
-                let shown = if pointer.is_empty() { "/" } else { pointer };
                 found.push(format!("{shown} has unknown fields {}", listed(&extra)));
+            }
+            let required = |name: &str| !(pointer.is_empty() && name == "metadata");
+            let missing: Vec<String> = kept.keys().filter(|name| required(name) && fields.get(*name).is_none_or(Value::is_null)).map(|name| clipped(name)).collect();
+            if !missing.is_empty() {
+                found.push(format!("{shown} is missing required fields {}", listed(&missing)));
             }
             for (name, value) in fields {
                 if let Some(other) = kept.get(name) {
@@ -111,20 +116,16 @@ fn clipped(text: &str) -> String {
 
 fn redacted(text: &str) -> String {
     let mut shown = String::new();
-    let mut open: Option<char> = None;
+    let mut quoted = false;
     for character in text.chars() {
-        match open {
-            Some(quote) if character == quote => {
-                open = None;
-                shown.push(character);
-            }
-            Some(_) => {}
-            None if matches!(character, '"' | '`') => {
-                open = Some(character);
-                shown.push(character);
+        if character == '"' {
+            shown.push(character);
+            if !quoted {
                 shown.push('…');
             }
-            None => shown.push(character),
+            quoted = !quoted;
+        } else if !quoted {
+            shown.push(character);
         }
     }
     shown
@@ -161,6 +162,10 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].starts_with("Deployment/snmp-exporter: invalid type: string \"…\""), "{found:?}");
         assert!(!found[0].contains("yes please"), "{found:?}");
+        let unnamed = deployment("").replace("        - name: snmp-exporter\n          image:", "        - image:");
+        assert_eq!(problems(&unnamed), vec!["Deployment/snmp-exporter: /spec/template/spec/containers/0 is missing required fields name".to_string()]);
+        let unselected = deployment("").replace("  selector:\n    matchLabels:\n      app: snmp\n", "");
+        assert_eq!(problems(&unselected), vec!["Deployment/snmp-exporter: /spec is missing required fields selector".to_string()]);
         let others = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: a\nspec:\n  anything: 1\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: b\nstringData:\n  token: 5\nwhatever: true\n---\napiVersion: batch/v1beta1\nkind: CronJob\nmetadata:\n  name: c\nspec:\n  unknown: 1\n";
         assert!(problems(others).is_empty(), "{:?}", problems(others));
         let policy = "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: d\nspec:\n  podSelector: {}\n  ingress:\n    - from:\n        - podSelector: {}\n      port: 80\n";
