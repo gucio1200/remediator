@@ -1,6 +1,7 @@
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::common::SecretKeyRef;
 
@@ -99,6 +100,13 @@ pub struct SourcesSpec {
     pub exclude_namespaces: Vec<String>,
     #[serde(default)]
     pub seccomp_default: bool,
+}
+
+impl SourcesSpec {
+    pub fn fingerprint(&self) -> String {
+        let encoded = serde_json::to_vec(self).unwrap_or_default();
+        hex::encode(&Sha256::digest(encoded)[..8])
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]

@@ -114,6 +114,7 @@ pub enum ProposalPhase {
     Trialing,
     TrialFailed,
     Inconclusive,
+    Unneeded,
     Draft,
     Open,
     Merged,
@@ -155,6 +156,8 @@ pub struct ProposalStatus {
     pub candidate: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trials: Vec<TrialResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
