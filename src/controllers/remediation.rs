@@ -1260,6 +1260,7 @@ mod tests {
         own: Option<PullRequestRef>,
         state: Option<PullState>,
         proposed: Mutex<Vec<Draft>>,
+        closed: Mutex<Vec<(u64, String)>>,
     }
 
     #[async_trait::async_trait]
@@ -1299,6 +1300,11 @@ mod tests {
 
         async fn open_pull_request(&self, _branch: &str) -> anyhow::Result<Option<PullRequestRef>> {
             Ok(self.own.clone())
+        }
+
+        async fn close(&self, number: u64, comment: &str) -> anyhow::Result<()> {
+            self.closed.lock().unwrap().push((number, comment.to_string()));
+            Ok(())
         }
     }
 
@@ -1930,5 +1936,59 @@ mod tests {
         assert_eq!(back.phase, Some(Phase::DryRun));
         assert_eq!(back.message.as_deref(), Some(dry_run));
         assert_eq!(back.history.last().map(|last| last.message.as_str()), Some(dry_run));
+    }
+
+    #[tokio::test]
+    async fn a_failed_trial_moves_the_open_pull_request_to_the_next_candidate() {
+        use crate::api::{Candidate, TrialPhase, TrialResult};
+        let case = Case::hardening();
+        case.settle(Phase::Proposed, "PR #7 waits for checks");
+        let failed = TrialResult {
+            candidate: "strict".into(),
+            workload: "Deployment media/sonarr".into(),
+            trial: "sonarr-0123456789".into(),
+            phase: TrialPhase::Failed,
+            reason: Some("the candidate never became ready while the current version became ready after 9 s".into()),
+        };
+        case.propose(false, 2, ProposalStatus { phase: ProposalPhase::Open, pull_request: Some(opened()), candidate: Some("strict".into()), trials: vec![failed], ..ProposalStatus::default() });
+        let mut proposal = case.proposal();
+        proposal.spec.candidate = "strict".into();
+        proposal.spec.fallbacks = ["keep-startup-caps", "minimal"].map(|name| Candidate { name: name.into(), changes: proposal.spec.changes.clone(), ..Candidate::default() }).to_vec();
+        case.cluster.put(&proposal);
+
+        let (status, _) = case.reconcile(&policy(false, |_| {})).await;
+        assert_eq!(status.phase, Some(Phase::Proposed));
+        assert_eq!(status.message.as_deref(), Some("PR #7: candidate strict failed its trial in the cluster, trying keep-startup-caps"));
+        assert!(status.rejected.is_empty(), "{:?}", status.rejected);
+        let switched = case.proposal();
+        assert_eq!(switched.metadata.generation, Some(3));
+        assert_eq!(switched.spec.candidate, "keep-startup-caps");
+        assert_eq!(switched.spec.fallbacks.iter().map(|candidate| candidate.name.as_str()).collect::<Vec<_>>(), ["minimal"]);
+        assert_eq!(switched.spec.failed_candidates, ["strict"]);
+        assert_eq!(switched.spec.branch, proposal.spec.branch);
+    }
+
+    #[tokio::test]
+    async fn a_proposal_whose_candidates_fail_or_prove_nothing_opens_no_pull_request() {
+        let failed = "No candidate passed its trial in the cluster (strict: Deployment media/sonarr: the candidate never became ready)";
+        let unproven = "Candidate strict could not be tried in the cluster: Deployment media/sonarr: the current version never became ready in a trial pod";
+        let kept = format!("PR #7 keeps the previous change: {failed}");
+        let cases = [
+            (ProposalPhase::TrialFailed, None, failed.to_string(), Phase::Waiting, format!("No pull request: {failed}"), vec![HARDENING.to_string()]),
+            (ProposalPhase::Inconclusive, None, unproven.to_string(), Phase::Waiting, format!("No pull request: {unproven}"), Vec::new()),
+            (ProposalPhase::TrialFailed, Some(opened()), kept.clone(), Phase::Proposed, kept.clone(), Vec::new()),
+        ];
+        for (phase, pull, reason, settled, message, rejected) in cases {
+            let case = Case::hardening();
+            case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+            let earlier_change = pull.is_some();
+            case.propose(false, 2, ProposalStatus { phase, message: Some(reason), pull_request: pull, earlier_change, ..ProposalStatus::default() });
+            let (status, forge) = case.reconcile(&policy(false, |_| {})).await;
+            assert_eq!(status.phase, Some(settled));
+            assert_eq!(status.message.as_deref(), Some(message.as_str()));
+            assert_eq!(status.rejected, rejected);
+            assert!(forge.proposed.lock().unwrap().is_empty());
+            assert!(forge.closed.lock().unwrap().is_empty());
+        }
     }
 }

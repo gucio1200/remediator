@@ -171,3 +171,30 @@ pub struct TrialResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(name: &str) -> Candidate {
+        Candidate { name: name.into(), body: format!("{name} body"), ..Candidate::default() }
+    }
+
+    #[test]
+    fn promoting_a_fallback_remembers_the_candidates_that_failed() {
+        let spec = ProposalSpec { candidate: "strict".into(), body: "strict body".into(), fallbacks: vec![named("keep-startup-caps"), named("minimal")], ..ProposalSpec::default() };
+        assert_eq!(spec.candidates().iter().map(|candidate| candidate.name.as_str()).collect::<Vec<_>>(), ["strict", "keep-startup-caps", "minimal"]);
+        assert!(spec.promoted("strict").is_none());
+        assert!(spec.promoted("unknown").is_none());
+        let second = spec.promoted("keep-startup-caps").unwrap();
+        assert_eq!((second.candidate.as_str(), second.body.as_str()), ("keep-startup-caps", "keep-startup-caps body"));
+        assert_eq!(second.failed_candidates, ["strict"]);
+        assert_eq!(second.fallbacks, vec![named("minimal")]);
+        let third = second.promoted("minimal").unwrap();
+        assert_eq!(third.failed_candidates, ["strict", "keep-startup-caps"]);
+        assert!(third.fallbacks.is_empty());
+        let skipped = spec.promoted("minimal").unwrap();
+        assert_eq!(skipped.failed_candidates, ["strict", "keep-startup-caps"]);
+    }
+}
+

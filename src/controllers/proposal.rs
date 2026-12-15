@@ -1864,4 +1864,18 @@ mod tests {
         assert_eq!(status.message.as_deref(), Some("public-text: the title has the IP address 192.0.2.10"));
         assert!(forge.reverted.lock().unwrap().is_empty());
     }
+
+    #[test]
+    fn only_a_pull_request_whose_own_candidate_failed_is_closed_for_a_new_change() {
+        let mut proposal = Proposal::new("app", bump());
+        let ended = |phase| ProposalStatus { phase, ..ProposalStatus::default() };
+        assert!(!failed_before(&proposal, &ended(ProposalPhase::TrialFailed)));
+        proposal.spec.failed_candidates = vec!["strict".into()];
+        for phase in [ProposalPhase::Blocked, ProposalPhase::TrialFailed, ProposalPhase::Inconclusive] {
+            assert!(failed_before(&proposal, &ended(phase)), "{phase:?}");
+        }
+        for phase in [ProposalPhase::DryRun, ProposalPhase::Failed, ProposalPhase::Draft, ProposalPhase::Trialing] {
+            assert!(!failed_before(&proposal, &ended(phase)), "{phase:?}");
+        }
+    }
 }
