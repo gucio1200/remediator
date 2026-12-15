@@ -873,9 +873,11 @@ impl<'a> Orchestrator<'a> {
         }
         let current = status.candidate.clone().unwrap_or_else(|| spec.candidate_name().to_string());
         let records: Vec<TrialResult> = status.trials.iter().filter(|record| record.candidate == current).cloned().collect();
-        if !matches!(trials::combine(&records), Outcome::Failed(_)) {
-            return Ok(None);
-        }
+        let problem = match trials::combine(&records) {
+            Outcome::Failed(_) => "failed its trial in the cluster",
+            Outcome::Untested(_) => "could not be tested in the cluster",
+            _ => return Ok(None),
+        };
         let next = spec.candidates().into_iter().skip_while(|candidate| candidate.name != current).nth(1);
         let switched = match next {
             Some(next) => spec.promoted(&next.name),
@@ -888,7 +890,7 @@ impl<'a> Orchestrator<'a> {
         if !switched.failed_candidates.contains(&current) {
             switched.failed_candidates.push(current.clone());
         }
-        let note = format!("candidate {current} failed its trial in the cluster, trying {}", switched.candidate_name());
+        let note = format!("candidate {current} {problem}, trying {}", switched.candidate_name());
         self.ctx.apply(&Proposal { metadata: child_meta(self.remediation, &self.name), spec: switched, status: None }).await?;
         Ok(Some(note))
     }
@@ -1843,7 +1845,7 @@ mod tests {
             assert!(proposal.spec.dry_run);
             assert_eq!(proposal.metadata.generation, Some(3));
             assert_eq!(serde_json::to_value(ProposalSpec { dry_run: false, ..proposal.spec.clone() }).unwrap(), serde_json::to_value(&waiting.spec).unwrap());
-            let gate = Gate { checks: Vec::new(), changed: Files::new(), diff: None, note: None };
+            let gate = Gate { checks: Vec::new(), changed: Files::new(), diff: None, notes: Vec::new() };
             let mut evaluated = ProposalStatus { observed_generation: Some(3), ..ProposalStatus::default() };
             submit(&proposal.spec, &gate, "c0ffee", 5, forge.as_ref(), &mut evaluated).await.unwrap();
             assert_eq!(evaluated.phase, ProposalPhase::DryRun);
@@ -1933,7 +1935,7 @@ mod tests {
         let (status, forge) = case.reconcile(&dry_run).await;
         assert_eq!(status.phase, Some(Phase::Proposing));
         assert!(case.proposal().spec.dry_run);
-        let gate = Gate { checks: Vec::new(), changed: Files::new(), diff: None, note: None };
+        let gate = Gate { checks: Vec::new(), changed: Files::new(), diff: None, notes: Vec::new() };
         let mut opened = ProposalStatus { observed_generation: in_flight.metadata.generation, ..ProposalStatus::default() };
         submit(&in_flight.spec, &gate, "c0ffee", 5, forge.as_ref(), &mut opened).await.unwrap();
         assert_eq!(forge.proposed.lock().unwrap().len(), 1);
@@ -2335,6 +2337,7 @@ mod tests {
             trial: "sonarr-0123456789".into(),
             phase: TrialPhase::Failed,
             reason: Some("the candidate never became ready while the current version became ready after 9 s".into()),
+            untested: None,
         };
         case.propose(false, 2, ProposalStatus { phase: ProposalPhase::Open, pull_request: Some(opened()), candidate: Some("strict".into()), trials: vec![failed], ..ProposalStatus::default() });
         let mut proposal = case.proposal();

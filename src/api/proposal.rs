@@ -3,7 +3,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::common::{ActionKind, FileChange, GateCheck, Replacement, ValueChange};
-use super::trial::TrialPhase;
+use super::trial::{TrialPhase, UntestedChange};
 
 #[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[kube(
@@ -170,6 +170,8 @@ pub struct TrialResult {
     pub phase: TrialPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untested: Option<Vec<UntestedChange>>,
 }
 
 #[cfg(test)]

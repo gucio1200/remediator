@@ -9,18 +9,20 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{has_kustomization, nearest_kustomization, placeholders, write_tree};
-use crate::api::{ChartRef, Proposal, Remediation, Research, Trial, TrialPhase, TrialResult, TrialSettings, TrialSpec, WorkloadRef};
+use crate::api::{ChartRef, Proposal, Remediation, Research, Trial, TrialPhase, TrialResult, TrialSettings, TrialSpec, UntestedChange, WorkloadRef};
 use crate::context::{Context, child_meta};
 use crate::controllers::trial::FINALIZER;
 use crate::modules::actions::hardening::audit::{Chart, HelmChart};
 use crate::modules::platforms::flux;
 use crate::tools::posture::{self, Workload};
 use crate::tools::repo::Files;
-use crate::tools::{render, schema};
+use crate::tools::trial::{self, volumes};
+use crate::tools::{render, sanitize, schema};
 
 pub const MAX_WORKLOADS: usize = 10;
 const NAME_LIMIT: usize = 63;
 const HASH_LENGTH: usize = 10;
+const NOTED_CHANGES: usize = 3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pair {
@@ -72,6 +74,7 @@ pub enum Outcome {
     Running,
     Passed,
     Failed(String),
+    Untested(String),
     Inconclusive(String),
 }
 
@@ -86,10 +89,48 @@ pub fn combine(results: &[TrialResult]) -> Outcome {
     if results.iter().any(|result| !result.phase.settled()) {
         return Outcome::Running;
     }
-    match results.iter().find(|result| result.phase == TrialPhase::Inconclusive) {
-        Some(inconclusive) => Outcome::Inconclusive(reason(inconclusive)),
-        None => Outcome::Passed,
+    let ended = |phase: TrialPhase| results.iter().find(|result| result.phase == phase);
+    match (ended(TrialPhase::Inconclusive), ended(TrialPhase::Untested)) {
+        (Some(inconclusive), _) => Outcome::Inconclusive(reason(inconclusive)),
+        (None, Some(untested)) => Outcome::Untested(reason(untested)),
+        (None, None) => Outcome::Passed,
     }
+}
+
+pub fn unmeasured(result: &TrialResult) -> bool {
+    result.phase == TrialPhase::Passed && result.untested.is_none()
+}
+
+pub fn unproven(pairs: &[Pair]) -> Option<String> {
+    pairs.iter().find_map(|pair| {
+        let (control, candidate) = (trial::pod_spec(&pair.control).ok()?, trial::pod_spec(&pair.candidate).ok()?);
+        let problem = volumes::exposure(&control, &candidate, &pair.workload, &[], &BTreeMap::new()).problem?;
+        Some(format!("{}: {problem}", describe(&pair.workload)))
+    })
+}
+
+pub fn notes(results: &[TrialResult], candidate: &str) -> Vec<String> {
+    let mut notes: Vec<String> = Vec::new();
+    for change in results.iter().filter(|result| result.candidate == candidate).flat_map(|result| result.untested.iter().flatten()) {
+        let note = note(change);
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+    let more = notes.len().saturating_sub(NOTED_CHANGES);
+    if more > 0 {
+        notes.truncate(NOTED_CHANGES);
+        notes.push(format!("not tested: {more} more {} with data that the trial could not copy", if more == 1 { "container" } else { "containers" }));
+    }
+    notes
+}
+
+fn note(change: &UntestedChange) -> String {
+    let code = |names: &[String]| volumes::listed(&names.iter().map(|name| sanitize::code(name)).collect::<Vec<_>>());
+    let plural = if change.volumes.len() == 1 { "volume" } else { "volumes" };
+    let named = format!("not tested: whether {} can still use its {plural} {} with the new {}", sanitize::code(&change.container), code(&change.volumes), code(&change.settings));
+    let safe = std::iter::once(&change.container).chain(&change.volumes).all(|name| sanitize::name(name)) && sanitize::public_text(&named).is_empty();
+    if safe { named } else { format!("not tested: whether a container can still use its {plural} with the new {}", code(&change.settings)) }
 }
 
 pub fn describe(workload: &WorkloadRef) -> String {
@@ -97,14 +138,23 @@ pub fn describe(workload: &WorkloadRef) -> String {
 }
 
 pub fn trial_name(proposal: &Proposal, spec: &TrialSpec) -> String {
-    let content = json!([proposal.uid(), spec.workload, spec.control_pod, spec.candidate_pod, spec.timeout_seconds, spec.ready_seconds]);
+    let content = json!([
+        proposal.uid(),
+        spec.workload,
+        spec.control_pod,
+        spec.candidate_pod,
+        spec.timeout_seconds,
+        spec.ready_seconds,
+        spec.copy_volumes,
+        spec.cephfs_clone_limit_gi
+    ]);
     let digest = Sha256::digest(serde_json::to_vec(&content).unwrap_or_default());
     let hash = &hex::encode(digest)[..HASH_LENGTH];
     let prefix: String = proposal.name_any().chars().take(NAME_LIMIT - HASH_LENGTH - 1).collect();
     format!("{}-{hash}", prefix.trim_end_matches(['-', '.']))
 }
 
-pub fn trial_object(proposal: &Proposal, settings: &TrialSettings, candidate: &str, pair: Pair) -> Trial {
+pub fn trial_object(proposal: &Proposal, settings: &TrialSettings, copies: bool, candidate: &str, pair: Pair) -> Trial {
     let spec = TrialSpec {
         remediation: proposal.spec.remediation.clone(),
         proposal: proposal.name_any(),
@@ -114,6 +164,8 @@ pub fn trial_object(proposal: &Proposal, settings: &TrialSettings, candidate: &s
         candidate_pod: pair.candidate,
         timeout_seconds: settings.timeout_seconds,
         ready_seconds: settings.ready_seconds,
+        copy_volumes: copies,
+        cephfs_clone_limit_gi: settings.cephfs_clone_limit_gi,
     };
     let mut metadata = child_meta(proposal, &trial_name(proposal, &spec));
     metadata.finalizers = Some(vec![FINALIZER.to_string()]);
@@ -122,7 +174,14 @@ pub fn trial_object(proposal: &Proposal, settings: &TrialSettings, candidate: &s
 
 pub fn result_of(trial: &Trial) -> TrialResult {
     let status = trial.status.clone().unwrap_or_default();
-    TrialResult { candidate: trial.spec.candidate.clone(), workload: describe(&trial.spec.workload), trial: trial.name_any(), phase: status.phase, reason: status.reason }
+    TrialResult {
+        candidate: trial.spec.candidate.clone(),
+        workload: describe(&trial.spec.workload),
+        trial: trial.name_any(),
+        phase: status.phase,
+        reason: status.reason,
+        untested: status.untested,
+    }
 }
 
 pub async fn ensure(ctx: &Context, trial: &Trial) -> Result<Trial> {
@@ -269,7 +328,7 @@ mod tests {
     const CONTROL: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: nginx:1\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: web\nspec:\n  ports:\n    - port: 80\n---\napiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: db\n  namespace: data\nspec:\n  template:\n    spec:\n      containers:\n        - name: db\n          image: postgres:17\n";
 
     fn result(workload: &str, phase: TrialPhase, reason: &str) -> TrialResult {
-        TrialResult { candidate: "strict".into(), workload: workload.into(), trial: "t".into(), phase, reason: Some(reason.into()) }
+        TrialResult { candidate: "strict".into(), workload: workload.into(), trial: "t".into(), phase, reason: Some(reason.into()), untested: Some(Vec::new()) }
     }
 
     #[test]
@@ -309,6 +368,46 @@ mod tests {
         assert_eq!(combine(&[result("a", TrialPhase::Inconclusive, "control crashed"), result("b", TrialPhase::Pending, "")]), Outcome::Running);
         assert_eq!(combine(&[result("a", TrialPhase::Inconclusive, "control crashed"), result("b", TrialPhase::Passed, "")]), Outcome::Inconclusive("a: control crashed".into()));
         assert_eq!(combine(&[result("a", TrialPhase::Passed, ""), result("b", TrialPhase::Passed, "")]), Outcome::Passed);
+        assert_eq!(combine(&[result("a", TrialPhase::Untested, "no copy"), result("b", TrialPhase::Passed, "")]), Outcome::Untested("a: no copy".into()));
+        assert_eq!(combine(&[result("a", TrialPhase::Untested, "no copy"), result("b", TrialPhase::Running, "")]), Outcome::Running);
+        assert_eq!(combine(&[result("a", TrialPhase::Untested, "no copy"), result("b", TrialPhase::Inconclusive, "control crashed")]), Outcome::Inconclusive("b: control crashed".into()));
+        assert_eq!(combine(&[result("a", TrialPhase::Untested, "no copy"), result("b", TrialPhase::Failed, "crashed")]), Outcome::Failed("b: crashed".into()));
+        let older = TrialResult { untested: None, ..result("a", TrialPhase::Passed, "") };
+        assert!(unmeasured(&older) && !unmeasured(&result("a", TrialPhase::Passed, "")) && !unmeasured(&TrialResult { phase: TrialPhase::Failed, ..older }));
+    }
+
+    fn untested(container: &str, settings: &[&str], volumes: &[&str]) -> TrialResult {
+        let owned = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        TrialResult { untested: Some(vec![UntestedChange { container: container.into(), settings: owned(settings), volumes: owned(volumes) }]), ..result("a", TrialPhase::Passed, "") }
+    }
+
+    #[test]
+    fn notes_say_what_the_trial_could_not_cover() {
+        let one = untested("app", &["capabilities"], &["media"]);
+        assert_eq!(notes(std::slice::from_ref(&one), "strict"), ["not tested: whether `app` can still use its volume `media` with the new `capabilities`"]);
+        assert!(notes(std::slice::from_ref(&one), "minimal").is_empty());
+        assert!(notes(&[result("a", TrialPhase::Passed, ""), TrialResult { untested: None, ..one.clone() }], "strict").is_empty());
+        let two = untested("app", &["runAsUser", "runAsGroup", "capabilities"], &["config", "media"]);
+        assert_eq!(notes(&[two.clone(), two], "strict"), ["not tested: whether `app` can still use its volumes `config` and `media` with the new `runAsUser`, `runAsGroup` and `capabilities`"]);
+        let hidden = untested("app", &["fsGroup"], &["nas.internal"]);
+        assert_eq!(notes(&[hidden], "strict"), ["not tested: whether a container can still use its volume with the new `fsGroup`"]);
+        let many: Vec<TrialResult> = ["a", "b", "c", "d", "e"].iter().map(|name| untested(name, &["capabilities"], &["media"])).collect();
+        let shown = notes(&many, "strict");
+        assert_eq!((shown.len(), shown[3].as_str()), (4, "not tested: 2 more containers with data that the trial could not copy"));
+        for note in shown {
+            assert!(sanitize::public_text(&note).is_empty(), "{note}");
+        }
+    }
+
+    #[test]
+    fn without_trials_a_root_container_keeps_its_data_capabilities() {
+        use crate::tools::trial::volumes::tests::{music_server, without_capabilities};
+        let workload = WorkloadRef { kind: "Deployment".into(), namespace: "media".into(), name: "music".into(), ..WorkloadRef::default() };
+        let pair = |candidate: Value| Pair { workload: workload.clone(), control: music_server(), candidate };
+        let reason = unproven(&[pair(without_capabilities(music_server(), &["NET_BIND_SERVICE"]))]).unwrap();
+        assert!(reason.starts_with("Deployment media/music: app runs as root, writes to data and media and would lose CHOWN, DAC_OVERRIDE and FOWNER"), "{reason}");
+        assert_eq!(unproven(&[pair(without_capabilities(music_server(), &trial::STARTUP_CAPABILITIES))]), None);
+        assert_eq!(unproven(&[]), None);
     }
 
     #[test]
@@ -317,17 +416,21 @@ mod tests {
         proposal.metadata.uid = Some("uid-1".into());
         let pair = Pair { workload: WorkloadRef { kind: "Deployment".into(), namespace: "web".into(), name: "web".into(), ..WorkloadRef::default() }, control: json!({}), candidate: json!({"a": 1}) };
         let settings = TrialSettings::default();
-        let trial = trial_object(&proposal, &settings, "keep-startup-caps", pair.clone());
+        let trial = trial_object(&proposal, &settings, true, "keep-startup-caps", pair.clone());
         let name = trial.name_any();
         assert!(name.len() <= NAME_LIMIT, "{name}");
         assert!(name.starts_with("a-very-long-remediation-name-for-some-workload-0a1b2-"), "{name}");
-        assert_eq!(trial_object(&proposal, &settings, "minimal", pair.clone()).name_any(), name);
+        assert_eq!(trial_object(&proposal, &settings, true, "minimal", pair.clone()).name_any(), name);
         let slower = TrialSettings { timeout_seconds: 600, ..TrialSettings::default() };
-        assert_ne!(trial_object(&proposal, &slower, "keep-startup-caps", pair.clone()).name_any(), name);
+        assert_ne!(trial_object(&proposal, &slower, true, "keep-startup-caps", pair.clone()).name_any(), name);
         let other = Pair { candidate: json!({"a": 2}), ..pair.clone() };
-        assert_ne!(trial_object(&proposal, &settings, "keep-startup-caps", other).name_any(), name);
+        assert_ne!(trial_object(&proposal, &settings, true, "keep-startup-caps", other).name_any(), name);
+        assert_ne!(trial_object(&proposal, &settings, false, "keep-startup-caps", pair.clone()).name_any(), name);
+        let smaller = TrialSettings { cephfs_clone_limit_gi: 1, ..TrialSettings::default() };
+        assert_ne!(trial_object(&proposal, &smaller, true, "keep-startup-caps", pair.clone()).name_any(), name);
+        assert_eq!((trial.spec.copy_volumes, trial.spec.cephfs_clone_limit_gi), (true, 10));
         proposal.metadata.uid = Some("uid-2".into());
-        assert_ne!(trial_object(&proposal, &settings, "keep-startup-caps", pair).name_any(), name);
+        assert_ne!(trial_object(&proposal, &settings, true, "keep-startup-caps", pair).name_any(), name);
         assert_eq!(trial.metadata.finalizers, Some(vec![FINALIZER.to_string()]));
     }
 }

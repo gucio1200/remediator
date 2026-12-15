@@ -19,8 +19,9 @@ use crate::modules::analysts::prompt;
 use crate::modules::forges::Merged;
 use crate::modules::platforms::flux;
 use crate::research::runtime;
-use crate::tools::posture::{self, Check};
+use crate::tools::posture::{self, Check, DEFAULT_CAPABILITIES};
 use crate::tools::repo::Files;
+use crate::tools::trial::volumes::listed;
 use crate::tools::{sanitize, trial, yamledit};
 
 pub mod audit;
@@ -33,22 +34,6 @@ const RUNTIME_DEFAULT: &str = "RuntimeDefault";
 const CONTAINER_LISTS: [&str; 3] = ["containers", "initContainers", "ephemeralContainers"];
 const POD_SPEC_PREFIXES: [&str; 3] = ["spec.jobTemplate.spec.template.spec.", "spec.template.spec.", "spec."];
 const SYSTEM_PATHS: [&str; 3] = ["/dev", "/proc", "/sys"];
-const DEFAULT_CAPABILITIES: [&str; 14] = [
-    "AUDIT_WRITE",
-    "CHOWN",
-    "DAC_OVERRIDE",
-    "FOWNER",
-    "FSETID",
-    "KILL",
-    "MKNOD",
-    "NET_BIND_SERVICE",
-    "NET_RAW",
-    "SETFCAP",
-    "SETGID",
-    "SETPCAP",
-    "SETUID",
-    "SYS_CHROOT",
-];
 const SETUID_TOOLS: [&str; 6] = ["sudo", "su", "doas", "s6-overlay-suexec", "fusermount", "fusermount3"];
 const API_MARKERS: [&str; 5] = ["kubernetes.default", "default/kubernetes", "kube-apiserver", ":6443", "tcp-6443"];
 const API_ENTITIES: [&str; 2] = ["host", "remote-node"];
@@ -121,9 +106,6 @@ impl ActionModule for Hardening {
             (None, None) => return Err(anyhow!("the remediation has no workload target")),
         };
         let strict = if release { release_rendered(name, option, decision)? } else { rendered(name, option, decision)? };
-        if !input.policy.spec.trial.enabled {
-            return Ok(strict);
-        }
         let describe = |changes: &[ValueChange]| if release { release_body(name, changes, &option.changes) } else { body(name, changes) };
         Ok(laddered(strict, &input.snapshot.files, describe))
     }
@@ -483,14 +465,6 @@ fn body(workload: &str, changes: &[ValueChange]) -> anyhow::Result<String> {
     let per_bullet = items.len().div_ceil(MAX_BULLETS).max(1);
     let bullets: Vec<String> = items.chunks(per_bullet).map(|chunk| format!("- {}", capitalized(&listed(chunk)))).collect();
     Ok(format!("Issue:\n- {workload} has security context settings to update\n\nSolution:\n{}", bullets.join("\n")))
-}
-
-fn listed(items: &[String]) -> String {
-    match items {
-        [] => String::new(),
-        [only] => only.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    }
 }
 
 fn capitalized(text: &str) -> String {
