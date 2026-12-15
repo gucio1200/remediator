@@ -968,6 +968,9 @@ impl<'a> Orchestrator<'a> {
                 }
                 .into_iter()
                 .collect();
+                let mut workloads: Vec<WorkloadRef> = findings.iter().flat_map(|finding| finding.spec.workloads.clone()).collect();
+                let prepared = self.ctx.api::<Verification>().get_opt(&self.name).await?.filter(|existing| existing.spec.pull_request == number);
+                workloads.extend(prepared.map(|existing| existing.spec.workloads).unwrap_or_default());
                 let verification = Verification {
                     metadata: child_meta(self.remediation, &self.name),
                     spec: VerificationSpec {
@@ -976,7 +979,7 @@ impl<'a> Orchestrator<'a> {
                         merged_sha: status.pull_request.as_ref().and_then(|pull| pull.merged_sha.clone()).unwrap_or_default(),
                         pull_request: number,
                         expected_images: expected,
-                        workloads: findings.iter().flat_map(|finding| finding.spec.workloads.clone()).collect(),
+                        workloads: verification::unique(&workloads),
                         deadline_minutes: policy.spec.limits.verification_minutes,
                         soak_minutes: policy.spec.limits.verification_soak_minutes,
                     },
@@ -3125,6 +3128,24 @@ mod tests {
         let (closed, _) = case.reconcile(&policy(false, |_| {})).await;
         assert_eq!(closed.phase, Some(Phase::Rejected));
         assert!(case.cluster.writes().iter().any(|write| write.starts_with("DELETE ") && write.contains("/verifications/")), "{:?}", case.cluster.writes());
+    }
+
+    #[tokio::test]
+    async fn a_merged_change_is_checked_on_the_workloads_of_its_pull_request_once_the_findings_are_gone() {
+        let workload = Case::hardening().remediation().spec.target.workload.unwrap();
+        for (number, workloads) in [(7, vec![workload.clone()]), (6, Vec::new())] {
+            let case = Case::hardening();
+            case.open_pull(None);
+            let mut pending: Verification = case.cluster.get(&case.name);
+            (pending.spec.pull_request, pending.spec.workloads) = (Some(number), vec![workload.clone(), workload.clone()]);
+            case.cluster.put(&pending);
+            case.cluster.remove::<Finding>(&format!("{}-kubescape", case.name));
+            case.report(ProposalStatus { observed_generation: Some(1), ..followed(ProposalPhase::Merged, false) });
+            let (verifying, _) = case.reconcile(&policy(false, |_| {})).await;
+            assert_eq!(verifying.phase, Some(Phase::Verifying));
+            let verification: Verification = case.cluster.get(&case.name);
+            assert_eq!((verification.spec.pull_request, verification.spec.workloads), (Some(7), workloads));
+        }
     }
 
     const STALE: &str = "flux rollout still failing after 30 minutes: Kustomization flux-system/sonarr is applying 86c7cec";

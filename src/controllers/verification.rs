@@ -1332,6 +1332,10 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
         }
         return running(status, format!("waiting for the change to go live: {waiting}"));
     }
+    if facts.workloads.is_empty() {
+        status.evidence = evidence(&baseline, &status, "", &notes);
+        return finish(status, VerificationPhase::Inconclusive, "the change is applied, but none of its workloads is known, so its rollout was not checked".into(), now);
+    }
     let Some(live) = live else {
         let first = stuck.first().cloned().unwrap_or_default();
         if now < deadline_at {
@@ -1499,7 +1503,7 @@ fn supported(workload: &WorkloadRef) -> bool {
     (workload.api_version == "apps/v1" && SUPPORTED_KINDS.contains(&workload.kind.as_str())) || (workload.api_version == "batch/v1" && workload.kind == "CronJob")
 }
 
-fn unique(workloads: &[WorkloadRef]) -> Vec<WorkloadRef> {
+pub fn unique(workloads: &[WorkloadRef]) -> Vec<WorkloadRef> {
     let distinct: BTreeSet<WorkloadRef> = workloads.iter().map(|workload| WorkloadRef { container: None, ..workload.clone() }).collect();
     distinct.into_iter().collect()
 }
@@ -1940,6 +1944,14 @@ mod tests {
         assert_eq!(refreshed.problems, [format!("{SEARXNG}: pod {NEW_POD} is not ready"), format!("{SEARXNG}: {NEW_POD} app: CrashLoopBackOff")]);
         let late = recorded(after, Some(PullState::Merged), None).await;
         assert!(!late.before && late.problems.is_empty() && !late.logs, "{late:?}");
+    }
+
+    #[test]
+    fn a_change_without_known_workloads_is_not_judged_healthy() {
+        let waiting = judge(&started(baseline()), facts(Rollout::Pending("applying".into()), Vec::new()), &spec(), minutes(1));
+        assert_eq!(waiting.phase, VerificationPhase::Running);
+        let judged = judge(&waiting, facts(Rollout::Applied, Vec::new()), &spec(), minutes(2));
+        assert_eq!((judged.phase, message(&judged)), (VerificationPhase::Inconclusive, "the change is applied, but none of its workloads is known, so its rollout was not checked"));
     }
 
     #[tokio::test]
