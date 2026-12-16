@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use super::provenance::Owned;
-use super::{DEFAULT_CAPABILITIES, Node, SETUID_TOOLS, SYSTEM_PATHS, parse_documents, reaches_api, under};
+use super::{DEFAULT_CAPABILITIES, Node, SETUID_TOOLS, SYSTEM_PATHS, parse_documents, under};
 use crate::api::{AllowedKey, ChartRef, KeyScope, ValueChange};
 use crate::modules::platforms::flux::{Release, clip, dotted, pointer};
 use crate::tools::image::ImageRef;
@@ -260,7 +260,6 @@ pub struct Subject<'a> {
     pub live_renderers: Option<&'a [Value]>,
     pub patching: Patching,
     pub evidence: &'a RuntimeEvidence,
-    pub api_addresses: Option<&'a [String]>,
     pub scope: Option<&'a str>,
     pub seccomp_default: bool,
     pub trial: bool,
@@ -525,7 +524,7 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
         }
         return Ok(audit);
     }
-    let mut plan = decide(&baseline, subject.evidence, subject.api_addresses, subject.seccomp_default, subject.trial);
+    let mut plan = decide(&baseline, subject.evidence, subject.seccomp_default, subject.trial);
     let ids = derive_ids(&baseline, subject.images).await;
     for workload in baseline.workloads.iter().filter(|workload| in_scope(&workload.key())) {
         for container in workload.containers() {
@@ -803,7 +802,7 @@ fn missing_id(ids: &BTreeMap<Slot, Ids>, slots: &BTreeSet<Slot>) -> String {
     "the containers it reaches have different ids".into()
 }
 
-fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, api: Option<&[String]>, seccomp_default: bool, tried: bool) -> Plan {
+fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, seccomp_default: bool, tried: bool) -> Plan {
     let mut plan = Plan::default();
     for workload in &rendered.workloads {
         let key = workload.key();
@@ -843,7 +842,7 @@ fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, api: Option<&[String]
         }
         if workload.automount(&rendered.accounts) {
             let slot = (key.clone(), None);
-            match token_verdict(workload, &seen, api) {
+            match token_verdict(workload, &seen) {
                 Ok(()) => {
                     plan.safe.entry(Check::ServiceAccountToken).or_default().insert(slot);
                 }
@@ -952,18 +951,17 @@ fn verdict(check: Check, who: &str, posture: &Posture, evidence: Option<&Contain
     }
 }
 
-fn token_verdict(workload: &Workload, containers: &[(String, Option<&ContainerEvidence>)], api: Option<&[String]>) -> Result<(), Refusal> {
+fn token_verdict(workload: &Workload, containers: &[(String, Option<&ContainerEvidence>)]) -> Result<(), Refusal> {
     let key = workload.key();
-    let Some(addresses) = api else {
-        return Err(Refusal::because("the Kubernetes API addresses could not be read".into()));
-    };
     for (name, evidence) in containers {
         let found = complete(&format!("{name} in {key}"), *evidence)?;
         if found.token {
             return Err(Refusal::because(format!("{name} in {key} reads its service account token")));
         }
-        if reaches_api(&found.egress, addresses) {
-            return Err(Refusal::because(format!("{name} in {key} talks to the Kubernetes API")));
+        match found.calls_api {
+            Some(false) => {}
+            Some(true) => return Err(Refusal::because(format!("{name} in {key} talks to the Kubernetes API"))),
+            None => return Err(Refusal::because("the Kubernetes API addresses could not be read".into())),
         }
     }
     Ok(())
@@ -2095,7 +2093,8 @@ mod tests {
     }
 
     fn profile() -> ContainerEvidence {
-        ContainerEvidence { complete: true, syscalls: ["read", "write", "openat", "epoll_wait"].into_iter().map(String::from).collect(), ..ContainerEvidence::default() }
+        let syscalls = ["read", "write", "openat", "epoll_wait"].into_iter().map(String::from).collect();
+        ContainerEvidence { complete: true, syscalls, calls_api: Some(false), ..ContainerEvidence::default() }
     }
 
     fn evidence(entries: Vec<(&str, &str, ContainerEvidence)>) -> RuntimeEvidence {
@@ -2163,7 +2162,6 @@ mod tests {
         let live = live(name);
         let release = flux_release(files, None, &live).expect("the release resolves").release;
         let reload = |files: &Files| flux_release(files, None, &live).map(|found| Loaded { values: found.release.merged(), renderers: Vec::new() });
-        let addresses = vec!["api-address".to_string()];
         let subject = Subject {
             files,
             release: &release,
@@ -2172,7 +2170,6 @@ mod tests {
             live_renderers: Some(&[]),
             patching: setup.patching,
             evidence: setup.evidence,
-            api_addresses: Some(&addresses),
             scope: None,
             seccomp_default: setup.seccomp_default,
             trial: true,
@@ -2790,9 +2787,28 @@ mod tests {
         assert_eq!(common_id(&ids, &BTreeSet::new()), None);
     }
 
+    #[test]
+    fn the_token_goes_only_without_any_sign_of_api_use() {
+        let pod = json!({"containers": [{"name": "app"}, {"name": "sidecar"}]});
+        let workload = Workload::from_document(&json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web"}, "spec": {"template": {"spec": pod}}})).unwrap();
+        let cases = [
+            (Some(profile()), None),
+            (None, Some((true, "no runtime profile of sidecar in Deployment/web exists yet"))),
+            (Some(ContainerEvidence { complete: false, ..profile() }), Some((true, "the runtime profile of sidecar in Deployment/web is not complete yet"))),
+            (Some(ContainerEvidence { token: true, ..profile() }), Some((false, "sidecar in Deployment/web reads its service account token"))),
+            (Some(ContainerEvidence { calls_api: Some(true), ..profile() }), Some((false, "sidecar in Deployment/web talks to the Kubernetes API"))),
+            (Some(ContainerEvidence { calls_api: None, ..profile() }), Some((false, "the Kubernetes API addresses could not be read"))),
+        ];
+        let app = profile();
+        for (sidecar, expected) in cases {
+            let refused = token_verdict(&workload, &[("app".to_string(), Some(&app)), ("sidecar".to_string(), sidecar.as_ref())]).err();
+            assert_eq!(refused.as_ref().map(|refusal| (refusal.waiting, refusal.reason.as_str())), expected);
+        }
+    }
+
     #[tokio::test]
     async fn component_and_top_level_layouts_prefer_pod_keys() {
-        let backend = ContainerEvidence { egress: vec!["api-address:443".into()], ..profile() };
+        let backend = ContainerEvidence { calls_api: Some(true), ..profile() };
         let runtime = evidence(vec![("Deployment/loki-read", "loki", profile()), ("StatefulSet/loki-backend", "loki", backend), ("Deployment/loki-gateway", "nginx", profile())]);
         let found = run(&loki(), &release_file("loki", "    deploymentMode: SimpleScalable\n"), "loki", &runtime, Patching::Refused("patches are off".into())).await;
         let expected: BTreeSet<(String, String)> = ["spec.values.loki.podSecurityContext.seccompProfile.type", "spec.values.gateway.podSecurityContext.seccompProfile.type"]
@@ -2821,7 +2837,7 @@ mod tests {
             prompt::check_change(&proposed(key, RUNTIME_DEFAULT), &option).unwrap_or_else(|error| panic!("{key}: {error:#}"));
         }
 
-        let runtime = evidence(vec![("DaemonSet/promtail", "promtail", ContainerEvidence { egress: vec!["api-address:443".into()], ..profile() })]);
+        let runtime = evidence(vec![("DaemonSet/promtail", "promtail", ContainerEvidence { calls_api: Some(true), ..profile() })]);
         let found = run(&promtail(), &release_file("promtail", "    config:\n      clients: []\n"), "promtail", &runtime, Patching::Refused("patches are off".into())).await;
         let expected: BTreeSet<(String, String)> = [("spec.values.podSecurityContext.seccompProfile.type".to_string(), RUNTIME_DEFAULT.to_string())].into();
         assert_eq!(changes(&found), expected);
@@ -2888,7 +2904,7 @@ mod tests {
     async fn node_seccomp_default_leaves_seccomp_alone() {
         let runtime = evidence(vec![
             ("Deployment/loki-read", "loki", profile()),
-            ("StatefulSet/loki-backend", "loki", ContainerEvidence { egress: vec!["api-address:443".into()], ..profile() }),
+            ("StatefulSet/loki-backend", "loki", ContainerEvidence { calls_api: Some(true), ..profile() }),
             ("Deployment/loki-gateway", "nginx", profile()),
         ]);
         let files = release_file("loki", "    deploymentMode: SimpleScalable\n");

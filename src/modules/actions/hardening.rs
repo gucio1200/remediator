@@ -2,9 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, anyhow, ensure};
 use async_trait::async_trait;
-use k8s_openapi::api::core::v1::Service;
-use k8s_openapi::api::discovery::v1::EndpointSlice;
-use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams};
+use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind};
 use serde_json::Value;
 use serde_saphyr::granit_parser::{Event, Parser};
 use tracing::info;
@@ -19,7 +17,7 @@ use crate::modules::analysts::prompt;
 use crate::modules::forges::Merged;
 use crate::modules::platforms::flux;
 use crate::research::runtime;
-use crate::tools::posture::{self, Check, DEFAULT_CAPABILITIES};
+use crate::tools::posture::{self, Check, ContainerEvidence, DEFAULT_CAPABILITIES};
 use crate::tools::repo::Files;
 use crate::tools::sanitize::{self, Hosts};
 use crate::tools::trial::volumes::listed;
@@ -40,8 +38,6 @@ const CONTAINER_LISTS: [&str; 3] = ["containers", "initContainers", "ephemeralCo
 const POD_SPEC_PREFIXES: [&str; 3] = ["spec.jobTemplate.spec.template.spec.", "spec.template.spec.", "spec."];
 const SYSTEM_PATHS: [&str; 3] = ["/dev", "/proc", "/sys"];
 const SETUID_TOOLS: [&str; 6] = ["sudo", "su", "doas", "s6-overlay-suexec", "fusermount", "fusermount3"];
-const API_MARKERS: [&str; 5] = ["kubernetes.default", "default/kubernetes", "kube-apiserver", ":6443", "tcp-6443"];
-const API_ENTITIES: [&str; 2] = ["host", "remote-node"];
 const EVIDENCE_LIMIT: usize = 30;
 const MAX_BULLETS: usize = 3;
 const NOTE_LIMIT: usize = 12;
@@ -89,9 +85,9 @@ impl ActionModule for Hardening {
         if needs_container_names(&controls) {
             live = live_workload(input.ctx, workload).await.ok().flatten().map(|object| object.data);
         }
-        let mut api_addresses = None;
+        let mut containers = audit::RuntimeEvidence::new();
         if touches_service_account(&controls) {
-            api_addresses = api_server_addresses(&input.ctx.client).await.ok();
+            containers = collect_evidence(&input.ctx.client, std::iter::once(workload)).await;
         }
         let facts = Facts {
             workload,
@@ -99,7 +95,7 @@ impl ActionModule for Hardening {
             files: &input.snapshot.files,
             evidence: input.evidence,
             live: live.as_ref(),
-            api_addresses: api_addresses.as_deref(),
+            containers: &containers,
         };
         Ok(plan(&controls, &facts))
     }
@@ -149,9 +145,8 @@ async fn release_options(input: &Input<'_>) -> anyhow::Result<Vec<RemediationOpt
     };
     let workloads: BTreeSet<WorkloadRef> = input.findings.iter().flat_map(|finding| finding.spec.workloads.iter().cloned()).collect();
     let evidence = collect_evidence(&input.ctx.client, workloads.iter()).await;
-    let addresses = api_server_addresses(&input.ctx.client).await.ok();
     let (merged, unread) = merged_pulls(input, &resolved.found.release).await;
-    let mut found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), None, mode(input), &merged).await?;
+    let mut found = audit_release(&resolved, &input.snapshot.files, &evidence, None, mode(input), &merged).await?;
     found.notes.extend(unread);
     Ok(audit_options(&reference.name, &found))
 }
@@ -181,20 +176,20 @@ async fn scoped_options(input: &Input<'_>, owner: &ObjectRef, workload: &Workloa
     let key = flux::Key::new(owner.namespace.as_deref().unwrap_or(&workload.namespace), &owner.name);
     let resolved = flux::resolve(&input.ctx.client, &input.snapshot.files, &key).await?.with_context(|| format!("HelmRelease {} is not in the repository", owner.name))?;
     let evidence = collect_evidence(&input.ctx.client, std::iter::once(workload)).await;
-    let addresses = api_server_addresses(&input.ctx.client).await.ok();
     let scope = format!("{}/{}", workload.kind, workload.name);
     let (merged, unread) = merged_pulls(input, &resolved.found.release).await;
-    let mut found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), Some(&scope), mode(input), &merged).await?;
+    let mut found = audit_release(&resolved, &input.snapshot.files, &evidence, Some(&scope), mode(input), &merged).await?;
     ensure!(!found.workloads.is_empty(), "the chart renders no {scope}");
     found.notes.extend(unread);
     Ok(audit_options(&workload.name, &found))
 }
 
 pub async fn collect_evidence<'w>(client: &kube::Client, workloads: impl Iterator<Item = &'w WorkloadRef>) -> audit::RuntimeEvidence {
+    let api = runtime::ApiServer::read(client).await.ok();
     let mut evidence = audit::RuntimeEvidence::new();
     for workload in workloads {
         let reference = WorkloadRef { container: None, ..workload.clone() };
-        if let Ok(found) = runtime::container_evidence(client, &reference).await {
+        if let Ok(found) = runtime::container_evidence(client, &reference, api.as_ref()).await {
             evidence.entry(format!("{}/{}", reference.kind, reference.name)).or_default().extend(found);
         }
     }
@@ -211,7 +206,6 @@ pub async fn audit_release(
     resolved: &flux::Resolved,
     files: &Files,
     evidence: &audit::RuntimeEvidence,
-    addresses: Option<&[String]>,
     scope: Option<&str>,
     mode: Mode,
     merged: &[Merged],
@@ -238,7 +232,6 @@ pub async fn audit_release(
         live_renderers: Some(&live),
         patching,
         evidence,
-        api_addresses: addresses,
         scope,
         seccomp_default: mode.seccomp_default,
         trial: mode.trial,
@@ -425,18 +418,6 @@ pub(super) async fn live_workload(ctx: &Context, workload: &WorkloadRef) -> anyh
         .with_context(|| format!("reading {} {}/{}", workload.kind, workload.namespace, workload.name))
 }
 
-pub async fn api_server_addresses(client: &kube::Client) -> anyhow::Result<Vec<String>> {
-    let services: Api<Service> = Api::namespaced(client.clone(), "default");
-    let service = services.get("kubernetes").await.context("reading the kubernetes service")?;
-    let mut addresses: Vec<String> = service.spec.and_then(|spec| spec.cluster_ips).unwrap_or_default();
-    let slices: Api<EndpointSlice> = Api::namespaced(client.clone(), "default");
-    let params = ListParams::default().labels("kubernetes.io/service-name=kubernetes");
-    for slice in slices.list(&params).await.context("listing the kubernetes endpoints")? {
-        addresses.extend(slice.endpoints.into_iter().flatten().flat_map(|endpoint| endpoint.addresses));
-    }
-    Ok(addresses)
-}
-
 fn rendered(workload: &str, option: &RemediationOption, decision: Option<&Decision>, hosts: &Hosts) -> anyhow::Result<Rendered> {
     let changes = if option.requires_analyst {
         decision.ok_or_else(|| anyhow!("option {} needs an analyst decision", option.id))?.changes.clone()
@@ -494,7 +475,7 @@ struct Facts<'a> {
     files: &'a Files,
     evidence: &'a Evidence,
     live: Option<&'a Value>,
-    api_addresses: Option<&'a [String]>,
+    containers: &'a audit::RuntimeEvidence,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -676,7 +657,7 @@ fn plan(controls: &[Control], facts: &Facts) -> Vec<RemediationOption> {
         runtime: facts.evidence.runtime.as_ref().filter(|runtime| runtime.profile_complete),
         privileged: facts.evidence.workload.as_ref().is_some_and(|workload| workload.privileged),
         live: facts.live,
-        api_addresses: facts.api_addresses,
+        containers: facts.containers,
     };
     let reviews: Vec<Review> = controls.iter().map(|entry| reviewer.review(entry)).collect();
     options(&facts.workload.name, &reviews, reviewer.site.guidance())
@@ -1036,7 +1017,7 @@ struct Reviewer<'a> {
     runtime: Option<&'a RuntimeFacts>,
     privileged: bool,
     live: Option<&'a Value>,
-    api_addresses: Option<&'a [String]>,
+    containers: &'a audit::RuntimeEvidence,
 }
 
 impl Reviewer<'_> {
@@ -1193,16 +1174,19 @@ impl Reviewer<'_> {
             Some(true) => return Outcome::Analyst("automountServiceAccountToken is set to true".into()),
             None => {}
         }
-        let Some(runtime) = self.runtime.filter(|runtime| runtime.egress.len() < EVIDENCE_LIMIT) else {
-            return Outcome::Analyst("no complete list of runtime connections shows whether the workload calls the Kubernetes API".into());
-        };
-        let Some(addresses) = self.api_addresses else {
-            return Outcome::Analyst("the Kubernetes API addresses could not be read".into());
-        };
-        if reaches_api(&runtime.egress, addresses) {
-            return Outcome::Analyst("the workload talks to the Kubernetes API".into());
+        let containers: Vec<&ContainerEvidence> = self.containers.values().flat_map(BTreeMap::values).collect();
+        let any = |wanted: fn(&ContainerEvidence) -> bool| containers.iter().any(|found| wanted(found));
+        if containers.is_empty() || any(|found| !found.complete) {
+            Outcome::Analyst("no complete list of runtime connections shows whether the workload calls the Kubernetes API".into())
+        } else if any(|found| found.calls_api.is_none()) {
+            Outcome::Analyst("the Kubernetes API addresses could not be read".into())
+        } else if any(|found| found.calls_api == Some(true)) {
+            Outcome::Analyst("the workload talks to the Kubernetes API".into())
+        } else if any(|found| found.token) {
+            Outcome::Analyst("the workload reads its service account token".into())
+        } else {
+            Outcome::Changes(vec![self.site.change(key, "false", reason)])
         }
-        Outcome::Changes(vec![self.site.change(key, "false", reason)])
     }
 }
 
@@ -1225,15 +1209,6 @@ fn setuid_tool(runtime: &RuntimeFacts) -> Option<&str> {
         let program = exec.split_whitespace().next()?;
         let name = program.rsplit('/').next()?;
         SETUID_TOOLS.contains(&name).then_some(name)
-    })
-}
-
-fn reaches_api(egress: &[String], addresses: &[String]) -> bool {
-    egress.iter().map(|entry| entry.to_ascii_lowercase()).any(|entry| {
-        let target = entry.split_whitespace().next().unwrap_or_default();
-        API_ENTITIES.contains(&target)
-            || API_MARKERS.iter().any(|marker| entry.contains(marker))
-            || addresses.iter().any(|address| !address.is_empty() && entry.contains(&address.to_ascii_lowercase()))
     })
 }
 
@@ -1620,16 +1595,16 @@ spec:
         locations: Vec<Location>,
         evidence: Evidence,
         live: Option<Value>,
-        addresses: Option<Vec<String>>,
+        containers: audit::RuntimeEvidence,
     }
 
     impl Case {
         fn release(text: &str, evidence: Evidence) -> Case {
-            Case { files: Files::from([(RELEASE_PATH.to_string(), text.to_string())]), locations: vec![release_location()], evidence, live: None, addresses: None }
+            Case { files: Files::from([(RELEASE_PATH.to_string(), text.to_string())]), locations: vec![release_location()], evidence, live: None, containers: audit::RuntimeEvidence::new() }
         }
 
         fn manifest(text: &str, evidence: Evidence) -> Case {
-            Case { files: Files::from([(MANIFEST_PATH.to_string(), text.to_string())]), locations: vec![manifest_location()], evidence, live: None, addresses: None }
+            Case { files: Files::from([(MANIFEST_PATH.to_string(), text.to_string())]), locations: vec![manifest_location()], evidence, live: None, containers: audit::RuntimeEvidence::new() }
         }
 
         fn options(&self, controls: Vec<FailedControl>) -> Vec<RemediationOption> {
@@ -1641,7 +1616,7 @@ spec:
                 files: &self.files,
                 evidence: &self.evidence,
                 live: self.live.as_ref(),
-                api_addresses: self.addresses.as_deref(),
+                containers: &self.containers,
             };
             plan(&relevant_controls(&findings), &facts)
         }
@@ -1828,27 +1803,33 @@ spec:
     }
 
     #[test]
-    fn service_account_token_follows_runtime_egress() {
-        let mut case = Case::manifest(MANIFEST, runtime(&[], &[], &["updates.example.com TCP-443", "pods app=db in database TCP-5432"]));
-        assert!(case.options(vec![token()])[0].requires_analyst);
-        case.addresses = Some(vec!["api-address".into()]);
-        let options = case.options(vec![token()]);
+    fn service_account_token_follows_the_recorded_api_use() {
+        let quiet = ContainerEvidence { complete: true, calls_api: Some(false), ..ContainerEvidence::default() };
+        let observed = |second: &ContainerEvidence| {
+            let containers = BTreeMap::from([("app".to_string(), quiet.clone()), ("sidecar".to_string(), second.clone())]);
+            audit::RuntimeEvidence::from([("Deployment/web".to_string(), containers)])
+        };
+        let cases = [
+            (audit::RuntimeEvidence::new(), "no complete list of runtime connections shows whether the workload calls the Kubernetes API"),
+            (observed(&ContainerEvidence { complete: false, ..quiet.clone() }), "no complete list of runtime connections shows whether the workload calls the Kubernetes API"),
+            (observed(&ContainerEvidence { calls_api: None, ..quiet.clone() }), "the Kubernetes API addresses could not be read"),
+            (observed(&ContainerEvidence { calls_api: Some(true), token: true, ..quiet.clone() }), "the workload talks to the Kubernetes API"),
+            (observed(&ContainerEvidence { token: true, ..quiet.clone() }), "the workload reads its service account token"),
+        ];
+        for (containers, concern) in cases {
+            let case = Case { containers, ..Case::manifest(MANIFEST, Evidence::default()) };
+            let options = case.options(vec![token()]);
+            assert!(options[0].requires_analyst && options[0].notes.iter().any(|note| note.contains(concern)), "{concern}: {:?}", options[0].notes);
+        }
+        let options = Case { containers: observed(&quiet), ..Case::manifest(MANIFEST, Evidence::default()) }.options(vec![token()]);
         assert!(!options[0].requires_analyst);
         assert_eq!(options[0].changes[0].key, "spec.template.spec.automountServiceAccountToken");
         assert_eq!(options[0].changes[0].value, "false");
         assert_eq!(options[0].changes[0].document.as_deref(), Some("Deployment/web"));
-        for egress in ["service default/kubernetes TCP-443", "kubernetes.default.svc TCP-443", "api-address TCP-443", "host"] {
-            let mut case = Case::manifest(MANIFEST, runtime(&[], &[], &[egress]));
-            case.addresses = Some(vec!["api-address".into()]);
-            assert!(case.options(vec![token()])[0].requires_analyst, "{egress}");
-        }
         let explicit = RELEASE.replace("    controllers:", "    defaultPodOptions:\n      automountServiceAccountToken: true\n    controllers:");
-        let mut case = Case::release(&explicit, runtime(&[], &[], &[]));
-        case.addresses = Some(Vec::new());
-        assert!(case.options(vec![token()])[0].requires_analyst);
-        let mut quiet = Case::release(RELEASE, runtime(&[], &[], &[]));
-        quiet.addresses = Some(Vec::new());
-        assert_eq!(values(&quiet.options(vec![token()])[0]), BTreeMap::from([(format!("{PREFIX}.pod.automountServiceAccountToken"), "false".to_string())]));
+        assert!(Case { containers: observed(&quiet), ..Case::release(&explicit, Evidence::default()) }.options(vec![token()])[0].requires_analyst);
+        let release = Case { containers: observed(&quiet), ..Case::release(RELEASE, Evidence::default()) }.options(vec![token()]);
+        assert_eq!(values(&release[0]), BTreeMap::from([(format!("{PREFIX}.pod.automountServiceAccountToken"), "false".to_string())]));
     }
 
     #[test]
@@ -2004,15 +1985,5 @@ spec:
         assert!(parse_documents("a: [unclosed").is_err());
         let expected = vec![Segment::Key("a".into()), Segment::Index(0), Segment::Key("b".into()), Segment::Match("name".into(), "x".into()), Segment::Append];
         assert_eq!(segments("a[0].b[name=x][+]"), expected);
-    }
-
-    #[test]
-    fn api_traffic_is_recognised() {
-        let addresses = vec!["api-address".to_string()];
-        assert!(reaches_api(&["service default/kubernetes TCP-443".into()], &[]));
-        assert!(reaches_api(&["kubernetes.default.svc.cluster.local TCP-443".into()], &[]));
-        assert!(reaches_api(&["api-address TCP-443".into()], &addresses));
-        assert!(reaches_api(&["remote-node TCP-6443".into()], &[]));
-        assert!(!reaches_api(&["updates.example.com TCP-443".into(), "service downloads/qbittorrent TCP-8080".into()], &addresses));
     }
 }

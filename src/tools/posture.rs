@@ -41,7 +41,7 @@ pub struct ContainerEvidence {
     pub execs: BTreeSet<String>,
     pub writes: BTreeSet<String>,
     pub syscalls: BTreeSet<String>,
-    pub egress: Vec<String>,
+    pub calls_api: Option<bool>,
     pub token: bool,
 }
 

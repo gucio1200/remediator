@@ -125,10 +125,6 @@ async fn audit(args: &[String]) -> Result<()> {
     }
     let files = tools::repo::from_directory(&root, &prefix)?;
     let client = if args.iter().any(|arg| arg == "--cluster") { Some(kube::Client::try_default().await?) } else { None };
-    let addresses = match &client {
-        Some(client) => hardening::api_server_addresses(client).await.ok(),
-        None => None,
-    };
     let hosts = match &client {
         Some(client) => research::exposure::hosts(client).await?,
         None => tools::sanitize::Hosts::default(),
@@ -189,7 +185,7 @@ async fn audit(args: &[String]) -> Result<()> {
             println!("owned     PR #{} {} {} = {}", owned.pull, owned.file, modules::platforms::flux::dotted(&owned.path), owned.value);
         }
         let mode = hardening::Mode { seccomp_default: args.iter().any(|arg| arg == "--seccomp-default"), trial: true };
-        let found = match hardening::audit_release(&resolved, &files, &evidence, addresses.as_deref(), None, mode, &merged).await {
+        let found = match hardening::audit_release(&resolved, &files, &evidence, None, mode, &merged).await {
             Ok(found) => found,
             Err(error) => {
                 println!("failed    {error:#}");
