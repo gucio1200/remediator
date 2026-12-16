@@ -37,7 +37,33 @@ const RUNTIME_DEFAULT: &str = "RuntimeDefault";
 const CONTAINER_LISTS: [&str; 3] = ["containers", "initContainers", "ephemeralContainers"];
 const POD_SPEC_PREFIXES: [&str; 3] = ["spec.jobTemplate.spec.template.spec.", "spec.template.spec.", "spec."];
 const SYSTEM_PATHS: [&str; 3] = ["/dev", "/proc", "/sys"];
-const SETUID_TOOLS: [&str; 6] = ["sudo", "su", "doas", "s6-overlay-suexec", "fusermount", "fusermount3"];
+const SETUID_TOOLS: [&str; 25] = [
+    "bbsuid",
+    "chage",
+    "chfn",
+    "chsh",
+    "dbus-daemon-launch-helper",
+    "doas",
+    "expiry",
+    "fusermount",
+    "fusermount3",
+    "gpasswd",
+    "ksu",
+    "newgidmap",
+    "newgrp",
+    "newuidmap",
+    "pam_extrausers_chkpwd",
+    "pam_timestamp_check",
+    "passwd",
+    "ping",
+    "pkexec",
+    "s6-overlay-suexec",
+    "su",
+    "sudo",
+    "unix2_chkpwd",
+    "unix_chkpwd",
+    "userhelper",
+];
 const EVIDENCE_LIMIT: usize = 30;
 const MAX_BULLETS: usize = 3;
 const NOTE_LIMIT: usize = 12;
@@ -86,7 +112,7 @@ impl ActionModule for Hardening {
             live = live_workload(input.ctx, workload).await.ok().flatten().map(|object| object.data);
         }
         let mut containers = audit::RuntimeEvidence::new();
-        if touches_service_account(&controls) {
+        if needs_containers(&controls) {
             containers = collect_evidence(&input.ctx.client, std::iter::once(workload)).await;
         }
         let facts = Facts {
@@ -515,8 +541,8 @@ fn needs_container_names(controls: &[Control]) -> bool {
     controls.iter().any(|entry| entry.control.container.is_none() && entry.fixes.iter().any(|fix| fix.container.is_some()))
 }
 
-fn touches_service_account(controls: &[Control]) -> bool {
-    controls.iter().flat_map(|entry| &entry.fixes).any(|fix| fix.setting == Setting::NoServiceAccountToken)
+fn needs_containers(controls: &[Control]) -> bool {
+    controls.iter().flat_map(|entry| &entry.fixes).any(|fix| matches!(fix.setting, Setting::NoServiceAccountToken | Setting::NoPrivilegeEscalation))
 }
 
 fn classify(fix: &FixPath) -> Option<Fix> {
@@ -1092,7 +1118,8 @@ impl Reviewer<'_> {
         if self.capabilities(container, "add").iter().any(|capability| capability == "SYS_ADMIN") {
             return Outcome::Analyst(format!("{} adds SYS_ADMIN, which needs privilege escalation", container.name));
         }
-        if let Some(tool) = self.runtime.and_then(setuid_tool) {
+        let recorded = self.containers.values().filter_map(|found| found.get(&container.name)).flat_map(|found| &found.execs);
+        if let Some(tool) = setuid_tool(self.runtime.iter().flat_map(|runtime| &runtime.execs).chain(recorded)) {
             return Outcome::Analyst(format!("{} runs {tool}, which needs privilege escalation", container.name));
         }
         Outcome::Changes(vec![self.site.change(key, "false", reason)])
@@ -1204,8 +1231,8 @@ fn add_back(runtime: &RuntimeFacts, added: &[String], dropped: &[String]) -> Vec
     added.iter().cloned().chain(used).collect()
 }
 
-fn setuid_tool(runtime: &RuntimeFacts) -> Option<&str> {
-    runtime.execs.iter().find_map(|exec| {
+fn setuid_tool<'e>(execs: impl IntoIterator<Item = &'e String>) -> Option<&'e str> {
+    execs.into_iter().find_map(|exec| {
         let program = exec.split_whitespace().next()?;
         let name = program.rsplit('/').next()?;
         SETUID_TOOLS.contains(&name).then_some(name)
@@ -1800,6 +1827,42 @@ spec:
         assert!(Case::release(RELEASE, setuid).options(vec![escalation("app", 0)])[0].requires_analyst);
         let privileged_mode = control("C-0057", Some("helper"), vec![fix("containers[1].securityContext.privileged", "")]);
         assert!(Case::release(RELEASE, Evidence::default()).options(vec![privileged_mode])[0].requires_analyst);
+    }
+
+    #[test]
+    fn programs_that_gain_privileges_are_known_by_their_file_name() {
+        let cases = [
+            ("/usr/bin/sudo", Some("sudo")),
+            ("/bin/bbsuid", Some("bbsuid")),
+            ("/usr/sbin/unix_chkpwd", Some("unix_chkpwd")),
+            ("/usr/bin/newuidmap 15 0 1000 1", Some("newuidmap")),
+            ("passwd", Some("passwd")),
+            ("/bin/ping -c 1 192.0.2.1", Some("ping")),
+            ("/usr/bin/mount", None),
+            ("/usr/bin/umount", None),
+            ("/usr/bin/sum", None),
+            ("/opt/sudo/run", None),
+            ("", None),
+        ];
+        for (exec, expected) in cases {
+            assert_eq!(setuid_tool(&["/bin/sh".to_string(), exec.to_string()]), expected, "{exec:?}");
+        }
+    }
+
+    #[test]
+    fn privilege_escalation_stays_where_the_full_record_of_the_container_shows_such_a_program() {
+        let recorded = |container: &str, program: &str| {
+            let execs = (0..EVIDENCE_LIMIT).map(|index| format!("/usr/bin/a{index:02}")).chain([program.to_string()]).collect();
+            let found = BTreeMap::from([(container.to_string(), ContainerEvidence { execs, ..ContainerEvidence::default() })]);
+            Case { containers: audit::RuntimeEvidence::from([("Deployment/web".to_string(), found)]), ..Case::release(RELEASE, Evidence::default()) }
+        };
+        let kept = recorded("app", "/usr/bin/su").options(vec![escalation("app", 0)]);
+        assert!(kept[0].requires_analyst && kept[0].notes.iter().any(|note| note.contains("app runs su, which needs privilege escalation")), "{:?}", kept[0].notes);
+        for harmless in [recorded("app", "/usr/bin/sum"), recorded("other", "/usr/bin/su")] {
+            assert!(!harmless.options(vec![escalation("app", 0)])[0].requires_analyst);
+        }
+        let wanted = |fix| needs_containers(&relevant_controls(&findings(vec![fix])));
+        assert!(wanted(escalation("app", 0)) && wanted(token()) && !wanted(immutable("app", 0)));
     }
 
     #[test]

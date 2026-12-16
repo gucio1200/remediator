@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use super::provenance::Owned;
-use super::{DEFAULT_CAPABILITIES, Node, SETUID_TOOLS, SYSTEM_PATHS, parse_documents, under};
+use super::{DEFAULT_CAPABILITIES, Node, SYSTEM_PATHS, parse_documents, setuid_tool, under};
 use crate::api::{AllowedKey, ChartRef, KeyScope, ValueChange};
 use crate::modules::platforms::flux::{Release, clip, dotted, pointer};
 use crate::tools::image::ImageRef;
@@ -903,7 +903,7 @@ fn verdict(check: Check, who: &str, posture: &Posture, evidence: Option<&Contain
                 return Err(Refusal::because(format!("{who} adds SYS_ADMIN")));
             }
             let found = complete(who, evidence)?;
-            if let Some(tool) = setuid_tool(found) {
+            if let Some(tool) = setuid_tool(&found.execs) {
                 return Err(Refusal::because(format!("{who} runs {tool}, which needs to gain privileges")));
             }
             let non_root = posture.run_as_user.is_some_and(|user| user > 0) || posture.run_as_non_root == Some(true);
@@ -1064,14 +1064,6 @@ fn leaf_container(leaf: &str) -> Option<&str> {
 
 fn inert(posture: &Posture) -> bool {
     posture.run_as_user.is_some_and(|user| user > 0) && posture.allow_privilege_escalation == Some(false) && !posture.privileged
-}
-
-fn setuid_tool(evidence: &ContainerEvidence) -> Option<&str> {
-    evidence.execs.iter().find_map(|exec| {
-        let program = exec.split_whitespace().next()?;
-        let name = program.rsplit('/').next()?;
-        SETUID_TOOLS.contains(&name).then_some(name)
-    })
 }
 
 fn on_volume(path: &str, mounts: &[String]) -> bool {
