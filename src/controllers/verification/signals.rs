@@ -5,21 +5,21 @@ use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::events::v1::Event;
 use serde_json::Value;
 
+use super::{SETTLED, parse_time};
 use crate::api::ExpectedField;
 use crate::controllers::proposal::trials::{ANNOTATIONS, LABELS};
 use crate::flow;
 use crate::tools::{quantity, trial};
 
-pub const STARTUP_GRACE: TimeDelta = TimeDelta::seconds(120);
 pub const FIELD_LIMIT: usize = 40;
 pub const PATH_LIMIT: usize = 400;
 const LEAF_LIMIT: usize = 1_000;
 const PRINT_LENGTH: usize = 8;
 const UNTRACKED: [&str; 1] = ["kubectl.kubernetes.io/restartedAt"];
-const UNSCHEDULED: &str = "FailedScheduling";
-const FAILURE_REASONS: [&str; 8] = ["BackOff", "CrashLoopBackOff", "Failed", "FailedMount", "OOMKilling", "Unhealthy", "FailedCreate", UNSCHEDULED];
-const TRANSIENT_NOTES: [&str; 2] = ["waiting for ephemeral volume controller", "unbound immediate persistentvolumeclaims"];
-const UNHEALTHY_REPEATS: i32 = 3;
+const REFUSED: &str = "FailedCreate";
+const FAILURE_REASONS: [&str; 10] =
+    ["BackOff", "CrashLoopBackOff", "Failed", "FailedAttachVolume", "FailedCreatePodSandBox", "FailedMount", "OOMKilling", "Unhealthy", "FailedScheduling", REFUSED];
+const TRANSIENT_NOTES: [&str; 3] = ["waiting for ephemeral volume controller", "unbound immediate persistentvolumeclaims", "failed calling webhook"];
 const NOTE_LIMIT: usize = 160;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,8 +56,8 @@ pub fn seen(event: &Event) -> Option<Seen> {
     })
 }
 
-fn transient(event: &Seen) -> bool {
-    let note = event.note.to_ascii_lowercase();
+pub fn transient(note: &str) -> bool {
+    let note = note.to_ascii_lowercase();
     TRANSIENT_NOTES.iter().any(|marker| note.contains(marker))
 }
 
@@ -66,29 +66,23 @@ fn describe(event: &Seen) -> String {
     flow::text(&format!("{} on {} {}{repeated}: {}", event.reason, event.kind, event.name, event.note.split_whitespace().collect::<Vec<_>>().join(" ")), NOTE_LIMIT)
 }
 
-pub fn failures(events: &[Seen], pods: &BTreeMap<String, Option<DateTime<Utc>>>, objects: &BTreeSet<(String, String)>, since: Option<DateTime<Utc>>) -> Vec<String> {
-    let mut found = Vec::new();
+pub fn failures(events: &[Seen], objects: &BTreeSet<(String, String)>, since: DateTime<Utc>) -> Vec<String> {
     let mut keys = BTreeSet::new();
-    for event in events.iter().filter(|event| FAILURE_REASONS.contains(&event.reason.as_str()) && !transient(event)) {
-        let counted = if event.kind == "Pod" && pods.contains_key(&event.name) {
-            let from = pods.get(&event.name).copied().flatten();
-            let settled = match (from, event.at) {
-                (Some(from), Some(at)) => at >= from,
-                _ => true,
-            };
-            settled && (event.reason != "Unhealthy" || event.count >= UNHEALTHY_REPEATS)
-        } else {
-            objects.contains(&(event.kind.clone(), event.name.clone())) && matches!((since, event.at), (Some(since), Some(at)) if at >= since)
-        };
-        if counted && keys.insert((event.kind.clone(), event.name.clone(), event.reason.clone())) {
-            found.push(describe(event));
-        }
-    }
-    found
+    events
+        .iter()
+        .filter(|event| FAILURE_REASONS.contains(&event.reason.as_str()) && !transient(&event.note))
+        .filter(|event| objects.contains(&(event.kind.clone(), event.name.clone())) && event.at.is_some_and(|at| at >= since))
+        .filter(|event| keys.insert((&event.kind, &event.name, &event.reason)))
+        .map(describe)
+        .collect()
 }
 
-pub fn unscheduled(line: &str) -> bool {
-    line.strip_prefix(UNSCHEDULED).is_some_and(|rest| rest.starts_with(" on "))
+pub fn refused(line: &str) -> bool {
+    line.strip_prefix(REFUSED).is_some_and(|rest| rest.starts_with(" on "))
+}
+
+pub fn replica_set(workload: &str, name: &str) -> bool {
+    name.strip_prefix(workload).and_then(|rest| rest.strip_prefix('-')).is_some_and(|hash| !hash.contains('-'))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -105,35 +99,70 @@ pub fn webhook_failures(events: &[Seen], webhook: &str) -> FailedCalls {
     FailedCalls { count: failed.iter().fold(0, |total, event| total.saturating_add(event.count)), last: latest.and_then(|event| event.at), line: latest.map(|event| describe(event)).unwrap_or_default() }
 }
 
-pub fn signatures(lines: &[String]) -> Vec<String> {
-    let known: BTreeSet<String> = lines.iter().map(|line| flow::fingerprint(&trial::signature(line))).collect();
-    known.into_iter().collect()
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub source: usize,
+    pub at: Option<DateTime<Utc>>,
+    pub text: String,
 }
 
-pub fn fresh<'a>(known: &[String], lines: &'a [String]) -> Vec<&'a String> {
-    let mut seen = BTreeSet::new();
-    lines
-        .iter()
-        .filter(|line| {
-            let id = flow::fingerprint(&trial::signature(line));
-            !known.contains(&id) && seen.insert(id)
-        })
-        .collect()
+fn dated(line: &str) -> (Option<DateTime<Utc>>, &str) {
+    match line.split_once(' ').map(|(at, text)| (parse_time(at), text)) {
+        Some((Some(at), text)) => (Some(at), text),
+        _ => (None, line),
+    }
+}
+
+pub fn permission_lines(log: &str, pod: &str, source: usize, phrases: &[String]) -> Vec<Line> {
+    let wanted = |line: &&str| {
+        let lower = line.to_ascii_lowercase();
+        trial::denied(line) && (phrases.is_empty() || phrases.iter().any(|phrase| lower.contains(phrase)))
+    };
+    let line = |(at, text): (Option<DateTime<Utc>>, &str)| Line { source, at, text: trial::anonymous(text, pod) };
+    log.lines().filter(wanted).map(dated).map(line).collect()
+}
+
+pub fn reaches_back(log: &str, started: Option<DateTime<Utc>>) -> bool {
+    let Some(first) = log.lines().next() else {
+        return true;
+    };
+    matches!((dated(first).0, started), (Some(at), Some(started)) if at - started <= SETTLED)
+}
+
+fn shape(line: &Line) -> String {
+    flow::fingerprint(&trial::signature(&line.text))
+}
+
+pub fn shapes(lines: &[Line]) -> BTreeSet<String> {
+    lines.iter().map(shape).collect()
+}
+
+fn repeats(lines: &[&Line]) -> bool {
+    let mut first = BTreeMap::new();
+    lines.iter().filter_map(|line| Some((line.source, line.at?))).any(|(source, at)| at - *first.entry(source).or_insert(at) >= SETTLED)
+}
+
+pub fn fresh<'a>(known: &[String], lines: &'a [Line]) -> Vec<(&'a Line, bool)> {
+    let mut found: Vec<(String, Vec<&Line>)> = Vec::new();
+    for line in lines {
+        let shape = shape(line);
+        match found.iter_mut().find(|(seen, _)| *seen == shape) {
+            Some((_, same)) => same.push(line),
+            None if known.contains(&shape) => {}
+            None => found.push((shape, vec![line])),
+        }
+    }
+    found.into_iter().map(|(_, same)| (same[0], repeats(&same))).collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dependent {
     pub label: String,
-    pub group: &'static str,
-    pub namespace: String,
     pub ready: bool,
-    pub since: Option<DateTime<Utc>>,
     pub message: String,
-    pub secret: Option<String>,
-    pub source: Option<String>,
 }
 
-pub fn dependent(object: &Value, group: &'static str, kind: &str) -> Option<Dependent> {
+pub fn dependent(object: &Value, kind: &str) -> Option<Dependent> {
     let text = |pointer: &str| object.pointer(pointer).and_then(Value::as_str);
     let name = text("/metadata/name")?;
     let namespace = text("/metadata/namespace").unwrap_or_default();
@@ -144,84 +173,26 @@ pub fn dependent(object: &Value, group: &'static str, kind: &str) -> Option<Depe
         "False" => false,
         _ => return None,
     };
-    let source = |reference: &str, default: &str| {
-        let kind = text(&format!("{reference}/kind")).unwrap_or(default);
-        text(&format!("{reference}/name")).filter(|_| kind == default).map(|name| format!("{kind} {namespace}/{name}"))
-    };
-    let (secret, source) = match kind {
-        "Certificate" => (text("/spec/secretName"), source("/spec/issuerRef", "Issuer")),
-        "ExternalSecret" => (text("/spec/target/name").or(Some(name)), source("/spec/secretStoreRef", "SecretStore")),
-        _ => (None, None),
-    };
-    Some(Dependent {
-        label: format!("{kind} {namespace}/{name}"),
-        group,
-        namespace: namespace.to_string(),
-        ready: state,
-        since: DateTime::parse_from_rfc3339(field("lastTransitionTime")).ok().map(|at| at.with_timezone(&Utc)),
-        message: flow::text(&format!("{}: {}", field("reason"), field("message")), NOTE_LIMIT),
-        secret: secret.map(String::from),
-        source,
-    })
+    Some(Dependent { label: format!("{kind} {namespace}/{name}"), ready: state, message: flow::text(&format!("{}: {}", field("reason"), field("message")), NOTE_LIMIT) })
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Consumer {
     pub namespace: String,
     pub labels: BTreeMap<String, String>,
-    pub secrets: BTreeSet<String>,
     pub images: Vec<String>,
 }
 
 impl Consumer {
     pub fn new(namespace: &str, labels: &BTreeMap<String, String>, pod: &Value) -> Consumer {
         let images = leaves(pod).iter().filter(|(path, _)| image_path(path)).filter_map(|(_, image)| image.as_str().map(String::from)).collect();
-        Consumer { namespace: namespace.into(), labels: labels.clone(), secrets: secrets(pod), images }
+        Consumer { namespace: namespace.into(), labels: labels.clone(), images }
     }
 
     pub fn operates(&self, group: &str) -> bool {
         let product = group.split('.').next().unwrap_or(group);
         self.images.iter().any(|image| image.contains(product))
     }
-}
-
-pub fn secrets(pod: &Value) -> BTreeSet<String> {
-    let mut found = BTreeSet::new();
-    let mut pending = vec![pod];
-    while let Some(value) = pending.pop() {
-        match value {
-            Value::Object(map) => {
-                for (key, child) in map {
-                    let names: Vec<Option<&Value>> = match key.as_str() {
-                        "secret" => vec![child.get("secretName").or_else(|| child.get("name"))],
-                        "secretKeyRef" | "secretRef" | "nodePublishSecretRef" => vec![child.get("name")],
-                        "imagePullSecrets" => child.as_array().into_iter().flatten().map(|item| item.get("name")).collect(),
-                        _ => Vec::new(),
-                    };
-                    found.extend(names.into_iter().flatten().filter_map(Value::as_str).map(String::from));
-                    pending.push(child);
-                }
-            }
-            Value::Array(items) => pending.extend(items),
-            _ => {}
-        }
-    }
-    found
-}
-
-pub fn used(dependents: &[Dependent], consumers: &[Consumer]) -> BTreeSet<String> {
-    let mut labels = BTreeSet::new();
-    for item in dependents {
-        let local = || consumers.iter().filter(|consumer| consumer.namespace == item.namespace);
-        let mounted = item.secret.as_ref().is_some_and(|secret| local().any(|consumer| consumer.secrets.contains(secret)));
-        if mounted || local().any(|consumer| consumer.operates(item.group)) {
-            labels.insert(item.label.clone());
-        }
-        if mounted {
-            labels.extend(item.source.clone());
-        }
-    }
-    labels
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -556,43 +527,50 @@ mod tests {
     }
 
     #[test]
-    fn startup_noise_is_ignored_and_real_failures_are_named() {
+    fn warnings_are_named_once_and_transient_ones_are_ignored() {
         let pod = "sabnzbd-5d7bbdc85-zcsz2";
         let refused = "Readiness probe failed: Get \"http://pod:8080/api?mode=version\": dial tcp pod:8080: connect: connection refused";
         let normal: Event = serde_json::from_value(json!({"metadata": {"name": "normal"}, "type": "Normal", "reason": "Pulled", "regarding": {"kind": "Pod", "name": pod}})).unwrap();
         assert!(seen(&normal).is_none());
+        let objects = |pod: &str| BTreeSet::from([("Pod".to_string(), pod.to_string())]);
+        let since = at("2026-12-13T23:56:00Z");
         let events = [
-            event(kubelet(pod, "Unhealthy", refused, 2, "2026-12-13T23:56:38Z")),
             event(scheduler(pod, "0/8 nodes are available: waiting for ephemeral volume controller to create the persistentvolumeclaim \"sabnzbd-5d7bbdc85-zcsz2-ephemeral\". not found")),
             event(scheduler(pod, "0/8 nodes are available: pod has unbound immediate PersistentVolumeClaims. not found")),
             event(json!({"metadata": {"name": "n"}, "type": "Warning", "reason": "Pulled", "regarding": {"kind": "Pod", "name": pod}})),
         ];
-        let pods = BTreeMap::from([(pod.to_string(), Some(at("2026-12-13T23:56:20Z") + STARTUP_GRACE))]);
-        assert!(failures(&events, &pods, &BTreeSet::new(), None).is_empty());
-        let late = event(kubelet(pod, "Unhealthy", refused, 5, "2026-12-14T00:05:00Z"));
+        assert!(failures(&events, &objects(pod), since).is_empty());
+        let unhealthy = event(kubelet(pod, "Unhealthy", refused, 5, "2026-12-14T00:05:00Z"));
         let backoff = event(kubelet(pod, "BackOff", "Back-off restarting failed container app in pod sabnzbd", 4, "2026-12-14T00:04:00Z"));
-        let found = failures(&[late, backoff.clone(), backoff], &pods, &BTreeSet::new(), None);
+        let events = [unhealthy, backoff.clone(), backoff];
+        let found = failures(&events, &objects(pod), since);
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found[0].starts_with("Unhealthy on Pod sabnzbd-5d7bbdc85-zcsz2 (x5): Readiness probe failed"), "{found:?}");
         assert!(found[1].starts_with("BackOff on Pod sabnzbd-5d7bbdc85-zcsz2 (x4)"), "{found:?}");
-        let other = BTreeMap::from([("radarr-1".to_string(), None)]);
-        assert!(failures(&[event(kubelet(pod, "BackOff", "x", 1, "2026-12-14T00:04:00Z"))], &other, &BTreeSet::new(), None).is_empty());
+        assert!(failures(&events, &objects("radarr-1"), since).is_empty());
+        assert!(failures(&events, &objects(pod), at("2026-12-14T00:06:00Z")).is_empty());
     }
 
     #[test]
-    fn workload_events_count_only_after_the_change() {
-        let created = json!({
-            "metadata": {"name": "rs.1"},
-            "type": "Warning",
-            "reason": "FailedCreate",
-            "note": "Error creating: pods \"searxng-6f\" is forbidden: violates PodSecurity",
-            "regarding": {"kind": "ReplicaSet", "name": "searxng-6f"},
-            "deprecatedLastTimestamp": "2026-12-13T22:51:00Z"
-        });
-        let objects = BTreeSet::from([("ReplicaSet".to_string(), "searxng-6f".to_string())]);
-        assert_eq!(failures(&[event(created.clone())], &BTreeMap::new(), &objects, Some(at("2026-12-13T22:50:00Z"))).len(), 1);
-        assert!(failures(&[event(created.clone())], &BTreeMap::new(), &objects, Some(at("2026-12-13T22:52:00Z"))).is_empty());
-        assert!(failures(&[event(created)], &BTreeMap::new(), &objects, None).is_empty());
+    fn refused_pods_are_told_from_those_of_a_sibling_and_of_a_webhook_that_is_down() {
+        let refused = |note: &str| {
+            event(json!({
+                "metadata": {"name": "rs.1"},
+                "type": "Warning",
+                "reason": "FailedCreate",
+                "note": note,
+                "regarding": {"kind": "ReplicaSet", "name": "searxng-6f5d7c8b9"},
+                "deprecatedLastTimestamp": "2026-12-13T22:51:00Z"
+            }))
+        };
+        let objects = BTreeSet::from([("ReplicaSet".to_string(), "searxng-6f5d7c8b9".to_string())]);
+        let found = failures(&[refused("Error creating: pods \"searxng-6f5d7c8b9-\" is forbidden: violates PodSecurity")], &objects, at("2026-12-13T22:50:00Z"));
+        assert!(found.len() == 1 && super::refused(&found[0]), "{found:?}");
+        assert!(!super::refused("FailedCreatePodSandBox on Pod searxng-6f5d7c8b9-x2k4p: Failed to create pod sandbox"));
+        let down = refused("Error creating: Internal error occurred: failed calling webhook \"mutate.kyverno.svc-fail\": no endpoints available for service \"kyverno-svc\"");
+        assert!(failures(&[down], &objects, at("2026-12-13T22:50:00Z")).is_empty());
+        assert!(replica_set("searxng", "searxng-6f5d7c8b9") && replica_set("searxng-exporter", "searxng-exporter-5d8f7c6b9"));
+        assert!(!replica_set("searxng", "searxng-exporter-5d8f7c6b9") && !replica_set("searxng", "searxng"));
     }
 
     #[test]
@@ -617,74 +595,62 @@ mod tests {
 
     #[test]
     fn permission_lines_compare_by_shape() {
-        let baseline = vec![
-            "{\"level\":\"warn\",\"msg\":\"failed to create spill directory: mkdir /tmp/kubescape-spill-1678437981: read-only file system\"}".to_string(),
-            "[aist#0:0/wmav2 @ 0x564846029d40] [dec:wmav2 @ 0x564846039980] Error submitting packet to decoder: Operation not permitted".to_string(),
-        ];
-        let known = signatures(&baseline);
+        let lines = |pod: &str, log: &str| permission_lines(log, pod, 1, &[]);
+        let before = "{\"level\":\"warn\",\"pod\":\"node-agent-x2k4p\",\"msg\":\"failed to create spill directory: mkdir /tmp/kubescape-spill-1678437981: read-only file system\"}\n\
+            [aist#0:0/wmav2 @ 0x564846029d40] [dec:wmav2 @ 0x564846039980] Error submitting packet to decoder: Operation not permitted\nready";
+        let after = "{\"level\":\"warn\",\"pod\":\"node-agent-q8w3z\",\"msg\":\"failed to create spill directory: mkdir /tmp/kubescape-spill-2984411: read-only file system\"}\n\
+            [aist#0:0/wmav2 @ 0x7f1c2a0b9e40] [dec:wmav2 @ 0x7f1c2a0ba980] Error submitting packet to decoder: Operation not permitted\n\
+            mkdir /config/cache: permission denied\nmkdir /config/cache: permission denied";
+        let known: Vec<String> = shapes(&lines("node-agent-x2k4p", before)).into_iter().collect();
         assert_eq!(known.len(), 2);
-        let later = vec![
-            "{\"level\":\"warn\",\"msg\":\"failed to create spill directory: mkdir /tmp/kubescape-spill-2984411: read-only file system\"}".to_string(),
-            "[aist#0:0/wmav2 @ 0x7f1c2a0b9e40] [dec:wmav2 @ 0x7f1c2a0ba980] Error submitting packet to decoder: Operation not permitted".to_string(),
-            "mkdir /config/cache: permission denied".to_string(),
-            "mkdir /config/cache: permission denied".to_string(),
-        ];
-        assert_eq!(fresh(&known, &later), [&later[2]]);
-        assert!(fresh(&signatures(&later), &later).is_empty());
-    }
-
-    fn external(name: &str, target: Option<&str>, ready: &str) -> Value {
-        json!({
-            "metadata": {"name": name, "namespace": "media"},
-            "spec": {"secretStoreRef": {"name": "vault"}, "target": {"name": target}},
-            "status": {"conditions": [{"type": "Ready", "status": ready, "reason": "SecretSyncedError", "message": "could not get secret data from provider", "lastTransitionTime": "2026-12-14T10:00:00Z"}]}
-        })
+        let later = lines("node-agent-q8w3z", after);
+        assert_eq!(fresh(&known, &later), [(&later[2], false)]);
+        assert!(fresh(&shapes(&later).into_iter().collect::<Vec<_>>(), &later).is_empty());
+        assert!(permission_lines(after, "node-agent-q8w3z", 1, &["not permitted".into()]).iter().all(|line| line.text.contains("not permitted")));
     }
 
     #[test]
-    fn dependents_name_the_secret_they_write_and_their_source() {
-        let synced = dependent(&external("sonarr", None, "True"), "external-secrets.io", "ExternalSecret").unwrap();
-        assert_eq!((synced.label.as_str(), synced.ready, synced.secret.as_deref(), synced.source.as_deref()), ("ExternalSecret media/sonarr", true, Some("sonarr"), Some("SecretStore media/vault")));
-        let failed = dependent(&external("sonarr", Some("sonarr-env"), "False"), "external-secrets.io", "ExternalSecret").unwrap();
-        assert_eq!((failed.ready, failed.secret.as_deref(), failed.since), (false, Some("sonarr-env"), Some(at("2026-12-14T10:00:00Z"))));
-        assert_eq!(failed.message, "SecretSyncedError: could not get secret data from provider");
-        assert!(dependent(&external("sonarr", None, "Unknown"), "external-secrets.io", "ExternalSecret").is_none());
-        let certificate = json!({
-            "metadata": {"name": "webhook-tls", "namespace": "cert-manager"},
-            "spec": {"secretName": "webhook-tls-keys", "issuerRef": {"name": "internal", "kind": "ClusterIssuer"}},
-            "status": {"conditions": [{"type": "Ready", "status": "True"}]}
-        });
-        let issued = dependent(&certificate, "cert-manager.io", "Certificate").unwrap();
-        assert_eq!((issued.secret.as_deref(), issued.source, issued.since), (Some("webhook-tls-keys"), None, None));
-        assert!(dependent(&json!({"metadata": {"name": "x"}}), "cert-manager.io", "Issuer").is_none());
+    fn lines_repeat_when_the_same_container_logs_them_again_minutes_later() {
+        let line = |source: usize, second: u32| permission_lines(&format!("2026-12-13T22:{:02}:{:02}.123456789Z mkdir /data: permission denied", 50 + second / 60, second % 60), "web-1", source, &[]);
+        let repeated = |lines: &[Vec<Line>]| fresh(&[], &lines.concat()).iter().map(|(line, repeats)| (line.text.clone(), *repeats)).collect::<Vec<_>>();
+        let text = "mkdir /data: permission denied".to_string();
+        assert_eq!(repeated(&[line(1, 0), line(1, 179)]), [(text.clone(), false)]);
+        assert_eq!(repeated(&[line(1, 0), line(1, 60), line(1, 180)]), [(text.clone(), true)]);
+        assert_eq!(repeated(&[line(1, 0), line(2, 180)]), [(text, false)]);
     }
 
     #[test]
-    fn only_dependents_the_workloads_use_or_operate_count() {
-        let found = |image: &str| {
-            let pod = json!({
-                "imagePullSecrets": [{"name": "registry"}],
-                "containers": [{
-                    "name": "app",
-                    "image": image,
-                    "env": [{"name": "TOKEN", "valueFrom": {"secretKeyRef": {"name": "sonarr-token", "key": "token"}}}],
-                    "envFrom": [{"secretRef": {"name": "sonarr-env"}}, {"configMapRef": {"name": "sonarr-config"}}]
-                }],
-                "volumes": [{"name": "tls", "secret": {"secretName": "sonarr-tls"}}, {"name": "all", "projected": {"sources": [{"secret": {"name": "sonarr-extra"}}, {"configMap": {"name": "sonarr-other"}}]}}]
-            });
-            Consumer::new("media", &BTreeMap::new(), &pod)
+    fn logs_reach_back_when_they_begin_with_their_container() {
+        let started = Some(at("2026-12-13T22:50:00Z"));
+        assert!(reaches_back("2026-12-13T22:50:02.5Z started\n2026-12-14T10:00:00Z ready", started));
+        assert!(reaches_back("", started));
+        assert!(!reaches_back("2026-12-14T10:00:00Z ready", started));
+        assert!(!reaches_back("2026-12-13T22:50:02.5Z started", None));
+        assert!(!reaches_back("failed to try resolving symlinks in path", started));
+    }
+
+    #[test]
+    fn dependents_report_whether_they_are_ready() {
+        let external = |ready: &str| {
+            json!({
+                "metadata": {"name": "sonarr", "namespace": "media"},
+                "status": {"conditions": [{"type": "Ready", "status": ready, "reason": "SecretSyncedError", "message": "could not get secret data from provider"}]}
+            })
         };
-        let consumer = found("ghcr.io/home-operations/sonarr:4.0.0");
-        assert_eq!(consumer.secrets.iter().map(String::as_str).collect::<Vec<_>>(), ["registry", "sonarr-env", "sonarr-extra", "sonarr-tls", "sonarr-token"]);
-        let secret = |name: &str, target: &str| dependent(&external(name, Some(target), "False"), "external-secrets.io", "ExternalSecret").unwrap();
-        let store = dependent(&json!({"metadata": {"name": "vault", "namespace": "media"}, "status": {"conditions": [{"type": "Ready", "status": "False"}]}}), "external-secrets.io", "SecretStore").unwrap();
-        let dependents = [secret("sonarr", "sonarr-env"), secret("radarr", "radarr-env"), store.clone()];
-        assert_eq!(used(&dependents, std::slice::from_ref(&consumer)), BTreeSet::from(["ExternalSecret media/sonarr".to_string(), "SecretStore media/vault".to_string()]));
-        assert!(used(&[secret("radarr", "radarr-env"), store], std::slice::from_ref(&consumer)).is_empty());
-        assert!(used(&dependents, &[Consumer { namespace: "downloads".into(), ..consumer }]).is_empty());
-        let operator = found("oci.external-secrets.io/external-secrets/external-secrets:v2.1.0");
+        let synced = dependent(&external("True"), "ExternalSecret").unwrap();
+        assert_eq!((synced.label.as_str(), synced.ready), ("ExternalSecret media/sonarr", true));
+        let failed = dependent(&external("False"), "ExternalSecret").unwrap();
+        assert_eq!((failed.ready, failed.message.as_str()), (false, "SecretSyncedError: could not get secret data from provider"));
+        assert!(dependent(&external("Unknown"), "ExternalSecret").is_none());
+        assert!(dependent(&json!({"metadata": {"name": "x"}}), "Issuer").is_none());
+    }
+
+    #[test]
+    fn operators_are_told_by_their_image() {
+        let consumer = |image: &str| Consumer::new("media", &BTreeMap::new(), &json!({"containers": [{"name": "app", "image": image, "envFrom": [{"secretRef": {"name": "sonarr-env"}}]}]}));
+        let operator = consumer("oci.external-secrets.io/external-secrets/external-secrets:v2.1.0");
         assert!(operator.operates("external-secrets.io") && !operator.operates("cert-manager.io"));
-        assert_eq!(used(&dependents, &[operator]).len(), 3);
+        assert!(!consumer("ghcr.io/home-operations/sonarr:4.0.0").operates("external-secrets.io"));
     }
 
     #[test]

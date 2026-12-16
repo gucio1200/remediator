@@ -217,8 +217,9 @@ async fn permission_lines(pods: &Api<Pod>, pod: Option<&Pod>) -> Vec<String> {
     let mut lines = Vec::new();
     for container in spec.init_containers.iter().flatten().chain(spec.containers.iter()) {
         let params = LogParams { container: Some(container.name.clone()), limit_bytes: Some(LOG_BYTES), tail_lines: Some(LOG_LINES), ..LogParams::default() };
-        if let Ok(log) = pods.logs(&pod.name_any(), &params).await {
-            let found = work::heavy(move || trial::permission_lines(&log)).await.unwrap_or_default();
+        let name = pod.name_any();
+        if let Ok(log) = pods.logs(&name, &params).await {
+            let found = work::heavy(move || trial::permission_lines(&log, &name)).await.unwrap_or_default();
             lines.extend(volumes::own_errors(spec, container, found));
         }
     }

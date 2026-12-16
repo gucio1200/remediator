@@ -2566,10 +2566,6 @@ spec:
                     type: boolean
                   change:
                     type: string
-                  events:
-                    items:
-                      type: string
-                    type: array
                   excerpts:
                     items:
                       type: string
@@ -2600,6 +2596,9 @@ spec:
                           items:
                             type: string
                           type: array
+                        recent:
+                          nullable: true
+                          type: string
                         rendered:
                           default: false
                           type: boolean
@@ -2609,14 +2608,15 @@ spec:
                       - workload
                       type: object
                     type: array
-                  logs:
-                    default: false
-                    type: boolean
                   owners:
                     items:
                       type: string
                     type: array
                   permissionErrors:
+                    items:
+                      type: string
+                    type: array
+                  phrases:
                     items:
                       type: string
                     type: array
@@ -2646,6 +2646,10 @@ spec:
                     items:
                       type: string
                     type: array
+                  wholeLogs:
+                    additionalProperties:
+                      type: boolean
+                    type: object
                   workloads:
                     items:
                       properties:
@@ -2720,6 +2724,9 @@ spec:
                 nullable: true
                 type: string
               revertProposal:
+                nullable: true
+                type: string
+              stalled:
                 nullable: true
                 type: string
               startedAt:
