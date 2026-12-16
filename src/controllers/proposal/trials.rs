@@ -22,12 +22,12 @@ use crate::tools::{render, sanitize, schema};
 pub const MAX_WORKLOADS: usize = 10;
 const NAME_LIMIT: usize = 63;
 const HASH_LENGTH: usize = 10;
+const CHECKS: &str = "ports";
 const NOTED_CHANGES: usize = 3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pair {
     pub workload: WorkloadRef,
-    pub labels: BTreeMap<String, String>,
     pub control: Value,
     pub candidate: Value,
 }
@@ -163,7 +163,7 @@ pub fn trial_name(proposal: &Proposal, spec: &TrialSpec) -> String {
         spec.ready_seconds,
         spec.copy_volumes,
         spec.cephfs_clone_limit_gi,
-        spec.pod_labels
+        CHECKS
     ]);
     let digest = Sha256::digest(serde_json::to_vec(&content).unwrap_or_default());
     let hash = &hex::encode(digest)[..HASH_LENGTH];
@@ -183,7 +183,6 @@ pub fn trial_object(proposal: &Proposal, settings: &TrialSettings, copies: bool,
         ready_seconds: settings.ready_seconds,
         copy_volumes: copies,
         cephfs_clone_limit_gi: settings.cephfs_clone_limit_gi,
-        pod_labels: pair.labels,
     };
     let mut metadata = child_meta(proposal, &trial_name(proposal, &spec));
     metadata.finalizers = Some(vec![FINALIZER.to_string()]);
@@ -216,20 +215,14 @@ pub async fn ensure(ctx: &Context, trial: &Trial) -> Result<Trial> {
     }
 }
 
-struct Template {
-    workload: WorkloadRef,
-    labels: BTreeMap<String, String>,
-    pod: Value,
-}
-
-fn workloads(manifests: &str, namespace: Option<&str>) -> BTreeMap<(String, String, String), Template> {
+fn workloads(manifests: &str, namespace: Option<&str>) -> BTreeMap<(String, String, String), (WorkloadRef, Value)> {
     posture::documents(manifests)
         .iter()
         .filter_map(|document| {
             let workload = Workload::from_document(document)?;
             let namespace = document.pointer("/metadata/namespace").and_then(Value::as_str).or(namespace)?.to_string();
             let reference = WorkloadRef { api_version: workload.api_version, kind: workload.kind.clone(), namespace: namespace.clone(), name: workload.name.clone(), container: None };
-            Some(((workload.kind, namespace, workload.name), Template { workload: reference, labels: workload.labels, pod: workload.pod }))
+            Some(((workload.kind, namespace, workload.name), (reference, workload.pod)))
         })
         .collect()
 }
@@ -238,9 +231,9 @@ pub fn pair_workloads(control: &str, candidate: &str, namespace: Option<&str>) -
     let before = workloads(control, namespace);
     workloads(candidate, namespace)
         .into_iter()
-        .filter_map(|(key, new)| {
-            let old = before.get(&key)?;
-            (old.pod != new.pod).then(|| Pair { workload: new.workload, labels: old.labels.clone(), control: old.pod.clone(), candidate: new.pod })
+        .filter_map(|(key, (workload, pod))| {
+            let (_, old) = before.get(&key)?;
+            (*old != pod).then(|| Pair { workload, control: old.clone(), candidate: pod })
         })
         .collect()
 }
@@ -365,10 +358,6 @@ mod tests {
         assert_eq!(pairs[0].control.pointer("/containers/0/image"), Some(&json!("nginx:1")));
         assert_eq!(pairs[0].candidate.pointer("/containers/0/image"), Some(&json!("nginx:2")));
         assert!(pair_workloads(CONTROL, CONTROL, Some("web")).is_empty());
-        assert!(pairs[0].labels.is_empty());
-        let labelled = |manifests: &str, version: &str| manifests.replacen("  template:\n", &format!("  template:\n    metadata:\n      labels:\n        app: web\n        version: '{version}'\n"), 1);
-        let paired = pair_workloads(&labelled(CONTROL, "1"), &labelled(&candidate, "2"), Some("web"));
-        assert_eq!(paired[0].labels, BTreeMap::from([("app".to_string(), "web".to_string()), ("version".to_string(), "1".to_string())]));
         let moved = CONTROL.replace("postgres:17", "postgres:18");
         assert_eq!(pair_workloads(CONTROL, &moved, None).iter().map(|pair| describe(&pair.workload)).collect::<Vec<_>>(), vec!["StatefulSet data/db"]);
     }
@@ -450,7 +439,7 @@ mod tests {
     fn without_trials_a_root_container_keeps_its_data_capabilities() {
         use crate::tools::trial::volumes::tests::{music_server, without_capabilities};
         let workload = WorkloadRef { kind: "Deployment".into(), namespace: "media".into(), name: "music".into(), ..WorkloadRef::default() };
-        let pair = |candidate: Value| Pair { workload: workload.clone(), labels: BTreeMap::new(), control: music_server(), candidate };
+        let pair = |candidate: Value| Pair { workload: workload.clone(), control: music_server(), candidate };
         let reason = unproven(&[pair(without_capabilities(music_server(), &["NET_BIND_SERVICE"]))]).unwrap();
         assert!(reason.starts_with("Deployment media/music: app runs as root, writes to data and media and would lose CHOWN, DAC_OVERRIDE and FOWNER"), "{reason}");
         assert_eq!(unproven(&[pair(without_capabilities(music_server(), &trial::STARTUP_CAPABILITIES))]), None);
@@ -461,7 +450,7 @@ mod tests {
     fn trial_names_are_short_and_follow_the_content_not_the_candidate_name() {
         let mut proposal = Proposal::new("a-very-long-remediation-name-for-some-workload-0a1b2c3d4e", ProposalSpec::default());
         proposal.metadata.uid = Some("uid-1".into());
-        let pair = Pair { workload: WorkloadRef { kind: "Deployment".into(), namespace: "web".into(), name: "web".into(), ..WorkloadRef::default() }, labels: BTreeMap::new(), control: json!({}), candidate: json!({"a": 1}) };
+        let pair = Pair { workload: WorkloadRef { kind: "Deployment".into(), namespace: "web".into(), name: "web".into(), ..WorkloadRef::default() }, control: json!({}), candidate: json!({"a": 1}) };
         let settings = TrialSettings::default();
         let trial = trial_object(&proposal, &settings, true, "keep-startup-caps", pair.clone());
         let name = trial.name_any();
@@ -476,10 +465,6 @@ mod tests {
         let smaller = TrialSettings { cephfs_clone_limit_gi: 1, ..TrialSettings::default() };
         assert_ne!(trial_object(&proposal, &smaller, true, "keep-startup-caps", pair.clone()).name_any(), name);
         assert_eq!((trial.spec.copy_volumes, trial.spec.cephfs_clone_limit_gi), (true, 10));
-        let labelled = Pair { labels: BTreeMap::from([("app".to_string(), "web".to_string())]), ..pair.clone() };
-        let served = trial_object(&proposal, &settings, true, "keep-startup-caps", labelled.clone());
-        assert_ne!(served.name_any(), name);
-        assert_eq!(served.spec.pod_labels, labelled.labels);
         proposal.metadata.uid = Some("uid-2".into());
         assert_ne!(trial_object(&proposal, &settings, true, "keep-startup-caps", pair).name_any(), name);
         assert_eq!(trial.metadata.finalizers, Some(vec![FINALIZER.to_string()]));

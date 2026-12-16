@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -38,8 +36,6 @@ pub struct TrialSpec {
     pub copy_volumes: bool,
     #[serde(default)]
     pub cephfs_clone_limit_gi: u32,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub pod_labels: BTreeMap<String, String>,
 }
 
 fn pod_spec(_: &mut schemars::SchemaGenerator) -> schemars::Schema {

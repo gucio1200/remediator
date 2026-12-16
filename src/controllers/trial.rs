@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
-use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod, PodSpec, Service, Volume};
+use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod, PodSpec, Volume};
 use kube::ResourceExt;
 use kube::api::{Api, DeleteParams, ListParams, LogParams, Patch, PatchParams, PostParams};
 use kube::runtime::controller::{Action, Config as ControllerConfig, Controller};
@@ -14,7 +14,7 @@ use kube::runtime::watcher;
 use serde_json::json;
 use tracing::warn;
 
-use crate::api::{LABEL_TRIAL, PodOutcome, Trial, TrialPhase, TrialPod, TrialPort, TrialSpec, TrialStatus, TrialVolume, VolumeData};
+use crate::api::{LABEL_TRIAL, PodOutcome, Trial, TrialPhase, TrialPod, TrialPort, TrialStatus, TrialVolume, VolumeData};
 use crate::context::{Context, Error, now};
 use crate::flow;
 use crate::metrics::TrialLabels;
@@ -22,7 +22,7 @@ use crate::modules::analysts::prompt;
 use crate::research::exposure;
 use crate::tools::process;
 use crate::tools::trial::volumes::{self, Exposure, Plan};
-use crate::tools::trial::{self, Clock, DEADLINE_MARGIN, Role, ports};
+use crate::tools::trial::{self, Clock, DEADLINE_MARGIN, Role};
 
 pub const FINALIZER: &str = "remediation.gucio1200.github.io/trial-pods";
 const POLL: Duration = Duration::from_secs(15);
@@ -101,10 +101,10 @@ async fn start(ctx: &Context, trial: &Trial, mut status: TrialStatus) -> Result<
     let namespace = &spec.workload.namespace;
     let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), namespace);
     let deadline = spec.timeout_seconds.saturating_add(DEADLINE_MARGIN);
-    let services = services_of(ctx, spec).await?;
+    let services = exposure::services(ctx, &spec.workload).await?;
     let watched = |role: Role, ports: Vec<TrialPort>| Some(TrialPod { name: trial::pod_name(&name, role), ports, ..TrialPod::default() });
-    let control_pod = watched(Role::Control, ports::add(&mut control, &services));
-    let candidate_pod = watched(Role::Candidate, ports::add(&mut candidate, &services));
+    let control_pod = watched(Role::Control, trial::ports::add(&mut control, &services));
+    let candidate_pod = watched(Role::Candidate, trial::ports::add(&mut candidate, &services));
     let mut data = Vec::new();
     for (role, pod_spec) in [(Role::Control, control), (Role::Candidate, candidate)] {
         let (real, found) = volumes_for(ctx, trial, &pod_spec).await?;
@@ -136,18 +136,6 @@ async fn start(ctx: &Context, trial: &Trial, mut status: TrialStatus) -> Result<
     let note = format!("Trying candidate {} on {} {}/{}", spec.candidate, spec.workload.kind, spec.workload.namespace, spec.workload.name);
     ctx.event(trial, false, "Started", &note).await;
     Ok(Action::requeue(POLL))
-}
-
-async fn services_of(ctx: &Context, spec: &TrialSpec) -> Result<Vec<Service>> {
-    if spec.pod_labels.is_empty() {
-        return Ok(Vec::new());
-    }
-    let namespace = &spec.workload.namespace;
-    match Api::<Service>::namespaced(ctx.client.clone(), namespace).list(&ListParams::default()).await {
-        Ok(found) => Ok(found.items.into_iter().filter(|service| exposure::selects(service, &spec.pod_labels)).collect()),
-        Err(kube::Error::Api(response)) if response.is_forbidden() => Ok(Vec::new()),
-        Err(error) => Err(error).with_context(|| format!("list the Services in {namespace}")),
-    }
 }
 
 async fn volumes_for(ctx: &Context, trial: &Trial, pod: &PodSpec) -> Result<(BTreeMap<String, Volume>, Vec<TrialVolume>)> {
@@ -331,6 +319,8 @@ mod tests {
     use axum::extract::State;
     use axum::http::{Method, StatusCode, Uri};
     use chrono::TimeDelta;
+    use k8s_openapi::api::apps::v1::Deployment;
+    use k8s_openapi::api::core::v1::Service;
     use kube::{Client, Resource};
     use serde_json::Value;
 
@@ -474,7 +464,6 @@ mod tests {
                 ready_seconds: 30,
                 copy_volumes: true,
                 cephfs_clone_limit_gi: 10,
-                pod_labels: BTreeMap::new(),
             };
             let mut trial = Trial::new(TRIAL, spec);
             trial.metadata.finalizers = Some(vec![FINALIZER.into()]);
@@ -520,7 +509,9 @@ mod tests {
             let mut found = service("music", ports);
             found.spec.as_mut().unwrap().selector = Some(BTreeMap::from([("app".to_string(), selector.to_string())]));
             self.cluster.put(path::<Service>("media", "music"), &found);
-            self.change("podLabels", json!({"app": "music", "pod-template-hash": "0a1b2c"}));
+            let template = json!({"metadata": {"labels": {"app": "music", "release": "music"}}, "spec": {"containers": []}});
+            let live = json!({"metadata": {"name": "music", "namespace": "media"}, "spec": {"selector": {"matchLabels": {"app": "music"}}, "template": template}});
+            self.cluster.put(path::<Deployment>("media", "music"), &live);
         }
 
         fn change(&self, field: &str, value: Value) {

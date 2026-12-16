@@ -6,7 +6,8 @@ use k8s_openapi::api::networking::v1::Ingress;
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams};
 use serde::Deserialize;
 
-use super::optional;
+use super::{optional, workload};
+use crate::api::WorkloadRef;
 use crate::context::Context;
 
 #[derive(Default)]
@@ -54,6 +55,15 @@ pub async fn neighbourhood(ctx: &Context, namespace: &str) -> Result<Neighbourho
     })
 }
 
+pub async fn services(ctx: &Context, reference: &WorkloadRef) -> Result<Vec<Service>> {
+    let Some(workload) = workload::fetch(ctx, reference).await? else {
+        return Ok(Vec::new());
+    };
+    let found = Api::<Service>::namespaced(ctx.client.clone(), &reference.namespace).list(&ListParams::default()).await.map(|list| list.items);
+    let services = optional(found).with_context(|| format!("list Services in {}", reference.namespace))?;
+    Ok(services.into_iter().filter(|service| selects(service, &workload.pod_labels)).collect())
+}
+
 pub fn describe(namespace: &str, pod_labels: &BTreeMap<String, String>, around: &Neighbourhood) -> Vec<String> {
     let selected: Vec<&Service> = around.services.iter().filter(|service| selects(service, pod_labels)).collect();
     let names: Vec<String> = selected.iter().filter_map(|service| service.metadata.name.clone()).collect();
@@ -63,7 +73,7 @@ pub fn describe(namespace: &str, pod_labels: &BTreeMap<String, String>, around: 
     found
 }
 
-pub fn selects(service: &Service, pod_labels: &BTreeMap<String, String>) -> bool {
+fn selects(service: &Service, pod_labels: &BTreeMap<String, String>) -> bool {
     let selector = service.spec.as_ref().and_then(|spec| spec.selector.as_ref());
     selector.is_some_and(|selector| !selector.is_empty() && selector.iter().all(|(key, value)| pod_labels.get(key) == Some(value)))
 }

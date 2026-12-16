@@ -50,7 +50,6 @@ pub struct Workload {
     pub api_version: String,
     pub kind: String,
     pub name: String,
-    pub labels: BTreeMap<String, String>,
     pub pod: Value,
 }
 
@@ -209,10 +208,7 @@ impl Workload {
         let name = document.pointer("/metadata/name")?.as_str()?;
         let pod = pod_path(kind).iter().try_fold(document, |node, step| node.get(step))?;
         let api_version = document.get("apiVersion").and_then(Value::as_str).unwrap_or(default_version);
-        let template = pod_path(kind).split_last().and_then(|(_, parents)| parents.iter().try_fold(document, |node, step| node.get(step)));
-        let labels = template.and_then(|template| template.pointer("/metadata/labels")).and_then(Value::as_object).into_iter().flatten();
-        let labels = labels.filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string()))).collect();
-        Some(Workload { api_version: api_version.to_string(), kind: kind.to_string(), name: name.to_string(), labels, pod: pod.clone() })
+        Some(Workload { api_version: api_version.to_string(), kind: kind.to_string(), name: name.to_string(), pod: pod.clone() })
     }
 
     pub fn key(&self) -> String {

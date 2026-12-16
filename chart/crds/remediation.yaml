@@ -2242,10 +2242,6 @@ spec:
               copyVolumes:
                 default: false
                 type: boolean
-              podLabels:
-                additionalProperties:
-                  type: string
-                type: object
               proposal:
                 type: string
               readySeconds:
