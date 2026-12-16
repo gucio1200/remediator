@@ -320,8 +320,8 @@ async fn cleaned(ctx: &Context, trial: &Trial) -> Result<bool> {
     if !ctx.settings.trial_policies {
         return Ok(true);
     }
-    if left.iter().any(|pod| !stuck(pod)) {
-        return Ok(false);
+    if !left.is_empty() {
+        return Ok(left.iter().all(stuck));
     }
     network::remove(ctx, &trial.spec.workload.namespace, &trial.name_any()).await?;
     Ok(true)
@@ -916,6 +916,28 @@ mod tests {
             assert_eq!((case.left(), policies()), (source(), vec![TRIAL.to_string()]));
             let trial = case.step().await;
             assert_eq!((policies(), trial.metadata.finalizers.unwrap().len()), (Vec::new(), usize::from(!deleted)));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_network_policy_of_a_trial_stays_as_long_as_a_pod_that_cannot_be_removed() {
+        for deleted in [false, true] {
+            let case = Case::guarded().await;
+            case.step().await;
+            case.step().await;
+            if deleted {
+                case.cluster.objects.lock().unwrap().get_mut(&path::<Trial>("remediator", TRIAL)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(1));
+            } else {
+                case.recorded("phase", json!("Passed"));
+            }
+            let finalizers = |trial: Trial| trial.metadata.finalizers.unwrap().len();
+            for (since, left) in [(599, 1), (600, usize::from(!deleted))] {
+                case.cluster.objects.lock().unwrap().get_mut(&case.pod(Role::Control)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(since));
+                assert_eq!((finalizers(case.step().await), case.left().0.len(), case.cluster.names("networkpolicies").len()), (left, 1, 1), "{deleted} {since}");
+            }
+            case.cluster.delete(&case.pod(Role::Control));
+            case.step().await;
+            assert_eq!(case.cluster.names("networkpolicies"), Vec::<String>::new());
         }
     }
 
