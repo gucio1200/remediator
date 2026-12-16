@@ -1846,6 +1846,27 @@ spec:
     }
 
     #[test]
+    fn manifests_are_edited_where_the_pod_of_their_kind_is() {
+        for (api_version, kind, pod) in [("batch/v1", "CronJob", "spec.jobTemplate.spec.template.spec"), ("example.com/v1", "Worker", "spec.template.spec"), ("v1", "Pod", "spec")] {
+            let parents: String = pod.split('.').enumerate().map(|(depth, step)| format!("{}{step}:\n", "  ".repeat(depth))).collect();
+            let indent = "  ".repeat(pod.split('.').count());
+            let text = format!("apiVersion: {api_version}\nkind: {kind}\nmetadata:\n  name: web\n{parents}{indent}containers:\n{indent}  - name: app\n{indent}    image: example/app:1\n");
+            let findings = findings(vec![control("C-0210", Some("app"), vec![FixPath { path: format!("{pod}.containers[0].securityContext.seccompProfile.type"), value: RUNTIME_DEFAULT.into() }])]);
+            let facts = Facts {
+                workload: &WorkloadRef { api_version: api_version.into(), kind: kind.into(), ..workload() },
+                locations: &[Location { values_path: Some(pod.into()), ..manifest_location() }],
+                files: &Files::from([(MANIFEST_PATH.to_string(), text)]),
+                evidence: &Evidence::default(),
+                live: None,
+                api_addresses: None,
+            };
+            let options = plan(&relevant_controls(&findings), &facts);
+            let changes: Vec<_> = options.iter().map(values).collect();
+            assert_eq!(changes, vec![BTreeMap::from([(format!("{pod}.containers[name=app].securityContext.seccompProfile.type"), RUNTIME_DEFAULT.to_string())])], "{kind}");
+        }
+    }
+
+    #[test]
     fn other_charts_get_one_analyst_option() {
         let mut case = Case::release(RELEASE, Evidence::default());
         case.locations[0].chart = Some(ChartRef { name: "grafana".into(), version: "10.0.0".into(), repository: "oci://ghcr.io/grafana/helm-charts".into(), source_path: None });

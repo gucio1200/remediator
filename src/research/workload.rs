@@ -184,6 +184,38 @@ mod tests {
     }
 
     #[test]
+    fn other_kinds_are_described_by_their_structure() {
+        let pod = json!({"hostPID": true, "containers": [{"name": "app"}], "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "web"}}]});
+        let object = |api_version: &str, kind: &str, spec: Value| json!({"apiVersion": api_version, "kind": kind, "metadata": {"name": "web", "namespace": "shop", "labels": {"own": "yes"}}, "spec": spec});
+        let template = json!({"metadata": {"labels": {"app": "web"}}, "spec": pod});
+        let facts = |kind: &str, replicas: u32| WorkloadFacts { kind: kind.into(), replicas, stateful: true, volumes: vec!["data (persistentVolumeClaim)".into()], privileged: false, host_access: true };
+        let cases = [
+            (object("example.com/v1", "Worker", json!({"replicas": 3, "template": template})), facts("Worker", 3), ("app", "web")),
+            (object("batch/v1", "Job", json!({"parallelism": 2, "template": template})), facts("Job", 2), ("app", "web")),
+            (object("v1", "Pod", pod.clone()), facts("Pod", 1), ("own", "yes")),
+        ];
+        for (object, facts, (key, value)) in cases {
+            let found = describe(&object).unwrap();
+            assert_eq!((found.facts, found.pod_labels), (facts, BTreeMap::from([(key.to_string(), value.to_string())])));
+        }
+        let refused = |object: Value| describe(&object).map(|found| found.facts).map_err(|error| error.to_string());
+        assert_eq!(refused(object("example.com/v1", "Database", pod.clone())), Err("it has no pod template".to_string()));
+    }
+
+    #[test]
+    fn replicas_follow_the_status_and_never_turn_negative() {
+        let replicas = |kind: &str, spec: Value, status: Value| {
+            let mut object = json!({"apiVersion": "apps/v1", "kind": kind, "metadata": {"name": "web"}, "spec": {"template": {"spec": {"containers": [{"name": "app"}]}}}, "status": status});
+            object["spec"].as_object_mut().unwrap().extend(spec.as_object().unwrap().clone());
+            describe(&object).unwrap().facts.replicas
+        };
+        assert_eq!(replicas("Deployment", json!({"replicas": 0}), json!({})), 0);
+        assert_eq!(replicas("Deployment", json!({}), json!({})), 1);
+        assert_eq!(replicas("DaemonSet", json!({}), json!({"desiredNumberScheduled": 0})), 0);
+        assert_eq!(replicas("Deployment", json!({"replicas": -1}), json!({})), 0);
+    }
+
+    #[test]
     fn merged_facts_cover_every_workload() {
         let first = WorkloadFacts { kind: "Deployment".into(), replicas: 2, volumes: vec!["tmp (emptyDir)".into()], ..WorkloadFacts::default() };
         let second = WorkloadFacts { kind: "StatefulSet".into(), replicas: 1, stateful: true, privileged: true, volumes: vec!["tmp (emptyDir)".into(), "data (volumeClaimTemplate)".into()], ..WorkloadFacts::default() };

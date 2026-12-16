@@ -1488,6 +1488,7 @@ fn parse_time(text: &str) -> Option<DateTime<Utc>> {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::StatusCode;
     use kube::Resource;
     use serde_json::json;
 
@@ -3493,6 +3494,101 @@ mod tests {
         };
         assert_eq!(next(DateTime::default()).await, Some(JobFacts::Waiting(None)));
         assert_eq!(next(minutes(10)).await, Some(JobFacts::Waiting(Some(minutes(35)))));
+    }
+
+    async fn shop(status: StatusCode, object: &Value, ready: bool) -> (Context, tempfile::TempDir) {
+        let kinds = json!([{"name": "workers", "singularName": "worker", "namespaced": true, "kind": "Worker", "verbs": ["get"]}]);
+        let pod = json!({
+            "metadata": {"name": "web-1", "namespace": "shop", "creationTimestamp": "2026-12-13T22:30:00Z"},
+            "spec": {"containers": [{"name": "app"}]},
+            "status": {"conditions": [{"type": "Ready", "status": if ready { "True" } else { "False" }}]}
+        });
+        let list = |items: Vec<Value>| json!({"metadata": {}, "items": items});
+        let (client, _) = storage(vec![
+            ("/apis/example.com/v1", StatusCode::OK, json!({"groupVersion": "example.com/v1", "resources": kinds})),
+            ("/apis/example.com/v1/namespaces/shop/workers/web", status, object.clone()),
+            ("/apis/apps/v1/namespaces/shop/deployments/web", status, object.clone()),
+            ("/api/v1/namespaces/shop/pods", StatusCode::OK, list(vec![pod])),
+            ("/apis/events.k8s.io/v1/namespaces/shop/events", StatusCode::OK, list(Vec::new())),
+        ])
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = context(root.path(), "exit 0");
+        ctx.client = client;
+        (ctx, root)
+    }
+
+    fn web(api_version: &str, kind: &str) -> WorkloadRef {
+        WorkloadRef { api_version: api_version.into(), kind: kind.into(), namespace: "shop".into(), name: "web".into(), container: None }
+    }
+
+    fn web_object(spec: Value, status: Value) -> Value {
+        let mut object = json!({"metadata": {"name": "web", "namespace": "shop", "generation": 2}, "spec": {"selector": {"matchLabels": {"app": "web"}}}, "status": status});
+        object["spec"].as_object_mut().unwrap().extend(spec.as_object().unwrap().clone());
+        object
+    }
+
+    fn rolled_out() -> Value {
+        web_object(json!({"template": {"spec": {"containers": [{"name": "app"}]}}}), json!({"observedGeneration": 2, "updatedReplicas": 1, "readyReplicas": 1, "availableReplicas": 1}))
+    }
+
+    fn refusal(status: StatusCode) -> Value {
+        json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure", "message": "no", "reason": "no", "code": status.as_u16()})
+    }
+
+    #[tokio::test]
+    async fn other_kinds_are_followed_like_a_deployment_or_skipped_with_the_reason() {
+        let outcome = async |workload: &WorkloadRef, status: StatusCode, object: &Value, known: bool| {
+            let (ctx, _root) = shop(status, object, true).await;
+            let leaves = known.then(|| TemplateLeaves { workload: label(workload), ..TemplateLeaves::default() });
+            let previous = started(Baseline { leaves: leaves.into_iter().collect(), ..Baseline::default() });
+            let facts = inspect(&ctx, workload, &VerificationSpec::default(), &previous, &[], &mut Events::default(), at(0)).await.0;
+            let pods: Vec<String> = facts.pods.into_iter().map(|pod| pod.name).collect();
+            (facts.progress.map(|progress| (progress, pods)), facts.skipped, facts.problem)
+        };
+        let (deployment, worker) = (web("apps/v1", "Deployment"), web("example.com/v1", "Worker"));
+        let followed = (Some(((true, "1/1 updated, 1 ready, 1 available".to_string()), vec!["web-1".to_string()])), None, None);
+        for (workload, known) in [(&deployment, false), (&worker, false), (&worker, true)] {
+            assert_eq!(outcome(workload, StatusCode::OK, &rolled_out(), known).await, followed, "{} {known}", workload.kind);
+        }
+        let uncounted = web_object(json!({"template": {"spec": {"containers": [{"name": "app"}]}}}), json!({"observedGeneration": 2}));
+        let bare = web_object(json!({"containers": [{"name": "app"}]}), json!({"observedGeneration": 2}));
+        let unread = [
+            (StatusCode::OK, uncounted, "it has no update strategy and no count of updated pods"),
+            (StatusCode::OK, bare, "it has no pod template"),
+            (StatusCode::FORBIDDEN, refusal(StatusCode::FORBIDDEN), "the operator may not get workers.example.com"),
+            (StatusCode::NOT_FOUND, refusal(StatusCode::NOT_FOUND), "not found"),
+        ];
+        for (status, object, reason) in unread {
+            assert_eq!(outcome(&worker, status, &object, false).await, (None, Some(format!("not checked: {reason}")), None), "new to the baseline: {reason}");
+            assert_eq!(outcome(&worker, status, &object, true).await, (None, None, Some(reason.to_string())), "known to the baseline: {reason}");
+        }
+        for (status, reason) in [(StatusCode::FORBIDDEN, "the operator may not get deployments.apps"), (StatusCode::NOT_FOUND, "not found")] {
+            assert_eq!(outcome(&deployment, status, &refusal(status), false).await, (None, None, Some(reason.to_string())));
+        }
+        let broken = StatusCode::INTERNAL_SERVER_ERROR;
+        let (_, skipped, problem) = outcome(&worker, broken, &refusal(broken), false).await;
+        assert_eq!(skipped, None);
+        assert!(problem.as_ref().is_some_and(|problem| problem.starts_with("could not be read: reading Worker shop/web: ")), "{problem:?}");
+    }
+
+    #[tokio::test]
+    async fn only_workloads_that_could_be_checked_are_healthy() {
+        let (deployment, worker, unserved) = (web("apps/v1", "Deployment"), web("example.com/v1", "Worker"), web("example.com/v1", "Database"));
+        let (served, forbidden, broken) = (StatusCode::OK, StatusCode::FORBIDDEN, StatusCode::INTERNAL_SERVER_ERROR);
+        let cases = [
+            ("a custom kind", vec![&worker], served, rolled_out(), true, true),
+            ("a pod that is not ready", vec![&worker], served, rolled_out(), false, false),
+            ("a kind the cluster does not serve next to a healthy one", vec![&deployment, &unserved], served, rolled_out(), true, true),
+            ("only a kind the cluster does not serve", vec![&unserved], served, rolled_out(), true, false),
+            ("a built-in kind the operator may not read", vec![&deployment], forbidden, refusal(forbidden), true, false),
+            ("an API that answers with an error", vec![&worker], broken, refusal(broken), true, false),
+        ];
+        for (case, workloads, status, object, ready, expected) in cases {
+            let (ctx, _root) = shop(status, &object, ready).await;
+            let workloads: Vec<WorkloadRef> = workloads.into_iter().cloned().collect();
+            assert_eq!(healthy(&ctx, &workloads).await, expected, "{case}");
+        }
     }
 
     #[tokio::test]

@@ -292,11 +292,11 @@ mod tests {
             ("apps/v1", "Deployment", json!({"template": {"spec": pod()}}), Some("spec.template.spec")),
             ("batch/v1", "CronJob", json!({"jobTemplate": {"spec": {"template": {"spec": pod()}}}}), Some("spec.jobTemplate.spec.template.spec")),
             ("v1", "Pod", pod(), Some("spec")),
-            ("example.com/v1", "Runner", json!({"template": {"spec": pod()}}), Some("spec.template.spec")),
+            ("example.com/v1", "Worker", json!({"template": {"spec": pod()}}), Some("spec.template.spec")),
             ("example.com/v1", "Nightly", json!({"jobTemplate": {"spec": {"template": {"spec": pod()}}}}), Some("spec.jobTemplate.spec.template.spec")),
             ("example.com/v1", "Database", pod(), None),
             ("example.com/v1", "Pod", pod(), None),
-            ("example.com/v1", "Fleet", json!({"template": {"spec": {"project": "web"}}}), None),
+            ("example.com/v1", "Region", json!({"template": {"spec": {"project": "web"}}}), None),
             ("example.com/v1", "Database", json!({"containers": [{"name": "app"}], "template": {"spec": {"containers": []}}}), None),
             ("v1", "ConfigMap", Value::Null, None),
         ];
@@ -384,11 +384,11 @@ mod tests {
         let undated = Err("its status does not say which generation is rolled out".to_string());
         let done = Ok((true, "2/2 updated, 2 ready, 2 available".to_string()));
         let cases = [
-            ("example.com/v1", "Runner", &rolling, counts(json!(2)), &done),
-            ("example.com/v1", "Runner", &plain, counts(json!("2")), &done),
-            ("example.com/v1", "Runner", &rolling, json!({"observedGeneration": 2}), &Ok((false, "0/2 updated, 0 ready, 0 available".to_string()))),
-            ("example.com/v1", "Runner", &rolling, json!({}), &undated),
-            ("example.com/v1", "Runner", &plain, counts(json!("7c4b5d6f9")), &undated),
+            ("example.com/v1", "Worker", &rolling, counts(json!(2)), &done),
+            ("example.com/v1", "Worker", &plain, counts(json!("2")), &done),
+            ("example.com/v1", "Worker", &rolling, json!({"observedGeneration": 2}), &Ok((false, "0/2 updated, 0 ready, 0 available".to_string()))),
+            ("example.com/v1", "Worker", &rolling, json!({}), &undated),
+            ("example.com/v1", "Worker", &plain, counts(json!("7c4b5d6f9")), &undated),
             ("example.com/v1", "Deployment", &plain, json!({"observedGeneration": 2}), &unfollowed),
             ("apps/v1", "ReplicaSet", &plain, json!({"observedGeneration": 2, "readyReplicas": 2, "availableReplicas": 2}), &unfollowed),
         ];
@@ -445,15 +445,15 @@ mod tests {
     #[tokio::test]
     async fn live_objects_are_read_as_the_cluster_serves_them() {
         let served = |name: &str, kind: &str, namespaced: bool| json!({"name": name, "singularName": "", "namespaced": namespaced, "kind": kind, "verbs": ["get", "list"]});
-        let resources = [served("runnerpool", "Runner", true), served("runnerpool/status", "Runner", true), served("vaults", "Vault", true), served("fleets", "Fleet", false)];
-        let runner = json!({"apiVersion": "example.com/v1", "kind": "Runner", "metadata": {"name": "web", "namespace": "shop"}, "spec": {"template": {"spec": pod()}}});
+        let resources = [served("workerpool", "Worker", true), served("workerpool/status", "Worker", true), served("stores", "Store", true), served("regions", "Region", false)];
+        let worker = json!({"apiVersion": "example.com/v1", "kind": "Worker", "metadata": {"name": "web", "namespace": "shop"}, "spec": {"template": {"spec": pod()}}});
         let deployment = json!({"metadata": {"name": "web", "namespace": "shop"}, "spec": {"template": {"spec": pod()}}});
         let objects = || {
             let list = json!({"kind": "APIResourceList", "apiVersion": "v1", "groupVersion": "example.com/v1", "resources": resources});
             [
                 (GROUP.to_string(), StatusCode::OK, list),
-                (format!("{GROUP}/namespaces/shop/runnerpool/web"), StatusCode::OK, runner.clone()),
-                (format!("{GROUP}/namespaces/shop/vaults/web"), StatusCode::FORBIDDEN, refused(403, "Forbidden")),
+                (format!("{GROUP}/namespaces/shop/workerpool/web"), StatusCode::OK, worker.clone()),
+                (format!("{GROUP}/namespaces/shop/stores/web"), StatusCode::FORBIDDEN, refused(403, "Forbidden")),
                 ("/apis/apps/v1/namespaces/shop/deployments/web".to_string(), StatusCode::OK, deployment.clone()),
                 ("/apis/apps/v1/namespaces/shop/daemonsets/web".to_string(), StatusCode::FORBIDDEN, refused(403, "Forbidden")),
                 ("/apis/locked.example.com/v1".to_string(), StatusCode::FORBIDDEN, refused(403, "Forbidden")),
@@ -468,13 +468,13 @@ mod tests {
             (found, requests.lock().unwrap().len())
         };
         let absent = |kind: &str, api_version: &str| Ok(Live::Unreadable(format!("the cluster offers the operator no namespaced {kind} in API version {api_version:?}")));
-        assert_eq!(read("example.com/v1", "runner", "web").await, (Ok(Live::Found(runner.clone())), 2));
-        assert_eq!(read("example.com/v1", "Runner", "api").await, (Ok(Live::Missing), 2));
-        assert_eq!(read("example.com/v1", "Vault", "web").await, (Ok(Live::Unreadable("the operator may not get vaults.example.com".into())), 2));
-        for (api_version, kind) in [("example.com/v1", "Fleet"), ("example.com/v1", "Database"), ("other.example.com/v1", "Runner"), ("locked.example.com/v1", "Runner")] {
+        assert_eq!(read("example.com/v1", "worker", "web").await, (Ok(Live::Found(worker.clone())), 2));
+        assert_eq!(read("example.com/v1", "Worker", "api").await, (Ok(Live::Missing), 2));
+        assert_eq!(read("example.com/v1", "Store", "web").await, (Ok(Live::Unreadable("the operator may not get stores.example.com".into())), 2));
+        for (api_version, kind) in [("example.com/v1", "Region"), ("example.com/v1", "Database"), ("other.example.com/v1", "Worker"), ("locked.example.com/v1", "Worker")] {
             assert_eq!(read(api_version, kind, "web").await, (absent(kind, api_version), 1));
         }
-        assert_eq!(read("", "Runner", "web").await, (absent("Runner", ""), 0));
+        assert_eq!(read("", "Worker", "web").await, (absent("Worker", ""), 0));
         for api_version in ["apps/v1", ""] {
             let (found, requests) = read(api_version, "Deployment", "web").await;
             let Ok(Live::Found(object)) = found else { panic!("{found:?}") };
@@ -482,7 +482,7 @@ mod tests {
         }
         assert_eq!(read("apps/v1", "Deployment", "api").await, (Ok(Live::Missing), 1));
         assert_eq!(read("apps/v1", "DaemonSet", "web").await.0, Ok(Live::Unreadable("the operator may not get daemonsets.apps".into())));
-        let (broken, _) = read("broken.example.com/v1", "Runner", "web").await;
-        assert!(broken.as_ref().is_err_and(|error| error.starts_with("reading Runner shop/web: ")), "{broken:?}");
+        let (broken, _) = read("broken.example.com/v1", "Worker", "web").await;
+        assert!(broken.as_ref().is_err_and(|error| error.starts_with("reading Worker shop/web: ")), "{broken:?}");
     }
 }

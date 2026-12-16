@@ -1458,6 +1458,29 @@ spec:
     }
 
     #[test]
+    fn manifests_of_custom_kinds_are_found_by_their_pod_template() {
+        let repo = files(&[
+            ("k8s/shop/worker.yaml", "apiVersion: example.com/v1\nkind: Worker\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: example/app:1\n"),
+            ("k8s/shop/database.yaml", "apiVersion: example.com/v1\nkind: Database\nmetadata:\n  name: data\nspec:\n  containers:\n    - name: app\n      image: example/app:1\n"),
+        ]);
+        let owner = Key::new("flux-system", "shop").reference(KUSTOMIZATION_API, "Kustomization");
+        let pod = json!({"containers": [{"name": "app", "image": "example/app:1"}]});
+        let worker = json!({"apiVersion": "example.com/v1", "kind": "Worker", "spec": {"template": {"spec": pod}}});
+        let database = json!({"apiVersion": "example.com/v1", "kind": "Database", "spec": pod});
+        let app = image("example/app");
+        for (live, name, target, expected) in [
+            (&worker, "web", None, vec![("k8s/shop/worker.yaml", "spec.template.spec")]),
+            (&worker, "web", Some(&app), vec![("k8s/shop/worker.yaml", "spec.template.spec.containers[name=app]")]),
+            (&database, "data", None, Vec::new()),
+            (&database, "data", Some(&app), Vec::new()),
+        ] {
+            let kind = live["kind"].as_str().unwrap();
+            let found = manifest_locations(PLATFORM, &owner, &repo, Some("k8s/shop"), &workload(kind, "shop", name, None), live, target);
+            assert_eq!(values_paths(&found), expected, "{kind} {target:?}");
+        }
+    }
+
+    #[test]
     fn documents_are_found_in_the_directory_first() {
         let repo = files(&[
             ("k8s/a/app.yaml", "kind: ConfigMap\nmetadata:\n  name: shared\n  namespace: one\n"),

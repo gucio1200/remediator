@@ -201,6 +201,26 @@ mod tests {
     }
 
     #[test]
+    fn pod_templates_of_custom_kinds_are_checked() {
+        let worker = |pod: Value| json!({"apiVersion": "example.com/v1", "kind": "Worker", "metadata": {"name": "web"}, "spec": {"size": 3, "template": {"spec": pod}}});
+        let container = json!({"name": "app", "image": "example:1"});
+        let sound = json!({"containers": [container], "securityContext": {"runAsUser": 1000, "runAsGroup": 1000}});
+        assert_eq!(problems_in(&[worker(sound)]), Vec::<String>::new());
+        let broken = json!({"containers": [container], "securityContext": {"privileged": false, "runAsGroup": 1000}});
+        assert_eq!(
+            problems_in(&[worker(broken)]),
+            vec![
+                "Worker/web: /spec/template/spec: /securityContext has unknown fields privileged".to_string(),
+                "Worker/web: /spec/template/spec/securityContext sets runAsGroup without runAsUser, so the container runtime refuses the pod".to_string()
+            ]
+        );
+        let overrides = json!({"containers": [{"name": "app", "mode": "fast"}], "securityContext": {"runAsGroup": 1000}});
+        let database = json!({"apiVersion": "example.com/v1", "kind": "Database", "metadata": {"name": "web"}, "spec": overrides});
+        let region = json!({"apiVersion": "example.com/v1", "kind": "Region", "metadata": {"name": "web"}, "spec": {"template": {"spec": {"project": "web"}}}});
+        assert_eq!(problems_in(&[database, region]), Vec::<String>::new());
+    }
+
+    #[test]
     fn pod_specs_parse_strictly() {
         let valid = json!({"containers": [{"name": "app", "image": "example:1", "securityContext": {"allowPrivilegeEscalation": false}}], "securityContext": {"runAsNonRoot": true}});
         assert!(strict::<PodSpec>(&valid).is_ok());

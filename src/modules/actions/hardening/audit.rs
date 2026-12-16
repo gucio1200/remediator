@@ -2943,6 +2943,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn containers_of_custom_kinds_get_no_post_renderer_patch() {
+        let chart = |escalation: Value| {
+            let template = move |_: &Value| -> Result<Vec<Value>> {
+                let sound = json!({
+                    "allowPrivilegeEscalation": escalation,
+                    "runAsNonRoot": true,
+                    "runAsUser": 1000,
+                    "runAsGroup": 1000,
+                    "readOnlyRootFilesystem": true,
+                    "capabilities": {"drop": ["ALL"]},
+                    "seccompProfile": {"type": RUNTIME_DEFAULT}
+                });
+                let pod = json!({"containers": [{"name": "app", "image": "example/app:1", "resources": resources(), "securityContext": sound}]});
+                let mut worker = workload("Worker", "web", pod);
+                worker["apiVersion"] = json!("example.com/v1");
+                Ok(vec![worker])
+            };
+            Fake { defaults: json!({}), template: Box::new(template) }
+        };
+        let runtime = evidence(vec![("Worker/web", "app", profile())]);
+        let files = release_file("web", "    replicas: 1\n");
+        let found = run(&chart(json!(false)), &files, "web", &runtime, Patching::Allowed).await;
+        let described: Vec<_> = found.changes.iter().filter_map(|change| describe_patch(&change.value)).collect();
+        assert_eq!(described, vec![("Worker".to_string(), "web".to_string(), vec!["automountServiceAccountToken to false".to_string()])], "{:?}", found.concerns);
+        let found = run(&chart(Value::Null), &files, "web", &runtime, Patching::Allowed).await;
+        assert!(found.changes.is_empty(), "{:?}", found.changes);
+        assert!(found.concerns.iter().any(|concern| concern.ends_with("a post-renderer patch would replace all containers of the custom resource Worker/web")), "{:?}", found.concerns);
+    }
+
+    #[tokio::test]
     async fn incomplete_profiles_wait_and_keys_with_side_effects_are_refused() {
         let runtime = evidence(vec![
             ("Deployment/loki-read", "loki", ContainerEvidence { complete: false, ..profile() }),

@@ -532,6 +532,31 @@ spec:
     }
 
     #[test]
+    fn rendered_documents_are_workloads_by_their_structure() {
+        let pod = json!({"containers": [{"name": "app", "image": "example/app:1"}]});
+        let template = json!({"template": {"spec": pod}});
+        let document = |api_version: Option<&str>, kind: &str, spec: &Value| {
+            let mut document = json!({"kind": kind, "metadata": {"name": "web"}, "spec": spec});
+            document.as_object_mut().unwrap().extend(api_version.map(|version| ("apiVersion".to_string(), json!(version))));
+            document
+        };
+        let cases = [
+            (Some("example.com/v1"), "Worker", &template, Some(("example.com/v1", "spec.template.spec"))),
+            (Some("example.com/v1"), "Database", &pod, None),
+            (Some("example.com/v1"), "Pod", &pod, None),
+            (Some("v1"), "Pod", &pod, Some(("v1", "spec"))),
+            (None, "Deployment", &template, Some(("apps/v1", "spec.template.spec"))),
+            (None, "Worker", &template, None),
+        ];
+        for (api_version, kind, spec, expected) in cases {
+            let found = Workload::from_document(&document(api_version, kind, spec));
+            let found = found.map(|workload| (workload.api_version.clone(), workload.key(), workload.pod_key(), workload.container_path("app")));
+            let expected = expected.map(|(version, path)| (version.to_string(), format!("{kind}/web"), path.to_string(), Some(format!("{path}.containers[0]"))));
+            assert_eq!(found, expected, "{api_version:?} {kind}");
+        }
+    }
+
+    #[test]
     fn pod_settings_apply_unless_the_container_overrides_them() {
         let (workloads, _) = parsed();
         let app = workloads[0].posture("app").unwrap();
