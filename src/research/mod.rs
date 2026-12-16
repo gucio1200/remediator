@@ -1,5 +1,5 @@
 pub(crate) mod baseline;
-mod exposure;
+pub(crate) mod exposure;
 mod locations;
 mod options;
 mod releases;

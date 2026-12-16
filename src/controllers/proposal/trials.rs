@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
@@ -27,6 +27,7 @@ const NOTED_CHANGES: usize = 3;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pair {
     pub workload: WorkloadRef,
+    pub labels: BTreeMap<String, String>,
     pub control: Value,
     pub candidate: Value,
 }
@@ -98,7 +99,7 @@ pub fn combine(results: &[TrialResult]) -> Outcome {
 }
 
 pub fn unmeasured(result: &TrialResult) -> bool {
-    result.phase == TrialPhase::Passed && result.untested.is_none()
+    result.phase == TrialPhase::Passed && (result.untested.is_none() || result.start_only.is_none())
 }
 
 pub fn unproven(pairs: &[Pair]) -> Option<String> {
@@ -122,7 +123,22 @@ pub fn notes(results: &[TrialResult], candidate: &str) -> Vec<String> {
         notes.truncate(NOTED_CHANGES);
         notes.push(format!("not tested: {more} more {} with data that the trial could not copy", if more == 1 { "container" } else { "containers" }));
     }
+    notes.extend(start_note(results, candidate));
     notes
+}
+
+fn start_note(results: &[TrialResult], candidate: &str) -> Option<String> {
+    let names: BTreeSet<&String> = results.iter().filter(|result| result.candidate == candidate).flat_map(|result| result.start_only.iter().flatten()).collect();
+    let ports = if names.len() == 1 { "its port" } else { "their ports" };
+    let note = |who: &str| format!("the trial only covered the start of {who}, because the current version did not open {ports} there");
+    let named = note(&volumes::listed(&names.iter().map(|name| sanitize::code(name)).collect::<Vec<_>>()));
+    let safe = names.len() <= NOTED_CHANGES && names.iter().all(|name| sanitize::name(name)) && sanitize::public_text(&named).is_empty();
+    match names.len() {
+        0 => None,
+        _ if safe => Some(named),
+        1 => Some(note("a container")),
+        count => Some(note(&format!("{count} containers"))),
+    }
 }
 
 fn note(change: &UntestedChange) -> String {
@@ -146,7 +162,8 @@ pub fn trial_name(proposal: &Proposal, spec: &TrialSpec) -> String {
         spec.timeout_seconds,
         spec.ready_seconds,
         spec.copy_volumes,
-        spec.cephfs_clone_limit_gi
+        spec.cephfs_clone_limit_gi,
+        spec.pod_labels
     ]);
     let digest = Sha256::digest(serde_json::to_vec(&content).unwrap_or_default());
     let hash = &hex::encode(digest)[..HASH_LENGTH];
@@ -166,6 +183,7 @@ pub fn trial_object(proposal: &Proposal, settings: &TrialSettings, copies: bool,
         ready_seconds: settings.ready_seconds,
         copy_volumes: copies,
         cephfs_clone_limit_gi: settings.cephfs_clone_limit_gi,
+        pod_labels: pair.labels,
     };
     let mut metadata = child_meta(proposal, &trial_name(proposal, &spec));
     metadata.finalizers = Some(vec![FINALIZER.to_string()]);
@@ -181,6 +199,7 @@ pub fn result_of(trial: &Trial) -> TrialResult {
         phase: status.phase,
         reason: status.reason,
         untested: status.untested,
+        start_only: status.start_only,
     }
 }
 
@@ -197,14 +216,20 @@ pub async fn ensure(ctx: &Context, trial: &Trial) -> Result<Trial> {
     }
 }
 
-fn workloads(manifests: &str, namespace: Option<&str>) -> BTreeMap<(String, String, String), (WorkloadRef, Value)> {
+struct Template {
+    workload: WorkloadRef,
+    labels: BTreeMap<String, String>,
+    pod: Value,
+}
+
+fn workloads(manifests: &str, namespace: Option<&str>) -> BTreeMap<(String, String, String), Template> {
     posture::documents(manifests)
         .iter()
         .filter_map(|document| {
             let workload = Workload::from_document(document)?;
             let namespace = document.pointer("/metadata/namespace").and_then(Value::as_str).or(namespace)?.to_string();
             let reference = WorkloadRef { api_version: workload.api_version, kind: workload.kind.clone(), namespace: namespace.clone(), name: workload.name.clone(), container: None };
-            Some(((workload.kind, namespace, workload.name), (reference, workload.pod)))
+            Some(((workload.kind, namespace, workload.name), Template { workload: reference, labels: workload.labels, pod: workload.pod }))
         })
         .collect()
 }
@@ -213,9 +238,9 @@ pub fn pair_workloads(control: &str, candidate: &str, namespace: Option<&str>) -
     let before = workloads(control, namespace);
     workloads(candidate, namespace)
         .into_iter()
-        .filter_map(|(key, (workload, pod))| {
-            let (_, old) = before.get(&key)?;
-            (*old != pod).then(|| Pair { workload, control: old.clone(), candidate: pod })
+        .filter_map(|(key, new)| {
+            let old = before.get(&key)?;
+            (old.pod != new.pod).then(|| Pair { workload: new.workload, labels: old.labels.clone(), control: old.pod.clone(), candidate: new.pod })
         })
         .collect()
 }
@@ -328,7 +353,7 @@ mod tests {
     const CONTROL: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: nginx:1\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: web\nspec:\n  ports:\n    - port: 80\n---\napiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: db\n  namespace: data\nspec:\n  template:\n    spec:\n      containers:\n        - name: db\n          image: postgres:17\n";
 
     fn result(workload: &str, phase: TrialPhase, reason: &str) -> TrialResult {
-        TrialResult { candidate: "strict".into(), workload: workload.into(), trial: "t".into(), phase, reason: Some(reason.into()), untested: Some(Vec::new()) }
+        TrialResult { candidate: "strict".into(), workload: workload.into(), trial: "t".into(), phase, reason: Some(reason.into()), untested: Some(Vec::new()), start_only: Some(Vec::new()) }
     }
 
     #[test]
@@ -340,6 +365,10 @@ mod tests {
         assert_eq!(pairs[0].control.pointer("/containers/0/image"), Some(&json!("nginx:1")));
         assert_eq!(pairs[0].candidate.pointer("/containers/0/image"), Some(&json!("nginx:2")));
         assert!(pair_workloads(CONTROL, CONTROL, Some("web")).is_empty());
+        assert!(pairs[0].labels.is_empty());
+        let labelled = |manifests: &str, version: &str| manifests.replacen("  template:\n", &format!("  template:\n    metadata:\n      labels:\n        app: web\n        version: '{version}'\n"), 1);
+        let paired = pair_workloads(&labelled(CONTROL, "1"), &labelled(&candidate, "2"), Some("web"));
+        assert_eq!(paired[0].labels, BTreeMap::from([("app".to_string(), "web".to_string()), ("version".to_string(), "1".to_string())]));
         let moved = CONTROL.replace("postgres:17", "postgres:18");
         assert_eq!(pair_workloads(CONTROL, &moved, None).iter().map(|pair| describe(&pair.workload)).collect::<Vec<_>>(), vec!["StatefulSet data/db"]);
     }
@@ -374,6 +403,7 @@ mod tests {
         assert_eq!(combine(&[result("a", TrialPhase::Untested, "no copy"), result("b", TrialPhase::Failed, "crashed")]), Outcome::Failed("b: crashed".into()));
         let older = TrialResult { untested: None, ..result("a", TrialPhase::Passed, "") };
         assert!(unmeasured(&older) && !unmeasured(&result("a", TrialPhase::Passed, "")) && !unmeasured(&TrialResult { phase: TrialPhase::Failed, ..older }));
+        assert!(unmeasured(&TrialResult { start_only: None, ..result("a", TrialPhase::Passed, "") }));
     }
 
     fn untested(container: &str, settings: &[&str], volumes: &[&str]) -> TrialResult {
@@ -400,10 +430,27 @@ mod tests {
     }
 
     #[test]
+    fn notes_say_when_the_trial_only_covered_the_start() {
+        let started = |names: &[&str]| TrialResult { start_only: Some(names.iter().map(|name| name.to_string()).collect()), ..result("a", TrialPhase::Passed, "") };
+        let cases = [
+            (vec![started(&["app"]), started(&["app"])], "the trial only covered the start of `app`, because the current version did not open its port there"),
+            (vec![started(&["web", "app"])], "the trial only covered the start of `app` and `web`, because the current version did not open their ports there"),
+            (vec![started(&["nas.internal"])], "the trial only covered the start of a container, because the current version did not open its port there"),
+            (vec![started(&["a", "b"]), started(&["c", "d"])], "the trial only covered the start of 4 containers, because the current version did not open their ports there"),
+        ];
+        for (results, expected) in cases {
+            assert_eq!(notes(&results, "strict"), [expected]);
+            assert!(notes(&results, "minimal").is_empty() && sanitize::public_text(expected).is_empty(), "{expected}");
+        }
+        let both = notes(&[started(&["app"]), untested("app", &["capabilities"], &["media"])], "strict");
+        assert_eq!(both.iter().map(|note| note.split(' ').next().unwrap()).collect::<Vec<_>>(), ["not", "the"]);
+    }
+
+    #[test]
     fn without_trials_a_root_container_keeps_its_data_capabilities() {
         use crate::tools::trial::volumes::tests::{music_server, without_capabilities};
         let workload = WorkloadRef { kind: "Deployment".into(), namespace: "media".into(), name: "music".into(), ..WorkloadRef::default() };
-        let pair = |candidate: Value| Pair { workload: workload.clone(), control: music_server(), candidate };
+        let pair = |candidate: Value| Pair { workload: workload.clone(), labels: BTreeMap::new(), control: music_server(), candidate };
         let reason = unproven(&[pair(without_capabilities(music_server(), &["NET_BIND_SERVICE"]))]).unwrap();
         assert!(reason.starts_with("Deployment media/music: app runs as root, writes to data and media and would lose CHOWN, DAC_OVERRIDE and FOWNER"), "{reason}");
         assert_eq!(unproven(&[pair(without_capabilities(music_server(), &trial::STARTUP_CAPABILITIES))]), None);
@@ -414,7 +461,7 @@ mod tests {
     fn trial_names_are_short_and_follow_the_content_not_the_candidate_name() {
         let mut proposal = Proposal::new("a-very-long-remediation-name-for-some-workload-0a1b2c3d4e", ProposalSpec::default());
         proposal.metadata.uid = Some("uid-1".into());
-        let pair = Pair { workload: WorkloadRef { kind: "Deployment".into(), namespace: "web".into(), name: "web".into(), ..WorkloadRef::default() }, control: json!({}), candidate: json!({"a": 1}) };
+        let pair = Pair { workload: WorkloadRef { kind: "Deployment".into(), namespace: "web".into(), name: "web".into(), ..WorkloadRef::default() }, labels: BTreeMap::new(), control: json!({}), candidate: json!({"a": 1}) };
         let settings = TrialSettings::default();
         let trial = trial_object(&proposal, &settings, true, "keep-startup-caps", pair.clone());
         let name = trial.name_any();
@@ -429,6 +476,10 @@ mod tests {
         let smaller = TrialSettings { cephfs_clone_limit_gi: 1, ..TrialSettings::default() };
         assert_ne!(trial_object(&proposal, &smaller, true, "keep-startup-caps", pair.clone()).name_any(), name);
         assert_eq!((trial.spec.copy_volumes, trial.spec.cephfs_clone_limit_gi), (true, 10));
+        let labelled = Pair { labels: BTreeMap::from([("app".to_string(), "web".to_string())]), ..pair.clone() };
+        let served = trial_object(&proposal, &settings, true, "keep-startup-caps", labelled.clone());
+        assert_ne!(served.name_any(), name);
+        assert_eq!(served.spec.pod_labels, labelled.labels);
         proposal.metadata.uid = Some("uid-2".into());
         assert_ne!(trial_object(&proposal, &settings, true, "keep-startup-caps", pair).name_any(), name);
         assert_eq!(trial.metadata.finalizers, Some(vec![FINALIZER.to_string()]));

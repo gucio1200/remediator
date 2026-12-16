@@ -2139,6 +2139,11 @@ spec:
                     reason:
                       nullable: true
                       type: string
+                    startOnly:
+                      items:
+                        type: string
+                      nullable: true
+                      type: array
                     trial:
                       type: string
                     untested:
@@ -2237,6 +2242,10 @@ spec:
               copyVolumes:
                 default: false
                 type: boolean
+              podLabels:
+                additionalProperties:
+                  type: string
+                type: object
               proposal:
                 type: string
               readySeconds:
@@ -2297,6 +2306,7 @@ spec:
                     enum:
                     - Waiting
                     - Healthy
+                    - Running
                     - Completed
                     - Crashed
                     - NotReady
@@ -2308,6 +2318,25 @@ spec:
                     default: 0
                     minimum: 0.0
                     type: integer
+                  ports:
+                    items:
+                      properties:
+                        container:
+                          type: string
+                        opened:
+                          default: false
+                          type: boolean
+                        port:
+                          format: int32
+                          type: integer
+                        service:
+                          type: string
+                      required:
+                      - container
+                      - port
+                      - service
+                      type: object
+                    type: array
                   ready:
                     default: false
                     type: boolean
@@ -2346,6 +2375,7 @@ spec:
                     enum:
                     - Waiting
                     - Healthy
+                    - Running
                     - Completed
                     - Crashed
                     - NotReady
@@ -2357,6 +2387,25 @@ spec:
                     default: 0
                     minimum: 0.0
                     type: integer
+                  ports:
+                    items:
+                      properties:
+                        container:
+                          type: string
+                        opened:
+                          default: false
+                          type: boolean
+                        port:
+                          format: int32
+                          type: integer
+                        service:
+                          type: string
+                      required:
+                      - container
+                      - port
+                      - service
+                      type: object
+                    type: array
                   ready:
                     default: false
                     type: boolean
@@ -2397,6 +2446,11 @@ spec:
               reason:
                 nullable: true
                 type: string
+              startOnly:
+                items:
+                  type: string
+                nullable: true
+                type: array
               startedAt:
                 nullable: true
                 type: string

@@ -63,7 +63,7 @@ pub fn describe(namespace: &str, pod_labels: &BTreeMap<String, String>, around: 
     found
 }
 
-fn selects(service: &Service, pod_labels: &BTreeMap<String, String>) -> bool {
+pub fn selects(service: &Service, pod_labels: &BTreeMap<String, String>) -> bool {
     let selector = service.spec.as_ref().and_then(|spec| spec.selector.as_ref());
     selector.is_some_and(|selector| !selector.is_empty() && selector.iter().all(|(key, value)| pod_labels.get(key) == Some(value)))
 }

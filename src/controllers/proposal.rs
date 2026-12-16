@@ -469,7 +469,7 @@ impl Attempt<'_> {
     }
 
     fn noted(&self, phase: TrialPhase, reason: String) -> TrialResult {
-        TrialResult { candidate: self.candidate.to_string(), workload: String::new(), trial: String::new(), phase, reason: Some(reason), untested: Some(Vec::new()) }
+        TrialResult { candidate: self.candidate.to_string(), workload: String::new(), trial: String::new(), phase, reason: Some(reason), untested: Some(Vec::new()), start_only: Some(Vec::new()) }
     }
 }
 
@@ -481,6 +481,7 @@ async fn running(ctx: &Context, records: &mut [TrialResult]) -> bool {
                 record.phase = found.phase;
                 record.reason = found.reason;
                 record.untested = found.untested;
+                record.start_only = found.start_only;
             }
             Ok(None) => return false,
             Err(_) => return true,
