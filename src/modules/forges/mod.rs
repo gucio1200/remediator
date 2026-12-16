@@ -113,7 +113,7 @@ pub trait Forge: Send + Sync {
     async fn contains(&self, _sha: &str, _ancestor: &str) -> anyhow::Result<bool> {
         anyhow::bail!("this repository provider cannot compare commits")
     }
-    async fn close(&self, number: u64, _comment: &str) -> anyhow::Result<()> {
+    async fn close(&self, number: u64, _comment: &str) -> anyhow::Result<PullState> {
         anyhow::bail!("this repository provider cannot close PR #{number}")
     }
     async fn merged(&self, _branch: &str, _paths: &[String]) -> anyhow::Result<Vec<Merged>> {

@@ -268,7 +268,7 @@ impl<'a> Orchestrator<'a> {
             _ if self.due() => self.research(&findings, &seed, Cause::Due).await?,
             _ => self.revisit(&policy, &findings).await?,
         };
-        if self.status.refreshing && !self.closed_meanwhile(&policy).await? {
+        if self.status.refreshing {
             self.refreshed(&policy).await?;
         }
         self.save(Some(&policy), wait.into_iter().chain(reread).min()).await
@@ -406,10 +406,7 @@ impl<'a> Orchestrator<'a> {
         format!("{pull} was closed, option {option} will not be proposed again")
     }
 
-    async fn closed_meanwhile(&mut self, policy: &RemediationPolicy) -> Result<bool> {
-        let Some(number) = self.status.pull_request.filter(|_| self.phase().settled() && self.phase() != Phase::Failed) else {
-            return Ok(false);
-        };
+    async fn closed_meanwhile(&mut self, policy: &RemediationPolicy, number: u64) -> Result<bool> {
         let closing = self.closing(policy, Some(number)).await?;
         if !matches!(closing, Closing::Rejected(_)) {
             return Ok(false);
@@ -418,8 +415,7 @@ impl<'a> Orchestrator<'a> {
         let earlier = proposal.and_then(|proposal| proposal.status).is_some_and(|status| status.earlier_change);
         let planned = self.before.decision.as_ref().filter(|_| !earlier).map(|decision| decision.option.clone()).unwrap_or_default();
         let note = self.declined(&format!("PR #{number}"), closing, &planned);
-        self.drop_pending_verification().await?;
-        self.status.refreshing = false;
+        self.unfollow().await?;
         self.explain(&note);
         Ok(true)
     }
@@ -577,8 +573,11 @@ impl<'a> Orchestrator<'a> {
         self.resume(format!("PR #{number} was {ended} while it was checked again"));
     }
 
-    async fn withdraw(&mut self, policy: &RemediationPolicy, number: u64) -> Result<()> {
-        self.ctx.forge(policy).await?.close(number, REFRESHED).await?;
+    async fn withdraw(&self, policy: &RemediationPolicy, number: u64) -> Result<PullState> {
+        self.ctx.forge(policy).await?.close(number, REFRESHED).await
+    }
+
+    async fn unfollow(&mut self) -> Result<()> {
         self.drop_pending_verification().await?;
         self.status.refreshing = false;
         Ok(())
@@ -609,14 +608,14 @@ impl<'a> Orchestrator<'a> {
                 let reason = self.status.message.clone().unwrap_or_default();
                 self.keep(&reason);
             }
-            (_, Some(number)) if phase.settled() => {
-                if self.ctx.forge(policy).await?.pull_request(number).await?.state == PullState::Merged {
-                    self.ended(number, PullState::Merged);
-                    return Ok(());
+            (_, Some(number)) if phase.settled() => match self.withdraw(policy, number).await? {
+                PullState::Merged => self.ended(number, PullState::Merged),
+                PullState::Closed if self.closed_meanwhile(policy, number).await? => {}
+                _ => {
+                    self.unfollow().await?;
+                    self.explain(&format!("PR #{number} was closed"));
                 }
-                self.withdraw(policy, number).await?;
-                self.explain(&format!("PR #{number} was closed"));
-            }
+            },
             _ => {}
         }
         Ok(())
@@ -860,8 +859,13 @@ impl<'a> Orchestrator<'a> {
                     self.keep(&format!("{} is only checked as a dry run", option.id));
                     return Ok(());
                 }
+                let found = self.withdraw(policy, number).await?;
+                if found != PullState::Open {
+                    self.ended(number, found);
+                    return Ok(());
+                }
                 self.forget_proposal().await?;
-                self.withdraw(policy, number).await?;
+                self.unfollow().await?;
                 self.status.pull_request = None;
                 self.status.pull_request_url = None;
                 withdrawn = Some(format!("PR #{number} was closed"));
@@ -1479,6 +1483,7 @@ impl<'a> Orchestrator<'a> {
 mod tests {
     use std::collections::BTreeMap;
     use std::net::Ipv4Addr;
+    use std::path::PathBuf;
     use std::sync::Mutex;
 
     use axum::Router;
@@ -1698,7 +1703,14 @@ mod tests {
         closed: Mutex<Vec<(u64, String)>>,
         unmerged: BTreeMap<u64, Closed>,
         unreadable: Option<fn(Option<u64>) -> Option<anyhow::Error>>,
+        unclosable: bool,
         reads: Mutex<Vec<(String, u64)>>,
+    }
+
+    impl Repository {
+        fn found(&self) -> PullState {
+            self.states.lock().unwrap().pop().or(self.state).unwrap_or(PullState::Open)
+        }
     }
 
     #[async_trait::async_trait]
@@ -1723,7 +1735,7 @@ mod tests {
         async fn pull_request(&self, number: u64) -> anyhow::Result<PullRequestState> {
             anyhow::ensure!(number == 7, "pull request {number} is not known");
             let url = "https://github.com/example/gitops/pull/7".into();
-            let state = self.states.lock().unwrap().pop().or(self.state).unwrap_or(PullState::Open);
+            let state = self.found();
             let merged_sha = (state == PullState::Merged).then(|| "c0ffee".into());
             Ok(PullRequestState { number, url, state, draft: true, head_sha: "c0ffee".into(), merged_sha, checks: Checks::Pending })
         }
@@ -1740,9 +1752,13 @@ mod tests {
             Ok(self.own.clone())
         }
 
-        async fn close(&self, number: u64, comment: &str) -> anyhow::Result<()> {
-            self.closed.lock().unwrap().push((number, comment.to_string()));
-            Ok(())
+        async fn close(&self, number: u64, comment: &str) -> anyhow::Result<PullState> {
+            anyhow::ensure!(!self.unclosable, "the forge answered 502");
+            let found = self.found();
+            if found == PullState::Open {
+                self.closed.lock().unwrap().push((number, comment.to_string()));
+            }
+            Ok(found)
         }
 
         async fn unmerged(&self, _branch: &str) -> anyhow::Result<Vec<u64>> {
@@ -1810,6 +1826,7 @@ mod tests {
         decision: Decision,
         files: Files,
         build: Option<String>,
+        kustomize: PathBuf,
     }
 
     impl Case {
@@ -1856,7 +1873,7 @@ mod tests {
             cluster.put(&research);
             cluster.put(&analysis);
             cluster.put(&remediation);
-            Case { cluster, name, decision, files: Files::new(), build: None }
+            Case { cluster, name, decision, files: Files::new(), build: None, kustomize: "kustomize".into() }
         }
 
         fn hardening() -> Case {
@@ -1947,7 +1964,7 @@ mod tests {
             self.cluster.put(policy);
             let root = tempfile::tempdir().unwrap();
             let base = context(root.path(), "exit 0");
-            let settings = Settings { build: self.build.clone(), ..base.settings.clone() };
+            let settings = Settings { build: self.build.clone(), kustomize: self.kustomize.clone(), ..base.settings.clone() };
             let ctx = Context::new(serve(self.cluster.clone()).await, settings, base.metrics.clone());
             with_forge(&ctx, policy, forge).await;
             (ctx, root)
@@ -2806,11 +2823,14 @@ mod tests {
             for (generation, earlier) in [(2, false), (3, true)] {
                 let case = seccomp_only();
                 case.settle(Phase::Proposed, "PR #7 waits for checks");
-                case.propose(false, generation, followed(ProposalPhase::Draft, false));
+                let carried = ["relaxed", "the settings of the policy"].map(|text| Some(text.to_string()));
+                let [candidate, sources] = carried.clone();
+                case.propose(false, generation, ProposalStatus { candidate, sources, ..followed(ProposalPhase::Draft, false) });
                 let forge = Arc::new(Repository { files: case.files.clone(), state: Some(state), ..Repository::default() });
                 case.evaluate(&allowed, forge.clone()).await;
                 let status = case.proposal().status.unwrap_or_default();
                 assert_eq!((status.phase, status.earlier_change), (ended, earlier), "{:?}", status.message);
+                assert_eq!([status.candidate, status.sources], if earlier { [None, None] } else { carried });
                 assert!(forge.proposed.lock().unwrap().is_empty() && forge.closed.lock().unwrap().is_empty());
             }
         }
@@ -2957,6 +2977,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pull_request_the_operator_closed_before_it_stopped_is_not_a_rejection() {
+        let allowed = analysed();
+        let mut case = Case::hardening();
+        case.open_pull(Some("b1"));
+        case.build = Some("b2".into());
+        assert_eq!(case.reconcile(&allowed).await.0.phase, Some(Phase::Researching));
+        case.researched(completed(true, Vec::new(), EVIDENCE));
+        let forge = Arc::new(Repository { state: Some(PullState::Closed), unmerged: [(7, Closed::default())].into(), ..Repository::default() });
+        let settled = case.reconcile_on(&allowed, forge.clone()).await;
+        assert_eq!((settled.phase, settled.message.as_deref()), (Some(Phase::Clean), Some("PR #7 was closed; No serious findings remain")));
+        assert_eq!((settled.refreshing, settled.rejected, settled.rejections), (false, Vec::new(), None));
+        assert!(forge.closed.lock().unwrap().is_empty() && !case.cluster.has::<Verification>(&case.name));
+    }
+
+    #[tokio::test]
     async fn a_pull_request_merged_while_its_check_finds_nothing_left_is_still_verified() {
         let wait = RemediationOption { id: "wait".into(), action: ActionKind::Wait, rank: u32::MAX, ..RemediationOption::default() };
         let allowed = analysed();
@@ -3025,6 +3060,31 @@ mod tests {
             let (settled, _) = case.reconcile(&allowed).await;
             assert_eq!((settled.phase, settled.pull_request), (Some(Phase::DryRun), None));
             assert!(settled.rejected.is_empty(), "{:?}", settled.rejected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_that_ends_just_before_a_dry_run_replaces_it_is_still_followed() {
+        let image = |tag: &str, digest: &str| Some(ImageTarget { name: IMAGE.into(), tag: Some(tag.into()), digest: Some(digest.into()) });
+        let bump = RemediationOption { id: "bump:1.1.0".into(), action: ActionKind::ImageBump, base: image("1.0.0", OLD), target: image("1.1.0", NEW), rank: 10, ..RemediationOption::default() };
+        let allowed = analysed();
+        for (state, ended, phase, rejected) in [(PullState::Merged, "merged", Phase::Verifying, Vec::new()), (PullState::Closed, "closed", Phase::Rejected, vec![HARDENING.to_string()])] {
+            let mut case = Case::hardening();
+            case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+            case.open_pull(Some("b1"));
+            case.build = Some("b2".into());
+            case.check_again(&allowed, completed(false, vec![bump.clone()], EVIDENCE)).await;
+            case.analysed(Decision { option: bump.id.clone(), action: ActionKind::ImageBump, ..Decision::default() });
+            let states = Mutex::new(vec![PullState::Open]);
+            let forge = Arc::new(Repository { files: case.files.clone(), states, state: Some(state), unmerged: unmerged(7), ..Repository::default() });
+            let kept = case.reconcile_on(&allowed, forge.clone()).await;
+            assert_eq!((kept.phase, kept.message), (Some(Phase::Proposed), Some(format!("PR #7 was {ended} while it was checked again"))));
+            assert_eq!((kept.pull_request, kept.refreshing, kept.decision.map(|decision| decision.option).as_deref()), (Some(7), false, Some(HARDENING)));
+            assert!(!case.proposal().spec.dry_run && case.cluster.has::<Verification>(&case.name));
+            case.evaluate(&allowed, forge.clone()).await;
+            let after = case.reconcile_on(&allowed, forge.clone()).await;
+            assert_eq!((after.phase, after.rejected), (Some(phase), rejected), "{:?}", after.message);
+            assert!(forge.closed.lock().unwrap().is_empty() && forge.proposed.lock().unwrap().is_empty());
         }
     }
 
@@ -3557,6 +3617,119 @@ mod tests {
         assert_eq!((status.phase, status.earlier_change), (ProposalPhase::Merged, true), "{:?}", status.message);
         assert!(forge.states.lock().unwrap().is_empty() && forge.closed.lock().unwrap().is_empty());
         assert_eq!(case.reconcile_on(&allowed, forge).await.phase, Some(Phase::Verifying));
+    }
+
+    #[tokio::test]
+    async fn a_merge_just_before_closing_is_not_taken_for_a_plan_the_pull_request_never_had() {
+        let allowed = policy(false, |_| {});
+        let applied = SONARR_RELEASE.replace("readOnlyRootFilesystem: true\n", "readOnlyRootFilesystem: true\n              allowPrivilegeEscalation: false\n");
+        let cases = [(3, followed(ProposalPhase::Draft, false), true), (2, followed(ProposalPhase::Pending, true), true), (2, followed(ProposalPhase::Pending, false), false)];
+        for (generation, status, earlier) in cases {
+            let mut case = Case::hardening();
+            case.files = [(SONARR.to_string(), applied.clone())].into();
+            case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+            case.propose(false, generation, status);
+            let forge = Arc::new(Repository { files: case.files.clone(), state: Some(PullState::Merged), ..Repository::default() });
+            case.evaluate(&allowed, forge.clone()).await;
+            let ended = case.proposal().status.unwrap_or_default();
+            assert_eq!((ended.phase, ended.earlier_change), (ProposalPhase::Merged, earlier), "{:?}", ended.message);
+            assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.phase, Some(Phase::Verifying));
+            case.cluster.put(&verified(&case, VerificationPhase::Failed, "the outcome"));
+            let judged = case.reconcile_on(&allowed, forge).await;
+            assert_eq!((judged.phase, judged.rejected.is_empty()), (Some(Phase::Reverting), earlier), "{:?}", judged.rejected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_a_person_closes_just_before_the_operator_is_remembered() {
+        let allowed = policy(false, |_| {});
+        let retired = format!("{REPEATED}; PR #7 with a candidate that failed its trial was closed");
+        let cases = [
+            (unmerged(7), ProposalPhase::Closed, "PR #7 was closed without merging".to_string(), Phase::Pending, Some(vec![closed_with(7, &HARDENED)])),
+            ([(7, Closed::default())].into(), ProposalPhase::Repeated, retired, Phase::Waiting, None),
+        ];
+        for (unmerged, phase, message, settled, rejections) in cases {
+            let mut case = Case::hardening();
+            case.files = [(SONARR.to_string(), UNHARDENED.to_string())].into();
+            case.decision.changes = vec![change("capabilities.drop", "ALL"), change("allowPrivilegeEscalation", "false")];
+            superseded(&case, followed(ProposalPhase::Draft, false));
+            let mut proposal = case.proposal();
+            proposal.spec.failed_candidates = vec!["strict".into()];
+            case.cluster.put(&proposal);
+            closed_elsewhere(&case, Some(vec![closed_with(5, &HARDENED)]));
+            let states = Mutex::new(vec![PullState::Open]);
+            let forge = Arc::new(Repository { files: case.files.clone(), own: Some(opened()), states, state: Some(PullState::Closed), unmerged, ..Repository::default() });
+            case.evaluate(&allowed, forge.clone()).await;
+            let ended = case.proposal().status.unwrap_or_default();
+            assert_eq!((ended.phase, ended.message), (phase, Some(message)));
+            let after = case.reconcile_on(&allowed, forge.clone()).await;
+            assert_eq!((after.phase, after.rejections), (Some(settled), rejections), "{:?}", after.message);
+            assert!(after.rejected.is_empty() && forge.closed.lock().unwrap().is_empty(), "{:?}", after.rejected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_that_could_not_be_closed_keeps_the_plan_it_carries() {
+        for (generation, earlier) in [(2, false), (3, true)] {
+            let case = seccomp_only();
+            case.settle(Phase::Proposed, "PR #7 waits for checks");
+            case.propose(false, generation, ProposalStatus { candidate: Some("change".into()), ..followed(ProposalPhase::Draft, false) });
+            let nodes = nodes_apply_seccomp(policy(false, |_| {}));
+            let offline = Arc::new(Repository { files: case.files.clone(), unclosable: true, ..Repository::default() });
+            case.evaluate(&nodes, offline).await;
+            let waiting = case.proposal().status.unwrap_or_default();
+            let message = format!("Retrying in 5 minutes: PR #7 could not be closed: the forge answered 502; {}", proposal::UNNEEDED);
+            assert_eq!((waiting.phase, waiting.message), (ProposalPhase::Pending, Some(message)));
+            assert_eq!((waiting.earlier_change, waiting.pull_request.map(|pull| pull.number)), (earlier, Some(7)));
+
+            case.evaluate(&nodes, Arc::new(Repository { files: case.files.clone(), state: Some(PullState::Merged), ..Repository::default() })).await;
+            let ended = case.proposal().status.unwrap_or_default();
+            let carried = (!earlier).then(|| "change".to_string());
+            assert_eq!((ended.phase, ended.earlier_change, ended.candidate), (ProposalPhase::Merged, earlier, carried), "{:?}", ended.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_that_ends_while_its_change_is_rendered_is_closed_only_when_it_is_still_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let app = SONARR.trim_end_matches("/helmrelease.yaml");
+        let deployment = "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: sonarr, namespace: media}\nspec:\n  selector: {matchLabels: {app: sonarr}}\n  template:\n    metadata: {labels: {app: sonarr}}\n    spec:\n      containers:\n        - name: app\n          image: sonarr:1\n          securityContext:\n            readOnlyRootFilesystem: true\n";
+        let scratch = tempfile::tempdir().unwrap();
+        let kustomize = scratch.path().join("kustomize");
+        std::fs::write(&kustomize, "#!/bin/sh\ncat \"$3/deployment.yaml\"\n").unwrap();
+        std::fs::set_permissions(&kustomize, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut allowed = policy(false, |_| {});
+        allowed.spec.trial.enabled = true;
+        let cases = [
+            (PullState::Open, unmerged(7), ProposalPhase::Blocked, Phase::Pending),
+            (PullState::Merged, BTreeMap::new(), ProposalPhase::Merged, Phase::Verifying),
+            (PullState::Closed, unmerged(7), ProposalPhase::Closed, Phase::Rejected),
+            (PullState::Closed, [(7, Closed::default())].into(), ProposalPhase::Blocked, Phase::Pending),
+        ];
+        for (state, unmerged, phase, settled) in cases {
+            let mut case = Case::hardening();
+            case.kustomize = kustomize.clone();
+            case.files = [(format!("{app}/deployment.yaml"), deployment.to_string()), (format!("{app}/kustomization.yaml"), "resources:\n  - deployment.yaml\n".to_string())].into();
+            case.settle(Phase::Proposed, "PR #7 waits for checks");
+            case.propose(false, 2, followed(ProposalPhase::Draft, false));
+            let mut proposal = case.proposal();
+            let find = "            readOnlyRootFilesystem: true".to_string();
+            let replace = format!("{find}\n            allowPrivilegeEscalated: false");
+            proposal.spec.changes = Vec::new();
+            proposal.spec.replacements = vec![Replacement { file: format!("{app}/deployment.yaml"), find, replace, count: 1 }];
+            case.cluster.put(&proposal);
+            let states = Mutex::new(vec![PullState::Open]);
+            let forge = Arc::new(Repository { files: case.files.clone(), states, state: Some(state), unmerged, ..Repository::default() });
+            case.evaluate(&allowed, forge.clone()).await;
+            let ended = case.proposal().status.unwrap_or_default();
+            let blocked = phase == ProposalPhase::Blocked;
+            assert_eq!((ended.phase, ended.earlier_change, ended.pull_request.is_none()), (phase, false, blocked), "{:?}", ended.message);
+            assert_eq!(ended.gate.iter().any(|check| check.name == "schema" && !check.passed), blocked, "{:?}", ended.gate);
+            let closed: Vec<(u64, String)> = (state == PullState::Open).then(|| (7, proposal::INVALID.to_string())).into_iter().collect();
+            assert_eq!(*forge.closed.lock().unwrap(), closed);
+            let after = case.reconcile_on(&allowed, forge).await;
+            assert_eq!(after.phase, Some(settled), "{:?}", after.message);
+        }
     }
 
     #[tokio::test]

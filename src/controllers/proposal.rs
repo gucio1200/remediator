@@ -20,7 +20,7 @@ use crate::api::{
     RepositorySpec, Trial, TrialPhase, TrialResult, TrialSettings, ValueChange,
 };
 use crate::context::{Context, Error, current};
-use crate::controllers::rejections;
+use crate::controllers::rejections::{self, Closing};
 use crate::controllers::remediation::{self, Plan};
 use crate::flow;
 use crate::metrics::{CheckLabels, TransitionLabels};
@@ -148,12 +148,28 @@ pub(super) async fn step(ctx: &Context, proposal: &Proposal) -> Result<Action> {
     Ok(wait.map_or_else(Action::await_change, Action::requeue))
 }
 
-async fn evaluate(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatus) -> Option<Duration> {
-    let followed = match status.phase {
-        ProposalPhase::Merged | ProposalPhase::Closed => None,
-        _ => status.pull_request.clone(),
+struct Followed {
+    pull: PullRequestRef,
+    status: ProposalStatus,
+}
+
+fn followed(proposal: &Proposal, status: &ProposalStatus) -> Option<Followed> {
+    if matches!(status.phase, ProposalPhase::Merged | ProposalPhase::Closed) {
+        return None;
+    }
+    let pull = status.pull_request.clone()?;
+    let delivered = current(proposal, status.observed_generation) && !status.earlier_change;
+    let status = if delivered {
+        status.clone()
+    } else {
+        ProposalStatus { observed_generation: proposal.metadata.generation, pull_request: Some(pull.clone()), earlier_change: true, ..ProposalStatus::default() }
     };
+    Some(Followed { pull, status })
+}
+
+async fn evaluate(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatus) -> Option<Duration> {
     let previous = std::mem::take(&mut status.trials);
+    let followed = followed(proposal, status);
     *status = ProposalStatus { observed_generation: proposal.metadata.generation, ..ProposalStatus::default() };
     let wait = match attempt(ctx, proposal, followed.as_ref(), status).await {
         Ok(wait) => {
@@ -163,14 +179,14 @@ async fn evaluate(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatu
         Err(error) => setback(status, &error),
     };
     match followed {
-        Some(pull) if status.pull_request.is_none() && failed_before(proposal, status) => {
-            retire(ctx, pull, status, wait, WITHDRAWN, "with a candidate that failed its trial was closed").await
+        Some(followed) if status.pull_request.is_none() && failed_before(proposal, status) => {
+            retire(ctx, proposal, followed, status, wait, WITHDRAWN, "with a candidate that failed its trial was closed").await
         }
-        Some(pull) if status.phase == ProposalPhase::Unneeded => {
+        Some(followed) if status.phase == ProposalPhase::Unneeded => {
             let comment = format!("{}.", status.message.as_deref().unwrap_or(DROPPED));
-            retire(ctx, pull, status, wait, &comment, "was closed").await
+            retire(ctx, proposal, followed, status, wait, &comment, "was closed").await
         }
-        Some(pull) if status.pull_request.is_none() => keep(status, pull, wait),
+        Some(followed) if status.pull_request.is_none() => keep(status, followed.pull, wait),
         _ => wait,
     }
 }
@@ -217,31 +233,38 @@ fn failed_before(proposal: &Proposal, status: &ProposalStatus) -> bool {
     !proposal.spec.failed_candidates.is_empty() && unfit
 }
 
-async fn retire(ctx: &Context, pull: PullRequestRef, status: &mut ProposalStatus, wait: Option<Duration>, comment: &str, ended: &str) -> Option<Duration> {
-    let mut latest = ProposalStatus { earlier_change: status.phase != ProposalPhase::Unneeded, ..status.clone() };
-    if let Ok(None) = track(ctx, &pull, &mut latest).await
-        && latest.phase == ProposalPhase::Merged
-    {
-        *status = latest;
-        return None;
-    }
+async fn retire(ctx: &Context, proposal: &Proposal, followed: Followed, status: &mut ProposalStatus, wait: Option<Duration>, comment: &str, ended: &str) -> Option<Duration> {
+    let Followed { pull, status: mut latest } = followed;
     let reason = status.message.take().unwrap_or_default();
-    match close(ctx, pull.number, comment).await {
-        Ok(()) => {
+    match withdrawn(ctx, proposal, &pull, &mut latest, comment).await {
+        Ok(true) => {
             status.message = Some(short(&format!("{reason}; PR #{} {ended}", pull.number)));
             wait
         }
+        Ok(false) => {
+            *status = latest;
+            None
+        }
         Err(error) => {
-            status.pull_request = Some(pull.clone());
+            *status = latest;
             settle(status, ProposalPhase::Pending, format!("Retrying in 5 minutes: PR #{} could not be closed: {error:#}; {reason}", pull.number));
             Some(RETRY)
         }
     }
 }
 
-async fn close(ctx: &Context, number: u64, comment: &str) -> Result<()> {
+async fn withdrawn(ctx: &Context, proposal: &Proposal, pull: &PullRequestRef, status: &mut ProposalStatus, comment: &str) -> Result<bool> {
     let policy = ctx.policy().await?;
-    ctx.forge(&policy).await?.close(number, comment).await
+    let forge = ctx.forge(&policy).await?;
+    let ended = match forge.close(pull.number, comment).await? {
+        PullState::Open => false,
+        PullState::Merged => true,
+        PullState::Closed => rejections::read(forge.as_ref(), &proposal.spec.branch, pull.number).await? != Closing::Withdrawn,
+    };
+    if ended && watch(ctx, pull, status).await?.is_some() {
+        bail!("PR #{} is open again", pull.number);
+    }
+    Ok(!ended)
 }
 
 fn keep(status: &mut ProposalStatus, pull: PullRequestRef, wait: Option<Duration>) -> Option<Duration> {
@@ -261,7 +284,7 @@ fn setback(status: &mut ProposalStatus, error: &anyhow::Error) -> Option<Duratio
     Some(RETRY)
 }
 
-async fn attempt(ctx: &Context, proposal: &Proposal, followed: Option<&PullRequestRef>, status: &mut ProposalStatus) -> Result<Option<Duration>> {
+async fn attempt(ctx: &Context, proposal: &Proposal, followed: Option<&Followed>, status: &mut ProposalStatus) -> Result<Option<Duration>> {
     let spec = &proposal.spec;
     let policy = ctx.policy().await?;
     let forge = ctx.forge(&policy).await?;
@@ -289,15 +312,10 @@ async fn attempt(ctx: &Context, proposal: &Proposal, followed: Option<&PullReque
         settle(status, ProposalPhase::Unneeded, APPLIED.into());
         return Ok(None);
     }
-    if let Some(pull) = followed {
-        let delivered = proposal.status.as_ref().is_some_and(|before| current(proposal, before.observed_generation) && !before.earlier_change);
-        let mut latest = ProposalStatus { earlier_change: !delivered, ..status.clone() };
-        if watch(ctx, pull, &mut latest).await?.is_none() {
-            *status = latest;
-            return Ok(None);
-        }
+    if finished(ctx, followed, status).await? {
+        return Ok(None);
     }
-    let renderer = Kustomize { workdir: ctx.settings.workdir.join("proposals") };
+    let renderer = Kustomize::new(ctx);
     let templates = trials::Cluster::new(ctx, &spec.remediation).await?;
     if spec.dry_run {
         let gate = checked(ctx, spec, &snapshot.files, &policy, &renderer).await?;
@@ -532,7 +550,7 @@ async fn follow(ctx: &Context, proposal: &Proposal, pull: &PullRequestRef, statu
     if !matches!(status.phase, ProposalPhase::Draft | ProposalPhase::Open) {
         return wait;
     }
-    match review(ctx, proposal, pull.number, status).await {
+    match review(ctx, proposal, pull, status).await {
         Ok(None) => wait,
         Ok(Some(next)) => Some(wait.map_or(next, |wait| wait.min(next))),
         Err(error) => {
@@ -542,8 +560,8 @@ async fn follow(ctx: &Context, proposal: &Proposal, pull: &PullRequestRef, statu
     }
 }
 
-async fn review(ctx: &Context, proposal: &Proposal, number: u64, status: &mut ProposalStatus) -> Result<Option<Duration>> {
-    let spec = &proposal.spec;
+async fn review(ctx: &Context, proposal: &Proposal, pull: &PullRequestRef, status: &mut ProposalStatus) -> Result<Option<Duration>> {
+    let (spec, number) = (&proposal.spec, pull.number);
     let policy = ctx.policy().await?;
     if !tried(spec, &policy) || status.earlier_change {
         return Ok(None);
@@ -560,15 +578,17 @@ async fn review(ctx: &Context, proposal: &Proposal, number: u64, status: &mut Pr
     let outcome = match trials::combine(&recorded(status)) {
         Outcome::Passed | Outcome::Inconclusive(_) => return Ok(None),
         Outcome::Failed(reason) => {
-            close(ctx, number, WITHDRAWN).await?;
-            status.pull_request = None;
-            settle(status, ProposalPhase::TrialFailed, format!("Candidate {name} failed its trial in the cluster ({reason}); PR #{number} was closed"));
+            if withdrawn(ctx, proposal, pull, status, WITHDRAWN).await? {
+                status.pull_request = None;
+                settle(status, ProposalPhase::TrialFailed, format!("Candidate {name} failed its trial in the cluster ({reason}); PR #{number} was closed"));
+            }
             return Ok(None);
         }
         Outcome::Untested(reason) => {
-            close(ctx, number, WITHDRAWN).await?;
-            status.pull_request = None;
-            settle(status, ProposalPhase::Inconclusive, format!("Candidate {name} could not be tested ({reason}); PR #{number} was closed"));
+            if withdrawn(ctx, proposal, pull, status, WITHDRAWN).await? {
+                status.pull_request = None;
+                settle(status, ProposalPhase::Inconclusive, format!("Candidate {name} could not be tested ({reason}); PR #{number} was closed"));
+            }
             return Ok(None);
         }
         Outcome::Running if running(ctx, &mut status.trials).await => return Ok(Some(TRIAL_POLL)),
@@ -581,7 +601,7 @@ async fn review(ctx: &Context, proposal: &Proposal, number: u64, status: &mut Pr
         }
         Outcome::NotNeeded => {
             let snapshot = ctx.snapshot(&policy).await?;
-            let renderer = Kustomize { workdir: ctx.settings.workdir.join("proposals") };
+            let renderer = Kustomize::new(ctx);
             let gate = gate(&spec.with_candidate(&candidate), &snapshot.files, &policy.spec.repository, &renderer).await?;
             if !gate.passed() {
                 return Ok(None);
@@ -589,10 +609,11 @@ async fn review(ctx: &Context, proposal: &Proposal, number: u64, status: &mut Pr
             let templates = trials::Cluster::new(ctx, &spec.remediation).await?;
             let (gate, pairs) = validated(ctx, gate, &templates, &snapshot.files).await?;
             if !gate.passed() {
-                close(ctx, number, INVALID).await?;
-                status.pull_request = None;
-                status.gate = gate.checks.clone();
-                settle(status, ProposalPhase::Blocked, format!("{}; PR #{number} was closed", gate.problems()));
+                if withdrawn(ctx, proposal, pull, status, INVALID).await? {
+                    status.pull_request = None;
+                    status.gate = gate.checks.clone();
+                    settle(status, ProposalPhase::Blocked, format!("{}; PR #{number} was closed", gate.problems()));
+                }
                 return Ok(None);
             }
             status.candidate = Some(name.clone());
@@ -613,6 +634,18 @@ async fn review(ctx: &Context, proposal: &Proposal, number: u64, status: &mut Pr
         Outcome::Passed if !trials::notes(&status.trials, &name).is_empty() => Ok(evaluate(ctx, proposal, status).await),
         _ => Ok(None),
     }
+}
+
+async fn finished(ctx: &Context, followed: Option<&Followed>, status: &mut ProposalStatus) -> Result<bool> {
+    let Some(followed) = followed else {
+        return Ok(false);
+    };
+    let mut latest = followed.status.clone();
+    if watch(ctx, &followed.pull, &mut latest).await?.is_some() {
+        return Ok(false);
+    }
+    *status = latest;
+    Ok(true)
 }
 
 async fn watch(ctx: &Context, pull: &PullRequestRef, status: &mut ProposalStatus) -> Result<Option<Duration>> {
@@ -1088,7 +1121,14 @@ fn has_kustomization(files: &Files, directory: &str) -> bool {
 }
 
 struct Kustomize {
+    binary: PathBuf,
     workdir: PathBuf,
+}
+
+impl Kustomize {
+    fn new(ctx: &Context) -> Kustomize {
+        Kustomize { binary: ctx.settings.kustomize.clone(), workdir: ctx.settings.workdir.join("proposals") }
+    }
 }
 
 #[async_trait]
@@ -1103,7 +1143,7 @@ impl Render for Kustomize {
         work::heavy(move || write_copy(&root, copy)).await.context("write the files for rendering")??;
         let mut broken = Vec::new();
         for directory in directories {
-            match render::kustomize_build(tree.path(), directory).await {
+            match render::kustomize_build(&self.binary, tree.path(), directory).await {
                 Ok(_) => {}
                 Err(error) if environmental(&error) => return Err(error.context(format!("kustomize build {directory} could not run"))),
                 Err(error) => broken.push(Broken { directory: directory.clone(), error: relative(&format!("{error:#}"), tree.path()) }),
@@ -1873,8 +1913,7 @@ pub(super) mod tests {
         let fake = scratch.path().join("kustomize");
         std::fs::write(&fake, "#!/bin/sh\necho \"Error: accumulating resources: open $3/missing.yaml: no such file or directory\" >&2\nexit 1\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        unsafe { std::env::set_var("KUSTOMIZE_PATH", &fake) };
-        let renderer = Kustomize { workdir: scratch.path().join("proposals") };
+        let renderer = Kustomize { binary: fake, workdir: scratch.path().join("proposals") };
         let mut statuses = Vec::new();
         for _ in 0..2 {
             let error = gate(&bump(), &base(), &repository("k8s/"), &renderer).await.err().expect("an error");
