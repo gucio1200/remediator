@@ -25,6 +25,7 @@ use crate::modules::Snapshot;
 use crate::modules::forges::{self, Forge};
 use crate::tools::image::ImageRef;
 use crate::tools::scan::{self, Database, Report, Scanner, Unavailable};
+use crate::tools::trial::copies::Refusals;
 
 #[derive(Debug)]
 pub struct Error(pub anyhow::Error);
@@ -149,6 +150,7 @@ pub struct Context {
     pub recorder: Recorder,
     pub metrics: Arc<Metrics>,
     pub started: DateTime<Utc>,
+    pub refusals: Refusals,
     forge: Mutex<Option<(String, Arc<dyn Forge>)>>,
     snapshot: Mutex<Option<(String, Arc<Snapshot>)>>,
     scans: Mutex<HashMap<String, (Instant, Arc<Report>)>>,
@@ -166,6 +168,7 @@ impl Context {
             recorder,
             metrics,
             started: Utc::now(),
+            refusals: Refusals::default(),
             forge: Mutex::new(None),
             snapshot: Mutex::new(None),
             scans: Mutex::new(HashMap::new()),

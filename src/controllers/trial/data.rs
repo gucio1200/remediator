@@ -2,14 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 
 use anyhow::{Context as _, Result};
-use k8s_openapi::api::core::v1::{PersistentVolumeClaim, PodSpec, Volume};
+use k8s_openapi::api::core::v1::{PersistentVolume, PersistentVolumeClaim, Pod, PodSpec, Volume};
+use k8s_openapi::api::events::v1::Event;
 use k8s_openapi::api::storage::v1::{CSIDriver, StorageClass};
-use kube::api::Api;
+use kube::ResourceExt;
+use kube::api::{Api, ListParams};
 use kube::core::request;
 use serde::de::DeserializeOwned;
 
-use crate::api::{TrialSpec, TrialVolume};
+use crate::api::{TrialSpec, TrialVolume, VolumeData};
 use crate::context::Context;
+use crate::tools::trial::copies::{self, Copied, Refusal, Scope, State, Watch};
 use crate::tools::trial::volumes::{self, Plan, Source};
 
 pub struct Prepared {
@@ -18,12 +21,22 @@ pub struct Prepared {
     pub volumes: Vec<TrialVolume>,
 }
 
-pub async fn prepare(ctx: &Context, spec: &TrialSpec, control: &PodSpec, candidate: &PodSpec) -> Result<Prepared> {
+impl Prepared {
+    pub fn copies(&self) -> bool {
+        self.volumes.iter().any(|volume| volume.data == VolumeData::Copy)
+    }
+}
+
+pub async fn prepare(ctx: &Context, spec: &TrialSpec, control: &PodSpec, candidate: &PodSpec, earlier: &[TrialVolume]) -> Result<Prepared> {
     let plans = [control, candidate].map(|pod| volumes::plan(pod, &spec.workload, spec.copy_volumes));
     let claims: BTreeSet<String> = plans.iter().flat_map(BTreeMap::values).filter_map(Plan::claim).map(String::from).collect();
     let mut sources = BTreeMap::new();
     for claim in claims {
-        let found = find(ctx, spec, &claim).await?;
+        let refused = earlier.iter().find(|volume| volume.data == VolumeData::Empty && volume.claim.as_ref() == Some(&claim)).and_then(|volume| volume.reason.clone());
+        let found = match refused {
+            Some(reason) => Err(reason),
+            None => find(ctx, spec, &claim).await?,
+        };
         sources.insert(claim, found);
     }
     let [(control, other), (candidate, mut volumes)] = plans.map(|plans| volumes::mounts(plans, &sources));
@@ -42,6 +55,9 @@ async fn find(ctx: &Context, spec: &TrialSpec, claim: &str) -> Result<Result<Sou
         Ok(source) => source,
         Err(reason) => return Ok(Err(reason)),
     };
+    if let Some(reason) = ctx.refusals.recall(&spec.workload.namespace, claim, &source.class) {
+        return Ok(Err(reason));
+    }
     let uncopied = |reason: String| format!("{reason}, so the claim {claim} cannot be copied");
     if let Err(reason) = read(Api::<CSIDriver>::all(ctx.client.clone()), "CSI driver", &source.driver).await? {
         return Ok(Err(uncopied(reason)));
@@ -62,4 +78,59 @@ where
         Err(kube::Error::Api(response)) if response.is_forbidden() => Ok(Err(format!("the {kind} {name} cannot be read"))),
         Err(error) => Err(error).with_context(|| format!("read the {kind} {name}")),
     }
+}
+
+#[derive(Default)]
+pub struct Progress {
+    pub copying: BTreeSet<String>,
+    pub ready: Option<i64>,
+    pub refused: Vec<(Copied, Refusal)>,
+}
+
+pub async fn follow(ctx: &Context, pod: Option<&Pod>, now: i64) -> Result<Progress> {
+    let watch = Watch { since: ctx.started.timestamp(), now };
+    let mut progress = Progress::default();
+    let Some(pod) = pod else {
+        return Ok(progress);
+    };
+    for copied in copies::of(pod) {
+        match state(ctx, pod, &copied, watch).await? {
+            State::Idle => {}
+            State::Copying => {
+                progress.copying.insert(copied.source);
+            }
+            State::Ready(since) => progress.ready = progress.ready.max(Some(since)),
+            State::Refused(refusal) => progress.refused.push((copied, refusal)),
+        }
+    }
+    Ok(progress)
+}
+
+async fn state(ctx: &Context, pod: &Pod, copied: &Copied, watch: Watch) -> Result<State> {
+    let claims: Api<PersistentVolumeClaim> = Api::namespaced(ctx.client.clone(), &pod.namespace().unwrap_or_default());
+    let claim = match read(claims, "claim", &copied.claim).await? {
+        Ok(claim) if copies::owned(&claim, pod) => claim,
+        found => {
+            let problem = found.err().unwrap_or_else(|| format!("the claim {} belongs to another pod", copied.claim));
+            return Ok(copies::missing(copied, pod, &problem, &events(ctx, pod).await?, watch));
+        }
+    };
+    let Some(volume) = copies::bound(&claim) else {
+        return Ok(copies::pending(copied, &claim, &events(ctx, &claim).await?, watch));
+    };
+    let made = match read(Api::<PersistentVolume>::all(ctx.client.clone()), "volume", volume).await? {
+        Ok(volume) => copies::made(copied, &claim, &volume),
+        Err(reason) => Err(Refusal { scope: Scope::Trial, reason }),
+    };
+    Ok(match (made, copies::mounted(pod)) {
+        (Err(refusal), _) => State::Refused(refusal),
+        (Ok(made), Some(mounted)) => State::Ready(made.max(mounted)),
+        (Ok(made), None) => copies::mounting(copied, &claim, made, &events(ctx, pod).await?, watch),
+    })
+}
+
+async fn events(ctx: &Context, about: &impl ResourceExt) -> Result<Vec<Event>> {
+    let api: Api<Event> = Api::namespaced(ctx.client.clone(), &about.namespace().unwrap_or_default());
+    let wanted = ListParams::default().fields(&format!("regarding.uid={}", about.uid().unwrap_or_default()));
+    Ok(api.list(&wanted).await.with_context(|| format!("list the events of {}", about.name_any()))?.items)
 }

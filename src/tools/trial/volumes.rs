@@ -13,10 +13,10 @@ use crate::api::{TrialVolume, UntestedChange, VolumeData, WorkloadRef};
 use crate::tools::posture::{DEFAULT_CAPABILITIES, normalize_capability};
 use crate::tools::quantity;
 
-const PROVISIONERS: [&str; 2] = ["volume.kubernetes.io/storage-provisioner", "volume.beta.kubernetes.io/storage-provisioner"];
+pub const PROVISIONERS: [&str; 2] = ["volume.kubernetes.io/storage-provisioner", "volume.beta.kubernetes.io/storage-provisioner"];
 const CLAIM: &str = "PersistentVolumeClaim";
 const STORAGE: &str = "storage";
-const DELETE: &str = "Delete";
+pub const DELETE: &str = "Delete";
 const GIB: f64 = 1_073_741_824.0;
 const TRANSIENT: [&str; 7] = ["configMap", "secret", "projected", "downwardAPI", "emptyDir", "image", "ephemeral"];
 const READ_ONLY: &str = "read-only file system";
