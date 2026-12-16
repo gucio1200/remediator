@@ -23,11 +23,13 @@ use crate::modules::analysts::prompt;
 use crate::research::exposure;
 use crate::tools::process;
 use crate::tools::trial::copies::{Copied, Refusal};
+use crate::tools::trial::network::Isolation;
 use crate::tools::trial::volumes::{self, Exposure};
 use crate::tools::trial::{self, Clock, Role};
 use crate::tools::work;
 
 mod data;
+mod network;
 
 pub const FINALIZER: &str = "remediation.gucio1200.github.io/trial-pods";
 const POLL: Duration = Duration::from_secs(15);
@@ -66,16 +68,15 @@ async fn step(ctx: &Context, cached: &Trial) -> Result<Action> {
         return Ok(Action::await_change());
     };
     if trial.metadata.deletion_timestamp.is_some() {
-        remove_pods(ctx, &trial).await?;
+        if !cleaned(ctx, &trial).await? {
+            return Ok(Action::requeue(CLEANUP_WAIT));
+        }
         release(ctx, &trial).await?;
         return Ok(Action::await_change());
     }
     let status = trial.status.clone().unwrap_or_default();
     match status.phase {
-        phase if phase.settled() => {
-            remove_pods(ctx, &trial).await?;
-            Ok(Action::await_change())
-        }
+        phase if phase.settled() => Ok(if cleaned(ctx, &trial).await? { Action::await_change() } else { Action::requeue(CLEANUP_WAIT) }),
         TrialPhase::Pending => start(ctx, &trial, status).await,
         _ => watch(ctx, &trial, status).await,
     }
@@ -113,13 +114,27 @@ async fn start(ctx: &Context, trial: &Trial, mut status: TrialStatus) -> Result<
         }
         return Ok(Action::requeue(SLOT_WAIT));
     }
+    let isolation = if ctx.settings.trial_policies { network::isolation(ctx, trial).await? } else { Isolation::Closed };
+    let open = match isolation {
+        Isolation::Missing => {
+            if let Err(problem) = network::create(ctx, trial).await? {
+                let reason = format!("the network policy of the trial could not be created: {problem}");
+                return conclude(ctx, trial, status, TrialPhase::Inconclusive, reason, 0).await;
+            }
+            return Ok(Action::requeue(CLEANUP_WAIT));
+        }
+        Isolation::Fresh => return Ok(Action::requeue(CLEANUP_WAIT)),
+        Isolation::Open(policy) => Some(format!("the network policy {policy} lets traffic through to trial pods")),
+        Isolation::Closed => None,
+    };
+    let denied = if spec.copy_volumes && ctx.settings.volume_copies { open.as_deref() } else { Some(volumes::COPIES_OFF) };
     let namespace = &spec.workload.namespace;
     let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), namespace);
     let services = exposure::services(ctx, &spec.workload).await?;
     let watched = |role: Role, ports: Vec<TrialPort>| Some(TrialPod { name: trial::pod_name(&name, role), ports, ..TrialPod::default() });
     let control_pod = watched(Role::Control, trial::ports::add(&mut control, &services));
     let candidate_pod = watched(Role::Candidate, trial::ports::add(&mut candidate, &services));
-    let data = data::prepare(ctx, spec, &control, &candidate, &status.volumes).await?;
+    let data = data::prepare(ctx, spec, [&control, &candidate], denied, &status.volumes).await?;
     let lifetime = trial::lifetime(spec.timeout_seconds, data.copies());
     for (role, pod_spec, real) in [(Role::Control, control, &data.control), (Role::Candidate, candidate, &data.candidate)] {
         let pod = trial::trial_pod(pod_spec, &name, role, namespace, lifetime, real);
@@ -169,6 +184,11 @@ async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<Acti
     let name = trial.name_any();
     let current = Utc::now().timestamp();
     let started = epoch(status.started_at.as_deref()).unwrap_or(current);
+    let seconds = u64::try_from(current - started).unwrap_or(0);
+    if let Some(reason) = exposed(ctx, trial, &status).await? {
+        remove_pods(ctx, trial).await?;
+        return conclude(ctx, trial, status, TrialPhase::Inconclusive, reason, seconds).await;
+    }
     let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), &spec.workload.namespace);
     let control_name = trial::pod_name(&name, Role::Control);
     let candidate_name = trial::pod_name(&name, Role::Candidate);
@@ -208,10 +228,21 @@ async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<Acti
     };
     let start_only = Some(trial::start_only(&control));
     let finished = TrialStatus { control: Some(control), candidate: Some(candidate), untested: Some(exposure.untested), start_only, ..status };
-    let seconds = u64::try_from(current - started).unwrap_or(0);
     let action = conclude(ctx, trial, finished, phase, reason, seconds).await?;
     remove_pods(ctx, trial).await?;
     Ok(action)
+}
+
+async fn exposed(ctx: &Context, trial: &Trial, status: &TrialStatus) -> Result<Option<String>> {
+    if !ctx.settings.trial_policies {
+        return Ok(None);
+    }
+    let real = status.volumes.iter().any(|volume| volume.data != VolumeData::Empty);
+    Ok(match network::isolation(ctx, trial).await? {
+        Isolation::Missing => Some("the trial was stopped, because the network policy that cuts its pods off was removed or changed".into()),
+        Isolation::Open(policy) if real => Some(format!("the trial was stopped, because the network policy {policy} lets traffic through to its pods")),
+        _ => None,
+    })
 }
 
 async fn restart(ctx: &Context, trial: &Trial, status: TrialStatus, refused: &[(Copied, Refusal)]) -> Result<Action> {
@@ -284,6 +315,18 @@ async fn remove_pods(ctx: &Context, trial: &Trial) -> Result<Vec<Pod>> {
     Ok(found.items)
 }
 
+async fn cleaned(ctx: &Context, trial: &Trial) -> Result<bool> {
+    let left = remove_pods(ctx, trial).await?;
+    if !ctx.settings.trial_policies {
+        return Ok(true);
+    }
+    if left.iter().any(|pod| !stuck(pod)) {
+        return Ok(false);
+    }
+    network::remove(ctx, &trial.spec.workload.namespace, &trial.name_any()).await?;
+    Ok(true)
+}
+
 async fn release(ctx: &Context, trial: &Trial) -> Result<()> {
     if !trial.finalizers().iter().any(|finalizer| finalizer == FINALIZER) {
         return Ok(());
@@ -322,6 +365,11 @@ async fn sweep(ctx: &Context) {
             }
         }
     }
+    if ctx.settings.trial_policies
+        && let Err(error) = network::sweep(ctx).await
+    {
+        warn!(error = %format!("{error:#}"), "leftover network policies of trials could not be removed");
+    }
 }
 
 #[cfg(test)]
@@ -338,12 +386,14 @@ mod tests {
     use k8s_openapi::api::apps::v1::Deployment;
     use k8s_openapi::api::core::v1::{PersistentVolume, PersistentVolumeClaim, Service};
     use k8s_openapi::api::events::v1::Event;
+    use k8s_openapi::api::networking::v1::NetworkPolicy;
     use k8s_openapi::api::storage::v1::{CSIDriver, StorageClass};
     use kube::{Client, Resource};
     use serde_json::Value;
 
     use super::*;
     use crate::api::{LABEL_TRIAL_ROLE, RemediationPolicy, WorkloadRef};
+    use crate::context::Settings;
     use crate::context::tests::context;
     use crate::controllers::proposal::trials::{Outcome, combine, notes, result_of};
     use crate::tools::trial::ports::tests::service;
@@ -365,6 +415,14 @@ mod tests {
 
     fn shared<K: Resource<DynamicType = ()>>(name: &str) -> String {
         format!("{}/{name}", K::url_path(&(), None))
+    }
+
+    fn listed(object: &str, collection: &str) -> bool {
+        let Some((parent, _)) = object.rsplit_once('/') else {
+            return false;
+        };
+        let everywhere = parent.split_once("/namespaces/").and_then(|(group, rest)| Some(format!("{group}/{}", rest.split_once('/')?.1)));
+        parent == collection || everywhere.as_deref() == Some(collection)
     }
 
     fn selected(object: &Value, query: &str) -> bool {
@@ -436,10 +494,13 @@ mod tests {
                 Method::GET if path.ends_with("s") => {
                     let query = uri.query().unwrap_or_default();
                     let objects = self.objects.lock().unwrap();
-                    let items: Vec<Value> = objects.iter().filter(|(key, object)| key.rsplit_once('/').is_some_and(|(parent, _)| parent == path) && selected(object, query)).map(|(_, object)| object.clone()).collect();
+                    let items: Vec<Value> = objects.iter().filter(|(key, object)| listed(key, path) && selected(object, query)).map(|(_, object)| object.clone()).collect();
                     (StatusCode::OK, json!({"kind": "List", "apiVersion": "v1", "metadata": {}, "items": items}))
                 }
                 Method::GET => self.objects.lock().unwrap().get(path).cloned().map_or_else(missing, |object| (StatusCode::OK, object)),
+                Method::POST if self.objects.lock().unwrap().contains_key(&format!("{path}/{}", sent["metadata"]["name"].as_str().unwrap_or_default())) => {
+                    (StatusCode::CONFLICT, json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "AlreadyExists", "message": "the object already exists", "code": 409}))
+                }
                 Method::POST => (StatusCode::CREATED, self.create(path, sent)),
                 Method::DELETE => self.delete(path).map_or_else(missing, |object| (StatusCode::OK, object)),
                 Method::PATCH => {
@@ -507,8 +568,14 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let base = context(root.path(), "exit 0");
             let client = Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap();
-            let ctx = Context::new(client, base.settings.clone(), base.metrics.clone());
+            let ctx = Context::new(client, Settings { volume_copies: true, ..base.settings.clone() }, base.metrics.clone());
             Case { cluster, ctx, _root: root }
+        }
+
+        async fn guarded() -> Case {
+            let mut case = Case::new(DRIVER, strict()).await;
+            case.ctx.settings.trial_policies = true;
+            case
         }
 
         async fn step(&self) -> Trial {
@@ -829,6 +896,77 @@ mod tests {
         let status = case.step().await.status.unwrap();
         let reason = format!("the pod {} of an earlier start could not be removed", trial::pod_name(TRIAL, Role::Control));
         assert_eq!((status.phase, status.reason), (TrialPhase::Inconclusive, Some(reason)));
+    }
+
+    #[tokio::test]
+    async fn the_network_policy_of_a_trial_exists_before_its_pods_and_until_they_are_gone() {
+        for deleted in [false, true] {
+            let case = Case::guarded().await;
+            let policies = || case.cluster.names("networkpolicies");
+            assert_eq!((case.step().await.status, case.left().0, policies()), (None, Vec::new(), vec![TRIAL.to_string()]));
+            let status = case.step().await.status.unwrap();
+            assert_eq!((status.phase, status.volumes[0].data, case.left().0.len()), (TrialPhase::Running, VolumeData::Copy, 2));
+            case.report(Role::Control, true);
+            case.report(Role::Candidate, true);
+            if deleted {
+                case.cluster.objects.lock().unwrap().get_mut(&path::<Trial>("remediator", TRIAL)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(1));
+            }
+            let trial = case.step().await;
+            assert_eq!((trial.status.unwrap().phase.settled(), trial.metadata.finalizers.unwrap().len()), (!deleted, 1));
+            assert_eq!((case.left(), policies()), (source(), vec![TRIAL.to_string()]));
+            let trial = case.step().await;
+            assert_eq!((policies(), trial.metadata.finalizers.unwrap().len()), (Vec::new(), usize::from(!deleted)));
+        }
+    }
+
+    #[tokio::test]
+    async fn pods_the_network_can_reach_get_no_data() {
+        let case = Case::guarded().await;
+        let shared = json!({"metadata": {"name": "shared-dns", "namespace": "media"}, "spec": {"podSelector": {}, "egress": [{"ports": [{"port": 53}]}]}});
+        case.step().await;
+        case.cluster.put(path::<NetworkPolicy>("media", "shared-dns"), &shared);
+        let status = case.step().await.status.unwrap();
+        let open = "the network policy shared-dns lets traffic through to trial pods";
+        assert_eq!(status.volumes.iter().map(|volume| (volume.data, volume.reason.as_deref())).collect::<Vec<_>>(), [(VolumeData::Empty, Some(open)); 2]);
+        assert!(case.mounts("emptyDir"));
+
+        let stopped = |status: TrialStatus| (status.phase, status.reason.unwrap());
+        let case = Case::guarded().await;
+        case.step().await;
+        assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+        case.cluster.put(path::<NetworkPolicy>("media", "shared-dns"), &shared);
+        let reason = "the trial was stopped, because the network policy shared-dns lets traffic through to its pods";
+        assert_eq!((stopped(case.step().await.status.unwrap()), case.left()), ((TrialPhase::Inconclusive, reason.into()), source()));
+
+        let case = Case::guarded().await;
+        case.step().await;
+        case.step().await;
+        case.cluster.delete(&path::<NetworkPolicy>("media", TRIAL));
+        let reason = "the trial was stopped, because the network policy that cuts its pods off was removed or changed";
+        assert_eq!((stopped(case.step().await.status.unwrap()), case.left()), ((TrialPhase::Inconclusive, reason.into()), source()));
+    }
+
+    #[tokio::test]
+    async fn a_trial_without_its_network_policy_does_not_start() {
+        let case = Case::guarded().await;
+        let wider = json!({"metadata": {"name": TRIAL, "namespace": "media"}, "spec": {"podSelector": {}, "policyTypes": ["Ingress"]}});
+        case.cluster.put(path::<NetworkPolicy>("media", TRIAL), &wider);
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Inconclusive, Some("the network policy of the trial could not be created: the object already exists")));
+        case.step().await;
+        assert_eq!((case.left(), case.cluster.names("networkpolicies")), (source(), vec![TRIAL.to_string()]));
+    }
+
+    #[tokio::test]
+    async fn the_sweep_at_start_removes_what_a_lost_trial_left_behind() {
+        let case = Case::guarded().await;
+        case.step().await;
+        case.step().await;
+        sweep(&case.ctx).await;
+        assert_eq!((case.left().0.len(), case.cluster.names("networkpolicies").len()), (2, 1));
+        case.cluster.objects.lock().unwrap().remove(&path::<Trial>("remediator", TRIAL));
+        sweep(&case.ctx).await;
+        assert_eq!((case.left(), case.cluster.names("networkpolicies")), (source(), Vec::new()));
     }
 
     #[tokio::test]

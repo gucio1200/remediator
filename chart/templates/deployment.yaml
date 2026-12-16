@@ -81,6 +81,10 @@ spec:
             - name: TRIAL_VOLUME_COPIES
               value: "true"
             {{- end }}
+            {{- if include "remediator.trialPolicies" . }}
+            - name: TRIAL_NETWORK_POLICY
+              value: "true"
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

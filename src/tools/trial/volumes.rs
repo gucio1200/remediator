@@ -23,7 +23,7 @@ const READ_ONLY: &str = "read-only file system";
 const ALL: &str = "ALL";
 const DATA_CAPABILITIES: [&str; 3] = ["CHOWN", "DAC_OVERRIDE", "FOWNER"];
 const UNCOVERED: &str = "no trial copied it";
-const COPIES_OFF: &str = "trials may not copy volumes in this cluster";
+pub const COPIES_OFF: &str = "trials may not copy volumes in this cluster";
 const NFS_READ_ONLY: &str = "a trial mounts NFS read-only";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,14 +88,14 @@ impl Plan {
     }
 }
 
-pub fn plan(spec: &PodSpec, workload: &WorkloadRef, copies: bool) -> BTreeMap<String, Plan> {
+pub fn plan(spec: &PodSpec, workload: &WorkloadRef, denied: Option<&str>) -> BTreeMap<String, Plan> {
     let persistent = persistent(spec, workload);
     let written: BTreeSet<String> = containers(spec).flat_map(|container| written(container, &persistent)).collect();
     let mut plans = BTreeMap::new();
     for (name, volume) in persistent {
-        let skip = |claim: Option<String>, reason: String| Plan::Skip(TrialVolume { name: name.clone(), claim, data: VolumeData::Empty, reason: Some(reason) });
-        let plan = match volume.backing {
-            Backing::Nfs if copies => {
+        let skip = |claim: Option<String>, reason: &str| Plan::Skip(TrialVolume { name: name.clone(), claim, data: VolumeData::Empty, reason: Some(reason.to_string()) });
+        let plan = match (volume.backing, denied) {
+            (Backing::Nfs, None) => {
                 let Some(mut mounted) = spec.volumes.iter().flatten().find(|declared| declared.name == name).cloned() else {
                     continue;
                 };
@@ -105,10 +105,10 @@ pub fn plan(spec: &PodSpec, workload: &WorkloadRef, copies: bool) -> BTreeMap<St
                 Plan::Mount(Box::new(mounted))
             }
             _ if !written.contains(&name) => continue,
-            Backing::Claim(claim) if copies => Plan::Copy(claim),
-            Backing::Claim(claim) => skip(Some(claim), COPIES_OFF.into()),
-            Backing::Nfs => skip(None, COPIES_OFF.into()),
-            Backing::Other(kind) => skip(None, format!("a trial cannot copy {kind} volumes")),
+            (Backing::Claim(claim), None) => Plan::Copy(claim),
+            (Backing::Claim(claim), Some(reason)) => skip(Some(claim), reason),
+            (Backing::Nfs, Some(reason)) => skip(None, reason),
+            (Backing::Other(kind), _) => skip(None, &format!("a trial cannot copy {kind} volumes")),
         };
         plans.insert(name, plan);
     }
@@ -392,9 +392,9 @@ pub mod tests {
     #[test]
     fn written_claims_are_copied_and_nfs_is_mounted_read_only() {
         let pod = spec(&music_server());
-        assert_eq!(shown(&plan(&pod, &workload("Deployment"), true)), ["data: copy music-data", r#"media: mount {"path":"/music","readOnly":true,"server":"nas"}"#]);
+        assert_eq!(shown(&plan(&pod, &workload("Deployment"), None)), ["data: copy music-data", r#"media: mount {"path":"/music","readOnly":true,"server":"nas"}"#]);
         let off = "trials may not copy volumes in this cluster";
-        assert_eq!(shown(&plan(&pod, &workload("Deployment"), false)), [format!("data: skip music-data: {off}"), format!("media: skip -: {off}")]);
+        assert_eq!(shown(&plan(&pod, &workload("Deployment"), Some(off))), [format!("data: skip music-data: {off}"), format!("media: skip -: {off}")]);
 
         let mixed = spec(&json!({
             "initContainers": [{"name": "setup", "volumeMounts": [{"name": "shared", "mountPath": "/shared"}]}],
@@ -415,7 +415,7 @@ pub mod tests {
             ]
         }));
         for kind in ["StatefulSet", "Database"] {
-            assert_eq!(shown(&plan(&mixed, &workload(kind), true)), ["disk: skip -: a trial cannot copy iscsi volumes", "shared: copy shared", "state: copy state-music-0"]);
+            assert_eq!(shown(&plan(&mixed, &workload(kind), None)), ["disk: skip -: a trial cannot copy iscsi volumes", "shared: copy shared", "state: copy state-music-0"]);
         }
     }
 
@@ -497,7 +497,7 @@ pub mod tests {
         let pod = spec(&music_server());
         let real = BTreeMap::from([
             ("data".to_string(), found(&claim("music-data", DRIVER, "10Gi")).unwrap().copy("data")),
-            ("media".to_string(), match plan(&pod, &workload("Deployment"), true).remove("media") {
+            ("media".to_string(), match plan(&pod, &workload("Deployment"), None).remove("media") {
                 Some(Plan::Mount(volume)) => *volume,
                 _ => panic!("media is not mounted"),
             }),

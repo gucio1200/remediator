@@ -27,8 +27,8 @@ impl Prepared {
     }
 }
 
-pub async fn prepare(ctx: &Context, spec: &TrialSpec, control: &PodSpec, candidate: &PodSpec, earlier: &[TrialVolume]) -> Result<Prepared> {
-    let plans = [control, candidate].map(|pod| volumes::plan(pod, &spec.workload, spec.copy_volumes));
+pub async fn prepare(ctx: &Context, spec: &TrialSpec, pods: [&PodSpec; 2], denied: Option<&str>, earlier: &[TrialVolume]) -> Result<Prepared> {
+    let plans = pods.map(|pod| volumes::plan(pod, &spec.workload, denied));
     let claims: BTreeSet<String> = plans.iter().flat_map(BTreeMap::values).filter_map(Plan::claim).map(String::from).collect();
     let mut sources = BTreeMap::new();
     for claim in claims {

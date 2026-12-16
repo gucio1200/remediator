@@ -14,6 +14,7 @@ use crate::tools::posture::normalize_capability;
 use crate::tools::{process, schema};
 
 pub mod copies;
+pub mod network;
 pub mod ports;
 pub mod volumes;
 
@@ -161,13 +162,17 @@ pub fn pod_name(trial: &str, role: Role) -> String {
     format!("{trial}-{}", role.label())
 }
 
+fn labels(trial: &str, role: Role) -> BTreeMap<String, String> {
+    BTreeMap::from([(LABEL_TRIAL.to_string(), trial.to_string()), (LABEL_TRIAL_ROLE.to_string(), role.label().to_string())])
+}
+
 pub fn lifetime(timeout_seconds: u32, copies: bool) -> u32 {
     let plain = timeout_seconds.saturating_add(DEADLINE_MARGIN);
     if copies { plain.saturating_add(copies::LIMIT_SECONDS).min(LIFETIME_LIMIT).max(plain) } else { plain }
 }
 
 pub fn trial_pod(mut spec: PodSpec, trial: &str, role: Role, namespace: &str, deadline_seconds: u32, real: &BTreeMap<String, Volume>) -> Pod {
-    let labels = BTreeMap::from([(LABEL_TRIAL.to_string(), trial.to_string()), (LABEL_TRIAL_ROLE.to_string(), role.label().to_string())]);
+    let labels = labels(trial, role);
     spec.restart_policy = Some("Never".into());
     spec.active_deadline_seconds = Some(i64::from(deadline_seconds));
     spec.automount_service_account_token = Some(false);

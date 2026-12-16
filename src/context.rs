@@ -58,6 +58,7 @@ pub struct Settings {
     pub controllers: Vec<String>,
     pub build: Option<String>,
     pub volume_copies: bool,
+    pub trial_policies: bool,
 }
 
 const MIN_RESYNC_SECONDS: u64 = 60;
@@ -100,6 +101,7 @@ impl Settings {
                 .unwrap_or_default(),
             build: var("BUILD"),
             volume_copies: var("TRIAL_VOLUME_COPIES").is_some_and(|value| value == "true"),
+            trial_policies: var("TRIAL_NETWORK_POLICY").is_some_and(|value| value == "true"),
         })
     }
 
@@ -420,6 +422,7 @@ exit 1"#;
             controllers: Vec::new(),
             build: None,
             volume_copies: false,
+            trial_policies: false,
         };
         let client = Client::try_from(kube::Config::new("http://127.0.0.1:9".parse().unwrap())).unwrap();
         Context { started: DateTime::default(), ..Context::new(client, settings, Arc::new(Metrics::new())) }
@@ -491,10 +494,10 @@ exit 1"#;
         let defaults = settings(&[]).unwrap();
         assert_eq!(defaults.metrics_port, 8080);
         assert_eq!(defaults.resync, Duration::from_secs(900));
-        assert_eq!((defaults.build, defaults.volume_copies), (None, false));
+        assert_eq!((defaults.build, defaults.volume_copies, defaults.trial_policies), (None, false, false));
         assert_eq!(defaults.kustomize, PathBuf::from("kustomize"));
-        let set = settings(&[("METRICS_PORT", " 9090 "), ("RESYNC_SECONDS", "60"), ("BUILD", "ghcr.io/example/remediator:abc1234"), ("TRIAL_VOLUME_COPIES", "true"), ("KUSTOMIZE_PATH", "/opt/kustomize")]).unwrap();
-        assert!(set.volume_copies);
+        let set = settings(&[("METRICS_PORT", " 9090 "), ("RESYNC_SECONDS", "60"), ("BUILD", "ghcr.io/example/remediator:abc1234"), ("TRIAL_VOLUME_COPIES", "true"), ("TRIAL_NETWORK_POLICY", "true"), ("KUSTOMIZE_PATH", "/opt/kustomize")]).unwrap();
+        assert!(set.volume_copies && set.trial_policies);
         assert_eq!(set.kustomize, PathBuf::from("/opt/kustomize"));
         assert_eq!(set.metrics_port, 9090);
         assert_eq!(set.resync, Duration::from_secs(60));
