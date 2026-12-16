@@ -380,18 +380,27 @@ pub fn verdict(control: &TrialPod, candidate: &TrialPod, new_errors: usize) -> (
         return (TrialPhase::Inconclusive, format!("the candidate {}", describe(candidate)));
     }
     let alike = candidate.outcome == control.outcome;
-    if !alike && !(kept_running && candidate.outcome == PodOutcome::Healthy) {
-        return (TrialPhase::Failed, format!("the candidate {} while the current version {}", describe(candidate), describe(control)));
-    }
-    if candidate.restarts > control.restarts {
-        return (TrialPhase::Failed, format!("the candidate restarted {} times, the current version {}", candidate.restarts, control.restarts));
-    }
-    if new_errors > 0 {
+    let worse = if !alike && !(kept_running && candidate.outcome == PodOutcome::Healthy) {
+        Some(format!("the candidate {} while the current version {}", describe(candidate), describe(control)))
+    } else if candidate.restarts > control.restarts {
+        Some(format!("the candidate restarted {} times, the current version {}", candidate.restarts, control.restarts))
+    } else if new_errors > 0 {
         let lines = if new_errors == 1 { "1 new permission error line".to_string() } else { format!("{new_errors} new permission error lines") };
-        return (TrialPhase::Failed, format!("the candidate logged {lines} that the current version did not"));
+        Some(format!("the candidate logged {lines} that the current version did not"))
+    } else {
+        None
+    };
+    match worse {
+        Some(_) if control.restarts > 0 => {
+            let times = if control.restarts == 1 { "once".to_string() } else { format!("{} times", control.restarts) };
+            (TrialPhase::Inconclusive, format!("the current version restarted {times} by itself, so the trial proves nothing"))
+        }
+        Some(problem) => (TrialPhase::Failed, problem),
+        None => {
+            let compared = if alike { "like the current version".into() } else { format!("while the current version {}", describe(control)) };
+            (TrialPhase::Passed, format!("the candidate {} {compared}", describe(candidate)))
+        }
     }
-    let compared = if alike { "like the current version".into() } else { format!("while the current version {}", describe(control)) };
-    (TrialPhase::Passed, format!("the candidate {} {compared}", describe(candidate)))
 }
 
 #[cfg(test)]
@@ -651,6 +660,21 @@ mod tests {
             assert!(reason.starts_with("the current version "), "{reason}");
         }
         assert_eq!(verdict(&healthy, &pod(PodOutcome::Unscheduled), 0), (TrialPhase::Inconclusive, "the candidate was not scheduled".into()));
+    }
+
+    #[test]
+    fn a_current_version_that_restarts_by_itself_does_not_fail_the_candidate() {
+        let restarted = |outcome, restarts| TrialPod { restarts, ..pod(outcome) };
+        let unstable = restarted(PodOutcome::Healthy, 3);
+        for (candidate, new_errors) in [(restarted(PodOutcome::NotReady, 2), 0), (pod(PodOutcome::Crashed), 0), (restarted(PodOutcome::Healthy, 4), 0), (pod(PodOutcome::Healthy), 1)] {
+            assert_eq!(verdict(&unstable, &candidate, new_errors), (TrialPhase::Inconclusive, "the current version restarted 3 times by itself, so the trial proves nothing".into()));
+            assert_eq!(verdict(&pod(PodOutcome::Healthy), &candidate, new_errors).0, TrialPhase::Failed);
+        }
+        for restarts in 0..=3 {
+            assert_eq!(verdict(&unstable, &restarted(PodOutcome::Healthy, restarts), 0).0, TrialPhase::Passed);
+        }
+        let (_, reason) = verdict(&restarted(PodOutcome::Healthy, 1), &pod(PodOutcome::NotReady), 0);
+        assert_eq!(reason, "the current version restarted once by itself, so the trial proves nothing");
     }
 
     #[test]
