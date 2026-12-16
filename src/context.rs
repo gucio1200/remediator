@@ -50,6 +50,7 @@ pub struct Settings {
     pub instance: Option<String>,
     pub grype: PathBuf,
     pub grype_cache: Option<PathBuf>,
+    pub kustomize: PathBuf,
     pub workdir: PathBuf,
     pub resync: Duration,
     pub metrics_port: u16,
@@ -89,6 +90,7 @@ impl Settings {
             instance: var("POD_NAME"),
             grype: var("GRYPE_PATH").unwrap_or_else(|| "grype".into()).into(),
             grype_cache: var("GRYPE_DB_CACHE_DIR").map(PathBuf::from),
+            kustomize: var("KUSTOMIZE_PATH").unwrap_or_else(|| "kustomize".into()).into(),
             workdir: var("WORK_DIR").unwrap_or_else(|| "/tmp/remediator".into()).into(),
             resync: Duration::from_secs(resync),
             metrics_port,
@@ -408,6 +410,7 @@ exit 1"#;
             instance: None,
             grype: tool(root, &format!("echo \"$*\" >> \"$(dirname \"$0\")/calls\"\n{grype}")),
             grype_cache: Some(cache),
+            kustomize: "kustomize".into(),
             workdir: root.join("work"),
             resync: Duration::from_secs(900),
             metrics_port: 0,
@@ -486,8 +489,10 @@ exit 1"#;
         assert_eq!(defaults.metrics_port, 8080);
         assert_eq!(defaults.resync, Duration::from_secs(900));
         assert_eq!((defaults.build, defaults.volume_copies), (None, false));
-        let set = settings(&[("METRICS_PORT", " 9090 "), ("RESYNC_SECONDS", "60"), ("BUILD", "ghcr.io/example/remediator:abc1234"), ("TRIAL_VOLUME_COPIES", "true")]).unwrap();
+        assert_eq!(defaults.kustomize, PathBuf::from("kustomize"));
+        let set = settings(&[("METRICS_PORT", " 9090 "), ("RESYNC_SECONDS", "60"), ("BUILD", "ghcr.io/example/remediator:abc1234"), ("TRIAL_VOLUME_COPIES", "true"), ("KUSTOMIZE_PATH", "/opt/kustomize")]).unwrap();
         assert!(set.volume_copies);
+        assert_eq!(set.kustomize, PathBuf::from("/opt/kustomize"));
         assert_eq!(set.metrics_port, 9090);
         assert_eq!(set.resync, Duration::from_secs(60));
         assert_eq!(set.build.as_deref(), Some("ghcr.io/example/remediator:abc1234"));

@@ -441,26 +441,28 @@ impl Forge for GitHub {
         })
     }
 
-    async fn close(&self, number: u64, comment: &str) -> Result<()> {
+    async fn close(&self, number: u64, comment: &str) -> Result<PullState> {
         let pull = self.read_pull(number).await?;
         if !operator_branch(pull.head.label.as_deref(), &pull.head.ref_field, &self.owner, &self.branch_prefix) {
             bail!("PR #{number} is not on an operator branch under {}", self.branch_prefix);
         }
-        if pull_state(&pull) != PullState::Open {
-            return Ok(());
+        let found = pull_state(&pull);
+        if found != PullState::Open {
+            return Ok(found);
         }
         if !comment.is_empty() {
             let route = self.route(&format!("issues/{number}/comments"));
             let _: Value = self.client.post(route, Some(&json!({"body": comment}))).await.map_err(explain(format!("comment on PR #{number}")))?;
         }
-        self.client
+        let closed = self
+            .client
             .pulls(&self.owner, &self.name)
             .update(number)
             .state(octocrab::params::pulls::State::Closed)
             .send()
             .await
             .map_err(explain(format!("close PR #{number}")))?;
-        Ok(())
+        Ok(if pull_state(&closed) == PullState::Merged { PullState::Merged } else { found })
     }
 
     async fn releases(&self, repository: &str) -> Result<Vec<Release>> {
@@ -1119,11 +1121,25 @@ mod tests {
             pull["state"] = json!(state);
             pull.to_string()
         };
-        let comment = reply("201 Created", &json, r#"{"id":1}"#);
-        let github = forge(vec![reply("200 OK", &json, &pull("o:remediation/app", "open")), comment, reply("200 OK", &json, &pull("o:remediation/app", "closed"))]).await;
-        github.close(7, "Closing").await.unwrap();
-        let github = forge(vec![reply("200 OK", &json, &pull("o:remediation/app", "closed"))]).await;
-        github.close(7, "Closing").await.unwrap();
+        let (open, closed) = (pull("o:remediation/app", "open"), pull("o:remediation/app", "closed"));
+        let mut merged: Value = serde_json::from_str(&closed).unwrap();
+        merged["merged_at"] = json!("2026-12-15T23:03:02Z");
+        let merged = merged.to_string();
+        let closing = ["GET /repos/o/n/pulls/7", "POST /repos/o/n/issues/7/comments", "PATCH /repos/o/n/pulls/7"];
+        let cases = [
+            (&open, Some(&closed), PullState::Open),
+            (&open, Some(&merged), PullState::Merged),
+            (&closed, None, PullState::Closed),
+            (&merged, None, PullState::Merged),
+        ];
+        for (before, after, found) in cases {
+            let mut replies = vec![reply("200 OK", &json, before)];
+            replies.extend(after.into_iter().flat_map(|after| [reply("201 Created", &json, r#"{"id":1}"#), reply("200 OK", &json, after)]));
+            let sent = replies.len();
+            let (github, requests) = recording(replies).await;
+            assert_eq!(github.close(7, "Closing").await.unwrap(), found);
+            assert_eq!(*requests.lock().unwrap(), closing[..sent]);
+        }
         let github = forge(vec![reply("200 OK", &json, &pull("someone:feature", "open"))]).await;
         let error = github.close(7, "Closing").await.unwrap_err();
         assert_eq!(error.to_string(), "PR #7 is not on an operator branch under remediation/");
