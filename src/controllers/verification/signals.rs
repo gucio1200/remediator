@@ -5,10 +5,11 @@ use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::events::v1::Event;
 use serde_json::Value;
 
-use super::{SETTLED, parse_time};
-use crate::api::ExpectedField;
+use super::{BEGAN_EARLIER, LAG, SETTLED, parse_time, stamp};
+use crate::api::{Baseline, ExpectedField, WorkloadRef};
 use crate::controllers::proposal::trials::{ANNOTATIONS, LABELS};
 use crate::flow;
+use crate::tools::dependents::{Dependent, Operator};
 use crate::tools::{quantity, trial};
 
 pub const FIELD_LIMIT: usize = 40;
@@ -155,43 +156,35 @@ pub fn fresh<'a>(known: &[String], lines: &'a [Line]) -> Vec<(&'a Line, bool)> {
     found.into_iter().map(|(_, same)| (same[0], repeats(&same))).collect()
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Dependent {
-    pub label: String,
-    pub ready: bool,
-    pub message: String,
-}
-
-pub fn dependent(object: &Value, kind: &str) -> Option<Dependent> {
-    let text = |pointer: &str| object.pointer(pointer).and_then(Value::as_str);
-    let name = text("/metadata/name")?;
-    let namespace = text("/metadata/namespace").unwrap_or_default();
-    let ready = object.pointer("/status/conditions")?.as_array()?.iter().find(|condition| condition.get("type").and_then(Value::as_str) == Some("Ready"))?;
-    let field = |key: &str| ready.get(key).and_then(Value::as_str).unwrap_or_default();
-    let state = match field("status") {
-        "True" => true,
-        "False" => false,
-        _ => return None,
-    };
-    Some(Dependent { label: format!("{kind} {namespace}/{name}"), ready: state, message: flow::text(&format!("{}: {}", field("reason"), field("message")), NOTE_LIMIT) })
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct Broken {
+    pub label: String,
+    pub message: String,
+    pub doubt: Option<String>,
+}
+
+pub fn broken(item: &Dependent, baseline: &Baseline, applied_at: Option<DateTime<Utc>>) -> Option<Broken> {
+    if item.ready || !baseline.ready.contains(&item.label) {
+        return None;
+    }
+    let recorded = parse_time(&baseline.at)?;
+    let unsteady = baseline.unsteady.get(&item.label).map(|at| format!("it was not ready at {at} either, before the change"));
+    let early = item.turned.filter(|turned| *turned >= recorded && applied_at.is_some_and(|at| *turned < at - LAG * 2)).map(|_| BEGAN_EARLIER.to_string());
+    let changed = item.changed.as_ref().filter(|(_, at)| *at > recorded).map(|(manager, at)| format!("{manager} changed it at {}", stamp(*at)));
+    let message = format!("{} is no longer ready: {}", item.label, flow::text(&item.message, NOTE_LIMIT));
+    Some(Broken { label: item.label.clone(), message, doubt: unsteady.or(early).or(changed) })
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Consumer {
     pub namespace: String,
     pub labels: BTreeMap<String, String>,
-    pub images: Vec<String>,
+    pub operator: Option<Operator>,
 }
 
 impl Consumer {
-    pub fn new(namespace: &str, labels: &BTreeMap<String, String>, pod: &Value) -> Consumer {
-        let images = leaves(pod).iter().filter(|(path, _)| image_path(path)).filter_map(|(_, image)| image.as_str().map(String::from)).collect();
-        Consumer { namespace: namespace.into(), labels: labels.clone(), images }
-    }
-
-    pub fn operates(&self, group: &str) -> bool {
-        let product = group.split('.').next().unwrap_or(group);
-        self.images.iter().any(|image| image.contains(product))
+    pub fn new(workload: &WorkloadRef, labels: &BTreeMap<String, String>, pod: &Value) -> Consumer {
+        Consumer { namespace: workload.namespace.clone(), labels: labels.clone(), operator: Operator::of(&workload.namespace, &workload.name, pod) }
     }
 }
 
@@ -630,27 +623,30 @@ mod tests {
     }
 
     #[test]
-    fn dependents_report_whether_they_are_ready() {
-        let external = |ready: &str| {
-            json!({
-                "metadata": {"name": "sonarr", "namespace": "media"},
-                "status": {"conditions": [{"type": "Ready", "status": ready, "reason": "SecretSyncedError", "message": "could not get secret data from provider"}]}
-            })
+    fn an_object_that_broke_for_another_possible_reason_is_doubted() {
+        const WEB: &str = "Worker shop/web";
+        let baseline = Baseline { at: "2026-12-13T22:50:00Z".into(), ready: vec![WEB.into()], ..Baseline::default() };
+        let unsteady = Baseline { unsteady: BTreeMap::from([(WEB.into(), "2026-12-13T22:20:00Z".into())]), ..baseline.clone() };
+        let item = |turned: Option<&str>, changed: Option<&str>| Dependent {
+            label: WEB.into(),
+            ready: false,
+            message: "Failed: no answer".into(),
+            turned: turned.map(at),
+            changed: changed.map(|time| ("delivery".into(), at(time))),
         };
-        let synced = dependent(&external("True"), "ExternalSecret").unwrap();
-        assert_eq!((synced.label.as_str(), synced.ready), ("ExternalSecret media/sonarr", true));
-        let failed = dependent(&external("False"), "ExternalSecret").unwrap();
-        assert_eq!((failed.ready, failed.message.as_str()), (false, "SecretSyncedError: could not get secret data from provider"));
-        assert!(dependent(&external("Unknown"), "ExternalSecret").is_none());
-        assert!(dependent(&json!({"metadata": {"name": "x"}}), "Issuer").is_none());
-    }
+        let doubt = |baseline: &Baseline, item: Dependent| broken(&item, baseline, Some(at("2026-12-13T22:56:00Z"))).unwrap().doubt;
+        assert_eq!(doubt(&baseline, item(None, None)), None);
+        assert_eq!(doubt(&unsteady, item(None, None)).as_deref(), Some("it was not ready at 2026-12-13T22:20:00Z either, before the change"));
+        for (turned, early) in [("2026-12-13T22:49:00Z", false), ("2026-12-13T22:50:00Z", true), ("2026-12-13T22:53:59Z", true), ("2026-12-13T22:54:00Z", false), ("2026-12-13T23:10:00Z", false)] {
+            assert_eq!(doubt(&baseline, item(Some(turned), None)).as_deref(), early.then_some(BEGAN_EARLIER), "{turned}");
+        }
+        assert_eq!(doubt(&baseline, item(None, Some("2026-12-13T22:50:00Z"))), None);
+        assert_eq!(doubt(&baseline, item(None, Some("2026-12-13T22:55:00Z"))).as_deref(), Some("delivery changed it at 2026-12-13T22:55:00Z"));
 
-    #[test]
-    fn operators_are_told_by_their_image() {
-        let consumer = |image: &str| Consumer::new("media", &BTreeMap::new(), &json!({"containers": [{"name": "app", "image": image, "envFrom": [{"secretRef": {"name": "sonarr-env"}}]}]}));
-        let operator = consumer("oci.external-secrets.io/external-secrets/external-secrets:v2.1.0");
-        assert!(operator.operates("external-secrets.io") && !operator.operates("cert-manager.io"));
-        assert!(!consumer("ghcr.io/home-operations/sonarr:4.0.0").operates("external-secrets.io"));
+        let found = broken(&item(None, None), &baseline, None).unwrap();
+        assert_eq!((found.label.as_str(), found.message.as_str()), (WEB, "Worker shop/web is no longer ready: Failed: no answer"));
+        assert_eq!(broken(&Dependent { ready: true, ..item(None, None) }, &baseline, None), None);
+        assert_eq!(broken(&Dependent { label: "Worker shop/api".into(), ..item(None, None) }, &baseline, None), None);
     }
 
     #[test]

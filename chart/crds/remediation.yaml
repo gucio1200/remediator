@@ -2726,6 +2726,10 @@ spec:
                     items:
                       type: string
                     type: array
+                  unsteady:
+                    additionalProperties:
+                      type: string
+                    type: object
                   webhooks:
                     items:
                       type: string
@@ -2816,6 +2820,10 @@ spec:
               startedAt:
                 nullable: true
                 type: string
+              unready:
+                additionalProperties:
+                  type: string
+                type: object
               webhookFailures:
                 additionalProperties:
                   format: int32

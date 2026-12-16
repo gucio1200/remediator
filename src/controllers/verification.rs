@@ -15,14 +15,14 @@ use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::events::v1::Event;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use kube::ResourceExt;
-use kube::api::{Api, ApiResource, DynamicObject, ListParams, LogParams};
+use kube::api::{Api, ListParams, LogParams};
 use kube::core::Selector;
 use kube::runtime::controller::{Action, Config as ControllerConfig, Controller};
 use kube::runtime::watcher;
 use serde_json::Value;
 use tracing::{info, warn};
 
-use self::signals::{Consumer, Cron, Dependent, FailedCalls, JobState, Line, Seen};
+use self::signals::{Broken, Consumer, Cron, FailedCalls, JobState, Line, Seen};
 use crate::api::{
     Baseline, ExpectedField, GateCheck, ImageTarget, Proposal, ProposalPhase, ProposalSpec, RemediationPolicy, TemplateLeaves, Verification, VerificationPhase, VerificationSpec, VerificationStatus,
     WorkloadRef,
@@ -34,6 +34,7 @@ use crate::flow;
 use crate::metrics::ResultLabel;
 use crate::modules::forges::PullState;
 use crate::modules::platforms::{self, Rollout};
+use crate::tools::dependents::{Look, Operator};
 use crate::tools::image::ImageRef;
 use crate::tools::{posture, trial, work};
 
@@ -66,12 +67,7 @@ const LEAVES: usize = 5_000;
 const NOT_RENDERED: &str = "not rendered";
 const NO_BASELINE: &str = "no baseline from before the change exists to compare with";
 const UNCHECKED: &str = "so its rollout was not checked";
-const DEPENDENTS: [(&str, &str, &str, &str); 4] = [
-    ("cert-manager.io", "v1", "Certificate", "certificates"),
-    ("cert-manager.io", "v1", "Issuer", "issuers"),
-    ("external-secrets.io", "v1", "ExternalSecret", "externalsecrets"),
-    ("external-secrets.io", "v1", "SecretStore", "secretstores"),
-];
+const BEGAN_EARLIER: &str = "it began before the change was applied";
 
 pub async fn run(ctx: Arc<Context>) {
     Controller::new(ctx.api::<Verification>(), watcher::Config::default())
@@ -677,7 +673,7 @@ async fn record(ctx: &Context, policy: &RemediationPolicy, verification: &Verifi
         let leaves = Some(state.prints()).filter(|leaves| leaves.len() <= room).unwrap_or_default();
         let recent = pods.iter().filter_map(created).min().filter(|at| now - *at < soak_of(spec)).map(stamp);
         baseline.leaves.push(TemplateLeaves { workload: label.clone(), rendered: known.contains(&label), leaves, recent });
-        consumers.push(Consumer::new(&workload.namespace, &state.labels, &state.pod));
+        consumers.push(Consumer::new(workload, &state.labels, &state.pod));
         if let Some(schedule) = &state.cron {
             if let Some(job) = last_finished(&jobs_of(ctx, workload, schedule).await) {
                 let outcome = match signals::job_state(job) {
@@ -704,7 +700,7 @@ async fn record(ctx: &Context, policy: &RemediationPolicy, verification: &Verifi
             Err(error) => warn!(platform = platform.name(), error = %format!("{error:#}"), "the owners could not be checked"),
         }
     }
-    baseline.ready = ready_states(ctx, &consumers).await.into_iter().filter(|item| item.ready).map(|item| item.label).collect();
+    remember(&mut baseline, earlier, look(ctx, verification, &consumers, None).await, now);
     let mut events = Events::default();
     for hook in hooks(ctx, &consumers).await {
         let calls = signals::webhook_failures(&events.everywhere(ctx).await, &hook.name);
@@ -819,20 +815,17 @@ async fn new_errors(ctx: &Context, workloads: &[WorkloadRef], found: &[WorkloadF
     logs
 }
 
-async fn ready_states(ctx: &Context, consumers: &[Consumer]) -> Vec<Dependent> {
-    let mut states = Vec::new();
-    for (group, version, kind, plural) in DEPENDENTS {
-        let resource = ApiResource { group: group.into(), version: version.into(), api_version: format!("{group}/{version}"), kind: kind.into(), plural: plural.into() };
-        let namespaces: BTreeSet<&str> = consumers.iter().filter(|consumer| consumer.operates(group)).map(|consumer| consumer.namespace.as_str()).collect();
-        for namespace in namespaces {
-            let api: Api<DynamicObject> = Api::namespaced_with(ctx.client.clone(), namespace, &resource);
-            let Ok(list) = api.list(&ListParams::default()).await else {
-                continue;
-            };
-            states.extend(list.items.iter().filter_map(|item| serde_json::to_value(item).ok()).filter_map(|item| signals::dependent(&item, kind)));
-        }
-    }
-    states
+async fn look(ctx: &Context, verification: &Verification, consumers: &[Consumer], ready: Option<&[String]>) -> Look {
+    let operators: Vec<Operator> = consumers.iter().filter_map(|consumer| consumer.operator.clone()).collect();
+    let key = format!("{}/{}", verification.uid().unwrap_or_default(), verification.metadata.generation.unwrap_or_default());
+    ctx.dependents.look(&ctx.client, &key, &operators, ready).await
+}
+
+fn remember(baseline: &mut Baseline, earlier: Option<&Baseline>, look: Look, now: DateTime<Utc>) {
+    let recent = earlier.into_iter().flat_map(|earlier| earlier.unsteady.clone()).filter(|(_, at)| parse_time(at).is_some_and(|at| now - at <= RESTART_WINDOW));
+    let unready = look.states.iter().filter(|item| !item.ready).map(|item| (item.label.clone(), stamp(now)));
+    baseline.unsteady = recent.chain(unready).collect();
+    baseline.ready = look.states.into_iter().filter(|item| item.ready).map(|item| item.label).collect();
 }
 
 async fn hooks(ctx: &Context, consumers: &[Consumer]) -> Vec<signals::Hook> {
@@ -891,7 +884,7 @@ struct Facts {
     owners: Vec<(String, Rollout)>,
     involved: Option<(String, String)>,
     workloads: Vec<WorkloadFacts>,
-    dependents: Vec<String>,
+    dependents: Vec<Broken>,
     webhooks: Vec<String>,
     calls: BTreeMap<String, FailedCalls>,
     logs: Option<Logs>,
@@ -993,8 +986,9 @@ async fn observe(ctx: &Context, policy: &RemediationPolicy, verification: &Verif
         facts.workloads.push(found);
     }
     if live_since.is_some() {
-        let broken = ready_states(ctx, &consumers).await.into_iter().filter(|item| !item.ready && baseline.ready.contains(&item.label));
-        facts.dependents = broken.map(|item| format!("{} is no longer ready: {}", item.label, item.message)).collect();
+        let look = look(ctx, verification, &consumers, Some(&baseline.ready)).await;
+        facts.dependents = look.states.iter().filter_map(|item| signals::broken(item, &baseline, applied_at)).collect();
+        facts.notes.extend((!look.notes.is_empty()).then(|| format!("custom resources: {}", look.notes.join("; "))));
     }
     if live_since.is_some() && !baseline.webhooks.is_empty() {
         for hook in hooks(ctx, &consumers).await.into_iter().filter(|hook| baseline.webhooks.contains(&hook.name)) {
@@ -1041,7 +1035,7 @@ async fn inspect(
     let unknown = Baseline::default();
     let baseline = previous.baseline.as_ref().unwrap_or(&unknown);
     let applied_at = previous.applied_at.as_deref().and_then(parse_time);
-    let consumer = Some(Consumer::new(&workload.namespace, &state.labels, &state.pod));
+    let consumer = Some(Consumer::new(workload, &state.labels, &state.pod));
     let fields = checked_fields(&baseline.fields, &label);
     let images = &spec.expected_images;
     facts.missing = signals::missing(&state.pod, &fields);
@@ -1181,6 +1175,7 @@ struct Trouble<'a> {
     problem: String,
     last: DateTime<Utc>,
     workload: Option<&'a WorkloadFacts>,
+    lead: Option<(DateTime<Utc>, Option<String>)>,
 }
 
 fn named(items: &[String]) -> String {
@@ -1261,7 +1256,7 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
         let known: Vec<&str> = baseline.problems.iter().chain(failed_jobs).filter_map(|line| line.strip_prefix(&workload.label)?.strip_prefix(": ")).collect();
         let unproven = (!known.is_empty()).then(|| format!("{} was not known to be healthy before the change ({})", workload.label, known.join("; ")));
         let elsewhere = (touched && !workload.touches).then(|| format!("the change does not touch {}", workload.label));
-        let earlier = (!workload.touches && applied_at.is_some_and(|at| since < at)).then(|| "it began before the change was applied".to_string());
+        let earlier = (!workload.touches && applied_at.is_some_and(|at| since < at)).then(|| BEGAN_EARLIER.to_string());
         [no_baseline.clone(), unproven, foreign(workload), elsewhere, earlier].into_iter().flatten().next()
     };
     let mut rolled = applied;
@@ -1334,22 +1329,28 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
         let broke = |pod: &&PodFacts| pod.blocked || (soaking && pod.failing && (pod.restarts > 0 || status.restarts.contains_key(&pod.uid)));
         let failing: Vec<String> = pods().filter(broke).map(PodFacts::state).collect();
         let problem = if failing.is_empty() { String::new() } else { format!("not ready: {}", failing.join(", ")) };
-        troubles.push(Trouble { name: format!("{}{CONTAINERS}", workload.label), problem, last: now, workload: Some(workload) });
+        troubles.push(Trouble { name: format!("{}{CONTAINERS}", workload.label), problem, last: now, workload: Some(workload), lead: None });
         if soaking {
             let climbing: Vec<(&PodFacts, i32)> = pods().filter_map(|pod| Some((pod, pod.restarts - status.restarts.get(&pod.uid)?))).filter(|(_, count)| *count > 0).collect();
             let problem = climbing.iter().map(|(pod, count)| format!("{} restarted {}", pod.name, plural(usize::try_from(*count).unwrap_or_default(), "time", "times"))).collect::<Vec<_>>().join("; ");
             let last = climbing.iter().filter_map(|(pod, _)| pod.resumed).max().unwrap_or(now);
-            troubles.push(Trouble { name: format!("{} restarts", workload.label), problem, last, workload: Some(workload) });
+            troubles.push(Trouble { name: format!("{} restarts", workload.label), problem, last, workload: Some(workload), lead: None });
         }
         if let Some(JobFacts::Finished(job, JobState::Failed(reason))) = &workload.job {
             signals.push(Signal { name: format!("{} job", workload.label), detail: explained(&format!("Job {job} failed: {reason}"), &workload.events), doubt: doubt(workload, now) });
         }
     }
     if live.is_some() {
-        troubles.push(Trouble { name: DEPENDENTS_CHECK.into(), problem: facts.dependents.join("; "), last: now, workload: None });
+        let since = |item: &Broken| previous.unready.get(&item.label).and_then(|at| parse_time(at)).unwrap_or(now);
+        status.unready = facts.dependents.iter().map(|item| (item.label.clone(), stamp(since(item)))).collect();
+        let mut broken: Vec<&Broken> = facts.dependents.iter().collect();
+        broken.sort_by_key(|item| (item.doubt.is_some(), since(item)));
+        let problem = named(&broken.iter().map(|item| item.message.clone()).collect::<Vec<_>>());
+        let lead = broken.first().map(|item| (since(item), item.doubt.clone()));
+        troubles.push(Trouble { name: DEPENDENTS_CHECK.into(), problem, last: now, workload: None, lead });
     }
     if live.is_some() && !baseline.webhooks.is_empty() {
-        troubles.push(Trouble { name: WEBHOOKS_CHECK.into(), problem: facts.webhooks.join("; "), last: now, workload: None });
+        troubles.push(Trouble { name: WEBHOOKS_CHECK.into(), problem: facts.webhooks.join("; "), last: now, workload: None, lead: None });
         let mut problems = Vec::new();
         let mut last = None;
         for (webhook, calls) in &facts.calls {
@@ -1371,16 +1372,16 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
         let last = last.unwrap_or(now);
         let lasted = last - began(previous, CALLS_CHECK, last) >= SETTLED;
         let last = if lasted { now } else { last };
-        troubles.push(Trouble { name: CALLS_CHECK.into(), problem: problems.join("; "), last, workload: None });
+        troubles.push(Trouble { name: CALLS_CHECK.into(), problem: problems.join("; "), last, workload: None, lead: None });
     }
-    for Trouble { name, problem, last, workload } in troubles {
+    for Trouble { name, problem, last, workload, lead } in troubles {
         if problem.is_empty() {
             let healed = healed(previous, &name, now);
             notes.extend((!healed.is_empty()).then(|| format!("{name}: {healed}")));
             checks.push(check(name, true, healed));
             continue;
         }
-        let since = began(previous, &name, last);
+        let (since, own) = lead.unwrap_or_else(|| (began(previous, &name, last), None));
         let problem = stamped(&problem, since);
         checks.push(check(&name, false, &problem));
         if !applied {
@@ -1388,7 +1389,7 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
         }
         let detail = explained(&problem, workload.map_or(&[], |workload| &workload.events));
         if last - since.max(soaked_at) >= SETTLED {
-            let doubt = workload.map_or_else(|| no_baseline.clone().or(mixed.clone()), |workload| doubt(workload, since));
+            let doubt = workload.map_or_else(|| no_baseline.clone().or(mixed.clone()).or(own), |workload| doubt(workload, since));
             signals.push(Signal { name, detail, doubt });
         } else if !settled(last) {
             unsettled.push(format!("{name}: {problem}"));
@@ -1615,6 +1616,7 @@ mod tests {
     use crate::controllers::proposal::trials::{LABELS, MetadataChange, Pair};
     use crate::modules::forges::{Draft, Forge, PullRequestState};
     use crate::modules::sources::kubescape::tests::{serving, storage};
+    use crate::tools::dependents::tests::{Cluster, account, object};
     use crate::tools::repo::Files;
 
     const NAME: &str = "ghcr.io/gucio1200/patched/ghcr.io/home-operations/sonarr";
@@ -2544,7 +2546,8 @@ mod tests {
 
     fn dependents(broken: &[&str]) -> Facts {
         let mut found = applied(vec![live()]);
-        found.dependents = broken.iter().map(|name| format!("{name} is no longer ready: Issuing certificate as Secret does not exist")).collect();
+        let message = |name: &str| format!("{name} is no longer ready: Issuing certificate as Secret does not exist");
+        found.dependents = broken.iter().map(|name| Broken { label: name.to_string(), message: message(name), doubt: None }).collect();
         found
     }
 
@@ -2990,33 +2993,100 @@ mod tests {
         }
     }
 
+    async fn operated(cluster: &Cluster, later: impl Fn(i64)) -> VerificationStatus {
+        let (mut ctx, policy, _root) = stage(Vec::new(), Some(PullState::Open)).await;
+        (ctx.client, ctx.started) = (cluster.client().await, DateTime::default());
+        cluster.state().fixed.extend(cluster_with(&searxng_pod(977, "searxng:1"), Some(PodState::running(OLD_POD, at(-86400))), Vec::new(), "started"));
+        let Baseline { ready, unsteady, .. } = record(&ctx, &policy, &pending(), None, at(-300)).await;
+        cluster.state().fixed.extend(cluster_with(&hardened(), Some(PodState::running(NEW_POD, at(30))), Vec::new(), "started"));
+        let verification = Verification::new("searxng", VerificationSpec { merged_sha: "0748786".into(), ..pending().spec });
+        let mut status = started(Baseline { ready, unsteady, ..recorded(vec![user(1000)]) });
+        for minute in 1..=30 {
+            later(minute);
+            let facts = observe(&ctx, &policy, &verification, None, &status, minutes(minute)).await;
+            status = judge(&status, facts, &verification.spec, minutes(minute));
+            if status.phase.finished() {
+                break;
+            }
+        }
+        status
+    }
+
     #[tokio::test]
-    async fn an_external_secret_the_workload_only_reads_does_not_fail_the_change() {
-        let template = || {
-            let mut pod = hardened();
-            pod["containers"][0]["envFrom"] = json!([{"secretRef": {"name": "searxng"}}]);
-            pod
-        };
-        let external = |ready: &str, since: i64| {
-            json!({
-                "apiVersion": "external-secrets.io/v1",
-                "kind": "ExternalSecret",
-                "metadata": {"name": "searxng", "namespace": "selfhosted"},
-                "spec": {"secretStoreRef": {"kind": "ClusterSecretStore", "name": "onepassword-connect"}, "target": {"name": "searxng"}},
-                "status": {"conditions": [{"type": "Ready", "status": ready, "reason": "SecretSyncedError", "message": "could not get secret data from provider", "lastTransitionTime": stamp(at(since))}]}
-            })
-        };
-        let list = |items: Vec<Value>| json!({"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecretList", "metadata": {"resourceVersion": "1"}, "items": items});
-        let before = Baseline { ready: vec!["ExternalSecret selfhosted/searxng".into()], fields: vec![user(1000)], leaves: Vec::new(), ..recorded(Vec::new()) };
-        let verdict = replay(before, 20, |minute| {
-            let mut objects = cluster_with(&template(), Some(PodState::running(NEW_POD, at(30))), Vec::new(), "started");
-            let found = if minute < 4 { external("True", -3600) } else { external("False", 200) };
-            objects.push(("/apis/external-secrets.io/v1/namespaces/selfhosted/externalsecrets".into(), list(vec![found.clone()])));
-            objects.push(("/apis/external-secrets.io/v1/externalsecrets".into(), list(vec![found])));
-            objects
-        })
-        .await;
-        assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
+    async fn a_workload_answers_only_for_the_objects_whose_status_it_may_write() {
+        const GROUP: &str = "shop.example.io";
+        let hidden = format!("custom resources: not checked, because they may not be listed: workers of {GROUP}");
+        let cases = [
+            ("workers/status", true, VerificationPhase::Failed, 14, None),
+            ("workers", true, VerificationPhase::Passed, 11, None),
+            ("workers/status", false, VerificationPhase::Passed, 11, Some(hidden)),
+        ];
+        for (right, readable, phase, minute, note) in cases {
+            let cluster = Cluster::default();
+            cluster.kind(GROUP, "Worker", "Namespaced", "status");
+            cluster.grant(&account("selfhosted", "default"), None, GROUP, right, "patch");
+            if readable {
+                cluster.readable(GROUP);
+            }
+            let state = |web: &str| cluster.put("Worker", vec![object("shop", "web", web), object("data", "api", "True"), object("data", "worker", "False")]);
+            state("True");
+            let verdict = operated(&cluster, |minute| state(if minute < 5 { "True" } else { "False" })).await;
+            assert_eq!((verdict.phase, since_minute(&verdict)), (phase, minute), "{right} {readable}: {}", message(&verdict));
+            if phase == VerificationPhase::Failed {
+                assert_eq!(message(&verdict), "after the change: dependents: Worker shop/web is no longer ready: Checked: the last check (since 2026-12-13T22:55:00Z)");
+                assert_eq!(verdict.unready, BTreeMap::from([("Worker shop/web".to_string(), stamp(minutes(5)))]));
+            }
+            assert_eq!(verdict.evidence.iter().find(|line| line.starts_with("custom resources")), note.as_ref(), "{right} {readable}");
+            assert_eq!(cluster.asked("rules").len(), 2, "{right} {readable}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_baseline_remembers_for_an_hour_which_objects_were_not_ready() {
+        const GROUP: &str = "shop.example.io";
+        let cluster = Cluster::default();
+        cluster.kind(GROUP, "Worker", "Namespaced", "status");
+        cluster.readable(GROUP);
+        cluster.grant(&account("selfhosted", "default"), None, GROUP, "workers/status", "update");
+        let (mut ctx, policy, _root) = stage(Vec::new(), Some(PullState::Open)).await;
+        ctx.client = cluster.client().await;
+        cluster.state().fixed.extend(searxng_objects(OLD_POD, &searxng_pod(977, "searxng:1"), false));
+        let mut baseline: Option<Baseline> = None;
+        let mut seen = Vec::new();
+        for (minute, state) in [(0, "False"), (5, "True"), (10, "Unknown"), (15, "True"), (60, "True"), (65, "True")] {
+            cluster.put("Worker", vec![object("shop", "web", state), object("shop", "api", "True")]);
+            let recorded = record(&ctx, &policy, &pending(), baseline.as_ref(), minutes(minute)).await;
+            seen.push((recorded.ready.len(), recorded.unsteady.get("Worker shop/web").cloned()));
+            baseline = Some(recorded);
+        }
+        let first = Some(stamp(minutes(0)));
+        assert_eq!(seen, [(1, first.clone()), (2, first.clone()), (1, first.clone()), (2, first.clone()), (2, first), (2, None)]);
+    }
+
+    #[test]
+    fn objects_that_stop_being_ready_in_turns_do_not_fail_the_change() {
+        let turns = |until: i64| follow(watched(), |minute| if minute < until { dependents(&[if minute % 2 == 0 { "Worker shop/web" } else { "Worker shop/api" }]) } else { dependents(&[]) });
+        let verdict = turns(20);
+        assert_eq!((verdict.phase, since_minute(&verdict)), (VerificationPhase::Passed, 20), "{}", message(&verdict));
+        let verdict = turns(60);
+        assert_eq!(verdict.phase, VerificationPhase::Inconclusive, "{}", message(&verdict));
+        let verdict = follow(watched(), |minute| dependents(if minute % 2 == 0 { &["Worker shop/web", "Worker shop/api"] } else { &["Worker shop/web"] }));
+        assert_eq!((verdict.phase, since_minute(&verdict)), (VerificationPhase::Failed, 14), "{}", message(&verdict));
+    }
+
+    #[test]
+    fn an_object_with_another_possible_cause_never_fails_the_change_but_does_not_hide_one_without() {
+        let broken = |name: &str, doubt: Option<&str>| Broken { label: name.into(), message: format!("{name} is no longer ready"), doubt: doubt.map(String::from) };
+        let found = |items: Vec<Broken>| Facts { dependents: items, ..applied(vec![live()]) };
+        let doubted = || broken("Worker shop/api", Some("somebody changed it"));
+        let alone = follow(watched(), |_| found(vec![doubted()]));
+        let reason = "dependents: Worker shop/api is no longer ready (since 2026-12-13T22:51:00Z), but somebody changed it";
+        assert_eq!((alone.phase, message(&alone), since_minute(&alone)), (VerificationPhase::Inconclusive, reason, 14));
+        let both = follow(watched(), |minute| found(if minute < 6 { vec![doubted()] } else { vec![doubted(), broken("Worker shop/web", None)] }));
+        let reason = "after the change: dependents: Worker shop/web is no longer ready, Worker shop/api is no longer ready (since 2026-12-13T22:56:00Z)";
+        assert_eq!((both.phase, message(&both), since_minute(&both)), (VerificationPhase::Failed, reason, 14));
+        let healed = follow(watched(), |minute| found(if minute == 14 { vec![doubted(), broken("Worker shop/web", None)] } else { vec![doubted()] }));
+        assert_eq!((healed.phase, since_minute(&healed)), (VerificationPhase::Inconclusive, 15), "{}", message(&healed));
     }
 
     #[tokio::test]

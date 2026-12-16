@@ -111,19 +111,25 @@ rules:
     verbs:
       - list
   - apiGroups:
-      - cert-manager.io
+      - authorization.k8s.io
     resources:
-      - certificates
-      - issuers
+      - subjectaccessreviews
     verbs:
-      - list
+      - create
+  {{- with .Values.customResources.apiGroups }}
   - apiGroups:
-      - external-secrets.io
+      {{- range . }}
+      {{- if not (regexMatch "^[a-z0-9-]+([.][a-z0-9-]+)+$" .) }}
+      {{- fail (printf "customResources.apiGroups takes full names of API groups such as example.io, not %q" .) }}
+      {{- end }}
+      - {{ . }}
+      {{- end }}
     resources:
-      - externalsecrets
-      - secretstores
+      - "*"
     verbs:
+      - get
       - list
+  {{- end }}
   - apiGroups:
       - networking.k8s.io
     resources:
@@ -199,6 +205,37 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "remediator.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+{{- if .Values.customResources.viewerRoles }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "remediator.fullname" . }}-custom-resources
+  labels:
+    {{- include "remediator.labels" . | nindent 4 }}
+aggregationRule:
+  clusterRoleSelectors:
+    - matchLabels:
+        rbac.authorization.k8s.io/aggregate-to-view: "true"
+      matchExpressions:
+        - key: kubernetes.io/bootstrapping
+          operator: DoesNotExist
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "remediator.fullname" . }}-custom-resources
+  labels:
+    {{- include "remediator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "remediator.fullname" . }}-custom-resources
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "remediator.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- if .Values.exceptions.enabled }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

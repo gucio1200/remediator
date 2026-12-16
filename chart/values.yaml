@@ -19,6 +19,10 @@ extraEnv: []
 exceptions:
   enabled: false
 
+customResources:
+  viewerRoles: true
+  apiGroups: []
+
 trials:
   enabled: true
   admissionPolicy:
