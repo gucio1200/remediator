@@ -152,7 +152,7 @@ pub fn check_change(change: &ValueChange, option: &RemediationOption) -> anyhow:
         return offered(change, option);
     }
     let value = change.value.trim();
-    let (allowed, placement) = setting(&change.key).with_context(|| format!("{key} is not a security context or persistence setting the analyst may change"))?;
+    let (allowed, placement) = setting(&change.key).with_context(|| format!("{key} is not a security context setting the analyst may change"))?;
     ensure!(allowed.accepts(value), "{key} accepts only {}, not {}", allowed.describe(), clip(value, NAME_LIMIT));
     match placement {
         Placement::Fits => Ok(()),
@@ -177,12 +177,6 @@ enum Context {
 fn context(parts: &[(&str, &str)]) -> Option<Context> {
     let at = parts.iter().rposition(|(name, brackets)| *name == "securityContext" && brackets.is_empty())?;
     let before = &parts[..at];
-    match after_prefix(before, &["spec", "values"]).unwrap_or(before) {
-        [("controllers", ""), (_, ""), ("containers" | "initContainers", ""), (_, "")] => return Some(Context::Container),
-        [("controllers", ""), (_, ""), ("containers" | "initContainers", selector)] if !selector.is_empty() => return Some(Context::Container),
-        [("controllers", ""), (_, ""), ("pod", "")] | [("defaultPodOptions", "")] => return Some(Context::Pod),
-        _ => {}
-    }
     for pod in [["spec", "template", "spec"].as_slice(), ["spec", "jobTemplate", "spec", "template", "spec"].as_slice(), ["spec"].as_slice()] {
         let Some(rest) = after_prefix(before, pod) else {
             continue;
@@ -301,14 +295,6 @@ fn offered(change: &ValueChange, option: &RemediationOption) -> anyhow::Result<(
 fn setting(key: &str) -> Option<(Allowed, Placement)> {
     let parts: Vec<(&str, &str)> = key.split('.').map(|part| part.find('[').map_or((part, ""), |at| part.split_at(at))).collect();
     let names: Vec<&str> = parts.iter().map(|(name, _)| *name).collect();
-    let root = match names.as_slice() {
-        ["persistence", ..] => Some(0),
-        ["spec", "values", "persistence", ..] => Some(2),
-        _ => None,
-    };
-    if let Some(at) = root {
-        return parts[..=at].iter().all(|(_, brackets)| brackets.is_empty()).then(|| persistence(&parts[at + 1..])).flatten().map(|allowed| (allowed, Placement::Fits));
-    }
     let last = parts.last()?.1;
     let (allowed, container_only) = match names.as_slice() {
         [.., "securityContext", "allowPrivilegeEscalation" | "privileged"] => (Allowed::Exactly("false"), true),
@@ -454,11 +440,11 @@ fn system(policy: &RemediationPolicy) -> String {
         "- Weigh release notes and breaking changes, runtime facts, exposure and statefulness.".to_string(),
         "- Choose Wait when the fix is not released yet or the change is too risky now.".to_string(),
         format!("- Choose Exception only when no fix exists and runtime evidence shows the vulnerable packages are not loaded; then set exceptionDays to at most {days} and write a justification."),
-        format!("- Only an option with requiresAnalyst takes changes: propose concrete changes limited to that option's files, which must be location paths, at most {MAX_CHANGES} of them. key is a dot path such as spec.values.securityContext.runAsNonRoot, with [N] for a list item by position, [name=x] for the list item named x and a trailing [+] to append to a list. value is the new YAML value as text, at most {MAX_VALUE} characters. document is null unless the option's own changes name one. Every other option gets an empty changes list."),
+        format!("- Only an option with requiresAnalyst takes changes: propose concrete changes limited to that option's files, which must be location paths, at most {MAX_CHANGES} of them. key is a dot path such as spec.template.spec.securityContext.runAsNonRoot, with [N] for a list item by position, [name=x] for the list item named x and a trailing [+] to append to a list. value is the new YAML value as text, at most {MAX_VALUE} characters. document is null unless the option's own changes name one. Every other option gets an empty changes list."),
         "- When the chosen option lists its own changes and no allowedKeys, use only those changes and copy each one you keep with its file, document, key and value unchanged.".to_string(),
-        "- When the chosen option lists allowedKeys, a render of the chart proved that each of those keys controls a setting. Keep any of the option's own changes unchanged and add changes only below an allowed key, in its file and document: below a ContainerSecurityContext key allowPrivilegeEscalation false, privileged false, readOnlyRootFilesystem true, runAsNonRoot true, runAsUser and runAsGroup the key's runAsId, seccompProfile.type RuntimeDefault, capabilities.drop a list that contains ALL, capabilities.add [] and enabled true; below a PodSecurityContext key runAsNonRoot true, runAsUser, runAsGroup and fsGroup the key's runAsId, seccompProfile.type RuntimeDefault and enabled true; below a CommonSecurityContext key, which the chart copies into both the pod and its containers, the same without fsGroup; a PodField key itself false; below a Persistence key <name>.type emptyDir and the mount fields below; below a NetworkPolicy key enabled true. runAsId comes from the rendered runAsUser or the numeric USER of the image; a key without runAsId takes no runAsUser, runAsGroup or fsGroup, and the notes say why. Set readOnlyRootFilesystem, capabilities and seccompProfile only where the runtime facts and the notes show the workload does not need what they take away.".to_string(),
+        "- When the chosen option lists allowedKeys, a render of the chart proved that each of those keys controls a setting. Keep any of the option's own changes unchanged and add changes only below an allowed key, in its file and document: below a ContainerSecurityContext key allowPrivilegeEscalation false, privileged false, readOnlyRootFilesystem true, runAsNonRoot true, runAsUser and runAsGroup the key's runAsId, seccompProfile.type RuntimeDefault, capabilities.drop a list that contains ALL, capabilities.add [] and enabled true; below a PodSecurityContext key runAsNonRoot true, runAsUser, runAsGroup and fsGroup the key's runAsId, seccompProfile.type RuntimeDefault and enabled true; below a CommonSecurityContext key, which the chart copies into both the pod and its containers, the same without fsGroup; a PodField key itself false; below a Persistence key <name>.type emptyDir and, for <name>.globalMounts[N] or <name>.advancedMounts.<controller>.<container>[N], path an absolute path and readOnly true; below a NetworkPolicy key enabled true. runAsId comes from the rendered runAsUser or the numeric USER of the image; a key without runAsId takes no runAsUser, runAsGroup or fsGroup, and the notes say why. Set readOnlyRootFilesystem, capabilities and seccompProfile only where the runtime facts and the notes show the workload does not need what they take away.".to_string(),
         "- The notes of an option with allowedKeys name the settings that are still open. A setting they do not name is already in place or is the default, so never propose it, except a persistence or enabled change that an open setting needs. When every open setting is too risky to change now, choose Wait.".to_string(),
-        "- Otherwise change only these settings and only to these values: securityContext allowPrivilegeEscalation false, privileged false, readOnlyRootFilesystem true, runAsNonRoot true, capabilities.drop a list that contains ALL or one capability name appended with [+], capabilities.add [], seccompProfile.type RuntimeDefault; automountServiceAccountToken, hostNetwork, hostPID and hostIPC false; persistence.<name>.type emptyDir and, for globalMounts[N] or advancedMounts.<controller>.<container>[N] of a persistence entry, path an absolute path and readOnly true. Never set a whole mapping.".to_string(),
+        "- Otherwise change only these settings and only to these values: securityContext allowPrivilegeEscalation false, privileged false, readOnlyRootFilesystem true, runAsNonRoot true, capabilities.drop a list that contains ALL or one capability name appended with [+], capabilities.add [], seccompProfile.type RuntimeDefault; automountServiceAccountToken, hostNetwork, hostPID and hostIPC false. Never set a whole mapping.".to_string(),
         "- risk is how likely the change is to break the workload: Low, Medium or High.".to_string(),
         "- breakingChanges lists the breaking changes from the release notes that affect this target.".to_string(),
         "- summary is one short English sentence for a status column.".to_string(),
@@ -874,9 +860,9 @@ mod tests {
         assert_eq!(accepted.option, "bump-1.2.3");
         let mut hardening = decision("hardening", ActionKind::Hardening);
         hardening.changes = vec![
-            change("spec.values.controllers.app.containers.app.securityContext.readOnlyRootFilesystem"),
-            ValueChange { value: "ALL".into(), ..change("spec.values.controllers.app.containers[name=app].securityContext.capabilities.drop[+]") },
-            change("spec.values.persistence.tmp.globalMounts[0].readOnly"),
+            change("spec.template.spec.containers[name=app].securityContext.readOnlyRootFilesystem"),
+            ValueChange { value: "ALL".into(), ..change("spec.template.spec.containers[name=app].securityContext.capabilities.drop[+]") },
+            change("spec.template.spec.securityContext.runAsNonRoot"),
         ];
         assert_eq!(validate(hardening, &research, &policy()).unwrap().changes.len(), 3);
         let mut exception = decision("exception", ActionKind::Exception);
@@ -946,48 +932,44 @@ mod tests {
             validate(answer, &research, &policy).err().map(|error| format!("{error:#}"))
         };
         for (key, value) in [
-            ("spec.values.controllers.app.containers.app.securityContext.allowPrivilegeEscalation", "false"),
-            ("spec.values.controllers.app.containers.app.securityContext.privileged", "false"),
-            ("spec.values.controllers.app.containers.app.securityContext.readOnlyRootFilesystem", "true"),
-            ("spec.values.controllers.app.pod.securityContext.runAsNonRoot", "true"),
-            ("spec.values.controllers.app.containers.app.securityContext.capabilities.drop", "[ALL]"),
-            ("spec.values.controllers.app.containers.app.securityContext.capabilities.drop", "[NET_RAW, ALL]"),
+            ("spec.template.spec.containers[name=app].securityContext.allowPrivilegeEscalation", "false"),
+            ("spec.template.spec.containers[name=app].securityContext.privileged", "false"),
+            ("spec.template.spec.containers[name=app].securityContext.readOnlyRootFilesystem", "true"),
+            ("spec.template.spec.securityContext.runAsNonRoot", "true"),
+            ("spec.template.spec.containers[name=app].securityContext.capabilities.drop", "[ALL]"),
+            ("spec.template.spec.containers[name=app].securityContext.capabilities.drop", "[NET_RAW, ALL]"),
             ("spec.template.spec.containers[name=app].securityContext.capabilities.drop[+]", "NET_RAW"),
             ("spec.template.spec.containers[name=app].securityContext.capabilities.drop[0]", "ALL"),
             ("spec.template.spec.containers[name=app].securityContext.capabilities.add", "[]"),
-            ("spec.values.defaultPodOptions.securityContext.seccompProfile.type", "RuntimeDefault"),
-            ("spec.values.defaultPodOptions.automountServiceAccountToken", "false"),
+            ("spec.template.spec.securityContext.seccompProfile.type", "RuntimeDefault"),
+            ("spec.template.spec.automountServiceAccountToken", "false"),
             ("spec.template.spec.hostNetwork", "false"),
-            ("spec.values.persistence.tmp.type", "emptyDir"),
-            ("persistence.config.globalMounts[0].path", "/config"),
-            ("spec.values.persistence.config.globalMounts[1].readOnly", "true"),
-            ("spec.values.persistence.cache.advancedMounts.app.app[0].path", "/home/app/.cache"),
         ] {
             assert_eq!(error(key, value), None, "{key} = {value}");
         }
         for key in [
-            "spec.values.service.app.type",
-            "spec.values.persistence",
-            "spec.values.persistence.tmp",
-            "spec.values.persistence.host.hostPath",
-            "spec.values.persistence.tmp.globalMounts[+]",
-            "spec.values.controllers.persistence.tmp.type",
-            "spec.values.controllers.app.containers.app.securityContext",
-            "spec.values.controllers.app.containers.app.securityContext.capabilities",
-            "spec.values.controllers.app.containers.app.securityContext.capabilities.add[+]",
-            "spec.values.controllers.app.containers.app.securityContext.seLinuxOptions.type",
-            "spec.values.controllers.app.containers.app.securityContext.seccompProfile.localhostProfile",
-            "spec.values.controllers.app.containers.app.args[+]",
-            "spec.values.controllers.app.containers.app.image.tag",
-            "spec.values.ingress.app.annotations.add",
+            "spec.type",
+            "persistence.tmp.type",
+            "spec.values.persistence.tmp.type",
+            "spec.values.persistence.tmp.globalMounts[0].readOnly",
+            "spec.template.spec.volumes[name=tmp].emptyDir",
+            "spec.template.spec.volumes[name=host].hostPath.path",
+            "spec.template.spec.containers[name=app].securityContext",
+            "spec.template.spec.containers[name=app].securityContext.capabilities",
+            "spec.template.spec.containers[name=app].securityContext.capabilities.add[+]",
+            "spec.template.spec.containers[name=app].securityContext.seLinuxOptions.type",
+            "spec.template.spec.containers[name=app].securityContext.seccompProfile.localhostProfile",
+            "spec.template.spec.containers[name=app].args[+]",
+            "spec.template.spec.containers[name=app].image",
+            "metadata.annotations.add",
         ] {
-            assert!(error(key, "false").is_some_and(|text| text.contains("is not a security context or persistence setting")), "{key}");
+            assert!(error(key, "false").is_some_and(|text| text.contains("is not a security context setting")), "{key}");
         }
         for (key, value) in [
             ("spec.values.securityContext.allowPrivilegeEscalation", "true"),
             ("spec.values.securityContext.allowPrivilegeEscalation", "\"false\""),
             ("spec.values.securityContext.runAsNonRoot", "false"),
-            ("spec.values.controllers.app.pod.securityContext.runAsUser", "568"),
+            ("spec.template.spec.securityContext.runAsUser", "568"),
             ("spec.template.spec.securityContext.runAsGroup", "2147483647"),
             ("spec.values.securityContext.runAsUser", "0"),
             ("spec.values.securityContext.runAsUser", "007"),
@@ -1002,12 +984,6 @@ mod tests {
             ("spec.values.securityContext.seccompProfile.type", "Localhost"),
             ("spec.values.automountServiceAccountToken", "true"),
             ("spec.values.hostPID", "true"),
-            ("spec.values.persistence.tmp.type", "hostPath"),
-            ("spec.values.persistence.tmp.globalMounts[0].path", "/"),
-            ("spec.values.persistence.tmp.globalMounts[0].path", "/proc/sys"),
-            ("spec.values.persistence.tmp.globalMounts[0].path", "/data/../etc"),
-            ("spec.values.persistence.tmp.globalMounts[0].path", "data"),
-            ("spec.values.persistence.tmp.globalMounts[0].readOnly", "false"),
         ] {
             assert!(error(key, value).is_some_and(|text| text.contains(" accepts only ")), "{key} = {value}");
         }
@@ -1015,7 +991,7 @@ mod tests {
         assert!(unsafe_value.is_some_and(|text| text.contains("is not safe to publish: it has CVE id CVE-2099-0001")));
         let address = error("spec.values.securityContext.runAsUser", "192.0.2.10");
         assert!(address.is_some_and(|text| text.contains("the IP address 192.0.2.10")));
-        let unsafe_key = error("spec.values.persistence.CVE-2099-0001.type", "emptyDir");
+        let unsafe_key = error("spec.values.CVE-2099-0001.securityContext.runAsNonRoot", "true");
         assert!(unsafe_key.is_some_and(|text| text.contains("is not safe to publish: it has CVE id CVE-2099-0001")));
     }
 
@@ -1057,6 +1033,9 @@ mod tests {
             ("spec.values.serviceAccount.automountServiceAccountToken", "false"),
             ("spec.values.networkPolicy.enabled", "true"),
             ("spec.values.persistence.tmp.type", "emptyDir"),
+            ("spec.values.persistence.config.globalMounts[0].path", "/config"),
+            ("spec.values.persistence.config.globalMounts[1].readOnly", "true"),
+            ("spec.values.persistence.cache.advancedMounts.app.app[0].path", "/home/app/.cache"),
         ] {
             assert_eq!(check(key, value), None, "{key} = {value}");
         }
@@ -1071,6 +1050,12 @@ mod tests {
             ("spec.values.serviceAccount.automountServiceAccountToken", "true"),
             ("spec.values.networkPolicy.enabled", "false"),
             ("spec.values.loki.podSecurityContext.seccompProfile.type", "Unconfined"),
+            ("spec.values.persistence.tmp.type", "hostPath"),
+            ("spec.values.persistence.tmp.globalMounts[0].path", "/"),
+            ("spec.values.persistence.tmp.globalMounts[0].path", "/proc/sys"),
+            ("spec.values.persistence.tmp.globalMounts[0].path", "/data/../etc"),
+            ("spec.values.persistence.tmp.globalMounts[0].path", "data"),
+            ("spec.values.persistence.tmp.globalMounts[0].readOnly", "false"),
         ] {
             assert!(check(key, value).is_some_and(|text| text.contains(" accepts only ")), "{key} = {value}");
         }
@@ -1083,7 +1068,10 @@ mod tests {
             "spec.values.sidecar.securityContext.seccompProfile.type",
             "spec.values.networkPolicy.egress.enabled",
             "spec.values.serviceAccount.automountServiceAccountToken.extra",
+            "spec.values.persistence",
+            "spec.values.persistence.tmp",
             "spec.values.persistence.host.hostPath",
+            "spec.values.persistence.tmp.globalMounts[+]",
             "spec.values.loki.image.tag",
         ] {
             assert!(check(key, "false").is_some_and(|text| text.contains("is not a security context or persistence setting")), "{key}");
@@ -1143,14 +1131,14 @@ mod tests {
             assert!(check(key, value).is_some_and(|text| text.contains(" accepts only 65532")), "{key} = {value}");
         }
         let free = option("hardening", ActionKind::Hardening, true, 2);
-        let error = check_change(&ValueChange { value: "568".into(), ..change("spec.values.controllers.app.pod.securityContext.runAsUser") }, &free).unwrap_err();
+        let error = check_change(&ValueChange { value: "568".into(), ..change("spec.template.spec.securityContext.runAsUser") }, &free).unwrap_err();
         assert!(format!("{error:#}").contains("the evidence gives none"), "{error:#}");
     }
 
     #[test]
     fn privileged_false_is_dropped_where_nothing_runs_privileged() {
         let answer = |fields: &[(&str, &str)]| Decision {
-            changes: fields.iter().map(|(field, value)| ValueChange { value: (*value).into(), ..change(&format!("spec.values.controllers.app.containers.app.securityContext.{field}")) }).collect(),
+            changes: fields.iter().map(|(field, value)| ValueChange { value: (*value).into(), ..change(&format!("spec.template.spec.containers[name=app].securityContext.{field}")) }).collect(),
             ..decision("hardening", ActionKind::Hardening)
         };
         for (privileged, kept) in [(Some(false), false), (Some(true), true), (None, true)] {
@@ -1174,9 +1162,10 @@ mod tests {
             validate(answer, &research, &policy).is_ok()
         };
         let raising = [
-            ("spec.values.controllers.app.containers.app.securityContext.privileged", "true"),
-            ("spec.values.controllers.app.containers.app.securityContext", "{privileged: true, runAsUser: 0}"),
+            ("spec.template.spec.containers[name=app].securityContext.privileged", "true"),
+            ("spec.template.spec.containers[name=app].securityContext", "{privileged: true, runAsUser: 0}"),
             ("spec.template.spec.containers[name=app].securityContext.capabilities.add[+]", "SYS_ADMIN"),
+            ("spec.template.spec.volumes[name=host].hostPath.path", "/"),
             ("spec.values.persistence.host.type", "hostPath"),
             ("spec.values.persistence.host.hostPath", "/"),
         ];
@@ -1208,22 +1197,19 @@ mod tests {
         let free = option("hardening", ActionKind::Hardening, true, 2);
         let check = |key: &str, value: &str| check_change(&ValueChange { value: value.into(), ..change(key) }, &free).err().map(|error| format!("{error:#}"));
         for (key, value) in [
-            ("spec.values.controllers.app.containers.app.securityContext.allowPrivilegeEscalation", "false"),
-            ("controllers.app.initContainers.init.securityContext.readOnlyRootFilesystem", "true"),
+            ("spec.template.spec.containers[name=app].securityContext.allowPrivilegeEscalation", "false"),
+            ("spec.template.spec.initContainers[name=init].securityContext.readOnlyRootFilesystem", "true"),
             ("spec.template.spec.containers[name=app].securityContext.privileged", "false"),
             ("spec.jobTemplate.spec.template.spec.containers[0].securityContext.capabilities.drop", "[ALL]"),
             ("spec.containers[name=app].securityContext.allowPrivilegeEscalation", "false"),
-            ("spec.values.controllers.app.pod.securityContext.seccompProfile.type", "RuntimeDefault"),
             ("spec.template.spec.securityContext.runAsNonRoot", "true"),
             ("spec.values.securityContext.seccompProfile.type", "RuntimeDefault"),
-            ("spec.values.controllers.app.containers[name=app].securityContext.readOnlyRootFilesystem", "true"),
         ] {
             assert_eq!(check(key, value), None, "{key}");
         }
         for key in [
-            "spec.values.controllers.app.pod.securityContext.allowPrivilegeEscalation",
             "spec.template.spec.securityContext.allowPrivilegeEscalation",
-            "spec.values.defaultPodOptions.securityContext.privileged",
+            "spec.jobTemplate.spec.template.spec.securityContext.privileged",
         ] {
             assert_eq!(check(key, "false"), Some(format!("{key} sets a field that only a container security context has, but the key is a pod security context")));
         }
@@ -1231,6 +1217,8 @@ mod tests {
             ("spec.values.securityContext.allowPrivilegeEscalation", "false"),
             ("spec.values.securityContext.capabilities.drop", "[ALL]"),
             ("spec.values.operator.securityContext.readOnlyRootFilesystem", "true"),
+            ("spec.values.controllers.app.containers.app.securityContext.privileged", "false"),
+            ("spec.values.controllers.app.containers[name=app].securityContext.privileged", "false"),
             ("spec.template.spec.containers.securityContext.privileged", "false"),
         ] {
             assert_eq!(
@@ -1243,7 +1231,7 @@ mod tests {
     #[test]
     fn checked_changes_can_be_rechecked_without_research() {
         let free = option("hardening", ActionKind::Hardening, true, 2);
-        let good = ValueChange { value: "false".into(), ..change("spec.values.controllers.app.containers.app.securityContext.privileged") };
+        let good = ValueChange { value: "false".into(), ..change("spec.template.spec.containers[name=app].securityContext.privileged") };
         assert!(check_change(&good, &free).is_ok());
         let raised = ValueChange { value: "true".into(), ..good.clone() };
         assert!(check_change(&raised, &free).is_err());
