@@ -2005,7 +2005,7 @@ fn flatten_leaves(prefix: &str, value: Option<&Value>, leaves: &mut BTreeMap<Str
 mod tests {
     use super::*;
     use crate::api::RemediationOption;
-    use crate::modules::analysts::prompt;
+    use crate::modules::analysts::prompt::tests as prompt;
     use crate::modules::forges::{Merged, MergedFile};
     use crate::modules::platforms::flux::flux_release;
 
@@ -2672,7 +2672,7 @@ mod tests {
         let option = super::super::audit_options("cert-manager", &found).into_iter().find(|option| !option.requires_analyst).expect("a deterministic option");
         assert_eq!(option.id, "harden:corrected-ids");
         assert!(option.notes.contains(&"Sets webhook.containerSecurityContext.runAsGroup from 1000 to 65532, the id its evidence gives, as a correction of PR #5077".to_string()), "{:?}", option.notes);
-        let (title, body) = super::super::preview("cert-manager", &option).expect("the correction renders");
+        let (title, body) = super::super::preview("cert-manager", &option, &Default::default()).expect("the correction renders");
         assert_eq!(title, "Correct the run-as ids of cert-manager");
         assert!(body.starts_with("Issue:\n- PR #5077 set run-as ids for cert-manager that differ from the ids its evidence gives\n\nSolution:\n- Set `"), "{body}");
         assert!(body.ends_with("to `65532` as a correction of PR #5077"), "{body}");
@@ -2933,7 +2933,7 @@ mod tests {
         let patch = document.pointer("/spec/postRenderers/0/kustomize/patches/0/patch").and_then(Value::as_str).expect("the patch is a string");
         assert!(serde_json::from_str::<Value>(patch).is_ok(), "{patch}");
         let option = super::super::audit_options("plain", &found).into_iter().find(|option| !option.requires_analyst).expect("a deterministic option");
-        let (title, body) = super::super::preview("plain", &option).expect("the proposal renders");
+        let (title, body) = super::super::preview("plain", &option, &Default::default()).expect("the proposal renders");
         assert_eq!(title, "Harden the Helm values of plain");
         assert!(body.contains("- Patch Deployment `plain` with a post-renderer that sets"), "{body}");
         assert!(!body.contains("postRenderers"), "{body}");

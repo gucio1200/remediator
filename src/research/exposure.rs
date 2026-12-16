@@ -3,12 +3,15 @@ use std::collections::BTreeMap;
 use anyhow::{Context as _, Result};
 use k8s_openapi::api::core::v1::Service;
 use k8s_openapi::api::networking::v1::Ingress;
+use kube::Client;
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams};
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::{optional, workload};
 use crate::api::WorkloadRef;
 use crate::context::Context;
+use crate::tools::sanitize::Hosts;
 
 #[derive(Default)]
 pub struct Neighbourhood {
@@ -41,6 +44,31 @@ struct Reference {
 
 fn http_routes() -> ApiResource {
     ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk("gateway.networking.k8s.io", "v1", "HTTPRoute"), "httproutes")
+}
+
+pub async fn hosts(client: &Client) -> Result<Hosts> {
+    let everything = ListParams::default();
+    let services = Api::<Service>::all(client.clone()).list_metadata(&everything).await.context("list Services")?;
+    let ingresses = Api::<Ingress>::all(client.clone()).list(&everything).await.context("list Ingresses")?;
+    let routes = match Api::<DynamicObject>::all_with(client.clone(), &http_routes()).list(&everything).await {
+        Err(kube::Error::Api(status)) if status.is_not_found() => Vec::new(),
+        listed => listed.context("list HTTPRoutes")?.items,
+    };
+    let services = services.iter().map(|service| format!("{}.{}", service.metadata.name.as_deref().unwrap_or_default(), service.metadata.namespace.as_deref().unwrap_or_default()));
+    Ok(services.chain(ingresses.iter().flat_map(ingress_hosts)).chain(routes.iter().flat_map(route_hosts)).collect())
+}
+
+fn ingress_hosts(ingress: &Ingress) -> Vec<String> {
+    let Some(spec) = ingress.spec.as_ref() else {
+        return Vec::new();
+    };
+    let rules = spec.rules.iter().flatten().filter_map(|rule| rule.host.clone());
+    rules.chain(spec.tls.iter().flatten().flat_map(|tls| tls.hosts.iter().flatten().cloned())).collect()
+}
+
+fn route_hosts(route: &DynamicObject) -> Vec<String> {
+    let hostnames = route.data["spec"]["hostnames"].as_array();
+    hostnames.into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()
 }
 
 pub async fn neighbourhood(ctx: &Context, namespace: &str) -> Result<Neighbourhood> {
@@ -133,7 +161,10 @@ fn ingress_line(namespace: &str, ingress: &Ingress) -> String {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::StatusCode;
+
     use super::*;
+    use crate::modules::sources::kubescape::tests::storage;
     use serde_json::json;
 
     fn service(name: &str, selector: serde_json::Value, kind: Option<&str>, cluster_ip: Option<&str>) -> Service {
@@ -197,6 +228,47 @@ mod tests {
                 "Ingress media/sonarr (class nginx)",
             ]
         );
+    }
+
+    const SERVICES: &str = "/api/v1/services";
+    const INGRESSES: &str = "/apis/networking.k8s.io/v1/ingresses";
+    const ROUTES: &str = "/apis/gateway.networking.k8s.io/v1/httproutes";
+
+    fn listed(items: Value) -> (StatusCode, Value) {
+        (StatusCode::OK, json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": items}))
+    }
+
+    async fn read(answers: &[(&str, &(StatusCode, Value))]) -> Result<Hosts> {
+        let (client, _) = storage(answers.iter().map(|(path, (status, body))| (*path, *status, body.clone())).collect()).await;
+        hosts(&client).await
+    }
+
+    #[tokio::test]
+    async fn the_hostnames_of_the_cluster_come_from_services_ingresses_and_routes() {
+        let services = listed(json!([{"metadata": {"name": "web", "namespace": "shop"}}, {"metadata": {"name": "data", "namespace": "shop"}}]));
+        let ingresses = listed(json!([
+            {"metadata": {"name": "web", "namespace": "shop"}, "spec": {"rules": [{"host": "shop.example.org"}, {}], "tls": [{"hosts": ["cart.example.org"]}, {}]}},
+            {"metadata": {"name": "fallback", "namespace": "shop"}}
+        ]));
+        let routes = listed(json!([
+            {"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute", "metadata": {"name": "api", "namespace": "shop"}, "spec": {"hostnames": ["api.example.org", "*.apps.example.org"]}},
+            {"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute", "metadata": {"name": "any", "namespace": "shop"}, "spec": {}}
+        ]));
+        let found = read(&[(SERVICES, &services), (INGRESSES, &ingresses), (ROUTES, &routes)]).await.unwrap();
+        let expected = ["web.shop", "data.shop", "shop.example.org", "cart.example.org", "api.example.org", "*.apps.example.org"];
+        assert_eq!(found, expected.into_iter().collect());
+        let without_routes = read(&[(SERVICES, &services), (INGRESSES, &ingresses)]).await.unwrap();
+        assert_eq!(without_routes, expected.into_iter().take(4).collect());
+    }
+
+    #[tokio::test]
+    async fn hostnames_that_may_not_be_read_are_an_error() {
+        let refused = (StatusCode::FORBIDDEN, json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure", "reason": "Forbidden", "message": "no", "code": 403}));
+        let none = listed(json!([]));
+        for (services, ingresses, routes, kind) in [(&refused, &none, &none, "Services"), (&none, &refused, &none, "Ingresses"), (&none, &none, &refused, "HTTPRoutes")] {
+            let error = read(&[(SERVICES, services), (INGRESSES, ingresses), (ROUTES, routes)]).await.unwrap_err();
+            assert_eq!(error.to_string(), format!("list {kind}"));
+        }
     }
 
     #[test]

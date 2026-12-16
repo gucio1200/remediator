@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::LazyLock;
 
@@ -12,7 +13,7 @@ const SECURITY_TOPICS: &str = r"issues?|bugs?|flaws?|fix(?:es)?|patch(?:es)?|upd
 const ATTACKS: &str = r"zero[\s-]?days?|0[\s-]?days?|remote[\s-]+code|arbitrary[\s-]+code|code[\s-]+execution|(?:code|command|sql)[\s-]+injection|privilege[\s-]+escalation|escalation[\s-]+of[\s-]+privileges?|denial[\s-]+of[\s-]+service|(?:buffer|heap)[\s-]+overflow|use[\s-]+after[\s-]+free|(?:path|directory)[\s-]+traversal|information[\s-]+disclosure|memory[\s-]+corruption|attack[\s-]+surface|attackers?|unpatched|(?:more|excess(?:ive)?|extra|unneeded|unnecessary)[\s-]+privileges?|over[\s-]?privileged|fixed[\s-]+versions?|rce|xss|csrf|ssrf|xxe|sqli|cvss\w*|epss\w*|cwe[^A-Za-z0-9]{0,3}\d+";
 const ADVISORY_PREFIXES: &str = r"go|rustsec|pysec|alas\d*|alba|alsa|rlsa|rhsa|rhba|rhea|elsa|cesa|oesa|phsa|suse-su|suse-ru|opensuse-su|mgasa|osv|gsd|mal|snyk|bdsa|prisma|euvd|hsec|jlsec|jvndb|cnvd|cnnvd|bdu";
 const NOTICE_PREFIXES: &str = "dsa|dla|dtsa|ela|usn";
-const INTERNAL_SUFFIXES: &str = r"svc|cluster\.local|localdomain|localhost|local|lan|internal|intranet|corp|home\.arpa|home-automation|home|monitoring|observability|kube-system|kube-public|flux-system|cert-manager|networking|databases?|downloads|rook-ceph|ingress-nginx|istio-system|argocd|longhorn-system|metallb-system|external-secrets|kyverno|kubescape|volsync-system|openebs";
+const INTERNAL_SUFFIXES: [&str; 11] = [".svc", ".cluster.local", ".localdomain", ".localhost", ".local", ".lan", ".internal", ".intranet", ".corp", ".home", ".home.arpa"];
 const DASHES: [char; 13] =
     ['\u{02D7}', '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}', '\u{2043}', '\u{2212}', '\u{2796}', '\u{FE58}', '\u{FE63}', '\u{FF0D}'];
 const LOOKALIKES: [(char, char); 53] = [
@@ -97,9 +98,8 @@ static PHRASES: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 static IPV4: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d{1,3}(?:\.\d{1,3}){3}\b").unwrap());
-static HOSTNAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"(?i)\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.(?:{INTERNAL_SUFFIXES})\b")).unwrap()
-});
+static HOSTNAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+\b").unwrap());
 static TOKENS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     vec![
         (Regex::new(r"\bgh[pousr]_[A-Za-z0-9]{20,}").unwrap(), "a GitHub token"),
@@ -124,7 +124,28 @@ static KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+|\[[0-9]+\]|\[[A-Za-z0-9_-]+=[A-Za-z0-9_-]+\])*(?:\[\+\])?$").unwrap()
 });
 
-pub fn public_text(text: &str) -> Vec<String> {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Hosts(HashSet<String>);
+
+impl<T: AsRef<str>> FromIterator<T> for Hosts {
+    fn from_iter<I: IntoIterator<Item = T>>(names: I) -> Hosts {
+        Hosts(names.into_iter().map(|name| name.as_ref().trim_start_matches('*').to_ascii_lowercase()).filter(|name| name.contains('.')).collect())
+    }
+}
+
+impl Hosts {
+    fn include(&self, host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        let service = host.split_once(".svc.").map_or("", |(service, _)| service);
+        endings(&host).any(|ending| INTERNAL_SUFFIXES.contains(&ending)) || endings(&host).chain(endings(service)).any(|ending| self.0.contains(ending))
+    }
+}
+
+fn endings(host: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(0).chain(host.match_indices('.').flat_map(|(dot, _)| [dot, dot + 1])).map(|start| &host[start..])
+}
+
+pub fn public_text(text: &str, hosts: &Hosts) -> Vec<String> {
     let text = normalize(text);
     let text = text.as_str();
     let counts = severity_counts(text);
@@ -137,7 +158,7 @@ pub fn public_text(text: &str) -> Vec<String> {
     found.extend(phrases(text, &counts));
     found.extend(ipv4(text));
     found.extend(ipv6(text));
-    found.extend(hostnames(text));
+    found.extend(hostnames(text, hosts));
     found.extend(secrets(text));
     unique(found)
 }
@@ -254,10 +275,10 @@ fn ipv6(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn hostnames(text: &str) -> Vec<String> {
+fn hostnames(text: &str, hosts: &Hosts) -> Vec<String> {
     HOSTNAME
         .find_iter(text)
-        .filter(|item| !continues_as_name(&text[item.end()..]))
+        .filter(|item| !continues_as_name(&text[item.end()..]) && hosts.include(item.as_str()))
         .map(|item| format!("the internal hostname {}", item.as_str()))
         .collect()
 }
@@ -288,6 +309,10 @@ fn unique(items: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn public_text(text: &str) -> Vec<String> {
+        super::public_text(text, &Hosts::default())
+    }
 
     #[test]
     fn clean_pull_request_text_passes() {
@@ -401,8 +426,58 @@ mod tests {
         assert_eq!(public_text("Use nas.lan."), vec!["the internal hostname nas.lan"]);
         assert_eq!(public_text("router.home.arpa"), vec!["the internal hostname router.home.arpa"]);
         assert_eq!(public_text("api.corp.internal"), vec!["the internal hostname api.corp.internal"]);
-        assert_eq!(public_text("postgres.database:5432"), vec!["the internal hostname postgres.database"]);
         assert!(public_text("999.1.1.1 and std::net").is_empty());
+    }
+
+    #[test]
+    fn names_of_the_cluster_are_internal_hostnames() {
+        let hosts: Hosts = ["web.shop", "data.Shop", "shop.example.org", "*.apps.example.net"].into_iter().collect();
+        let cases = [
+            ("talks to web.shop", "web.shop"),
+            ("talks to web.shop.", "web.shop"),
+            ("http://web.shop:8080/login", "web.shop"),
+            ("user@Web.SHOP", "Web.SHOP"),
+            ("data-0.data.shop:5432", "data-0.data.shop"),
+            ("web.shop.svc.cluster.local", "web.shop.svc.cluster.local"),
+            ("web.shop.svc.prod.example", "web.shop.svc.prod.example"),
+            ("we\u{200B}b.sh\u{043E}p", "web.shop"),
+            ("https://shop.example.org/cart", "shop.example.org"),
+            ("api.shop.example.org", "api.shop.example.org"),
+            ("one.apps.example.net", "one.apps.example.net"),
+            ("a.b.apps.example.net", "a.b.apps.example.net"),
+        ];
+        for (text, host) in cases {
+            assert_eq!(super::public_text(text, &hosts), vec![format!("the internal hostname {host}")], "{text}");
+            let known = host.ends_with(".local");
+            assert_eq!(public_text(text).is_empty(), !known, "{text}");
+        }
+    }
+
+    #[test]
+    fn text_next_to_the_names_of_the_cluster_passes() {
+        let hosts: Hosts = ["web.shop", "shop.example.org", "*.apps.example.net", "web", "*"].into_iter().collect();
+        for text in [
+            "Update web to 1.2.3",
+            "the web shop",
+            "Set `spec.values.web` to `true`",
+            "Set `web.shop.port` to `80`",
+            "web.shop.yaml and web.shop-front",
+            "myweb.shop",
+            "example.org and www.example.org",
+            "myshop.example.org",
+            "apps.example.net",
+        ] {
+            assert_eq!(super::public_text(text, &hosts), Vec::<String>::new(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_namespace_named_like_a_public_domain_does_not_make_its_sites_internal() {
+        let hosts: Hosts = ["web.io", "api.com", "data.dev"].into_iter().collect();
+        for text in ["docker.io/library/alpine", "https://github.com/example/web", "registry.k8s.io/pause:3.10", "https://pkg.dev/x", "www.example.com"] {
+            assert_eq!(super::public_text(text, &hosts), Vec::<String>::new(), "{text}");
+        }
+        assert_eq!(super::public_text("docs.web.io", &hosts), vec!["the internal hostname docs.web.io"]);
     }
 
     #[test]
@@ -418,7 +493,6 @@ mod tests {
             "fixes CVE\u{200B}-2099-0001",
             "fixes CVE 2099 0001",
             "talks to nas.home",
-            "talks to grafana.monitoring",
         ]
         .into_iter()
         .filter(|text| public_text(text).is_empty())

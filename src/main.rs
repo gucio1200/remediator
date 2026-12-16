@@ -129,6 +129,10 @@ async fn audit(args: &[String]) -> Result<()> {
         Some(client) => hardening::api_server_addresses(client).await.ok(),
         None => None,
     };
+    let hosts = match &client {
+        Some(client) => research::exposure::hosts(client).await?,
+        None => tools::sanitize::Hosts::default(),
+    };
     let forge = match option("--github") {
         Some(repository) => {
             let (owner, name) = repository.split_once('/').context("--github takes OWNER/NAME")?;
@@ -217,7 +221,7 @@ async fn audit(args: &[String]) -> Result<()> {
         for remediation in hardening::audit_options(name, &found) {
             println!("option    {} rank={} analyst={} changes={} allowed={}", remediation.id, remediation.rank, remediation.requires_analyst, remediation.changes.len(), remediation.allowed_keys.len());
             if !remediation.requires_analyst {
-                match hardening::preview(name, &remediation) {
+                match hardening::preview(name, &remediation, &hosts) {
                     Ok((title, body)) => println!("title     {title}\n{body}"),
                     Err(error) => println!("refused   {error:#}"),
                 }

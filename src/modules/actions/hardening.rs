@@ -21,8 +21,9 @@ use crate::modules::platforms::flux;
 use crate::research::runtime;
 use crate::tools::posture::{self, Check, DEFAULT_CAPABILITIES};
 use crate::tools::repo::Files;
+use crate::tools::sanitize::{self, Hosts};
 use crate::tools::trial::volumes::listed;
-use crate::tools::{sanitize, trial, yamledit};
+use crate::tools::{trial, yamledit};
 
 pub mod audit;
 pub mod ladder;
@@ -109,7 +110,8 @@ impl ActionModule for Hardening {
             (None, Some(workload)) => (workload.name.as_str(), !option.allowed_keys.is_empty() || option.changes.iter().any(|change| change.key == audit::POST_RENDERERS)),
             (None, None) => return Err(anyhow!("the remediation has no workload target")),
         };
-        let strict = if release { release_rendered(name, option, decision)? } else { rendered(name, option, decision)? };
+        let hosts = input.ctx.hosts().await?;
+        let strict = if release { release_rendered(name, option, decision, &hosts)? } else { rendered(name, option, decision, &hosts)? };
         let describe = |changes: &[ValueChange]| if release { release_body(name, changes, &option.changes) } else { body(name, changes) };
         Ok(laddered(strict, &input.snapshot.files, describe))
     }
@@ -327,12 +329,12 @@ pub fn audit_options(name: &str, found: &audit::Audit) -> Vec<RemediationOption>
     options
 }
 
-pub fn preview(name: &str, option: &RemediationOption) -> anyhow::Result<(String, String)> {
-    let rendered = release_rendered(name, option, None)?;
+pub fn preview(name: &str, option: &RemediationOption, hosts: &Hosts) -> anyhow::Result<(String, String)> {
+    let rendered = release_rendered(name, option, None, hosts)?;
     Ok((rendered.title, rendered.body))
 }
 
-fn release_rendered(name: &str, option: &RemediationOption, decision: Option<&Decision>) -> anyhow::Result<Rendered> {
+fn release_rendered(name: &str, option: &RemediationOption, decision: Option<&Decision>, hosts: &Hosts) -> anyhow::Result<Rendered> {
     let changes = if option.requires_analyst {
         decision.ok_or_else(|| anyhow!("option {} needs an analyst decision", option.id))?.changes.clone()
     } else {
@@ -343,7 +345,7 @@ fn release_rendered(name: &str, option: &RemediationOption, decision: Option<&De
         anyhow::bail!("the value for {} is a placeholder", change.key);
     }
     for change in &changes {
-        prompt::check_change(change, option)?;
+        prompt::check_change(change, option, hosts)?;
     }
     ensure!(sanitize::name(name), "the name {} cannot be published", prompt::clip(name, 80));
     let title = if changes.iter().all(|change| correction(change, &option.changes).is_some()) {
@@ -435,7 +437,7 @@ pub async fn api_server_addresses(client: &kube::Client) -> anyhow::Result<Vec<S
     Ok(addresses)
 }
 
-fn rendered(workload: &str, option: &RemediationOption, decision: Option<&Decision>) -> anyhow::Result<Rendered> {
+fn rendered(workload: &str, option: &RemediationOption, decision: Option<&Decision>, hosts: &Hosts) -> anyhow::Result<Rendered> {
     let changes = if option.requires_analyst {
         decision.ok_or_else(|| anyhow!("option {} needs an analyst decision", option.id))?.changes.clone()
     } else {
@@ -446,7 +448,7 @@ fn rendered(workload: &str, option: &RemediationOption, decision: Option<&Decisi
         anyhow::bail!("the value for {} is a placeholder", change.key);
     }
     for change in &changes {
-        prompt::check_change(change, option)?;
+        prompt::check_change(change, option, hosts)?;
     }
     ensure!(sanitize::name(workload), "the workload name {} cannot be published", prompt::clip(workload, 80));
     Ok(Rendered { title: format!("{WORKLOAD_TITLE}{workload}"), body: body(workload, &changes)?, changes, ..Rendered::default() })
@@ -1456,6 +1458,10 @@ mod tests {
     use super::*;
     use crate::api::{ChartRef, FindingSpec, ObjectRef, WorkloadFacts};
 
+    fn rendered(workload: &str, option: &RemediationOption, decision: Option<&Decision>) -> anyhow::Result<Rendered> {
+        super::rendered(workload, option, decision, &Hosts::default())
+    }
+
     const RELEASE_PATH: &str = "k8s/apps/default/web/app/helmrelease.yaml";
     const MANIFEST_PATH: &str = "k8s/apps/default/web/app/deployment.yaml";
     const PREFIX: &str = "spec.values.controllers.web";
@@ -1934,7 +1940,7 @@ spec:
             text,
             "Issue:\n- web has security context settings to update\n\nSolution:\n- Set `allowPrivilegeEscalation` to `false` and set `readOnlyRootFilesystem` to `true`\n- Add `NET_RAW` to `capabilities.drop` and set `runAsUser` to `568`\n- Set `persistence.tmp.type` to `emptyDir`"
         );
-        assert!(sanitize::public_text(&text).is_empty(), "{:?}", sanitize::public_text(&text));
+        assert_eq!(sanitize::public_text(&text, &Hosts::default()), Vec::<String>::new());
         assert!(body("web", &[change(&container_key("app", "runAsUser"), "1`2")]).is_err());
     }
 
@@ -1963,10 +1969,10 @@ spec:
             "Issue:\n- cert-manager leaves pod and container settings unset that its chart can tighten\n\nSolution:\n- Set `containerSecurityContext.runAsGroup` to `65532`\n- Set `webhook.containerSecurityContext.runAsGroup` to `1000`"
         );
         let option = RemediationOption { id: "harden:corrected-ids".into(), action: ActionKind::Hardening, changes: vec![webhook.clone(), cainjector.clone()], ..RemediationOption::default() };
-        let (title, _) = preview("cert-manager", &option).unwrap();
+        let (title, _) = preview("cert-manager", &option, &Hosts::default()).unwrap();
         assert_eq!(title, "Correct the run-as ids of cert-manager");
         let option = RemediationOption { changes: offered, ..option };
-        let (title, _) = preview("cert-manager", &option).unwrap();
+        let (title, _) = preview("cert-manager", &option, &Hosts::default()).unwrap();
         assert_eq!(title, "Harden the Helm values of cert-manager");
         assert_eq!(option_ids([Check::ReadOnlyRoot], true), "read-only-root+corrected-ids");
         assert_eq!(option_ids([], true), "corrected-ids");

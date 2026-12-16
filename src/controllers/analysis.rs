@@ -82,6 +82,7 @@ async fn analyze(ctx: &Context, analysis: &Analysis) -> anyhow::Result<Action> {
         Input::Broken(message) => return finish(ctx, analysis, failure(message)).await,
     };
     let policy = ctx.policy().await?;
+    ctx.ready_to_publish().await?;
     let options = prompt::options(&research);
     if options.is_empty() {
         return finish(ctx, analysis, failure("The research offers no option to choose from")).await;
@@ -165,6 +166,7 @@ async fn consult(
 }
 
 async fn ask(ctx: &Context, asked: &Asked<'_>, request: &Request, research: &Research, policy: &RemediationPolicy) -> anyhow::Result<Answer> {
+    let hosts = ctx.hosts().await?;
     let (model, reply, elapsed) = match analysts::build(ctx, asked.analyst).await {
         Ok(analyst) => {
             info!(analyst = analyst.name(), "asking the analyst");
@@ -178,7 +180,7 @@ async fn ask(ctx: &Context, asked: &Asked<'_>, request: &Request, research: &Res
     };
     let (reply, result) = match reply {
         Ok(reply) => {
-            let result: anyhow::Result<Decision> = prompt::parse(&reply.text).and_then(|decision| prompt::validate(decision, research, policy));
+            let result: anyhow::Result<Decision> = prompt::parse(&reply.text).and_then(|decision| prompt::validate(decision, research, policy, &hosts));
             (Some(reply), result)
         }
         Err(error) => (None, Err(error)),

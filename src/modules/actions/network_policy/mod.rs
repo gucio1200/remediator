@@ -422,7 +422,7 @@ mod tests {
             output.body,
             "Issue:\n- web has a network policy to add\n\nSolution:\n- Add a network policy for web from its observed traffic\n- List it in kustomization.yaml\n- Rules that named IP ranges keep only their ports"
         );
-        assert!(crate::tools::sanitize::public_text(&output.body).is_empty());
+        assert!(crate::tools::sanitize::public_text(&output.body, &Default::default()).is_empty());
         assert!(rendered("Web <b>", DIRECTORY, &repo, build_policy("web", None, generated())).is_err());
         assert_eq!(output.files.len(), 1);
         assert_eq!(output.files[0].path, "k8s/apps/default/web/app/networkpolicy.yaml");
