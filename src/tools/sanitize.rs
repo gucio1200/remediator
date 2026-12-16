@@ -129,7 +129,8 @@ pub struct Hosts(HashSet<String>);
 
 impl<T: AsRef<str>> FromIterator<T> for Hosts {
     fn from_iter<I: IntoIterator<Item = T>>(names: I) -> Hosts {
-        Hosts(names.into_iter().map(|name| name.as_ref().trim_start_matches('*').to_ascii_lowercase()).filter(|name| name.contains('.')).collect())
+        let covered = |name: T| ["*", "*."].map(|wildcard| name.as_ref().trim_start_matches(wildcard).to_ascii_lowercase());
+        Hosts(names.into_iter().flat_map(covered).filter(|name| name.contains('.')).collect())
     }
 }
 
@@ -431,7 +432,7 @@ mod tests {
 
     #[test]
     fn names_of_the_cluster_are_internal_hostnames() {
-        let hosts: Hosts = ["web.shop", "data.Shop", "shop.example.org", "*.apps.example.net"].into_iter().collect();
+        let hosts: Hosts = ["web.shop", "data.Shop", "shop.example.org", "*.apps.example.net", "*.shopnet"].into_iter().collect();
         let cases = [
             ("talks to web.shop", "web.shop"),
             ("talks to web.shop.", "web.shop"),
@@ -445,6 +446,8 @@ mod tests {
             ("api.shop.example.org", "api.shop.example.org"),
             ("one.apps.example.net", "one.apps.example.net"),
             ("a.b.apps.example.net", "a.b.apps.example.net"),
+            ("https://apps.example.net/", "apps.example.net"),
+            ("cart.shopnet", "cart.shopnet"),
         ];
         for (text, host) in cases {
             assert_eq!(super::public_text(text, &hosts), vec![format!("the internal hostname {host}")], "{text}");
@@ -455,7 +458,7 @@ mod tests {
 
     #[test]
     fn text_next_to_the_names_of_the_cluster_passes() {
-        let hosts: Hosts = ["web.shop", "shop.example.org", "*.apps.example.net", "web", "*"].into_iter().collect();
+        let hosts: Hosts = ["web.shop", "shop.example.org", "*.apps.example.net", "*.shopnet", "web", "*"].into_iter().collect();
         for text in [
             "Update web to 1.2.3",
             "the web shop",
@@ -465,7 +468,8 @@ mod tests {
             "myweb.shop",
             "example.org and www.example.org",
             "myshop.example.org",
-            "apps.example.net",
+            "myapps.example.net and example.net",
+            "one.myshopnet",
         ] {
             assert_eq!(super::public_text(text, &hosts), Vec::<String>::new(), "{text}");
         }

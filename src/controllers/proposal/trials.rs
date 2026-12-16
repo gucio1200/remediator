@@ -485,6 +485,17 @@ mod tests {
     }
 
     #[test]
+    fn notes_never_name_a_host_of_the_cluster() {
+        let hosts: Hosts = ["data.shop"].into_iter().collect();
+        let result = TrialResult { start_only: Some(vec!["data.shop".into()]), ..untested("app", &["fsGroup"], &["data.shop"]) };
+        let expected = [
+            "not tested: whether a container can still use its volume with the new `fsGroup`",
+            "the trial only covered the start of a container, because the current version did not open its port there",
+        ];
+        assert_eq!(super::notes(&[result], "strict", &hosts), expected);
+    }
+
+    #[test]
     fn notes_say_when_the_trial_only_covered_the_start() {
         let started = |names: &[&str]| TrialResult { start_only: Some(names.iter().map(|name| name.to_string()).collect()), ..result("a", TrialPhase::Passed, "") };
         let cases = [

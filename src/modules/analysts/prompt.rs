@@ -1249,6 +1249,21 @@ pub mod tests {
     }
 
     #[test]
+    fn changes_that_name_a_host_of_the_cluster_are_refused() {
+        let hosts: Hosts = ["web.shop"].into_iter().collect();
+        let cases = [
+            ("spec.values.host", "web.shop:8080", "the value for spec.values.host is not safe to publish: it has the internal hostname web.shop"),
+            ("spec.values.web.shop", "true", "spec.values.web.shop is not safe to publish: it has the internal hostname spec.values.web.shop"),
+        ];
+        for (key, value, refusal) in cases {
+            let change = ValueChange { value: value.into(), ..change(key) };
+            let offering = RemediationOption { changes: vec![change.clone()], ..option("hardening", ActionKind::Hardening, true, 2) };
+            assert!(check_change(&change, &offering).is_ok(), "{key}");
+            assert_eq!(super::check_change(&change, &offering, &hosts).unwrap_err().to_string(), refusal);
+        }
+    }
+
+    #[test]
     fn checked_changes_can_be_rechecked_without_research() {
         let free = option("hardening", ActionKind::Hardening, true, 2);
         let good = ValueChange { value: "false".into(), ..change("spec.values.controllers.app.containers.app.securityContext.privileged") };

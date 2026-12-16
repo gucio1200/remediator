@@ -1835,6 +1835,8 @@ pub(super) mod tests {
         );
         assert_eq!(shared_note(&paths(&["spec.values.app.internal"])).as_deref(), Some("a value shared through a YAML anchor is now overridden locally"));
         assert_eq!(shared_note(&paths(&["a", "\"b.c/d\""])).as_deref(), Some("values shared through a YAML anchor are now overridden locally"));
+        let hosts: Hosts = ["web.shop"].into_iter().collect();
+        assert_eq!(super::shared_note(&paths(&["web.shop"]), &hosts).as_deref(), Some("a value shared through a YAML anchor is now overridden locally"));
         assert_eq!(noted("Solution:\n- Set it", "a value shared through a YAML anchor is now overridden locally"), "Solution:\n- Set it\n- A value shared through a YAML anchor is now overridden locally");
         assert_eq!(noted("Solution:\n- Set it\n", "a second line"), "Solution:\n- Set it\n- A second line\n");
     }

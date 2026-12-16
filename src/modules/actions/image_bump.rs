@@ -739,6 +739,8 @@ pub(super) mod tests {
         assert_eq!(release_notes(&releases, "1.2"), Some("https://example.org/release-1.2"));
         assert_eq!(release_notes(&releases, "1.2.3"), None);
         assert_eq!(release_notes(&releases, "1.27.30"), None);
+        let hosts: Hosts = ["example.org"].into_iter().collect();
+        assert_eq!(super::release_notes(&releases, "2.0.0", &hosts), None);
         let unsafe_notes = vec![
             ReleaseNote { tag: "v3.0.0".into(), url: "https://example.org/v3.0.0?ref=@octocat".into(), ..ReleaseNote::default() },
             ReleaseNote { tag: "v3.1.0".into(), url: "https://git.home/app/v3.1.0".into(), ..ReleaseNote::default() },

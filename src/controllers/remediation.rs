@@ -2750,7 +2750,7 @@ mod tests {
         assert!(held.message.as_deref().is_some_and(|message| message.starts_with("Retrying in 5 minutes: nothing can be published before the hostnames of the cluster are known")), "{held:?}");
         assert!(forge.proposed.lock().unwrap().is_empty());
 
-        with_hosts(&ctx, Some(["sonarr.media"].into_iter().collect())).await;
+        with_hosts(&ctx, Some(["web.shop"].into_iter().collect())).await;
         case.report(ProposalStatus { retry_at: None, ..held });
         proposal::step(&ctx, &case.proposal()).await.unwrap();
         assert_eq!(case.proposal().status.unwrap_or_default().phase, ProposalPhase::Draft);
