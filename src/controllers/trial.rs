@@ -152,7 +152,7 @@ async fn volumes_for(ctx: &Context, trial: &Trial, pod: &PodSpec) -> Result<(BTr
             }
             Plan::Copy(claim) => {
                 let copied = match claims.get_opt(&claim).await {
-                    Ok(Some(found)) => volumes::copy(&name, &found, spec.cephfs_clone_limit_gi),
+                    Ok(Some(found)) => volumes::copy(&name, &found, spec.copy_limit_gi, &spec.storage_class_copy_limits_gi),
                     Ok(None) => Err(format!("the claim {claim} does not exist")),
                     Err(kube::Error::Api(response)) if response.is_forbidden() => Err(format!("the claim {claim} cannot be read")),
                     Err(error) => return Err(error).with_context(|| format!("read claim {claim}")),
@@ -466,7 +466,8 @@ mod tests {
                 timeout_seconds: 300,
                 ready_seconds: 30,
                 copy_volumes: true,
-                cephfs_clone_limit_gi: 10,
+                copy_limit_gi: 10,
+                storage_class_copy_limits_gi: BTreeMap::new(),
             };
             let mut trial = Trial::new(TRIAL, spec);
             trial.metadata.finalizers = Some(vec![FINALIZER.into()]);

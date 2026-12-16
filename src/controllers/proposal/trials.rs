@@ -200,7 +200,8 @@ pub fn trial_name(proposal: &Proposal, spec: &TrialSpec) -> String {
         spec.timeout_seconds,
         spec.ready_seconds,
         spec.copy_volumes,
-        spec.cephfs_clone_limit_gi,
+        spec.copy_limit_gi,
+        spec.storage_class_copy_limits_gi,
         CHECKS
     ]);
     let digest = Sha256::digest(serde_json::to_vec(&content).unwrap_or_default());
@@ -220,7 +221,8 @@ pub fn trial_object(proposal: &Proposal, settings: &TrialSettings, copies: bool,
         timeout_seconds: settings.timeout_seconds,
         ready_seconds: settings.ready_seconds,
         copy_volumes: copies,
-        cephfs_clone_limit_gi: settings.cephfs_clone_limit_gi,
+        copy_limit_gi: settings.copy_limit_gi,
+        storage_class_copy_limits_gi: settings.storage_class_copy_limits_gi.clone(),
     };
     let mut metadata = child_meta(proposal, &trial_name(proposal, &spec));
     metadata.finalizers = Some(vec![FINALIZER.to_string()]);
@@ -523,9 +525,13 @@ mod tests {
         let other = Pair { candidate: json!({"a": 2}), ..pair.clone() };
         assert_ne!(trial_object(&proposal, &settings, true, "keep-startup-caps", other).name_any(), name);
         assert_ne!(trial_object(&proposal, &settings, false, "keep-startup-caps", pair.clone()).name_any(), name);
-        let smaller = TrialSettings { cephfs_clone_limit_gi: 1, ..TrialSettings::default() };
+        let smaller = TrialSettings { copy_limit_gi: 1, ..TrialSettings::default() };
         assert_ne!(trial_object(&proposal, &smaller, true, "keep-startup-caps", pair.clone()).name_any(), name);
-        assert_eq!((trial.spec.copy_volumes, trial.spec.cephfs_clone_limit_gi), (true, 10));
+        let larger = TrialSettings { storage_class_copy_limits_gi: BTreeMap::from([("block".to_string(), 50)]), ..TrialSettings::default() };
+        let exception = trial_object(&proposal, &larger, true, "keep-startup-caps", pair.clone());
+        assert_ne!(exception.name_any(), name);
+        assert_eq!(exception.spec.storage_class_copy_limits_gi, larger.storage_class_copy_limits_gi);
+        assert_eq!((trial.spec.copy_volumes, trial.spec.copy_limit_gi), (true, 10));
         proposal.metadata.uid = Some("uid-2".into());
         assert_ne!(trial_object(&proposal, &settings, true, "keep-startup-caps", pair).name_any(), name);
         assert_eq!(trial.metadata.finalizers, Some(vec![FINALIZER.to_string()]));

@@ -370,13 +370,13 @@ spec:
                 type: object
               trial:
                 default:
-                  cephfsCloneLimitGi: 10
+                  copyLimitGi: 10
                   enabled: true
                   maxConcurrent: 1
                   readySeconds: 30
                   timeoutSeconds: 300
                 properties:
-                  cephfsCloneLimitGi:
+                  copyLimitGi:
                     default: 10
                     minimum: 0.0
                     type: integer
@@ -391,6 +391,11 @@ spec:
                     default: 30
                     minimum: 0.0
                     type: integer
+                  storageClassCopyLimitsGi:
+                    additionalProperties:
+                      minimum: 0.0
+                      type: integer
+                    type: object
                   timeoutSeconds:
                     default: 300
                     minimum: 0.0
@@ -2266,13 +2271,13 @@ spec:
               candidatePod:
                 type: object
                 x-kubernetes-preserve-unknown-fields: true
-              cephfsCloneLimitGi:
-                default: 0
-                minimum: 0.0
-                type: integer
               controlPod:
                 type: object
                 x-kubernetes-preserve-unknown-fields: true
+              copyLimitGi:
+                default: 0
+                minimum: 0.0
+                type: integer
               copyVolumes:
                 default: false
                 type: boolean
@@ -2283,6 +2288,11 @@ spec:
                 type: integer
               remediation:
                 type: string
+              storageClassCopyLimitsGi:
+                additionalProperties:
+                  minimum: 0.0
+                  type: integer
+                type: object
               timeoutSeconds:
                 minimum: 0.0
                 type: integer
