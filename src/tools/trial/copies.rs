@@ -103,7 +103,7 @@ fn note(event: &Event) -> &str {
     event.note.as_deref().unwrap_or_default()
 }
 
-fn newest<'a>(events: &'a [Event], wanted: impl Fn(&Event) -> bool) -> Option<&'a Event> {
+fn newest(events: &[Event], wanted: impl Fn(&Event) -> bool) -> Option<&Event> {
     events.iter().filter(|event| wanted(event)).max_by_key(|event| (last(event), reason(event) == FAILED))
 }
 

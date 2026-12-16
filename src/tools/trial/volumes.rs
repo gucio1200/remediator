@@ -56,11 +56,9 @@ fn backing(volume: &Volume) -> Option<Persistent> {
 pub fn persistent(spec: &PodSpec, workload: &WorkloadRef) -> BTreeMap<String, Persistent> {
     let declared: BTreeSet<&str> = spec.volumes.iter().flatten().map(|volume| volume.name.as_str()).collect();
     let mut found: BTreeMap<String, Persistent> = spec.volumes.iter().flatten().filter_map(|volume| Some((volume.name.clone(), backing(volume)?))).collect();
-    if workload.kind == "StatefulSet" {
-        for mount in containers(spec).flat_map(|container| container.volume_mounts.iter().flatten()).filter(|mount| !declared.contains(mount.name.as_str())) {
-            let claim = format!("{}-{}-0", mount.name, workload.name);
-            found.insert(mount.name.clone(), Persistent { backing: Backing::Claim(claim), read_only: false });
-        }
+    for mount in containers(spec).flat_map(|container| container.volume_mounts.iter().flatten()).filter(|mount| !declared.contains(mount.name.as_str())) {
+        let claim = format!("{}-{}-0", mount.name, workload.name);
+        found.insert(mount.name.clone(), Persistent { backing: Backing::Claim(claim), read_only: false });
     }
     found
 }
@@ -416,8 +414,9 @@ pub mod tests {
                 {"name": "work", "ephemeral": {"volumeClaimTemplate": {"spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}}}}
             ]
         }));
-        assert_eq!(shown(&plan(&mixed, &workload("StatefulSet"), true)), ["disk: skip -: a trial cannot copy iscsi volumes", "shared: copy shared", "state: copy state-music-0"]);
-        assert_eq!(shown(&plan(&mixed, &workload("Deployment"), true)), ["disk: skip -: a trial cannot copy iscsi volumes", "shared: copy shared"]);
+        for kind in ["StatefulSet", "Database"] {
+            assert_eq!(shown(&plan(&mixed, &workload(kind), true)), ["disk: skip -: a trial cannot copy iscsi volumes", "shared: copy shared", "state: copy state-music-0"]);
+        }
     }
 
     const DRIVER: &str = "block.csi.example.com";

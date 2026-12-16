@@ -796,10 +796,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_volume_that_is_no_copy_never_counts_as_one() {
-        let existing = |volume: &mut Value| volume["metadata"]["annotations"] = json!({"pv.kubernetes.io/bound-by-controller": "yes"});
-        let unmarked = |volume: &mut Value| volume["spec"]["csi"]["volumeAttributes"] = json!({});
-        let changes: [(&str, &dyn Fn(&mut Value)); 2] = [("existed before", &existing), ("not make the volume", &unmarked)];
-        for (reason, change) in changes {
+        let existing: fn(&mut Value) = |volume| volume["metadata"]["annotations"] = json!({"pv.kubernetes.io/bound-by-controller": "yes"});
+        let unmarked: fn(&mut Value) = |volume| volume["spec"]["csi"]["volumeAttributes"] = json!({});
+        for (reason, change) in [("existed before", existing), ("not make the volume", unmarked)] {
             let case = Case::new(DRIVER, strict()).await;
             case.step().await;
             case.report(Role::Control, true);
