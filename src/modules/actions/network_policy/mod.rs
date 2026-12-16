@@ -10,12 +10,12 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, LabelSelecto
 use kube::api::{Api, ApiResource, DynamicObject, GetParams, GroupVersionKind, ListParams};
 use serde_json::Value;
 
-use super::hardening::live_workload;
 use super::{ActionModule, Input, Rendered};
 use crate::api::{ActionKind, Decision, FileChange, Location, RemediationOption, ValueChange, WorkloadRef};
 use crate::context::Context;
 use crate::tools::repo::Files;
 use crate::tools::sanitize;
+use crate::tools::workload::{self, Live, View};
 
 const POLICY_FILE: &str = "networkpolicy.yaml";
 const KUSTOMIZATION: &str = "kustomization.yaml";
@@ -45,10 +45,13 @@ impl ActionModule for NetworkPolicy {
         let Some(spec) = observed_spec(input.ctx, workload).await? else {
             return Ok(Vec::new());
         };
-        let Some(object) = live_workload(input.ctx, workload).await? else {
+        let Live::Found(object) = workload::live(&input.ctx.client, workload).await? else {
             return Ok(Vec::new());
         };
-        if selected(input.ctx, workload, &pod_labels(&object, &workload.kind)).await? {
+        let Some(view) = View::of(&object) else {
+            return Ok(Vec::new());
+        };
+        if selected(input.ctx, workload, &view.labels()).await? {
             return Ok(Vec::new());
         }
         let built = build_policy(&workload.name, None, spec);
@@ -180,15 +183,6 @@ async fn capped(body: impl AsyncRead + Unpin, limit: usize) -> std::io::Result<O
     let mut read = Vec::new();
     body.take(limit as u64 + 1).read_to_end(&mut read).await?;
     Ok((read.len() <= limit).then_some(read))
-}
-
-fn pod_labels(object: &DynamicObject, kind: &str) -> BTreeMap<String, String> {
-    let labels = match kind {
-        "Pod" => return object.metadata.labels.clone().unwrap_or_default(),
-        "CronJob" => object.data.pointer("/spec/jobTemplate/spec/template/metadata/labels"),
-        _ => object.data.pointer("/spec/template/metadata/labels"),
-    };
-    labels.and_then(|labels| serde_json::from_value(labels.clone()).ok()).unwrap_or_default()
 }
 
 async fn selected(ctx: &Context, workload: &WorkloadRef, labels: &BTreeMap<String, String>) -> anyhow::Result<bool> {
@@ -470,19 +464,6 @@ mod tests {
         assert_eq!(capped(&profile[..], profile.len() - 1).await.unwrap(), None);
         let oversized = vec![b' '; MAX_PROFILE_BYTES + 1];
         assert_eq!(capped(&oversized[..], MAX_PROFILE_BYTES).await.unwrap(), None);
-    }
-
-    #[test]
-    fn reads_pod_labels_by_kind() {
-        let object = |data: Value| DynamicObject { types: None, metadata: ObjectMeta::default(), data };
-        let deployment = object(json!({"spec": {"template": {"metadata": {"labels": {"app": "web"}}}}}));
-        assert_eq!(pod_labels(&deployment, "Deployment"), labels(&[("app", "web")]));
-        let cron = object(json!({"spec": {"jobTemplate": {"spec": {"template": {"metadata": {"labels": {"app": "job"}}}}}}}));
-        assert_eq!(pod_labels(&cron, "CronJob"), labels(&[("app", "job")]));
-        let mut pod = object(json!({}));
-        pod.metadata.labels = Some(labels(&[("app", "pod")]));
-        assert_eq!(pod_labels(&pod, "Pod"), labels(&[("app", "pod")]));
-        assert!(pod_labels(&object(json!({})), "Deployment").is_empty());
     }
 
     #[test]

@@ -2,17 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
+use crate::tools::workload::{Builtin, PodPath, View};
 use crate::tools::yamledit;
 
-pub const WORKLOAD_KINDS: [(&str, &str); 7] = [
-    ("Deployment", "apps/v1"),
-    ("StatefulSet", "apps/v1"),
-    ("DaemonSet", "apps/v1"),
-    ("ReplicaSet", "apps/v1"),
-    ("Job", "batch/v1"),
-    ("CronJob", "batch/v1"),
-    ("Pod", "v1"),
-];
 pub const RUNTIME_DEFAULT: &str = "RuntimeDefault";
 const CONTAINER_LISTS: [&str; 2] = ["initContainers", "containers"];
 const HOST_NAMESPACES: [&str; 3] = ["hostNetwork", "hostPID", "hostIPC"];
@@ -50,6 +42,7 @@ pub struct Workload {
     pub api_version: String,
     pub kind: String,
     pub name: String,
+    pub path: PodPath,
     pub pod: Value,
 }
 
@@ -171,14 +164,6 @@ impl Check {
     }
 }
 
-pub fn pod_path(kind: &str) -> &'static [&'static str] {
-    match kind {
-        "CronJob" => &["spec", "jobTemplate", "spec", "template", "spec"],
-        "Pod" => &["spec"],
-        _ => &["spec", "template", "spec"],
-    }
-}
-
 pub fn documents(manifests: &str) -> Vec<Value> {
     let parsed = serde_saphyr::from_multiple::<Value>(manifests)
         .unwrap_or_else(|_| yamledit::documents(manifests).into_iter().filter_map(|document| serde_saphyr::from_str(document).ok()).collect());
@@ -203,12 +188,11 @@ pub fn service_accounts(documents: &[Value]) -> BTreeMap<String, bool> {
 
 impl Workload {
     pub fn from_document(document: &Value) -> Option<Workload> {
+        let view = View::of(document)?;
         let kind = document.get("kind")?.as_str()?;
-        let (_, default_version) = WORKLOAD_KINDS.iter().find(|(known, _)| *known == kind)?;
         let name = document.pointer("/metadata/name")?.as_str()?;
-        let pod = pod_path(kind).iter().try_fold(document, |node, step| node.get(step))?;
-        let api_version = document.get("apiVersion").and_then(Value::as_str).unwrap_or(default_version);
-        Some(Workload { api_version: api_version.to_string(), kind: kind.to_string(), name: name.to_string(), pod: pod.clone() })
+        let api_version = document.get("apiVersion").and_then(Value::as_str).or_else(|| Some(Builtin::named(kind)?.api_version))?;
+        Some(Workload { api_version: api_version.to_string(), kind: kind.to_string(), name: name.to_string(), path: view.path, pod: view.pod.clone() })
     }
 
     pub fn key(&self) -> String {
@@ -216,7 +200,7 @@ impl Workload {
     }
 
     pub fn pod_key(&self) -> String {
-        pod_path(&self.kind).join(".")
+        self.path.join(".")
     }
 
     pub fn containers(&self) -> Vec<Container<'_>> {

@@ -18,6 +18,7 @@ use crate::tools::engine::PATCHED_SUFFIX;
 use crate::tools::image::ImageRef;
 use crate::tools::scan::Report;
 use crate::tools::work;
+use crate::tools::workload::{self, BUILTIN, Builtin};
 
 const SOURCE: &str = "kubescape";
 const GROUP: &str = "spdx.softwarecomposition.kubescape.io";
@@ -42,16 +43,6 @@ const KIND: &str = "kubescape.io/workload-kind";
 const NAME: &str = "kubescape.io/workload-name";
 const NAMESPACE: &str = "kubescape.io/workload-namespace";
 const CONTAINER: &str = "kubescape.io/workload-container-name";
-const WORKLOAD_KINDS: [(&str, &str); 8] = [
-    ("Deployment", "apps/v1"),
-    ("StatefulSet", "apps/v1"),
-    ("DaemonSet", "apps/v1"),
-    ("ReplicaSet", "apps/v1"),
-    ("Job", "batch/v1"),
-    ("CronJob", "batch/v1"),
-    ("Pod", "v1"),
-    ("ReplicationController", "v1"),
-];
 const RESOURCE_CONTROLS: [&str; 7] = ["C-0004", "C-0009", "C-0050", "C-0268", "C-0269", "C-0270", "C-0271"];
 const CONTAINER_LISTS: [&str; 3] = ["containers", "initContainers", "ephemeralContainers"];
 
@@ -199,7 +190,7 @@ fn storage_error(error: kube::Error, plural: &str) -> anyhow::Error {
 }
 
 fn workload_selector() -> String {
-    let kinds: Vec<&str> = WORKLOAD_KINDS.iter().map(|(kind, _)| *kind).collect();
+    let kinds: Vec<&str> = BUILTIN.iter().map(|known| known.kind).collect();
     format!("{KIND} in ({})", kinds.join(","))
 }
 
@@ -233,15 +224,15 @@ fn reference(object: &DynamicObject, kind: &str) -> ObjectRef {
 fn workload_of(labels: &BTreeMap<String, String>) -> Option<WorkloadRef> {
     let label = |key: &str| labels.get(key).filter(|value| !value.is_empty()).cloned();
     let kind = label(KIND)?;
-    let known = WORKLOAD_KINDS.iter().find(|(known, _)| known.eq_ignore_ascii_case(&kind));
+    let known = Builtin::named(&kind);
     let api_version = match (label(API_GROUP), label(API_VERSION)) {
         (Some(group), Some(version)) => format!("{group}/{version}"),
         (None, Some(version)) => version,
-        (_, None) => known.map(|(_, api_version)| api_version.to_string()).unwrap_or_default(),
+        (_, None) => known.map(|known| known.api_version.to_string()).unwrap_or_default(),
     };
     Some(WorkloadRef {
         api_version,
-        kind: known.map(|(known, _)| known.to_string()).unwrap_or(kind),
+        kind: known.map(|known| known.kind.to_string()).unwrap_or(kind),
         namespace: label(NAMESPACE).unwrap_or_default(),
         name: label(NAME)?,
         container: label(CONTAINER),
@@ -492,7 +483,7 @@ struct Scan {
 async fn posture(ctx: &Context, objects: &[DynamicObject], minimum: Level, seccomp_default: bool) -> Vec<Observed> {
     let mut observed = Vec::new();
     for scan in objects.iter().filter_map(|object| scan_of(object, minimum)).filter_map(|scan| node_defaults(scan, seccomp_default)) {
-        let live = if names_containers(&scan.controls) { live_workload(ctx, &scan.workload).await } else { None };
+        let live = if names_containers(&scan.controls) { workload::readable(&ctx.client, &scan.workload).await } else { None };
         observed.push(posture_finding(scan, live.as_ref()));
     }
     observed
@@ -500,9 +491,7 @@ async fn posture(ctx: &Context, objects: &[DynamicObject], minimum: Level, secco
 
 fn scan_of(object: &DynamicObject, minimum: Level) -> Option<Scan> {
     let workload = workload_of(object.metadata.labels.as_ref()?)?;
-    if !WORKLOAD_KINDS.iter().any(|(kind, _)| *kind == workload.kind) {
-        return None;
-    }
+    Builtin::named(&workload.kind)?;
     let spec = spec::<ScanSpec>(object)?;
     if spec.controls.len() < COMPLETE_SCAN {
         return None;
@@ -559,19 +548,6 @@ fn resource_control(id: &str, fixes: &[FixPath]) -> bool {
 
 fn names_containers(controls: &[FailedControl]) -> bool {
     controls.iter().flat_map(|control| &control.fixes).any(|fix| container_path(&fix.path).is_some())
-}
-
-async fn live_workload(ctx: &Context, workload: &WorkloadRef) -> Option<Value> {
-    let (group, version) = workload.api_version.split_once('/').unwrap_or(("", workload.api_version.as_str()));
-    let resource = ApiResource::from_gvk(&GroupVersionKind::gvk(group, version, &workload.kind));
-    let api: Api<DynamicObject> = Api::namespaced_with(ctx.client.clone(), &workload.namespace, &resource);
-    match api.get_opt(&workload.name).await {
-        Ok(found) => found.map(|object| object.data),
-        Err(error) => {
-            warn!(namespace = %workload.namespace, workload = %workload.name, error = %error, "container names of the workload are unknown");
-            None
-        }
-    }
 }
 
 fn posture_finding(scan: Scan, live: Option<&Value>) -> Observed {

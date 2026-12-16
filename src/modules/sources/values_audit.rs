@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use k8s_openapi::api::core::v1::ServiceAccount;
-use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind};
+use kube::api::Api;
 use serde_json::Value;
 use tracing::warn;
 
@@ -10,7 +10,8 @@ use super::{Observed, Source};
 use crate::api::{FailedControl, FindingSpec, FindingType, FixPath, ObjectRef, RemediationPolicy, Target, WorkloadRef};
 use crate::context::Context;
 use crate::modules::platforms::flux;
-use crate::tools::posture::{self, Check, Gap, WORKLOAD_KINDS, Workload};
+use crate::tools::posture::{self, Check, Gap, Workload};
+use crate::tools::workload::{self, Builtin};
 
 const SOURCE: &str = "values-audit";
 const HELM_RELEASE_API: &str = "helm.toolkit.fluxcd.io/v2";
@@ -53,15 +54,7 @@ impl Source for ValuesAudit {
                 continue;
             };
             for entry in inventory(release) {
-                let object = match live(&ctx.client, &entry).await {
-                    Ok(Some(object)) => object,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        warn!(workload = %entry.name, error = %format!("{error:#}"), "values audit could not read a workload");
-                        continue;
-                    }
-                };
-                let Some(workload) = Workload::from_document(&object) else {
+                let Some(workload) = workload::readable(&ctx.client, &entry.reference()).await.as_ref().and_then(Workload::from_document) else {
                     continue;
                 };
                 let account = (entry.namespace.clone(), workload.service_account().to_string());
@@ -97,7 +90,7 @@ pub fn inventory(release: &Value) -> Vec<Entry> {
             let [namespace, name, group, kind] = parts.as_slice() else {
                 return None;
             };
-            let known = WORKLOAD_KINDS.iter().any(|(known, api_version)| known == kind && api_version.rsplit_once('/').map_or("", |(group, _)| group) == *group);
+            let known = Builtin::named(kind).is_some_and(|known| known.group() == *group);
             (known && !namespace.is_empty() && !name.is_empty()).then(|| Entry {
                 namespace: namespace.to_string(),
                 name: name.to_string(),
@@ -110,20 +103,6 @@ pub fn inventory(release: &Value) -> Vec<Entry> {
     found.sort();
     found.dedup();
     found
-}
-
-async fn live(client: &kube::Client, entry: &Entry) -> anyhow::Result<Option<Value>> {
-    let plural = format!("{}s", entry.kind.to_ascii_lowercase());
-    let resource = ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk(&entry.group, &entry.version, &entry.kind), &plural);
-    let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), &entry.namespace, &resource);
-    let Some(object) = api.get_opt(&entry.name).await? else {
-        return Ok(None);
-    };
-    let mut value = serde_json::to_value(object)?;
-    if let Some(map) = value.as_object_mut() {
-        map.entry("kind").or_insert_with(|| Value::String(entry.kind.clone()));
-    }
-    Ok(Some(value))
 }
 
 async fn account_automount(client: &kube::Client, namespace: &str, name: &str) -> Option<bool> {

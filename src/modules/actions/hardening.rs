@@ -4,7 +4,7 @@ use anyhow::{Context as _, anyhow, ensure};
 use async_trait::async_trait;
 use k8s_openapi::api::core::v1::Service;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
-use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams};
+use kube::api::{Api, ListParams};
 use serde_json::Value;
 use serde_saphyr::granit_parser::{Event, Parser};
 use tracing::info;
@@ -14,14 +14,14 @@ use crate::api::{
     ActionKind, Candidate, Decision, Evidence, FailedControl, Finding, FindingType, FixPath, Location, LocationForm, ObjectRef, RemediationOption, RuntimeFacts, TargetType, ValueChange,
     WorkloadRef,
 };
-use crate::context::Context;
 use crate::modules::analysts::prompt;
 use crate::modules::forges::Merged;
 use crate::modules::platforms::flux;
 use crate::research::runtime;
-use crate::tools::posture::{self, Check, DEFAULT_CAPABILITIES};
+use crate::tools::posture::{Check, DEFAULT_CAPABILITIES};
 use crate::tools::repo::Files;
 use crate::tools::trial::volumes::listed;
+use crate::tools::workload::{self, View};
 use crate::tools::{sanitize, trial, yamledit};
 
 pub mod audit;
@@ -36,7 +36,6 @@ const CORRECTION_TITLE: &str = "Correct the run-as ids of ";
 const PLACEHOLDER: &str = "YOUR_VALUE";
 const RUNTIME_DEFAULT: &str = "RuntimeDefault";
 const CONTAINER_LISTS: [&str; 3] = ["containers", "initContainers", "ephemeralContainers"];
-const POD_SPEC_PREFIXES: [&str; 3] = ["spec.jobTemplate.spec.template.spec.", "spec.template.spec.", "spec."];
 const SYSTEM_PATHS: [&str; 3] = ["/dev", "/proc", "/sys"];
 const SETUID_TOOLS: [&str; 6] = ["sudo", "su", "doas", "s6-overlay-suexec", "fusermount", "fusermount3"];
 const API_MARKERS: [&str; 5] = ["kubernetes.default", "default/kubernetes", "kube-apiserver", ":6443", "tcp-6443"];
@@ -79,14 +78,14 @@ impl ActionModule for Hardening {
             }
         }
         if input.policy.spec.trial.enabled
-            && let Some(reason) = untrialable(input.ctx, workload).await
+            && let Some(reason) = workload::readable(&input.ctx.client, workload).await.as_ref().and_then(untrialable)
         {
             info!(workload = %workload.name, namespace = %workload.namespace, "no hardening option: the pod cannot be tried in the cluster: {reason}");
             return Ok(Vec::new());
         }
         let mut live = None;
         if needs_container_names(&controls) {
-            live = live_workload(input.ctx, workload).await.ok().flatten().map(|object| object.data);
+            live = workload::readable(&input.ctx.client, workload).await;
         }
         let mut api_addresses = None;
         if touches_service_account(&controls) {
@@ -124,10 +123,8 @@ fn laddered(strict: Rendered, files: &Files, describe: impl Fn(&[ValueChange]) -
     Rendered { candidate: ladder::STRICT.into(), fallbacks, ..strict }
 }
 
-async fn untrialable(ctx: &Context, workload: &WorkloadRef) -> Option<String> {
-    let object = live_workload(ctx, workload).await.ok().flatten()?;
-    let pod = posture::pod_path(&workload.kind).iter().try_fold(&object.data, |node, step| node.get(step))?;
-    trial::pod_spec(pod).ok().and_then(|spec| trial::untrialable(&spec))
+fn untrialable(object: &Value) -> Option<String> {
+    trial::untrialable(&trial::pod_spec(View::of(object)?.pod).ok()?)
 }
 
 fn helm_owner(locations: &[Location]) -> Option<&ObjectRef> {
@@ -414,15 +411,6 @@ fn release_body(name: &str, changes: &[ValueChange], offered: &[ValueChange]) ->
     Ok(format!("Issue:\n{}\n\nSolution:\n{}", issues.join("\n"), bullets.join("\n")))
 }
 
-pub(super) async fn live_workload(ctx: &Context, workload: &WorkloadRef) -> anyhow::Result<Option<DynamicObject>> {
-    let (group, version) = workload.api_version.split_once('/').unwrap_or(("", workload.api_version.as_str()));
-    let resource = ApiResource::from_gvk(&GroupVersionKind::gvk(group, version, &workload.kind));
-    let api: Api<DynamicObject> = Api::namespaced_with(ctx.client.clone(), &workload.namespace, &resource);
-    api.get_opt(&workload.name)
-        .await
-        .with_context(|| format!("reading {} {}/{}", workload.kind, workload.namespace, workload.name))
-}
-
 pub async fn api_server_addresses(client: &kube::Client) -> anyhow::Result<Vec<String>> {
     let services: Api<Service> = Api::namespaced(client.clone(), "default");
     let service = services.get("kubernetes").await.context("reading the kubernetes service")?;
@@ -541,7 +529,7 @@ fn classify(fix: &FixPath) -> Option<Fix> {
     match split_container(&fix.path) {
         Some((container, rest)) => container_setting(rest, &fix.value).map(|setting| Fix { container: Some(container.to_string()), setting, placeholder }),
         None => {
-            let rest = POD_SPEC_PREFIXES.iter().find_map(|prefix| fix.path.strip_prefix(prefix))?;
+            let (_, rest) = workload::split_pod_key(&fix.path)?;
             pod_setting(rest).map(|setting| Fix { container: None, setting, placeholder })
         }
     }
@@ -829,11 +817,7 @@ impl<'a> Site<'a> {
             document.at("kind").and_then(Node::text) == Some(workload.kind.as_str())
                 && document.at("metadata.name").and_then(Node::text) == Some(workload.name.as_str())
         })?;
-        let pod = match workload.kind.as_str() {
-            "CronJob" => "spec.jobTemplate.spec.template.spec",
-            "Pod" => "spec",
-            _ => "spec.template.spec",
-        };
+        let (pod, _) = workload::split_pod_key(location.values_path.as_deref()?)?;
         Some(Site {
             file: &location.path,
             document: Some(format!("{}/{}", workload.kind, workload.name)),
@@ -1548,7 +1532,7 @@ spec:
     }
 
     fn manifest_location() -> Location {
-        Location { platform: "flux".into(), form: LocationForm::Manifest, path: MANIFEST_PATH.into(), ..Location::default() }
+        Location { platform: "flux".into(), form: LocationForm::Manifest, path: MANIFEST_PATH.into(), values_path: Some("spec.template.spec".into()), ..Location::default() }
     }
 
     fn fix(path: &str, value: &str) -> FixPath {

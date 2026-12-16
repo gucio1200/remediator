@@ -1,77 +1,50 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Debug;
 
 use anyhow::{Context as _, Result};
-use k8s_openapi::NamespaceResourceScope;
-use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
-use k8s_openapi::api::batch::v1::CronJob;
-use k8s_openapi::api::core::v1::{PodSpec, PodTemplateSpec, Volume};
-use kube::Resource;
-use kube::api::Api;
-use serde::de::DeserializeOwned;
+use k8s_openapi::api::core::v1::{PodSpec, Volume};
+use serde_json::Value;
 
-use super::{limited, optional};
+use super::limited;
 use crate::api::{WorkloadFacts, WorkloadRef};
 use crate::context::Context;
+use crate::tools::trial;
+use crate::tools::workload::{self, Live, View};
 
 pub struct Workload {
     pub facts: WorkloadFacts,
     pub pod_labels: BTreeMap<String, String>,
 }
 
-pub async fn fetch(ctx: &Context, reference: &WorkloadRef) -> Result<Option<Workload>> {
-    Ok(match reference.kind.as_str() {
-        "Deployment" => get::<Deployment>(ctx, reference).await?.map(|object| deployment(&object)),
-        "StatefulSet" => get::<StatefulSet>(ctx, reference).await?.map(|object| stateful_set(&object)),
-        "DaemonSet" => get::<DaemonSet>(ctx, reference).await?.map(|object| daemon_set(&object)),
-        "CronJob" => get::<CronJob>(ctx, reference).await?.map(|object| cron_job(&object)),
-        _ => None,
-    })
-}
-
-async fn get<K>(ctx: &Context, reference: &WorkloadRef) -> Result<Option<K>>
-where
-    K: Resource<Scope = NamespaceResourceScope> + Clone + DeserializeOwned + Debug,
-    <K as Resource>::DynamicType: Default,
-{
-    let api = Api::<K>::namespaced(ctx.client.clone(), &reference.namespace);
-    optional(api.get_opt(&reference.name).await).with_context(|| format!("read {} {}/{}", reference.kind, reference.namespace, reference.name))
-}
-
-fn deployment(object: &Deployment) -> Workload {
-    describe("Deployment", object.spec.replicas.unwrap_or(1), Some(&object.spec.template), &[])
-}
-
-fn stateful_set(object: &StatefulSet) -> Workload {
-    let claims: Vec<String> = object.spec.volume_claim_templates.iter().flatten().filter_map(|claim| claim.metadata.name.clone()).collect();
-    describe("StatefulSet", object.spec.replicas.unwrap_or(1), Some(&object.spec.template), &claims)
-}
-
-fn daemon_set(object: &DaemonSet) -> Workload {
-    let scheduled = object.status.as_ref().map(|status| status.desired_number_scheduled).unwrap_or(0);
-    describe("DaemonSet", scheduled, Some(&object.spec.template), &[])
-}
-
-fn cron_job(object: &CronJob) -> Workload {
-    let job = object.spec.job_template.spec.as_ref();
-    describe("CronJob", job.and_then(|job| job.parallelism).unwrap_or(1), job.map(|job| &job.template), &[])
-}
-
-fn describe(kind: &str, replicas: i32, template: Option<&PodTemplateSpec>, claim_templates: &[String]) -> Workload {
-    let pod = template.and_then(|template| template.spec.as_ref());
-    let volumes = pod.and_then(|pod| pod.volumes.as_deref()).unwrap_or_default();
-    let described = volumes.iter().map(volume).chain(claim_templates.iter().map(|name| format!("{name} (volumeClaimTemplate)")));
-    Workload {
-        facts: WorkloadFacts {
-            kind: kind.into(),
-            replicas: u32::try_from(replicas).unwrap_or(0),
-            stateful: kind == "StatefulSet" || !claim_templates.is_empty() || volumes.iter().any(|volume| volume.persistent_volume_claim.is_some()),
-            volumes: limited(described),
-            privileged: pod.is_some_and(privileged),
-            host_access: pod.is_some_and(host_access),
+pub async fn fetch(ctx: &Context, reference: &WorkloadRef, notes: &mut Vec<String>) -> Result<Option<Workload>> {
+    let reason = match workload::live(&ctx.client, reference).await? {
+        Live::Found(object) => match describe(&object) {
+            Ok(found) => return Ok(Some(found)),
+            Err(error) => format!("{error:#}"),
         },
-        pod_labels: template.and_then(|template| template.metadata.as_ref()).and_then(|metadata| metadata.labels.clone()).unwrap_or_default(),
-    }
+        Live::Missing => return Ok(None),
+        Live::Unreadable(reason) => reason,
+    };
+    notes.push(format!("{} {}/{} is not readable: {reason}", reference.kind, reference.namespace, reference.name));
+    Ok(None)
+}
+
+fn describe(object: &Value) -> Result<Workload> {
+    let view = View::of(object).context("it has no pod template")?;
+    let pod = trial::pod_spec(view.pod)?;
+    let claims = view.claims();
+    let volumes = pod.volumes.as_deref().unwrap_or_default();
+    let described = volumes.iter().map(volume).chain(claims.iter().map(|name| format!("{name} (volumeClaimTemplate)")));
+    Ok(Workload {
+        facts: WorkloadFacts {
+            kind: view.kind().into(),
+            replicas: u32::try_from(view.replicas()).unwrap_or(0),
+            stateful: view.ordered() || !claims.is_empty() || volumes.iter().any(|volume| volume.persistent_volume_claim.is_some()),
+            volumes: limited(described),
+            privileged: privileged(&pod),
+            host_access: host_access(&pod),
+        },
+        pod_labels: view.labels(),
+    })
 }
 
 fn volume(volume: &Volume) -> String {
@@ -120,13 +93,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn parse<K: DeserializeOwned>(value: serde_json::Value) -> K {
-        serde_json::from_value(value).unwrap()
-    }
-
     #[test]
     fn deployment_facts() {
-        let object: Deployment = parse(json!({
+        let found = describe(&json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
             "metadata": {"name": "sonarr", "namespace": "media"},
             "spec": {
                 "replicas": 2,
@@ -143,8 +114,8 @@ mod tests {
                     }
                 }
             }
-        }));
-        let found = deployment(&object);
+        }))
+        .unwrap();
         assert_eq!(found.facts.kind, "Deployment");
         assert_eq!(found.facts.replicas, 2);
         assert!(found.facts.stateful);
@@ -156,7 +127,9 @@ mod tests {
 
     #[test]
     fn stateful_set_and_cron_job_facts() {
-        let object: StatefulSet = parse(json!({
+        let found = describe(&json!({
+            "apiVersion": "apps/v1",
+            "kind": "StatefulSet",
             "metadata": {"name": "postgres", "namespace": "database"},
             "spec": {
                 "serviceName": "postgres",
@@ -164,14 +137,16 @@ mod tests {
                 "template": {"metadata": {"labels": {"app": "postgres"}}, "spec": {"containers": [{"name": "db", "ports": [{"containerPort": 5432}]}]}},
                 "volumeClaimTemplates": [{"metadata": {"name": "data"}}]
             }
-        }));
-        let found = stateful_set(&object);
+        }))
+        .unwrap();
         assert_eq!(found.facts.replicas, 1);
         assert!(found.facts.stateful);
         assert!(!found.facts.privileged);
         assert!(!found.facts.host_access);
         assert_eq!(found.facts.volumes, vec!["data (volumeClaimTemplate)"]);
-        let object: CronJob = parse(json!({
+        let found = describe(&json!({
+            "apiVersion": "batch/v1",
+            "kind": "CronJob",
             "metadata": {"name": "backup", "namespace": "media"},
             "spec": {
                 "schedule": "0 3 * * *",
@@ -181,8 +156,8 @@ mod tests {
                     "volumes": [{"name": "scratch", "emptyDir": {}}]
                 }}}}
             }
-        }));
-        let found = cron_job(&object);
+        }))
+        .unwrap();
         assert_eq!(found.facts.kind, "CronJob");
         assert_eq!(found.facts.replicas, 1);
         assert!(!found.facts.stateful);
@@ -192,15 +167,17 @@ mod tests {
 
     #[test]
     fn daemon_set_host_ports() {
-        let object: DaemonSet = parse(json!({
+        let found = describe(&json!({
+            "apiVersion": "apps/v1",
+            "kind": "DaemonSet",
             "metadata": {"name": "exporter", "namespace": "observability"},
             "spec": {
                 "selector": {"matchLabels": {"app": "exporter"}},
                 "template": {"spec": {"containers": [{"name": "exporter", "ports": [{"containerPort": 9100, "hostPort": 9100}]}]}}
             },
             "status": {"currentNumberScheduled": 3, "desiredNumberScheduled": 3, "numberMisscheduled": 0, "numberReady": 3}
-        }));
-        let found = daemon_set(&object);
+        }))
+        .unwrap();
         assert_eq!(found.facts.replicas, 3);
         assert!(found.facts.host_access);
         assert!(found.facts.volumes.is_empty());

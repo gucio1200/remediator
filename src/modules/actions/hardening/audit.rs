@@ -14,6 +14,7 @@ use crate::tools::posture::{self, Check, ContainerEvidence, Gap, Posture, RUNTIM
 use crate::tools::registry::Registry;
 use crate::tools::render::{self, LocalChart};
 use crate::tools::repo::Files;
+use crate::tools::workload::{self, Builtin};
 use crate::tools::{schema, trial, work, yamledit};
 
 pub const POST_RENDERERS: &str = "spec.postRenderers[+]";
@@ -1749,6 +1750,9 @@ impl Context<'_> {
                     }
                 }
                 Some(name) => {
+                    if Builtin::of(&workload.api_version, &workload.kind).is_none() {
+                        return Err(format!("a post-renderer patch would replace all containers of the custom resource {key}"));
+                    }
                     let found = workload.containers().into_iter().find(|found| &found.name == name).ok_or_else(|| format!("{name} is not in the rendered {key}"))?;
                     let slot = (key.clone(), Some(name.clone()));
                     let posture = posture::posture(&workload.pod, found.spec);
@@ -1814,7 +1818,7 @@ impl Context<'_> {
 
 fn patch_value(workload: &Workload, pod: Map<String, Value>) -> Option<String> {
     let mut spec = Value::Object(pod);
-    for step in posture::pod_path(&workload.kind).iter().rev() {
+    for step in workload.path.iter().rev() {
         let mut wrapper = Map::new();
         wrapper.insert((*step).to_string(), spec);
         spec = Value::Object(wrapper);
@@ -1940,9 +1944,8 @@ pub fn rewrite_patch(value: &str, edit: impl FnOnce(&mut Map<String, Value>) -> 
     let renderer: Value = serde_saphyr::from_str(value).ok()?;
     let patch = renderer.pointer("/kustomize/patches/0")?;
     let target = patch.get("target")?;
-    let kind = target.get("kind")?.as_str()?;
     let mut body: Value = serde_json::from_str(patch.get("patch")?.as_str()?).ok()?;
-    let pod = posture::pod_path(kind).iter().try_fold(&mut body, |node, step| node.get_mut(*step))?.as_object_mut()?;
+    let pod = workload::pod_path(&body)?.iter().try_fold(&mut body, |node, step| node.get_mut(*step))?.as_object_mut()?;
     if !edit(pod) {
         return None;
     }
@@ -1958,7 +1961,7 @@ pub fn describe_patch(value: &str) -> Option<(String, String, Vec<String>)> {
     let kind = patch.pointer("/target/kind")?.as_str()?.to_string();
     let name = patch.pointer("/target/name")?.as_str()?.to_string();
     let body: Value = serde_json::from_str(patch.get("patch")?.as_str()?).ok()?;
-    let pod = posture::pod_path(&kind).iter().try_fold(&body, |node, step| node.get(step))?;
+    let pod = workload::pod_path(&body)?.iter().try_fold(&body, |node, step| node.get(step))?;
     let mut settings = Vec::new();
     if pod.get("automountServiceAccountToken").and_then(Value::as_bool) == Some(false) {
         settings.push("automountServiceAccountToken to false".to_string());

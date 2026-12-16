@@ -2,13 +2,15 @@ use k8s_openapi::Resource;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
-use k8s_openapi::api::core::v1::{ConfigMap, PersistentVolumeClaim, Pod, Service, ServiceAccount};
+use k8s_openapi::api::core::v1::{ConfigMap, PersistentVolumeClaim, Pod, PodSpec, Service, ServiceAccount};
 use k8s_openapi::api::networking::v1::{Ingress, NetworkPolicy};
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+
+use crate::tools::workload::{self, View};
 
 const LISTED: usize = 8;
 const NAME_LIMIT: usize = 80;
@@ -45,7 +47,7 @@ pub fn problems(manifests: &str) -> Vec<String> {
 pub fn problems_in(documents: &[Value]) -> Vec<String> {
     let mut found = Vec::new();
     for document in documents {
-        let Some(mut problems) = CHECKS.iter().find_map(|check| check(document)) else {
+        let Some(mut problems) = CHECKS.iter().find_map(|check| check(document)).or_else(|| pod_problems(document)) else {
             continue;
         };
         problems.extend(lone_group(document));
@@ -56,8 +58,14 @@ pub fn problems_in(documents: &[Value]) -> Vec<String> {
     found
 }
 
+fn pod_problems(document: &Value) -> Option<Vec<String>> {
+    let view = View::of(document)?;
+    let problems = strict::<PodSpec>(view.pod).err().unwrap_or_default();
+    Some(problems.into_iter().map(|problem| format!("/{}: {problem}", view.path.join("/"))).collect())
+}
+
 fn lone_group(document: &Value) -> Option<String> {
-    let path = crate::tools::posture::pod_path(document.get("kind")?.as_str()?);
+    let path = workload::pod_path(document)?;
     let context = path.iter().try_fold(document, |node, step| node.get(step))?.get("securityContext")?;
     let sets = |field: &str| context.get(field).is_some_and(|value| !value.is_null());
     (sets("runAsGroup") && !sets("runAsUser")).then(|| format!("/{}/securityContext sets runAsGroup without runAsUser, so the container runtime refuses the pod", path.join("/")))
@@ -140,7 +148,6 @@ fn redacted(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use k8s_openapi::api::core::v1::PodSpec;
     use serde_json::json;
 
     use super::*;

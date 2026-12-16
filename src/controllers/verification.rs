@@ -8,8 +8,7 @@ use anyhow::{Context as _, bail};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use futures::{AsyncReadExt, StreamExt};
 use k8s_openapi::api::admissionregistration::v1::{MutatingWebhookConfiguration, ValidatingWebhookConfiguration};
-use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
-use k8s_openapi::api::batch::v1::{CronJob, Job};
+use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{ContainerStatus, Pod, PodSpec, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::events::v1::Event;
@@ -35,6 +34,7 @@ use crate::metrics::ResultLabel;
 use crate::modules::forges::PullState;
 use crate::modules::platforms::{self, Rollout};
 use crate::tools::image::ImageRef;
+use crate::tools::workload::{self, Live, Progress, Schedule, View};
 use crate::tools::{posture, trial, work};
 
 const POLL: Duration = Duration::from_secs(60);
@@ -53,7 +53,6 @@ const CALLS_CHECK: &str = "webhook calls";
 const LOGS_CHECK: &str = "permission errors";
 const STARTING: [&str; 2] = ["ContainerCreating", "PodInitializing"];
 const UNFIXABLE: [&str; 2] = ["CreateContainerConfigError", "InvalidImageName"];
-const SUPPORTED_KINDS: [&str; 3] = ["Deployment", "StatefulSet", "DaemonSet"];
 const LOG_BYTES: usize = 256 * 1024;
 const LOG_LINES: i64 = 2_000;
 const LOG_PODS: usize = 10;
@@ -198,163 +197,48 @@ async fn closed(ctx: &Context, spec: &VerificationSpec) -> Option<String> {
 
 struct Workload {
     progress: Progress,
-    selector: LabelSelector,
-    template: Option<PodSpec>,
+    selector: Selector,
+    template: PodSpec,
     pod: Value,
-    labels: BTreeMap<String, String>,
-    annotations: BTreeMap<String, String>,
+    labels: Labels,
+    annotations: Labels,
     cron: Option<Schedule>,
 }
 
+type Labels = BTreeMap<String, String>;
+type Unchecked = String;
+
 impl Workload {
+    fn read(object: &Value) -> anyhow::Result<Workload> {
+        let view = View::of(object).context("it has no pod template")?;
+        let cron = view.schedule();
+        let (progress, selector) = if cron.is_some() { (Progress::default(), Selector::default()) } else { (view.progress()?, pod_selector(view.selector())?) };
+        let template = trial::pod_spec(view.pod)?;
+        let pod = serde_json::to_value(&template).unwrap_or(Value::Null);
+        Ok(Workload { progress, selector, template, pod, labels: view.labels(), annotations: view.annotations(), cron })
+    }
+
     fn prints(&self) -> Vec<String> {
         signals::prints(&self.pod, &self.labels, &self.annotations)
     }
 }
 
-#[derive(Clone, Debug)]
-struct Schedule {
-    schedule: String,
-    suspended: bool,
-    uid: String,
-}
-
-#[derive(Debug, Default, PartialEq)]
-struct Progress {
-    generation: i64,
-    observed: i64,
-    desired: i32,
-    updated: i32,
-    ready: i32,
-    available: i32,
-}
-
-type Labels = BTreeMap<String, String>;
-
-fn template_parts(template: k8s_openapi::api::core::v1::PodTemplateSpec) -> (Option<PodSpec>, Value, Labels, Labels) {
-    let pod = template.spec.as_ref().and_then(|spec| serde_json::to_value(spec).ok()).unwrap_or(Value::Null);
-    let metadata = template.metadata.unwrap_or_default();
-    (template.spec, pod, metadata.labels.unwrap_or_default(), metadata.annotations.unwrap_or_default())
-}
-
-impl From<Deployment> for Workload {
-    fn from(item: Deployment) -> Workload {
-        let spec = item.spec;
-        let status = item.status.unwrap_or_default();
-        let (template, pod, labels, annotations) = template_parts(spec.template);
-        Workload {
-            progress: Progress {
-                generation: item.metadata.generation.unwrap_or_default(),
-                observed: status.observed_generation.unwrap_or_default(),
-                desired: spec.replicas.unwrap_or(1),
-                updated: status.updated_replicas.unwrap_or_default(),
-                ready: status.ready_replicas.unwrap_or_default(),
-                available: status.available_replicas.unwrap_or_default(),
-            },
-            selector: spec.selector,
-            template,
-            pod,
-            labels,
-            annotations,
-            cron: None,
-        }
-    }
-}
-
-impl From<StatefulSet> for Workload {
-    fn from(item: StatefulSet) -> Workload {
-        let spec = item.spec;
-        let status = item.status.unwrap_or_default();
-        let (template, pod, labels, annotations) = template_parts(spec.template);
-        Workload {
-            progress: Progress {
-                generation: item.metadata.generation.unwrap_or_default(),
-                observed: status.observed_generation.unwrap_or_default(),
-                desired: spec.replicas.unwrap_or(1),
-                updated: status.updated_replicas.unwrap_or_default(),
-                ready: status.ready_replicas.unwrap_or_default(),
-                available: status.available_replicas.unwrap_or_default(),
-            },
-            selector: spec.selector,
-            template,
-            pod,
-            labels,
-            annotations,
-            cron: None,
-        }
-    }
-}
-
-impl From<DaemonSet> for Workload {
-    fn from(item: DaemonSet) -> Workload {
-        let spec = item.spec;
-        let status = item.status.unwrap_or_default();
-        let (template, pod, labels, annotations) = template_parts(spec.template);
-        Workload {
-            progress: Progress {
-                generation: item.metadata.generation.unwrap_or_default(),
-                observed: status.observed_generation.unwrap_or_default(),
-                desired: status.desired_number_scheduled,
-                updated: status.updated_number_scheduled.unwrap_or_default(),
-                ready: status.number_ready,
-                available: status.number_available.unwrap_or_default(),
-            },
-            selector: spec.selector,
-            template,
-            pod,
-            labels,
-            annotations,
-            cron: None,
-        }
-    }
-}
-
-impl From<CronJob> for Workload {
-    fn from(item: CronJob) -> Workload {
-        let uid = item.metadata.uid.clone().unwrap_or_default();
-        let spec = item.spec;
-        let (template, pod, labels, annotations) = template_parts(spec.job_template.spec.map(|job| job.template).unwrap_or_default());
-        Workload {
-            progress: Progress::default(),
-            selector: LabelSelector::default(),
-            template,
-            pod,
-            labels,
-            annotations,
-            cron: Some(Schedule { schedule: spec.schedule, suspended: spec.suspend.unwrap_or(false), uid }),
-        }
-    }
-}
-
-impl Progress {
-    fn verdict(&self) -> (bool, String) {
-        if self.observed < self.generation {
-            return (false, format!("generation {} is not observed yet", self.generation));
-        }
-        let rolled_out = [self.updated, self.ready, self.available].iter().all(|count| *count == self.desired);
-        (rolled_out, format!("{}/{} updated, {} ready, {} available", self.updated, self.desired, self.ready, self.available))
-    }
-}
-
-async fn load(ctx: &Context, workload: &WorkloadRef) -> anyhow::Result<Option<(Workload, Vec<Pod>)>> {
-    let (namespace, name) = (workload.namespace.as_str(), workload.name.as_str());
-    let client = ctx.client.clone();
-    let state = match workload.kind.as_str() {
-        "Deployment" => Api::<Deployment>::namespaced(client.clone(), namespace).get_opt(name).await?.map(Workload::from),
-        "StatefulSet" => Api::<StatefulSet>::namespaced(client.clone(), namespace).get_opt(name).await?.map(Workload::from),
-        "DaemonSet" => Api::<DaemonSet>::namespaced(client.clone(), namespace).get_opt(name).await?.map(Workload::from),
-        "CronJob" => Api::<CronJob>::namespaced(client.clone(), namespace).get_opt(name).await?.map(Workload::from),
-        other => bail!("{other} is not a supported kind"),
+async fn load(ctx: &Context, workload: &WorkloadRef) -> anyhow::Result<Result<(Workload, Vec<Pod>), Unchecked>> {
+    let read = match workload::live(&ctx.client, workload).await? {
+        Live::Found(object) => Workload::read(&object).map_err(|reason| format!("{reason:#}")),
+        Live::Missing => Err("not found".to_string()),
+        Live::Unreadable(reason) => Err(reason),
     };
-    let Some(state) = state else {
-        return Ok(None);
+    let state = match read {
+        Ok(state) if state.cron.is_none() => state,
+        settled => return Ok(settled.map(|state| (state, Vec::new()))),
     };
-    if state.cron.is_some() {
-        return Ok(Some((state, Vec::new())));
-    }
-    let selector = pod_selector(&state.selector)?;
-    let pods = Api::<Pod>::namespaced(client, namespace).list(&ListParams::default().labels_from(&selector)).await.context("listing its pods")?;
-    Ok(Some((state, pods.items.into_iter().filter(|pod| pod.metadata.deletion_timestamp.is_none() && !ended(pod)).collect())))
+    let pods = Api::<Pod>::namespaced(ctx.client.clone(), &workload.namespace).list(&ListParams::default().labels_from(&state.selector)).await.context("listing its pods")?;
+    Ok(Ok((state, pods.items.into_iter().filter(|pod| pod.metadata.deletion_timestamp.is_none() && !ended(pod)).collect())))
+}
+
+fn rolls_out(workload: &WorkloadRef) -> bool {
+    workload::rolls_out(&workload.api_version, &workload.kind)
 }
 
 async fn jobs_of(ctx: &Context, workload: &WorkloadRef, schedule: &Schedule) -> Vec<Job> {
@@ -627,9 +511,11 @@ fn last_finished(jobs: &[Job]) -> Option<&Job> {
 
 pub async fn healthy(ctx: &Context, workloads: &[WorkloadRef]) -> bool {
     let mut checked = false;
-    for workload in unique(workloads).iter().filter(|workload| supported(workload)) {
-        let Ok(Some((state, pods))) = load(ctx, workload).await else {
-            return false;
+    for workload in &unique(workloads) {
+        let (state, pods) = match load(ctx, workload).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(_)) if !rolls_out(workload) => continue,
+            _ => return false,
         };
         let sound = match &state.cron {
             Some(schedule) => last_finished(&jobs_of(ctx, workload, schedule).await).is_some_and(|job| signals::job_state(job) == JobState::Succeeded),
@@ -662,15 +548,15 @@ async fn record(ctx: &Context, policy: &RemediationPolicy, verification: &Verifi
     let (mut comparable, mut carried) = (false, false);
     let mut log_pods: Vec<(String, &WorkloadRef, Vec<String>)> = Vec::new();
     let mut consumers: Vec<Consumer> = Vec::new();
-    for workload in workloads.iter().filter(|workload| supported(workload)) {
+    for workload in &workloads {
         let label = label(workload);
-        let Ok(Some((state, pods))) = load(ctx, workload).await else {
+        let Ok(Ok((state, pods))) = load(ctx, workload).await else {
             continue;
         };
         let fields = checked_fields(&baseline.fields, &label);
         if !fields.is_empty() || !spec.expected_images.is_empty() {
             comparable = true;
-            carried |= signals::missing(&state.pod, &fields).is_empty() && missing_images(state.template.as_ref(), &spec.expected_images).is_empty();
+            carried |= signals::missing(&state.pod, &fields).is_empty() && missing_images(Some(&state.template), &spec.expected_images).is_empty();
         }
         baseline.templates.push(format!("{label}={}", flow::fingerprint(&state.pod.to_string())));
         let room = LEAVES.saturating_sub(baseline.leaves.iter().map(|entry| entry.leaves.len()).sum());
@@ -1023,14 +909,16 @@ async fn inspect(
 ) -> (WorkloadFacts, Option<Consumer>) {
     let label = label(workload);
     let mut facts = WorkloadFacts { label: label.clone(), ..WorkloadFacts::default() };
-    if !supported(workload) {
-        facts.skipped = Some("not checked: only Deployments, StatefulSets, DaemonSets and CronJobs are verified".into());
-        return (facts, None);
-    }
+    let unknown = Baseline::default();
+    let baseline = previous.baseline.as_ref().unwrap_or(&unknown);
     let (state, pods) = match load(ctx, workload).await {
-        Ok(Some(found)) => found,
-        Ok(None) => {
-            facts.problem = Some("not found".into());
+        Ok(Ok(found)) => found,
+        Ok(Err(reason)) if !rolls_out(workload) && baseline.leaves.iter().all(|entry| entry.workload != label) => {
+            facts.skipped = Some(format!("not checked: {reason}"));
+            return (facts, None);
+        }
+        Ok(Err(reason)) => {
+            facts.problem = Some(reason);
             return (facts, None);
         }
         Err(error) => {
@@ -1038,14 +926,12 @@ async fn inspect(
             return (facts, None);
         }
     };
-    let unknown = Baseline::default();
-    let baseline = previous.baseline.as_ref().unwrap_or(&unknown);
     let applied_at = previous.applied_at.as_deref().and_then(parse_time);
     let consumer = Some(Consumer::new(&workload.namespace, &state.labels, &state.pod));
     let fields = checked_fields(&baseline.fields, &label);
     let images = &spec.expected_images;
     facts.missing = signals::missing(&state.pod, &fields);
-    facts.missing.extend(missing_images(state.template.as_ref(), images).into_iter().map(|image| format!("image {image} is not deployed")));
+    facts.missing.extend(missing_images(Some(&state.template), images).into_iter().map(|image| format!("image {image} is not deployed")));
     let print = format!("{label}={}", flow::fingerprint(&state.pod.to_string()));
     let moved = baseline.templates.iter().any(|entry| entry.split_once('=').is_some_and(|(known, _)| known == label) && *entry != print);
     let known = !fields.is_empty() || !images.is_empty();
@@ -1550,8 +1436,8 @@ pub(crate) fn deployed_as(wanted: &ImageTarget, image: &ImageRef) -> bool {
         }
 }
 
-fn pod_selector(selector: &LabelSelector) -> anyhow::Result<Selector> {
-    let selector = Selector::try_from(selector.clone()).context("the pod selector is not valid")?;
+fn pod_selector(selector: LabelSelector) -> anyhow::Result<Selector> {
+    let selector = Selector::try_from(selector).context("the pod selector is not valid")?;
     if selector.selects_all() {
         bail!("the pod selector is empty");
     }
@@ -1576,10 +1462,6 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 
 fn label(workload: &WorkloadRef) -> String {
     format!("{} {}/{}", workload.kind, workload.namespace, workload.name)
-}
-
-fn supported(workload: &WorkloadRef) -> bool {
-    (workload.api_version == "apps/v1" && SUPPORTED_KINDS.contains(&workload.kind.as_str())) || (workload.api_version == "batch/v1" && workload.kind == "CronJob")
 }
 
 pub fn unique(workloads: &[WorkloadRef]) -> Vec<WorkloadRef> {
@@ -1627,8 +1509,8 @@ mod tests {
     const STUCK: &str = "Kustomization flux-system/searxng is applying 0748786";
     const JOB: &str = "disk-health-29434985";
 
-    fn deployment(generation: i64, observed: i64, ready: i32) -> Deployment {
-        serde_json::from_value(json!({
+    fn deployment(generation: i64, observed: i64, ready: i32) -> Workload {
+        Workload::read(&json!({
             "apiVersion": "apps/v1",
             "kind": "Deployment",
             "metadata": {"name": "sonarr", "namespace": "media", "generation": generation},
@@ -1791,28 +1673,26 @@ mod tests {
 
     #[test]
     fn workload_progress_compares_with_the_desired_count() {
-        assert_eq!(Workload::from(deployment(3, 3, 2)).progress.verdict(), (true, "2/2 updated, 2 ready, 2 available".to_string()));
-        assert_eq!(Workload::from(deployment(4, 3, 2)).progress.verdict(), (false, "generation 4 is not observed yet".to_string()));
-        assert_eq!(Workload::from(deployment(3, 3, 1)).progress.verdict(), (false, "2/2 updated, 1 ready, 1 available".to_string()));
-        let statefulset: StatefulSet = serde_json::from_value(json!({
+        assert_eq!(deployment(3, 3, 2).progress.verdict(), (true, "2/2 updated, 2 ready, 2 available".to_string()));
+        assert_eq!(deployment(4, 3, 2).progress.verdict(), (false, "generation 4 is not observed yet".to_string()));
+        assert_eq!(deployment(3, 3, 1).progress.verdict(), (false, "2/2 updated, 1 ready, 1 available".to_string()));
+        let statefulset = Workload::read(&json!({
             "apiVersion": "apps/v1",
             "kind": "StatefulSet",
             "metadata": {"name": "db", "namespace": "database", "generation": 1},
-            "spec": {"replicas": 3, "serviceName": "db", "selector": {"matchLabels": {"app": "db"}}, "template": {}},
+            "spec": {"replicas": 3, "serviceName": "db", "selector": {"matchLabels": {"app": "db"}}, "template": {"spec": {"containers": [{"name": "db"}]}}},
             "status": {"observedGeneration": 1, "replicas": 3, "updatedReplicas": 3, "readyReplicas": 3, "availableReplicas": 2}
-        }))
-        .unwrap();
-        assert_eq!(Workload::from(statefulset).progress.verdict(), (false, "3/3 updated, 3 ready, 2 available".to_string()));
-        let daemonset: DaemonSet = serde_json::from_value(json!({
+        }));
+        assert_eq!(statefulset.unwrap().progress.verdict(), (false, "3/3 updated, 3 ready, 2 available".to_string()));
+        let daemonset = Workload::read(&json!({
             "apiVersion": "apps/v1",
             "kind": "DaemonSet",
             "metadata": {"name": "agent", "namespace": "monitoring", "generation": 2},
-            "spec": {"selector": {"matchLabels": {"app": "agent"}}, "template": {}},
+            "spec": {"selector": {"matchLabels": {"app": "agent"}}, "template": {"spec": {"containers": [{"name": "agent"}]}}},
             "status": {"observedGeneration": 2, "currentNumberScheduled": 4, "desiredNumberScheduled": 4, "numberMisscheduled": 0, "numberReady": 4, "numberAvailable": 4, "updatedNumberScheduled": 4}
-        }))
-        .unwrap();
-        assert_eq!(Workload::from(daemonset).progress.verdict(), (true, "4/4 updated, 4 ready, 4 available".to_string()));
-        let workload = Workload::from(deployment(1, 1, 2));
+        }));
+        assert_eq!(daemonset.unwrap().progress.verdict(), (true, "4/4 updated, 4 ready, 4 available".to_string()));
+        let workload = deployment(1, 1, 2);
         assert_eq!(workload.labels, BTreeMap::from([("app.kubernetes.io/name".to_string(), "sonarr".to_string())]));
         assert_eq!(workload.pod["containers"][0]["name"], "app");
         assert!(workload.cron.is_none());
@@ -1820,7 +1700,7 @@ mod tests {
 
     #[test]
     fn cronjobs_read_their_schedule_and_job_template() {
-        let cronjob: CronJob = serde_json::from_value(json!({
+        let cronjob = Workload::read(&json!({
             "apiVersion": "batch/v1",
             "kind": "CronJob",
             "metadata": {"name": "disk-health", "namespace": "monitoring", "uid": "c0ffee"},
@@ -1831,9 +1711,8 @@ mod tests {
                     "spec": {"restartPolicy": "OnFailure", "containers": [{"name": "smartctl", "image": "ghcr.io/example/smartctl:7.5"}]}
                 }}}
             }
-        }))
-        .unwrap();
-        let workload = Workload::from(cronjob);
+        }));
+        let workload = cronjob.unwrap();
         let schedule = workload.cron.unwrap();
         assert_eq!((schedule.schedule.as_str(), schedule.suspended, schedule.uid.as_str()), ("*/5 * * * *", false, "c0ffee"));
         assert_eq!(workload.pod["containers"][0]["name"], "smartctl");
@@ -1874,10 +1753,10 @@ mod tests {
         .unwrap();
         assert_eq!((restarts(&restarted_pod), restarted(&restarted_pod)), (3, parse_time("2026-12-13T22:30:00Z")));
         let workload = pending().spec.workloads.remove(0);
-        let problems = |now| examine(&workload, &Workload::from(deployment(1, 1, 2)), std::slice::from_ref(&restarted_pod), now);
+        let problems = |now| examine(&workload, &deployment(1, 1, 2), std::slice::from_ref(&restarted_pod), now);
         assert_eq!(problems(at(0)), [format!("{SEARXNG}: pod {OLD_POD} restarted at 2026-12-13T22:30:00Z, 3 restarts")]);
         assert!(problems(minutes(41)).is_empty());
-        let unfinished = examine(&workload, &Workload::from(deployment(1, 1, 1)), &[], at(0));
+        let unfinished = examine(&workload, &deployment(1, 1, 1), &[], at(0));
         assert_eq!(unfinished, [format!("{SEARXNG}: 2/2 updated, 1 ready, 1 available")]);
     }
 
@@ -1897,12 +1776,12 @@ mod tests {
 
     #[test]
     fn missing_images_are_named() {
-        let template = Workload::from(deployment(1, 1, 2)).template;
-        assert!(missing_images(template.as_ref(), &[expected()]).is_empty());
+        let template = deployment(1, 1, 2).template;
+        assert!(missing_images(Some(&template), &[expected()]).is_empty());
         let init = ImageTarget { name: "busybox".into(), tag: Some("1.37".into()), digest: None };
-        assert!(missing_images(template.as_ref(), &[init]).is_empty());
+        assert!(missing_images(Some(&template), &[init]).is_empty());
         let old = ImageTarget { name: "ghcr.io/home-operations/sonarr".into(), tag: Some("4.0.0".into()), digest: None };
-        assert_eq!(missing_images(template.as_ref(), &[old]), ["ghcr.io/home-operations/sonarr:4.0.0"]);
+        assert_eq!(missing_images(Some(&template), &[old]), ["ghcr.io/home-operations/sonarr:4.0.0"]);
     }
 
     #[test]
@@ -1912,12 +1791,12 @@ mod tests {
             "matchExpressions": [{"key": "tier", "operator": "In", "values": ["web"]}]
         }))
         .unwrap();
-        assert_eq!(pod_selector(&selector).unwrap().to_string(), "app=sonarr,tier in (web)");
-        assert!(pod_selector(&LabelSelector::default()).is_err());
+        assert_eq!(pod_selector(selector).unwrap().to_string(), "app=sonarr,tier in (web)");
+        assert!(pod_selector(LabelSelector::default()).is_err());
     }
 
     #[test]
-    fn workloads_are_checked_once_and_cronjobs_are_supported() {
+    fn workloads_are_checked_once() {
         let workload = |api_version: &str, kind: &str, container: Option<&str>| WorkloadRef {
             api_version: api_version.into(),
             kind: kind.into(),
@@ -1927,10 +1806,6 @@ mod tests {
         };
         let distinct = unique(&[workload("apps/v1", "Deployment", Some("app")), workload("apps/v1", "Deployment", Some("sidecar")), workload("apps/v1", "Deployment", None)]);
         assert_eq!(distinct, [workload("apps/v1", "Deployment", None)]);
-        assert!(supported(&workload("apps/v1", "StatefulSet", None)));
-        assert!(supported(&workload("batch/v1", "CronJob", None)));
-        assert!(!supported(&workload("batch/v1", "Job", None)));
-        assert!(!supported(&workload("batch/v1", "Deployment", None)));
         assert_eq!(label(&workload("apps/v1", "DaemonSet", None)), "DaemonSet media/sonarr");
         let extra = Baseline { workloads: vec![workload("apps/v1", "Deployment", None), workload("apps/v1", "StatefulSet", None)], ..Baseline::default() };
         let spec = VerificationSpec { workloads: vec![workload("apps/v1", "Deployment", Some("app"))], ..VerificationSpec::default() };
@@ -2202,7 +2077,7 @@ mod tests {
     }
 
     fn searxng(spec: &Value) -> Workload {
-        Workload::from(serde_json::from_value::<Deployment>(searxng_objects(NEW_POD, spec, false)[0].1.clone()).unwrap())
+        Workload::read(&searxng_objects(NEW_POD, spec, false)[0].1).unwrap()
     }
 
     #[test]

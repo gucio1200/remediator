@@ -172,7 +172,7 @@ async fn observe(ctx: &Context, workloads: &[WorkloadRef], notes: &mut Vec<Strin
     let mut unreadable = false;
     let mut neighbourhoods: BTreeMap<String, exposure::Neighbourhood> = BTreeMap::new();
     for (reference, containers) in group(workloads).into_iter().take(MAX_WORKLOADS) {
-        if let Some(found) = workload::fetch(ctx, &reference).await? {
+        if let Some(found) = workload::fetch(ctx, &reference, notes).await? {
             if !neighbourhoods.contains_key(&reference.namespace) {
                 let neighbourhood = exposure::neighbourhood(ctx, &reference.namespace).await?;
                 neighbourhoods.insert(reference.namespace.clone(), neighbourhood);

@@ -16,4 +16,5 @@ pub mod schema;
 pub mod trial;
 pub mod version;
 pub mod work;
+pub mod workload;
 pub mod yamledit;

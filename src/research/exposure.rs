@@ -6,9 +6,10 @@ use k8s_openapi::api::networking::v1::Ingress;
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams};
 use serde::Deserialize;
 
-use super::{optional, workload};
+use super::optional;
 use crate::api::WorkloadRef;
 use crate::context::Context;
+use crate::tools::workload::{self, Live, View};
 
 #[derive(Default)]
 pub struct Neighbourhood {
@@ -56,12 +57,16 @@ pub async fn neighbourhood(ctx: &Context, namespace: &str) -> Result<Neighbourho
 }
 
 pub async fn services(ctx: &Context, reference: &WorkloadRef) -> Result<Vec<Service>> {
-    let Some(workload) = workload::fetch(ctx, reference).await? else {
+    let Live::Found(object) = workload::live(&ctx.client, reference).await? else {
+        return Ok(Vec::new());
+    };
+    let Some(view) = View::of(&object) else {
         return Ok(Vec::new());
     };
     let found = Api::<Service>::namespaced(ctx.client.clone(), &reference.namespace).list(&ListParams::default()).await.map(|list| list.items);
     let services = optional(found).with_context(|| format!("list Services in {}", reference.namespace))?;
-    Ok(services.into_iter().filter(|service| selects(service, &workload.pod_labels)).collect())
+    let labels = view.labels();
+    Ok(services.into_iter().filter(|service| selects(service, &labels)).collect())
 }
 
 pub fn describe(namespace: &str, pod_labels: &BTreeMap<String, String>, around: &Neighbourhood) -> Vec<String> {
