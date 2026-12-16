@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
-use futures::StreamExt;
+use futures::{AsyncReadExt, StreamExt};
 use k8s_openapi::api::admissionregistration::v1::{MutatingWebhookConfiguration, ValidatingWebhookConfiguration};
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
 use k8s_openapi::api::batch::v1::{CronJob, Job};
@@ -49,6 +49,7 @@ const DEFAULT_SOAK_MINUTES: u32 = 10;
 const CONTAINERS: &str = " containers";
 const DEPENDENTS_CHECK: &str = "dependents";
 const WEBHOOKS_CHECK: &str = "webhooks";
+const CALLS_CHECK: &str = "webhook calls";
 const LOGS_CHECK: &str = "permission errors";
 const STARTING: [&str; 2] = ["ContainerCreating", "PodInitializing"];
 const UNFIXABLE: [&str; 2] = ["CreateContainerConfigError", "InvalidImageName"];
@@ -58,6 +59,7 @@ const LOG_LINES: i64 = 2_000;
 const LOG_PODS: usize = 10;
 const SHAPES: usize = 1_000;
 const MARKER_MIN: usize = 6;
+const ADDED_RESOURCE: &str = "resources[+]";
 const EVIDENCE: usize = 8;
 const NAMED: usize = 3;
 const LEAVES: usize = 5_000;
@@ -415,9 +417,23 @@ fn restarted(pod: &Pod) -> Option<DateTime<Utc>> {
     containers(pod).filter_map(ended_at).max()
 }
 
+fn crashes(pod: &Pod) -> impl Iterator<Item = (&ContainerStatus, DateTime<Utc>)> {
+    let initial = |container: &ContainerStatus| pod.status.iter().flat_map(|status| status.init_container_statuses.iter().flatten()).any(|init| init.name == container.name);
+    containers(pod).filter_map(move |container| {
+        let last = container.last_state.as_ref()?.terminated.as_ref()?;
+        let by_node = last.exit_code == 255 && last.reason.as_deref() == Some("Unknown");
+        let finished = last.exit_code == 0 && initial(container);
+        Some((container, ended_at(container).filter(|_| !by_node && !finished)?))
+    })
+}
+
 fn crashed_again(pod: &Pod) -> Option<DateTime<Utc>> {
-    let again = |container: &&ContainerStatus| !container.ready && container.restart_count + i32::from(waiting(container).is_some()) > 1;
-    containers(pod).filter(again).filter_map(ended_at).max()
+    let again = |container: &ContainerStatus| !container.ready && container.restart_count + i32::from(waiting(container).is_some()) > 1;
+    crashes(pod).filter(|(container, _)| again(container)).map(|(_, at)| at).max()
+}
+
+fn resumed(pod: &Pod) -> Option<DateTime<Utc>> {
+    crashes(pod).map(|(container, at)| at.max(started(pod, &container.name).unwrap_or_default())).max()
 }
 
 fn started(pod: &Pod, container: &str) -> Option<DateTime<Utc>> {
@@ -481,7 +497,7 @@ async fn compare(baseline: &Baseline, label: &str, lines: Vec<Line>) -> Vec<Fres
     let known = baseline.permission_errors.clone();
     let whole = baseline.whole_logs.get(label).copied();
     let doubt = match whole {
-        Some(_) => format!("the logs of {label} from before the change do not reach back to its start"),
+        Some(_) => format!("only a part of the logs of {label} from before the change is known"),
         None => format!("no logs of {label} from before the change exist to compare with"),
     };
     let scan = work::heavy(move || {
@@ -706,7 +722,7 @@ async fn record(ctx: &Context, policy: &RemediationPolicy, verification: &Verifi
             let since = known.map(|(_, at)| (now - at + LAG).num_seconds());
             let log = read_logs(ctx, &workload.namespace, &pods, since, &baseline.phrases).await;
             let whole = match known {
-                Some((whole, _)) => (!log.missed).then_some(whole),
+                Some((whole, _)) => (!log.missed).then_some(whole && log.whole),
                 None => (log.read > 0).then_some(log.whole),
             };
             baseline.whole_logs.extend(whole.map(|whole| (label, whole)));
@@ -744,6 +760,16 @@ struct Log {
     whole: bool,
 }
 
+async fn read_log(api: &Api<Pod>, name: &str, params: &LogParams) -> anyhow::Result<(String, bool)> {
+    let mut log = Vec::new();
+    api.log_stream(name, params).await?.read_to_end(&mut log).await?;
+    let cut = log.len() >= LOG_BYTES;
+    if cut {
+        log.truncate(log.iter().rposition(|byte| *byte == b'\n').map_or(0, |last| last + 1));
+    }
+    Ok((String::from_utf8_lossy(&log).into_owned(), cut))
+}
+
 async fn read_logs(ctx: &Context, namespace: &str, pods: &[String], since: Option<i64>, phrases: &[String]) -> Log {
     let api = Api::<Pod>::namespaced(ctx.client.clone(), namespace);
     let mut found = Log { whole: pods.len() <= LOG_PODS, ..Log::default() };
@@ -760,16 +786,16 @@ async fn read_logs(ctx: &Context, namespace: &str, pods: &[String], since: Optio
             let head = LogParams { container: Some(container), limit_bytes: i64::try_from(LOG_BYTES).ok(), since_seconds: since, timestamps: true, ..LogParams::default() };
             let tail = LogParams { tail_lines: Some(LOG_LINES), ..head.clone() };
             for (first, params) in [(true, head), (false, tail)] {
-                let Ok(log) = api.logs(name, &params).await else {
+                let Ok((log, cut)) = read_log(&api, name, &params).await else {
                     found.missed = true;
                     continue;
                 };
                 found.read += 1;
-                let complete = log.len() < LOG_BYTES / 2;
+                let complete = !cut && log.len() < LOG_BYTES / 2;
                 let (name, phrases) = (name.clone(), phrases.to_vec());
                 let scan = work::heavy(move || (signals::permission_lines(&log, &name, source, &phrases), signals::reaches_back(&log, started)));
                 let (lines, reaches_back) = scan.await.unwrap_or_default();
-                found.whole &= reaches_back || !first;
+                found.whole &= !first || (!cut && (reaches_back || since.is_some()));
                 found.lines.extend(lines);
                 if complete {
                     break;
@@ -861,6 +887,7 @@ async fn hook_problems(ctx: &Context, hook: &signals::Hook) -> Vec<String> {
 
 #[derive(Debug, Default)]
 struct Facts {
+    watched_since: DateTime<Utc>,
     owners: Vec<(String, Rollout)>,
     involved: Option<(String, String)>,
     workloads: Vec<WorkloadFacts>,
@@ -907,8 +934,8 @@ struct PodFacts {
     failing: bool,
     blocked: bool,
     restarts: i32,
-    restarted: Option<DateTime<Utc>>,
-    crashed: Option<DateTime<Utc>>,
+    resumed: Option<DateTime<Utc>>,
+    crashed_again: Option<DateTime<Utc>>,
     errors: Vec<String>,
 }
 
@@ -927,9 +954,9 @@ enum JobFacts {
     Finished(String, JobState),
 }
 
-fn deadline_of(status: &VerificationStatus, spec: &VerificationSpec, now: DateTime<Utc>) -> DateTime<Utc> {
+fn deadline_of(status: &VerificationStatus, spec: &VerificationSpec, watched_since: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
     let from = status.applied_at.as_deref().or(status.started_at.as_deref()).and_then(parse_time).unwrap_or(now);
-    from + TimeDelta::minutes(i64::from(deadline(spec.deadline_minutes)))
+    from.max(watched_since) + TimeDelta::minutes(i64::from(deadline(spec.deadline_minutes)))
 }
 
 fn soak_of(spec: &VerificationSpec) -> TimeDelta {
@@ -941,7 +968,7 @@ async fn observe(ctx: &Context, policy: &RemediationPolicy, verification: &Verif
     let baseline = previous.baseline.clone().unwrap_or_default();
     let workloads = checked_workloads(spec, &baseline);
     let markers = change.map(markers).unwrap_or_default();
-    let mut facts = Facts::default();
+    let mut facts = Facts { watched_since: ctx.started, ..Facts::default() };
     let selected = platforms::select(ctx, policy).await;
     if selected.is_empty() {
         facts.notes.push("no GitOps platform detected, only the workloads are checked".into());
@@ -965,7 +992,7 @@ async fn observe(ctx: &Context, policy: &RemediationPolicy, verification: &Verif
         consumers.extend(consumer);
         facts.workloads.push(found);
     }
-    if applied_at.is_some() {
+    if live_since.is_some() {
         let broken = ready_states(ctx, &consumers).await.into_iter().filter(|item| !item.ready && baseline.ready.contains(&item.label));
         facts.dependents = broken.map(|item| format!("{} is no longer ready: {}", item.label, item.message)).collect();
     }
@@ -976,7 +1003,7 @@ async fn observe(ctx: &Context, policy: &RemediationPolicy, verification: &Verif
             facts.calls.insert(hook.name, calls);
         }
     }
-    let soaked = live_since.is_some_and(|live| now - live >= soak_of(spec));
+    let soaked = live_since.is_some_and(|live| now - live.max(ctx.started) >= soak_of(spec));
     let pods = facts.workloads.iter().any(|workload| workload.skipped.is_none() && workload.problem.is_none() && workload.job.is_none());
     let jobs_settled = facts.workloads.iter().all(|workload| !matches!(workload.job, Some(JobFacts::Pending | JobFacts::Running(_) | JobFacts::Waiting(Some(_)))));
     if let Some(applied) = applied_at.filter(|_| live_since.is_some() && (soaked || !pods) && jobs_settled) {
@@ -1054,7 +1081,7 @@ async fn inspect(
             created_job(job).is_some_and(|at| at >= applied - LAG) && carries(&value, template.as_ref(), "")
         });
         let Some(job) = first else {
-            let next = Cron::parse(&schedule.schedule).and_then(|cron| cron.next(applied, deadline_of(previous, spec, now)));
+            let next = Cron::parse(&schedule.schedule).and_then(|cron| cron.next(applied, deadline_of(previous, spec, ctx.started, now)));
             facts.job = Some(JobFacts::Waiting(next));
             return (facts, consumer);
         };
@@ -1106,8 +1133,8 @@ fn pod_facts(pod: &Pod, carries: bool, own_images: &BTreeSet<String>) -> PodFact
         failing: !pulls_other && containers(pod).any(|container| !container.ready),
         blocked: containers(pod).filter_map(waiting).any(|reason| UNFIXABLE.contains(&reason)),
         restarts: restarts(pod),
-        restarted: restarted(pod),
-        crashed: crashed_again(pod),
+        resumed: resumed(pod),
+        crashed_again: crashed_again(pod),
         errors: container_errors(pod),
     }
 }
@@ -1115,6 +1142,10 @@ fn pod_facts(pod: &Pod, carries: bool, own_images: &BTreeSet<String>) -> PodFact
 fn markers(spec: &ProposalSpec) -> Vec<Vec<String>> {
     let mut found: BTreeSet<Vec<String>> = BTreeSet::new();
     for change in &spec.changes {
+        if change.key == ADDED_RESOURCE {
+            found.insert(vec![change.value.clone()]);
+            continue;
+        }
         let mut parts = change.key.rsplit(['.', '[', ']', '"']).filter(|part| part.chars().any(|character| character.is_ascii_alphabetic()));
         if let Some(leaf) = parts.next() {
             let parent = parts.next().filter(|_| leaf.len() < MARKER_MIN);
@@ -1132,7 +1163,10 @@ fn markers(spec: &ProposalSpec) -> Vec<Vec<String>> {
 }
 
 fn involves(message: &str, markers: &[Vec<String>]) -> bool {
-    !signals::transient(message) && markers.iter().any(|marker| marker.iter().all(|part| message.contains(part.as_str())))
+    let common = |part: &String| part.bytes().all(|byte| byte.is_ascii_lowercase());
+    let in_path = |marker: &[String]| ['.', '/'].into_iter().any(|separator| message.contains(&format!("{separator}{}", marker.join(&separator.to_string()))));
+    let named = |marker: &Vec<String>| if marker.iter().all(common) { in_path(marker) } else { marker.iter().all(|part| message.contains(part.as_str())) };
+    !signals::transient(message) && markers.iter().any(named)
 }
 
 #[derive(Debug)]
@@ -1145,7 +1179,7 @@ struct Signal {
 struct Trouble<'a> {
     name: String,
     problem: String,
-    last: Option<DateTime<Utc>>,
+    last: DateTime<Utc>,
     workload: Option<&'a WorkloadFacts>,
 }
 
@@ -1163,6 +1197,14 @@ fn began(previous: &VerificationStatus, name: &str, now: DateTime<Utc>) -> DateT
     previous.checks.iter().find(|old| old.name == name && !old.passed).and_then(since_of).unwrap_or(now)
 }
 
+fn healed(previous: &VerificationStatus, name: &str, now: DateTime<Utc>) -> String {
+    match previous.checks.iter().find(|old| old.name == name) {
+        Some(old) if old.passed => old.message.clone(),
+        Some(old) => format!("{} until {}", old.message, stamp(now)),
+        None => String::new(),
+    }
+}
+
 fn explained(problem: &str, events: &[String]) -> String {
     std::iter::once(problem).chain(events.iter().take(NAMED).map(String::as_str)).collect::<Vec<_>>().join("; ")
 }
@@ -1170,6 +1212,8 @@ fn explained(problem: &str, events: &[String]) -> String {
 fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, now: DateTime<Utc>) -> VerificationStatus {
     let baseline = previous.baseline.clone().unwrap_or_default();
     let mut status = VerificationStatus { checks: Vec::new(), evidence: Vec::new(), ..previous.clone() };
+    let soak = soak_of(spec);
+    let settled = |since: DateTime<Utc>| now - since >= SETTLED;
     let mut checks = Vec::new();
     for (name, state) in &facts.owners {
         let (passed, message) = match state {
@@ -1247,12 +1291,12 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
         let detail = explained(&message, &workload.events);
         let problem = format!("{name}: {detail}");
         let blamed = waiting.iter().any(|pod| pod.failing) || (waiting.is_empty() && workload.events.iter().any(|line| signals::refused(line)));
-        let lasts = blamed && applied_at.is_some_and(|at| now - since.max(at) >= SETTLED);
+        let lasts = blamed && applied_at.is_some_and(|at| settled(since.max(at)));
         let doubt = doubt(workload, since).filter(|_| lasts);
         if lasts && doubt.is_none() {
-            let crashed = waiting.iter().filter(|pod| pod.failing).filter_map(|pod| pod.crashed).max();
+            let crashed = waiting.iter().filter(|pod| pod.failing).filter_map(|pod| pod.crashed_again).max();
             if let Some(at) = applied_at.filter(|_| status.live_since.is_none())
-                && crashed.is_some_and(|crashed| crashed - at >= soak_of(spec))
+                && crashed.is_some_and(|crashed| crashed - at.max(facts.watched_since) >= soak)
             {
                 signals.push(Signal { name, detail: format!("still crashing {} minutes after it was applied: {detail}", (now - at).num_minutes()), doubt: None });
             }
@@ -1268,11 +1312,18 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
     if applied || live.is_some() {
         status.stalled = stalled.filter(|_| live.is_none());
     }
+    let soaked_at = live.or(applied_at).unwrap_or(now).max(facts.watched_since) + soak;
+    let recount = previous.retry_at.as_deref().and_then(parse_time).is_some_and(|at| at < facts.watched_since + POLL);
     if live.is_some() {
         let current: Vec<&PodFacts> = checked().filter(|workload| workload.job.is_none()).flat_map(|workload| &workload.pods).filter(|pod| pod.carries).collect();
         status.restarts.retain(|uid, _| current.iter().any(|pod| pod.uid == *uid));
-        for pod in current.iter().filter(|pod| pod.ready) {
-            status.restarts.entry(pod.uid.clone()).or_insert(pod.restarts);
+        for pod in current {
+            if pod.ready {
+                status.restarts.entry(pod.uid.clone()).or_insert(pod.restarts);
+            }
+            if let Some(known) = status.restarts.get_mut(&pod.uid).filter(|_| recount || pod.resumed.is_none()) {
+                *known = pod.restarts;
+            }
         }
     }
     let mut unsettled: Vec<String> = Vec::new();
@@ -1283,26 +1334,28 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
         let broke = |pod: &&PodFacts| pod.blocked || (soaking && pod.failing && (pod.restarts > 0 || status.restarts.contains_key(&pod.uid)));
         let failing: Vec<String> = pods().filter(broke).map(PodFacts::state).collect();
         let problem = if failing.is_empty() { String::new() } else { format!("not ready: {}", failing.join(", ")) };
-        troubles.push(Trouble { name: format!("{}{CONTAINERS}", workload.label), problem, last: Some(now), workload: Some(workload) });
+        troubles.push(Trouble { name: format!("{}{CONTAINERS}", workload.label), problem, last: now, workload: Some(workload) });
         if soaking {
             let climbing: Vec<(&PodFacts, i32)> = pods().filter_map(|pod| Some((pod, pod.restarts - status.restarts.get(&pod.uid)?))).filter(|(_, count)| *count > 0).collect();
             let problem = climbing.iter().map(|(pod, count)| format!("{} restarted {}", pod.name, plural(usize::try_from(*count).unwrap_or_default(), "time", "times"))).collect::<Vec<_>>().join("; ");
-            let last = climbing.iter().filter_map(|(pod, _)| pod.restarted).max();
+            let last = climbing.iter().filter_map(|(pod, _)| pod.resumed).max().unwrap_or(now);
             troubles.push(Trouble { name: format!("{} restarts", workload.label), problem, last, workload: Some(workload) });
         }
         if let Some(JobFacts::Finished(job, JobState::Failed(reason))) = &workload.job {
             signals.push(Signal { name: format!("{} job", workload.label), detail: explained(&format!("Job {job} failed: {reason}"), &workload.events), doubt: doubt(workload, now) });
         }
     }
-    if applied {
-        troubles.push(Trouble { name: DEPENDENTS_CHECK.into(), problem: facts.dependents.join("; "), last: Some(now), workload: None });
+    if live.is_some() {
+        troubles.push(Trouble { name: DEPENDENTS_CHECK.into(), problem: facts.dependents.join("; "), last: now, workload: None });
     }
     if live.is_some() && !baseline.webhooks.is_empty() {
-        let mut problems = facts.webhooks.clone();
-        let mut last = (!problems.is_empty()).then_some(now);
+        troubles.push(Trouble { name: WEBHOOKS_CHECK.into(), problem: facts.webhooks.join("; "), last: now, workload: None });
+        let mut problems = Vec::new();
+        let mut last = None;
         for (webhook, calls) in &facts.calls {
             let known = status.webhook_failures.entry(webhook.clone()).or_insert(calls.count);
-            *known = calls.count.min(*known);
+            let expected = recount || !facts.webhooks.is_empty();
+            *known = if expected { calls.count } else { calls.count.min(*known) };
             let failed = calls.count - *known;
             let line = format!("{} of webhook {webhook} failed, the last one: {}", plural(usize::try_from(failed).unwrap_or_default(), "call", "calls"), calls.line);
             match failed {
@@ -1310,30 +1363,37 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
                     problems.push(line);
                     last = last.max(calls.last);
                 }
-                1.. if calls.last.is_some_and(|last| now - last < SETTLED) => unsettled.push(line),
+                1.. if calls.last.is_some_and(|last| !settled(last)) => unsettled.push(line),
                 1.. => notes.push(line),
                 _ => {}
             }
         }
-        troubles.push(Trouble { name: WEBHOOKS_CHECK.into(), problem: problems.join("; "), last, workload: None });
+        let last = last.unwrap_or(now);
+        let lasted = last - began(previous, CALLS_CHECK, last) >= SETTLED;
+        let last = if lasted { now } else { last };
+        troubles.push(Trouble { name: CALLS_CHECK.into(), problem: problems.join("; "), last, workload: None });
     }
     for Trouble { name, problem, last, workload } in troubles {
         if problem.is_empty() {
-            checks.push(check(name, true, ""));
+            let healed = healed(previous, &name, now);
+            notes.extend((!healed.is_empty()).then(|| format!("{name}: {healed}")));
+            checks.push(check(name, true, healed));
             continue;
         }
-        let since = began(previous, &name, now);
-        let last = last.unwrap_or(since);
+        let since = began(previous, &name, last);
         let problem = stamped(&problem, since);
         checks.push(check(&name, false, &problem));
         if !applied {
             continue;
         }
-        if last - since >= SETTLED {
+        let detail = explained(&problem, workload.map_or(&[], |workload| &workload.events));
+        if last - since.max(soaked_at) >= SETTLED {
             let doubt = workload.map_or_else(|| no_baseline.clone().or(mixed.clone()), |workload| doubt(workload, since));
-            signals.push(Signal { name, detail: explained(&problem, workload.map_or(&[], |workload| &workload.events)), doubt });
-        } else if now - last < SETTLED {
+            signals.push(Signal { name, detail, doubt });
+        } else if !settled(last) {
             unsettled.push(format!("{name}: {problem}"));
+        } else if workload.is_some_and(|workload| workload.touches || !touched) {
+            signals.push(Signal { name, detail, doubt: Some(format!("it is stable since {}", stamp(last))) });
         } else {
             notes.push(format!("{name}: {problem}"));
         }
@@ -1357,7 +1417,7 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
     }
     status.checks = checks;
     let minutes = deadline(spec.deadline_minutes);
-    let deadline_at = deadline_of(&status, spec, now);
+    let deadline_at = deadline_of(&status, spec, facts.watched_since, now);
     let mut waiting_for = None;
     for workload in checked() {
         match &workload.job {
@@ -1395,13 +1455,12 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
                 None => unsure(late),
             };
         };
-        let soak = soak_of(spec);
-        let cutoff = deadline_at.max(live + soak + SETTLED + LAG);
+        let cutoff = deadline_at.max(soaked_at + SETTLED + LAG);
         let pods = checked().any(|workload| workload.job.is_none());
         let reason = if let Some(job) = waiting_for {
             Some(format!("waiting for {job}"))
-        } else if pods && now - live < soak {
-            Some(format!("soaking: live since {}, {} of {} minutes", stamp(live), (now - live).num_minutes(), soak.num_minutes()))
+        } else if pods && now < soaked_at {
+            Some(format!("soaking: live since {}, {} of {} minutes", stamp(live), (now + soak - soaked_at).num_minutes(), soak.num_minutes()))
         } else if facts.logs.is_none() {
             Some("reading the logs of the new pods".to_string())
         } else {
@@ -1426,7 +1485,7 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
         let idle = checked().filter(|workload| workload.touches || !touched).all(|workload| workload.job.is_none() && workload.pods.is_empty());
         match (pods, finished) {
             _ if idle => unsure(format!("the change is live, but its workloads run no pods, {UNCHECKED}")),
-            (true, _) => (VerificationPhase::Passed, format!("the change is live since {} and stayed healthy for {} minutes", stamp(live), soak.num_minutes())),
+            (true, _) => (VerificationPhase::Passed, format!("the change is live since {} and healthy after {} minutes", stamp(live), soak.num_minutes())),
             (false, true) => (VerificationPhase::Passed, "the change is live and the first Job after it succeeded".to_string()),
             (false, false) => (VerificationPhase::Passed, "the change is live, no Job runs before the deadline to check".to_string()),
         }
@@ -1555,7 +1614,7 @@ mod tests {
     use crate::context::tests::{context, with_forge};
     use crate::controllers::proposal::trials::{LABELS, MetadataChange, Pair};
     use crate::modules::forges::{Draft, Forge, PullRequestState};
-    use crate::modules::sources::kubescape::tests::storage;
+    use crate::modules::sources::kubescape::tests::{serving, storage};
     use crate::tools::repo::Files;
 
     const NAME: &str = "ghcr.io/gucio1200/patched/ghcr.io/home-operations/sonarr";
@@ -1899,6 +1958,29 @@ mod tests {
         assert!(!involves("Helm upgrade failed: values don't meet the specifications of the schema(s): persistence: Additional property config is not allowed", &tag));
     }
 
+    #[test]
+    fn a_common_word_of_a_key_names_the_change_only_inside_a_path() {
+        let of = |key: &str, value: &str| markers(&ProposalSpec { changes: vec![ValueChange { key: key.into(), value: value.into(), ..ValueChange::default() }], ..ProposalSpec::default() });
+        let digest = of("spec.values.controllers.searxng.containers.app.image.digest", DIGEST);
+        assert!(!involves("HelmRelease selfhosted/searxng: ArtifactFailed: Could not load chart: computed digest doesn't match provided 'sha256:0f95'", &digest));
+        assert!(involves("HelmRelease selfhosted/searxng: UpgradeFailed: values don't meet the specifications of the schema(s): at '/controllers/searxng/containers/app/image/digest': got null, want string", &digest));
+        let building = |file: &str| format!("Kustomization flux-system/searxng: BuildFailed: kustomize build failed: accumulating resources: accumulation err='accumulating resources from '{file}': no such file or directory'");
+        for path in ["./networkpolicy.yaml", "networkpolicy.yaml"] {
+            let added = of("resources[+]", path);
+            assert!(!involves(&building("./httproute.yaml"), &added));
+            assert!(involves(&building(path), &added));
+        }
+        assert_eq!(of("replicaCount", "2"), [["replicaCount"]]);
+        assert_eq!(of("spec.values.securityContext.capabilities.drop[+]", "NET_RAW"), [["capabilities", "drop"]]);
+        let privileged = of("spec.values.securityContext.privileged", "false");
+        assert!(!involves("HelmRelease selfhosted/searxng: UpgradeFailed: admission webhook denied the request: privileged ports are not allowed", &privileged));
+        assert!(involves("Deployment.apps \"searxng\" is invalid: spec.template.spec.containers[0].securityContext.privileged: Forbidden: disallowed by cluster policy", &privileged));
+        let drop = of("spec.values.controllers.searxng.containers.app.securityContext.capabilities.drop", "[\"ALL\"]");
+        assert!(involves("Deployment/selfhosted/searxng dry-run failed: .spec.template.spec.containers[name=\"app\"].securityContext.capabilities.drop: expected list, got string", &drop));
+        let chart = of("spec.chart.spec.version", "5.4.0");
+        assert!(!involves("HelmRelease selfhosted/searxng: UpgradeFailed: Helm upgrade failed for release selfhosted/searxng with chart app-template@5.4.0: timeout waiting for: [Deployment/selfhosted/searxng status: 'InProgress']", &chart));
+    }
+
     struct Pull(Option<PullState>);
 
     #[async_trait::async_trait]
@@ -1971,11 +2053,27 @@ mod tests {
         ]
     }
 
+    fn served(log: &str, query: &str, now: DateTime<Utc>) -> Vec<u8> {
+        let asked = |name: &str| query.split('&').find_map(|part| part.strip_prefix(name)?.strip_prefix('=')?.parse::<i64>().ok());
+        let since = asked("sinceSeconds").map(|seconds| now - TimeDelta::seconds(seconds));
+        let written = |line: &str| line.split_once(' ').and_then(|(at, _)| parse_time(at));
+        let lines: Vec<&str> = log.split_inclusive('\n').collect();
+        let first = asked("tailLines").map_or(0, |tail| lines.len().saturating_sub(usize::try_from(tail).unwrap()));
+        let mut body: Vec<u8> = lines[first..].iter().filter(|line| since.is_none_or(|since| written(line).is_none_or(|at| at >= since))).flat_map(|line| line.bytes()).collect();
+        body.truncate(asked("limitBytes").map_or(usize::MAX, |limit| usize::try_from(limit).unwrap()));
+        body
+    }
+
     async fn stage(objects: Vec<(String, Value)>, state: Option<PullState>) -> (Context, RemediationPolicy, tempfile::TempDir) {
+        stage_at(objects, state, at(0)).await
+    }
+
+    async fn stage_at(objects: Vec<(String, Value)>, state: Option<PullState>, now: DateTime<Utc>) -> (Context, RemediationPolicy, tempfile::TempDir) {
         let root = tempfile::tempdir().unwrap();
         let policy = RemediationPolicy::new("default", RemediationPolicySpec { platform: PlatformKind::Flux, ..RemediationPolicySpec::default() });
         let mut ctx = context(root.path(), "exit 0");
-        (ctx.client, _) = storage(objects.iter().map(|(path, body)| (path.as_str(), axum::http::StatusCode::OK, body.clone())).collect()).await;
+        let objects = objects.iter().map(|(path, body)| (path.as_str(), axum::http::StatusCode::OK, body.clone())).collect();
+        (ctx.client, _) = serving(objects, move |log, query| served(log, query, now)).await;
         with_forge(&ctx, &policy, Arc::new(Pull(state))).await;
         (ctx, policy, root)
     }
@@ -2169,7 +2267,7 @@ mod tests {
         let whole = Baseline { permission_errors: signals::shapes(&signals::permission_lines(KNOWN, OLD_POD, 0, &[])).into_iter().collect(), ..baseline() };
         assert_eq!(found(&whole, &[(31, KNOWN), (32, NEW), (33, NEW)]).await, [(NEW.to_string(), None)]);
         let rotated = Baseline { whole_logs: BTreeMap::from([(SEARXNG.to_string(), false)]), ..whole.clone() };
-        let doubt = format!("the logs of {SEARXNG} from before the change do not reach back to its start");
+        let doubt = format!("only a part of the logs of {SEARXNG} from before the change is known");
         assert_eq!(found(&rotated, &[(31, KNOWN), (32, NEW), (33, NEW)]).await, [(NEW.to_string(), Some(doubt))]);
         assert_eq!(found(&rotated, &[(32, NEW), (212, NEW)]).await, [(NEW.to_string(), None)]);
         let unread = Baseline { whole_logs: BTreeMap::new(), ..whole.clone() };
@@ -2263,7 +2361,7 @@ mod tests {
         assert_eq!((reading.phase, message(&reading)), (VerificationPhase::Running, "reading the logs of the new pods"));
         let passed = judge(&soaking, soaked(applied(vec![live()]), quiet(2)), &spec(), minutes(12));
         assert_eq!(passed.phase, VerificationPhase::Passed);
-        assert_eq!(message(&passed), "the change is live since 2026-12-13T22:52:00Z and stayed healthy for 10 minutes");
+        assert_eq!(message(&passed), "the change is live since 2026-12-13T22:52:00Z and healthy after 10 minutes");
         assert_eq!(passed.completed_at.as_deref(), Some("2026-12-13T23:02:00Z"));
         let names: Vec<&str> = passed.checks.iter().map(|check| check.name.as_str()).collect();
         assert_eq!(
@@ -2302,7 +2400,7 @@ mod tests {
 
         let rotated = || Baseline { whole_logs: BTreeMap::from([(SEARXNG.to_string(), false)]), ..baseline() };
         let once = verdict(rotated(), &[KNOWN, NEW]).await;
-        assert_eq!((once.phase, message(&once)), (VerificationPhase::Inconclusive, format!("permission errors: {excerpt}, but the logs of {SEARXNG} from before the change do not reach back to its start").as_str()));
+        assert_eq!((once.phase, message(&once)), (VerificationPhase::Inconclusive, format!("permission errors: {excerpt}, but only a part of the logs of {SEARXNG} from before the change is known").as_str()));
         let repeated = verdict(rotated(), &[(200, "mkdir /var/cache: permission denied"), (300, NEW.1), (600, NEW.1)]).await;
         assert_eq!((repeated.phase, message(&repeated)), (VerificationPhase::Failed, format!("after the change: permission errors: {excerpt}").as_str()));
 
@@ -2322,12 +2420,16 @@ mod tests {
         let containers = first.checks.iter().find(|check| check.name == format!("{SEARXNG} containers")).unwrap();
         let broken = format!("not ready: {NEW_POD} app: CrashLoopBackOff (since 2026-12-13T22:54:00Z)");
         assert_eq!(containers.message, broken);
-        assert_eq!(judge(&first, crashing(), &spec(), at(410)).phase, VerificationPhase::Running);
-        let failed = judge(&first, crashing(), &spec(), minutes(7));
+        let over = judge(&first, soaked(crashing(), quiet(2)), &spec(), at(890));
+        assert_eq!((over.phase, message(&over)), (VerificationPhase::Running, format!("watching whether this lasts: {SEARXNG} containers: {broken}").as_str()));
+        let failed = judge(&first, crashing(), &spec(), minutes(15));
         assert_eq!((failed.phase, message(&failed)), (VerificationPhase::Failed, format!("after the change: {SEARXNG} containers: {broken}").as_str()));
         let healed = judge(&first, applied(vec![live()]), &spec(), minutes(6));
-        assert_eq!(judge(&healed, crashing(), &spec(), minutes(7)).phase, VerificationPhase::Running);
-        let late = || applied(vec![rollout(&[], vec![PodFacts { restarts: 2, crashed: Some(at(725)), ..failing_pod(NEW_POD, "CrashLoopBackOff") }])]);
+        assert_eq!(judge(&healed, crashing(), &spec(), minutes(15)).phase, VerificationPhase::Running);
+        let passed = judge(&healed, soaked(applied(vec![live()]), quiet(2)), &spec(), minutes(12));
+        assert_eq!(passed.phase, VerificationPhase::Passed, "{}", message(&passed));
+        assert!(passed.evidence.contains(&format!("{SEARXNG} containers: {broken} until 2026-12-13T22:56:00Z")), "{:?}", passed.evidence);
+        let late = || applied(vec![rollout(&[], vec![PodFacts { restarts: 2, crashed_again: Some(at(725)), ..failing_pod(NEW_POD, "CrashLoopBackOff") }])]);
         let failed = judge(&judge(&soaking(baseline()), late(), &spec(), minutes(13)), late(), &spec(), minutes(16));
         assert_eq!((failed.phase, message(&failed)), (VerificationPhase::Failed, format!("after the change: {SEARXNG} containers: {}", broken.replace("22:54", "23:03")).as_str()));
 
@@ -2337,19 +2439,31 @@ mod tests {
         assert_eq!(message(&doubted), format!("{SEARXNG} containers: {broken}, but {SEARXNG} was not known to be healthy before the change (pod {OLD_POD} is not ready)"));
     }
 
+    fn restarted_pod(name: &str, restarts: i32, last: i64) -> PodFacts {
+        PodFacts { restarts, resumed: Some(at(last)), ..running_pod(name, true) }
+    }
+
     #[test]
     fn restarts_fail_the_change_only_when_they_go_on() {
-        let restarted = |count: i32, last: i64| applied(vec![rollout(&[], vec![PodFacts { restarts: count, restarted: Some(at(last)), ..running_pod(NEW_POD, true) }])]);
+        let restarted = |count: i32, last: i64| soaked(applied(vec![rollout(&[], vec![restarted_pod(NEW_POD, count, last)])]), quiet(2));
         let first = judge(&started(baseline()), applied(vec![live()]), &spec(), minutes(2));
         let once = judge(&first, restarted(1, 290), &spec(), minutes(5));
         assert_eq!(once.phase, VerificationPhase::Running);
-        let failed = judge(&once, restarted(4, 500), &spec(), minutes(9));
-        assert_eq!((failed.phase, message(&failed)), (VerificationPhase::Failed, format!("after the change: {SEARXNG} restarts: {NEW_POD} restarted 4 times (since 2026-12-13T22:55:00Z)").as_str()));
-        let passed = judge(&once, soaked(restarted(1, 290), quiet(2)), &spec(), minutes(12));
+        assert_eq!(judge(&once, restarted(3, 899), &spec(), minutes(15)).phase, VerificationPhase::Running);
+        let failed = judge(&once, restarted(4, 900), &spec(), minutes(15));
+        assert_eq!((failed.phase, message(&failed)), (VerificationPhase::Failed, format!("after the change: {SEARXNG} restarts: {NEW_POD} restarted 4 times (since 2026-12-13T22:54:50Z)").as_str()));
+        let twice = format!("{SEARXNG} restarts: {NEW_POD} restarted 2 times (since 2026-12-13T22:54:50Z)");
+        let waiting = judge(&once, restarted(2, 700), &spec(), minutes(14));
+        assert_eq!((waiting.phase, message(&waiting)), (VerificationPhase::Running, format!("watching whether this lasts: {twice}").as_str()));
+        let stable = judge(&waiting, restarted(2, 700), &spec(), minutes(15));
+        assert_eq!((stable.phase, message(&stable)), (VerificationPhase::Inconclusive, format!("{twice}, but it is stable since 2026-12-13T23:01:40Z").as_str()));
+        let beside = |restarts: i32| {
+            let valkey = rollout(&[], vec![restarted_pod("valkey-0", restarts, 290)]);
+            soaked(applied(vec![live(), WorkloadFacts { label: "Deployment selfhosted/valkey".into(), touches: false, ..valkey }]), quiet(2))
+        };
+        let passed = judge(&judge(&started(baseline()), beside(0), &spec(), minutes(2)), beside(1), &spec(), minutes(12));
         assert_eq!(passed.phase, VerificationPhase::Passed, "{}", message(&passed));
-        assert!(passed.evidence.contains(&format!("{SEARXNG} restarts: {NEW_POD} restarted 1 time (since 2026-12-13T22:55:00Z)")), "{:?}", passed.evidence);
-        let late = judge(&first, soaked(restarted(1, 700), quiet(2)), &spec(), minutes(12));
-        assert_eq!((late.phase, message(&late)), (VerificationPhase::Running, format!("watching whether this lasts: {SEARXNG} restarts: {NEW_POD} restarted 1 time (since 2026-12-13T23:02:00Z)").as_str()));
+        assert!(passed.evidence.contains(&"Deployment selfhosted/valkey restarts: valkey-0 restarted 1 time (since 2026-12-13T22:54:50Z)".to_string()), "{:?}", passed.evidence);
         let moved = rollout(&[], vec![PodFacts { restarts: 1, ..running_pod("searxng-7c4b5d6f9-m2n7c", true) }]);
         let moved_on = judge(&first, applied(vec![moved]), &spec(), minutes(6));
         assert_eq!((moved_on.phase, moved_on.restarts), (VerificationPhase::Running, BTreeMap::from([("searxng-7c4b5d6f9-m2n7c".to_string(), 1)])));
@@ -2444,14 +2558,14 @@ mod tests {
     #[test]
     fn broken_dependents_and_webhooks_fail_once_they_persist() {
         let first = judge(&started(watched()), dependents(&[TLS]), &spec(), minutes(2));
-        let second = judge(&first, dependents(&[TLS]), &spec(), minutes(4));
+        let second = judge(&first, dependents(&[TLS]), &spec(), minutes(14));
         assert_eq!((first.phase, second.phase), (VerificationPhase::Running, VerificationPhase::Running));
-        let failed = judge(&second, dependents(&[TLS]), &spec(), minutes(5));
+        let failed = judge(&second, dependents(&[TLS]), &spec(), minutes(15));
         assert_eq!(failed.phase, VerificationPhase::Failed);
         assert_eq!(message(&failed), format!("after the change: dependents: {TLS} is no longer ready: Issuing certificate as Secret does not exist (since 2026-12-13T22:52:00Z)"));
-        let recovered = judge(&second, dependents(&[]), &spec(), minutes(5));
-        let again = judge(&recovered, dependents(&[TLS]), &spec(), minutes(6));
-        assert_eq!(again.phase, VerificationPhase::Running);
+        let recovered = judge(&first, dependents(&[]), &spec(), minutes(11));
+        let again = judge(&recovered, dependents(&[TLS]), &spec(), minutes(13));
+        assert_eq!(judge(&again, dependents(&[TLS]), &spec(), minutes(15)).phase, VerificationPhase::Running);
         let hooked = || {
             let mut found = applied(vec![live()]);
             found.webhooks = vec![format!("webhook {WEBHOOK} has no ready endpoints behind service cert-manager/cert-manager-webhook")];
@@ -2459,10 +2573,20 @@ mod tests {
         };
         let first = judge(&started(watched()), hooked(), &spec(), minutes(2));
         assert!(first.checks.iter().any(|check| check.name == WEBHOOKS_CHECK && !check.passed));
-        assert_eq!(judge(&first, hooked(), &spec(), minutes(3)).phase, VerificationPhase::Running);
-        let failed = judge(&first, hooked(), &spec(), minutes(5));
+        assert_eq!(judge(&first, hooked(), &spec(), minutes(14)).phase, VerificationPhase::Running);
+        let failed = judge(&first, hooked(), &spec(), minutes(15));
         assert_eq!(failed.phase, VerificationPhase::Failed);
         assert!(message(&failed).starts_with("after the change: webhooks: webhook webhook.cert-manager.io has no ready endpoints"));
+    }
+
+    #[test]
+    fn dependents_count_once_the_rollout_is_finished() {
+        let verdict = follow(watched(), |minute| {
+            let broken = dependents(if minute < 21 { &[TLS] } else { &[] });
+            let pulling = PodFacts { ready: false, ..running_pod(NEW_POD, true) };
+            if minute < 20 { Facts { workloads: vec![rollout(&[], vec![pulling])], ..broken } } else { broken }
+        });
+        assert_eq!((verdict.phase, since_minute(&verdict)), (VerificationPhase::Passed, 30), "{}", message(&verdict));
     }
 
     #[test]
@@ -2504,7 +2628,7 @@ mod tests {
         let live_now = judge(&started(watched()), calls(4, 2), &spec(), minutes(2));
         assert_eq!((live_now.phase, live_now.webhook_failures.get(WEBHOOK)), (VerificationPhase::Running, Some(&4)));
         let single = judge(&live_now, calls(5, 3), &spec(), minutes(3));
-        assert!(single.checks.iter().any(|check| check.name == WEBHOOKS_CHECK && check.passed), "{:?}", single.checks);
+        assert!(single.checks.iter().any(|check| check.name == CALLS_CHECK && check.passed), "{:?}", single.checks);
         let passed = judge(&single, soaked(calls(5, 3), quiet(2)), &spec(), minutes(12));
         assert_eq!(passed.phase, VerificationPhase::Passed, "{}", message(&passed));
         let note = format!("1 call of webhook {WEBHOOK} failed, the last one: FailedCreate on CertificateRequest web-1: failed calling webhook");
@@ -2513,16 +2637,18 @@ mod tests {
         assert_eq!((recent.phase, message(&recent)), (VerificationPhase::Running, format!("watching whether this lasts: {note}").as_str()));
 
         let repeated = judge(&single, calls(8, 4), &spec(), minutes(4));
-        assert!(repeated.checks.iter().any(|check| check.name == WEBHOOKS_CHECK && !check.passed), "{:?}", repeated.checks);
+        assert!(repeated.checks.iter().any(|check| check.name == CALLS_CHECK && !check.passed), "{:?}", repeated.checks);
         assert_eq!(repeated.phase, VerificationPhase::Running);
-        let failed = judge(&repeated, calls(11, 7), &spec(), minutes(7));
+        assert_eq!(judge(&repeated, calls(11, 7), &spec(), minutes(14)).phase, VerificationPhase::Running);
+        assert_eq!(judge(&repeated, soaked(calls(11, 6), quiet(2)), &spec(), minutes(15)).phase, VerificationPhase::Passed);
+        let failed = judge(&repeated, calls(11, 7), &spec(), minutes(15));
         assert_eq!(failed.phase, VerificationPhase::Failed);
-        assert!(message(&failed).starts_with(&format!("after the change: webhooks: 7 calls of webhook {WEBHOOK} failed, the last one: ")), "{}", message(&failed));
+        assert!(message(&failed).starts_with(&format!("after the change: webhook calls: 7 calls of webhook {WEBHOOK} failed, the last one: ")), "{}", message(&failed));
 
         let expired = judge(&single, calls(1, 3), &spec(), minutes(6));
         assert_eq!(expired.webhook_failures.get(WEBHOOK), Some(&1));
         let fresh = judge(&expired, calls(3, 7), &spec(), minutes(7));
-        assert!(fresh.checks.iter().any(|check| check.name == WEBHOOKS_CHECK && check.passed), "{:?}", fresh.checks);
+        assert!(fresh.checks.iter().any(|check| check.name == CALLS_CHECK && check.passed), "{:?}", fresh.checks);
     }
 
     #[test]
@@ -2638,11 +2764,12 @@ mod tests {
         state: Value,
         restarts: i32,
         ended: Option<DateTime<Utc>>,
+        by_node: bool,
     }
 
     impl PodState {
         fn running(name: &'static str, created: DateTime<Utc>) -> PodState {
-            PodState { name, created, ready: true, state: json!({"running": {"startedAt": stamp(created + TimeDelta::seconds(20))}}), restarts: 0, ended: None }
+            PodState { name, created, ready: true, state: json!({"running": {"startedAt": stamp(created + TimeDelta::seconds(20))}}), restarts: 0, ended: None, by_node: false }
         }
 
         fn waiting(name: &'static str, created: DateTime<Utc>, reason: &str) -> PodState {
@@ -2680,7 +2807,8 @@ mod tests {
                 container["state"] = pod.state;
                 container["restartCount"] = json!(pod.restarts);
                 if let Some(ended) = pod.ended {
-                    container["lastState"] = json!({"terminated": {"exitCode": 255, "reason": "Unknown", "finishedAt": stamp(ended)}});
+                    let (code, reason) = if pod.by_node { (255, "Unknown") } else { (1, "Error") };
+                    container["lastState"] = json!({"terminated": {"exitCode": code, "reason": reason, "finishedAt": stamp(ended)}});
                 }
                 objects[2].1["items"] = json!([item.clone()]);
                 objects[3].1 = item;
@@ -2699,18 +2827,24 @@ mod tests {
     }
 
     async fn replay_of(plan: Option<&ProposalSpec>, baseline: Baseline, until: i64, cluster: impl Fn(i64) -> Vec<(String, Value)>) -> VerificationStatus {
-        let spec = VerificationSpec { merged_sha: "0748786".into(), ..pending().spec };
-        let verification = Verification::new("searxng", spec.clone());
         let mut status = started(baseline);
         for minute in 1..=until {
-            let (ctx, policy, _root) = stage(cluster(minute), Some(PullState::Merged)).await;
-            let facts = observe(&ctx, &policy, &verification, plan, &status, minutes(minute)).await;
-            status = judge(&status, facts, &spec, minutes(minute));
+            status = polled(status, plan, DateTime::default(), minute, cluster(minute)).await;
             if status.phase.finished() {
                 break;
             }
         }
         status
+    }
+
+    async fn polled(status: VerificationStatus, plan: Option<&ProposalSpec>, operator: DateTime<Utc>, minute: i64, objects: Vec<(String, Value)>) -> VerificationStatus {
+        let now = minutes(minute);
+        let verification = Verification::new("searxng", VerificationSpec { merged_sha: "0748786".into(), ..pending().spec });
+        let (mut ctx, policy, _root) = stage_at(objects, Some(PullState::Merged), now).await;
+        ctx.started = operator;
+        let facts = observe(&ctx, &policy, &verification, plan, &status, now).await;
+        let judged = judge(&status, facts, &verification.spec, now);
+        scheduled(Some(&status), judged, Some(POLL), now).unwrap_or(status)
     }
 
     fn hardened() -> Value {
@@ -2770,12 +2904,28 @@ mod tests {
 
     #[tokio::test]
     async fn a_node_that_restarts_during_the_soak_passes() {
-        let verdict = replay(recorded(vec![user(1000)]), 20, |minute| match minute {
-            1..=5 => cluster_with(&hardened(), Some(PodState::running(NEW_POD, at(30))), Vec::new(), "started"),
-            _ => cluster_with(&hardened(), Some(PodState { restarts: 1, ended: Some(at(330)), ..PodState::running(NEW_POD, at(30)) }), Vec::new(), "started"),
-        })
-        .await;
-        assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
+        let prepared = |code: i32, restarts: i32, started: i64| {
+            let ended = |code: i32, second: i64| json!({"terminated": {"exitCode": code, "reason": if code == 0 { "Completed" } else { "Error" }, "startedAt": stamp(at(second - 5)), "finishedAt": stamp(at(second))}});
+            let last = if restarts == 0 { json!({}) } else { ended(code, 35) };
+            json!([{"name": "prepare", "image": "busybox", "imageID": "", "ready": true, "restartCount": restarts, "state": ended(0, started + 5), "lastState": last}])
+        };
+        let verdict = async |code: i32| {
+            replay(recorded(vec![user(1000)]), 20, |minute| {
+                let (pod, init) = match minute {
+                    1..=5 => (PodState::running(NEW_POD, at(30)), prepared(code, 0, 30)),
+                    _ => (PodState { restarts: 1, ended: Some(at(330)), by_node: true, ..PodState::running(NEW_POD, at(30)) }, prepared(code, 1, 340)),
+                };
+                let mut objects = cluster_with(&hardened(), Some(pod), Vec::new(), "started");
+                objects[2].1["items"][0]["status"]["initContainerStatuses"] = init.clone();
+                objects[3].1["status"]["initContainerStatuses"] = init;
+                objects
+            })
+            .await
+        };
+        let rebooted = verdict(0).await;
+        assert_eq!(rebooted.phase, VerificationPhase::Passed, "{}", message(&rebooted));
+        let crashed = verdict(1).await;
+        assert_eq!(crashed.phase, VerificationPhase::Inconclusive, "{}", message(&crashed));
     }
 
     #[tokio::test]
@@ -2799,7 +2949,7 @@ mod tests {
         let failing = Baseline { problems: vec![format!("{SEARXNG}: pod {OLD_POD} restarted at 2026-12-13T22:20:00Z, 9 restarts")], ..baseline() };
         let verdict = follow(failing, |minute| {
             let restarts = i32::try_from(minute / 3).unwrap();
-            applied(vec![rollout(&[], vec![PodFacts { restarts, restarted: Some(minutes(minute)), ..running_pod(NEW_POD, true) }])])
+            applied(vec![rollout(&[], vec![restarted_pod(NEW_POD, restarts, minute * 60)])])
         });
         assert_eq!(verdict.phase, VerificationPhase::Inconclusive, "{}", message(&verdict));
         assert!(message(&verdict).contains("was not known to be healthy before the change"), "{}", message(&verdict));
@@ -2809,7 +2959,35 @@ mod tests {
     fn a_short_burst_of_failed_webhook_calls_passes() {
         let verdict = follow(watched(), |minute| if minute < 2 { calls(0, 0) } else { calls(3, 2) });
         assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
-        assert!(verdict.evidence.iter().any(|line| line.starts_with("webhooks: 3 calls of webhook")), "{:?}", verdict.evidence);
+        assert!(verdict.evidence.iter().any(|line| line.starts_with("webhook calls: 3 calls of webhook")), "{:?}", verdict.evidence);
+    }
+
+    fn called(failures: &[i64], minute: i64) -> Facts {
+        let past: Vec<i64> = failures.iter().copied().filter(|second| *second <= minute * 60).collect();
+        let seen = FailedCalls { count: i32::try_from(past.len()).unwrap(), last: past.last().map(|last| at(*last)), line: String::new() };
+        Facts { calls: BTreeMap::from([(WEBHOOK.to_string(), seen)]), ..applied(vec![live()]) }
+    }
+
+    #[test]
+    fn a_webhook_that_nobody_can_call_fails_the_change_although_its_callers_wait_longer_each_time() {
+        for first in (70..=650).step_by(10) {
+            let failures: Vec<i64> = (0..10).map(|attempt| first + 5 * ((1 << attempt) - 1)).collect();
+            let verdict = follow(watched(), |minute| called(&failures, minute));
+            assert_eq!(verdict.phase, VerificationPhase::Failed, "from {first}: {}", message(&verdict));
+        }
+    }
+
+    #[test]
+    fn calls_that_failed_while_the_webhook_had_no_endpoints_do_not_fail_the_change() {
+        for first in (70..=590).step_by(10) {
+            let failures: Vec<i64> = (first..first + 230).step_by(5).collect();
+            let verdict = follow(watched(), |minute| {
+                let down = (first..first + 230).contains(&(minute * 60));
+                let webhooks = if down { vec![format!("webhook {WEBHOOK} has no ready endpoints behind service cert-manager/cert-manager-webhook")] } else { Vec::new() };
+                Facts { webhooks, ..called(&failures, minute) }
+            });
+            assert_eq!(verdict.phase, VerificationPhase::Passed, "from {first}: {}", message(&verdict));
+        }
     }
 
     #[tokio::test]
@@ -2994,7 +3172,7 @@ mod tests {
         let known = record(&ctx, &policy, &pending(), None, at(0)).await;
         let once = replay(known.clone(), 20, |_| logging(1000, NEW_POD, 30, &logged(&[(51, LINE)]))).await;
         assert_eq!(once.phase, VerificationPhase::Inconclusive, "{}", message(&once));
-        assert!(message(&once).contains("do not reach back to its start"), "{}", message(&once));
+        assert!(message(&once).contains("only a part of the logs"), "{}", message(&once));
         let lasting = Baseline { fields: vec![user(1000)], ..known };
         let lasting = replay(Baseline { leaves: lasting.leaves.iter().cloned().map(|entry| TemplateLeaves { rendered: true, ..entry }).collect(), ..lasting }, 20, |_| logging(1000, NEW_POD, 30, &logged(&[(51, LINE), (351, LINE)]))).await;
         assert_eq!(lasting.phase, VerificationPhase::Failed, "{}", message(&lasting));
@@ -3083,13 +3261,17 @@ mod tests {
 
     #[test]
     fn only_the_second_crash_of_a_container_that_is_not_ready_counts() {
-        let crashed = |restarts: i32, ready: bool, state: Value| {
-            let container = json!({"name": "app", "image": "searxng", "imageID": "", "ready": ready, "restartCount": restarts, "state": state, "lastState": {"terminated": {"exitCode": 1, "finishedAt": stamp(at(680))}}});
+        let ended = |last: Value, restarts: i32, ready: bool, state: Value| {
+            let container = json!({"name": "app", "image": "searxng", "imageID": "", "ready": ready, "restartCount": restarts, "state": state, "lastState": {"terminated": last}});
             let starting = json!({"name": "metrics", "image": "metrics", "imageID": "", "ready": false, "restartCount": 0, "state": {"running": {}}});
             crashed_again(&serde_json::from_value(json!({"apiVersion": "v1", "kind": "Pod", "metadata": {}, "status": {"containerStatuses": [container, starting]}})).unwrap())
         };
+        let crashed = |restarts: i32, ready: bool, state: Value| ended(json!({"exitCode": 1, "finishedAt": stamp(at(680))}), restarts, ready, state);
         let waiting = |reason: &str| json!({"waiting": {"reason": reason}});
         let running = || json!({"running": {}});
+        assert_eq!(ended(json!({"exitCode": 255, "reason": "Unknown", "finishedAt": stamp(at(680))}), 2, false, running()), None);
+        assert_eq!(ended(json!({"exitCode": 255, "reason": "Error", "finishedAt": stamp(at(680))}), 2, false, running()), Some(at(680)));
+        assert_eq!(ended(json!({"exitCode": 0, "reason": "Completed", "finishedAt": stamp(at(680))}), 2, false, running()), Some(at(680)));
         assert_eq!(crashed(1, false, waiting("CrashLoopBackOff")), Some(at(680)));
         assert_eq!(crashed(2, false, running()), Some(at(680)));
         assert_eq!(crashed(1, false, running()), None);
@@ -3100,7 +3282,7 @@ mod tests {
     #[test]
     fn a_late_crash_counts_only_in_a_pod_that_waits_for_no_image_of_another_change() {
         for (failing, phase) in [(true, VerificationPhase::Failed), (false, VerificationPhase::Running)] {
-            let beside = || PodFacts { failing, crashed: Some(at(680)), ..failing_pod("searxng-node-5", "CrashLoopBackOff") };
+            let beside = || PodFacts { failing, crashed_again: Some(at(680)), ..failing_pod("searxng-node-5", "CrashLoopBackOff") };
             let pods = || applied(vec![rollout(&[], vec![failing_pod(NEW_POD, "starting"), beside()])]);
             let first = judge(&started(baseline()), pods(), &spec(), minutes(1));
             let late = judge(&first, pods(), &spec(), minutes(12));
@@ -3222,13 +3404,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_container_that_cannot_be_created_fails_the_change_within_minutes() {
-        let verdict = replay(recorded(vec![user(1000)]), 31, |_| cluster_with(&hardened(), Some(PodState::waiting(NEW_POD, at(30), "CreateContainerConfigError")), Vec::new(), "")).await;
-        assert_eq!((verdict.phase, verdict.completed_at.as_deref()), (VerificationPhase::Failed, Some(stamp(minutes(4)).as_str())), "{}", message(&verdict));
-        assert_eq!(message(&verdict), format!("after the change: {SEARXNG} containers: not ready: {NEW_POD} app: CreateContainerConfigError (since 2026-12-13T22:51:00Z)"));
-    }
-
-    #[tokio::test]
     async fn a_change_that_is_rolled_back_after_its_pods_crashed_fails() {
         let rolled_back = async |reason: &'static str, gone: i64| {
             let old = || cluster_with(&searxng_pod(977, "searxng:1"), Some(PodState::running(OLD_POD, at(-86400))), Vec::new(), "started");
@@ -3256,5 +3431,303 @@ mod tests {
         })
         .await;
         assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
+    }
+
+    const FOREVER: i64 = 10_000_000;
+
+    struct App {
+        lives: i64,
+        again: i64,
+        ready_again: Option<i64>,
+        unready: (i64, i64),
+        down: (i64, i64),
+    }
+
+    impl Default for App {
+        fn default() -> App {
+            App { lives: FOREVER, again: FOREVER, ready_again: Some(5), unready: (0, 0), down: (FOREVER, FOREVER) }
+        }
+    }
+
+    impl App {
+        fn pod(&self, second: i64) -> PodState {
+            let (mut started, mut restarts, mut ended) = (40, 0, None);
+            let mut delays = [0, 10, 20, 40, 80, 160].into_iter();
+            loop {
+                let (from, to) = self.down;
+                let lives = if restarts == 0 { self.lives } else { self.again };
+                let end = if (from..to).contains(&started) { started + 5 } else if started < from { from.min(started + lives) } else { started + lives };
+                let past = PodState { restarts, ended: ended.map(at), ..PodState::running(NEW_POD, at(30)) };
+                if second < end {
+                    let after = if restarts == 0 { Some(5) } else { self.ready_again };
+                    let ready = after.is_some_and(|after| second >= started + after) && !(self.unready.0..self.unready.1).contains(&second);
+                    return PodState { ready, state: json!({"running": {"startedAt": stamp(at(started))}}), ..past };
+                }
+                let delay = delays.next().unwrap_or(300);
+                if second < end + delay {
+                    return PodState { ready: false, state: json!({"waiting": {"reason": "CrashLoopBackOff"}}), ended: Some(at(end)), ..past };
+                }
+                (started, restarts, ended) = (end + delay, restarts + 1, Some(end));
+            }
+        }
+    }
+
+    async fn lived(app: &App) -> VerificationStatus {
+        replay(recorded(vec![user(1000)]), 65, |minute| cluster_with(&hardened(), Some(app.pod(minute * 60)), Vec::new(), "started")).await
+    }
+
+    fn judged(pod: impl Fn(i64) -> PodState) -> VerificationStatus {
+        follow(baseline(), |minute| {
+            let objects = cluster_with(&hardened(), Some(pod(minute)), Vec::new(), "started");
+            let pod: Pod = serde_json::from_value(objects[3].1.clone()).unwrap();
+            applied(vec![rollout(&[], vec![pod_facts(&pod, true, &BTreeSet::new())])])
+        })
+    }
+
+    fn since_minute(status: &VerificationStatus) -> i64 {
+        (status.completed_at.as_deref().and_then(parse_time).unwrap() - at(0)).num_minutes()
+    }
+
+    #[tokio::test]
+    async fn an_application_that_waits_for_a_dependency_during_the_soak_is_not_reverted() {
+        for begin in (70..=700).step_by(10) {
+            for length in (60..180).step_by(10) {
+                let app = |unready: (i64, i64), down: (i64, i64)| App { unready, down, ..App::default() };
+                let (unready, crashing) = (app((begin, begin + length), (FOREVER, FOREVER)), app((0, 0), (begin, begin + length)));
+                let verdict = judged(|minute| unready.pod(minute * 60));
+                assert_eq!(verdict.phase, VerificationPhase::Passed, "not ready from {begin} for {length} s: {}", message(&verdict));
+                let verdict = judged(|minute| crashing.pod(minute * 60));
+                assert_ne!(verdict.phase, VerificationPhase::Failed, "crashes from {begin} for {length} s: {}", message(&verdict));
+            }
+        }
+        for begin in (70..=700).step_by(50) {
+            for length in (180..180 + (660 - begin).max(0)).step_by(20) {
+                let app = App { unready: (begin, begin + length), ..App::default() };
+                let verdict = judged(|minute| app.pod(minute * 60));
+                assert_eq!(verdict.phase, VerificationPhase::Passed, "not ready from {begin} for {length} s: {}", message(&verdict));
+            }
+        }
+        let unready = lived(&App { unready: (410, 650), ..App::default() }).await;
+        assert_eq!(unready.phase, VerificationPhase::Passed, "{}", message(&unready));
+        let note = format!("{SEARXNG} containers: not ready: {NEW_POD} (since 2026-12-13T22:57:00Z) until 2026-12-13T23:01:00Z");
+        assert!(unready.evidence.contains(&note), "{:?}", unready.evidence);
+        let crashing = lived(&App { down: (410, 650), ..App::default() }).await;
+        let restarted = format!("{SEARXNG} restarts: {NEW_POD} restarted 6 times (since 2026-12-13T22:56:55Z), but it is stable since 2026-12-13T23:02:25Z");
+        assert_eq!((crashing.phase, message(&crashing)), (VerificationPhase::Inconclusive, restarted.as_str()));
+    }
+
+    #[test]
+    fn trouble_that_begins_in_the_soak_and_goes_on_fails_the_change() {
+        for begin in (70..=650).step_by(10) {
+            let app = App { unready: (begin, FOREVER), ..App::default() };
+            let unready = judged(|minute| app.pod(minute * 60));
+            assert_eq!((unready.phase, since_minute(&unready)), (VerificationPhase::Failed, 14), "from {begin}: {}", message(&unready));
+            for again in [2, 10, 30, 60, 90, 120, 150, 170] {
+                for ready_again in [None, Some(0), Some(15)] {
+                    let app = App { lives: begin - 40, again, ready_again, ..App::default() };
+                    let looping = judged(|minute| app.pod(minute * 60));
+                    assert_eq!(looping.phase, VerificationPhase::Failed, "from {begin}, {again} s each, ready after {ready_again:?}: {}", message(&looping));
+                    assert!((14..20).contains(&since_minute(&looping)), "from {begin}, {again} s each, ready after {ready_again:?}: {:?}", looping.completed_at);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trouble_near_the_end_of_a_soak_that_began_late_fails_the_change() {
+        let late = |pod: fn(i64) -> PodState| judged(|minute| if minute < 29 { PodState::waiting(NEW_POD, at(30), "ContainerCreating") } else { pod(minute) });
+        let unready = late(|minute| PodState { ready: minute < 38, ..PodState::running(NEW_POD, at(30)) });
+        assert_eq!((unready.phase, since_minute(&unready)), (VerificationPhase::Failed, 42), "{}", message(&unready));
+        let restarted = late(|minute| PodState { ready: minute < 40, restarts: i32::from(minute >= 38), ended: (minute >= 38).then(|| at(2270)), ..PodState::running(NEW_POD, at(30)) });
+        assert_eq!((restarted.phase, since_minute(&restarted)), (VerificationPhase::Failed, 43), "{}", message(&restarted));
+    }
+
+    #[test]
+    fn a_container_that_crashes_every_few_minutes_does_not_pass() {
+        for lives in (20..=600).step_by(20) {
+            for again in (10..=600).step_by(10) {
+                let app = App { lives, again, ..App::default() };
+                let verdict = judged(|minute| app.pod(minute * 60));
+                assert_ne!(verdict.phase, VerificationPhase::Passed, "first after {lives} s, then every {again} s: {}", message(&verdict));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_container_that_crashed_once_and_recovered_is_inconclusive() {
+        let verdict = lived(&App { lives: 250, ..App::default() }).await;
+        let restarted = format!("{SEARXNG} restarts: {NEW_POD} restarted 1 time (since 2026-12-13T22:54:50Z), but it is stable since 2026-12-13T22:54:50Z");
+        assert_eq!((verdict.phase, message(&verdict), since_minute(&verdict)), (VerificationPhase::Inconclusive, restarted.as_str(), 11));
+        let late = lived(&App { down: (480, 520), ..App::default() }).await;
+        let restarted = format!("{SEARXNG} restarts: {NEW_POD} restarted 3 times (since 2026-12-13T22:58:00Z), but it is stable since 2026-12-13T22:58:40Z");
+        assert_eq!((late.phase, message(&late), since_minute(&late)), (VerificationPhase::Inconclusive, restarted.as_str(), 12));
+    }
+
+    #[test]
+    fn a_container_that_cannot_be_created_gets_the_soak_time() {
+        let verdict = |from: i64, to: i64| judged(|minute| if (from..to).contains(&minute) { PodState::waiting(NEW_POD, at(30), "CreateContainerConfigError") } else { PodState::running(NEW_POD, at(30)) });
+        let failed = verdict(1, 60);
+        assert_eq!(message(&failed), format!("after the change: {SEARXNG} containers: not ready: {NEW_POD} app: CreateContainerConfigError (since 2026-12-13T22:51:00Z)"));
+        assert_eq!((failed.phase, since_minute(&failed)), (VerificationPhase::Failed, 14));
+        for (from, to) in [(1, 10), (1, 14), (4, 14), (11, 14)] {
+            assert_eq!(verdict(from, to).phase, VerificationPhase::Passed, "from {from} to {to}");
+        }
+        let again = verdict(4, 60);
+        assert_eq!((again.phase, since_minute(&again)), (VerificationPhase::Failed, 14), "{}", message(&again));
+    }
+
+    async fn after_a_power_cut(pod: impl Fn(i64) -> PodState) -> VerificationStatus {
+        logged_after_a_power_cut(pod, "started").await
+    }
+
+    async fn logged_after_a_power_cut(pod: impl Fn(i64) -> PodState, log: &str) -> VerificationStatus {
+        let mut status = started(recorded(vec![user(1000)]));
+        for minute in [1, 2].into_iter().chain(39..=80) {
+            let operator = if minute < 39 { DateTime::default() } else { at(2310) };
+            status = polled(status, None, operator, minute, cluster_with(&hardened(), Some(pod(minute)), Vec::new(), log)).await;
+            if status.phase.finished() {
+                break;
+            }
+        }
+        status
+    }
+
+    #[tokio::test]
+    async fn a_power_cut_during_the_rollout_gives_the_change_a_new_deadline() {
+        let until = |ready: i64| move |minute: i64| if minute < ready { PodState::waiting(NEW_POD, at(30), "ContainerCreating") } else { PodState::running(NEW_POD, at(30)) };
+        let recovered = after_a_power_cut(until(43)).await;
+        assert_eq!((recovered.phase, since_minute(&recovered)), (VerificationPhase::Passed, 53), "{}", message(&recovered));
+        assert_eq!((recovered.applied_at, recovered.live_since), (Some(stamp(minutes(1))), Some(stamp(minutes(43)))));
+        let broken = after_a_power_cut(until(FOREVER)).await;
+        assert_eq!((broken.phase, since_minute(&broken)), (VerificationPhase::Failed, 69), "{}", message(&broken));
+        assert!(message(&broken).contains("the rollout did not finish within 30 minutes"), "{}", message(&broken));
+    }
+
+    #[tokio::test]
+    async fn a_schedule_that_is_due_before_the_new_deadline_is_awaited() {
+        let template = json!({"spec": {"restartPolicy": "OnFailure", "containers": [{"name": "smartctl", "image": "ghcr.io/example/smartctl:7.5"}]}});
+        let cronjob = json!({"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": "disk-health", "namespace": "monitoring"}, "spec": {"schedule": "25 23 * * *", "jobTemplate": {"spec": {"template": template}}}});
+        let jobs = json!({"apiVersion": "batch/v1", "kind": "JobList", "metadata": {"resourceVersion": "1"}, "items": []});
+        let next = async |operator: DateTime<Utc>| {
+            let path = "/apis/batch/v1/namespaces/monitoring";
+            let (mut ctx, _policy, _root) = stage(vec![(format!("{path}/cronjobs/disk-health"), cronjob.clone()), (format!("{path}/jobs"), jobs.clone())], None).await;
+            ctx.started = operator;
+            let workload = WorkloadRef { api_version: "batch/v1".into(), kind: "CronJob".into(), namespace: "monitoring".into(), name: "disk-health".into(), container: None };
+            let status = VerificationStatus { applied_at: Some(stamp(minutes(1))), ..started(cron_baseline()) };
+            inspect(&ctx, &workload, &spec(), &status, &[], &mut Events::default(), minutes(12)).await.0.job
+        };
+        assert_eq!(next(DateTime::default()).await, Some(JobFacts::Waiting(None)));
+        assert_eq!(next(minutes(10)).await, Some(JobFacts::Waiting(Some(minutes(35)))));
+    }
+
+    #[tokio::test]
+    async fn a_power_cut_while_a_dependency_is_down_gives_the_change_a_new_soak() {
+        let crashes = [2335, 2350, 2375, 2420, 2505, 2670, 2975, 3280, 3585, 3890];
+        let until = |back: i64, live: bool| {
+            move |minute: i64| {
+                let past: Vec<i64> = crashes.iter().copied().filter(|second| *second <= minute * 60 && *second < back).collect();
+                let restarts = i32::try_from(past.len()).unwrap();
+                match past.last() {
+                    None if live => PodState::running(NEW_POD, at(30)),
+                    None => PodState::waiting(NEW_POD, at(30), "ContainerCreating"),
+                    Some(last) if minute * 60 < back => PodState { restarts, ended: Some(at(*last)), ..PodState::waiting(NEW_POD, at(30), "CrashLoopBackOff") },
+                    Some(last) => PodState { restarts: restarts + 1, ended: Some(at(*last)), state: json!({"running": {"startedAt": stamp(at(back))}}), ..PodState::running(NEW_POD, at(30)) },
+                }
+            }
+        };
+        let rollout = after_a_power_cut(until(2830, false)).await;
+        assert_eq!((rollout.phase, since_minute(&rollout)), (VerificationPhase::Passed, 58), "{}", message(&rollout));
+        let soaking = after_a_power_cut(until(2830, true)).await;
+        assert_eq!((soaking.phase, since_minute(&soaking)), (VerificationPhase::Inconclusive, 51), "{}", message(&soaking));
+        assert!(message(&soaking).ends_with("but it is stable since 2026-12-13T23:37:10Z"), "{}", message(&soaking));
+        assert_eq!((soaking.applied_at, soaking.live_since), (Some(stamp(minutes(1))), Some(stamp(minutes(1)))));
+        let broken = after_a_power_cut(until(FOREVER, true)).await;
+        assert_eq!((broken.phase, since_minute(&broken)), (VerificationPhase::Failed, 52), "{}", message(&broken));
+    }
+
+    #[tokio::test]
+    async fn restarts_of_the_power_cut_do_not_count() {
+        for by_node in [true, false] {
+            let pod = |minute: i64| if minute < 39 { PodState::running(NEW_POD, at(30)) } else { PodState { restarts: 2, ended: Some(at(2280)), by_node, ..PodState::running(NEW_POD, at(30)) } };
+            let verdict = after_a_power_cut(pod).await;
+            assert_eq!((verdict.phase, since_minute(&verdict)), (VerificationPhase::Passed, 49), "{}", message(&verdict));
+        }
+        let unready = after_a_power_cut(|minute| PodState { ready: minute < 39, ..PodState::running(NEW_POD, at(30)) }).await;
+        assert_eq!((unready.phase, since_minute(&unready)), (VerificationPhase::Failed, 52), "{}", message(&unready));
+        let denied = logged_after_a_power_cut(|_| PodState::running(NEW_POD, at(30)), DENIED).await;
+        assert_eq!((denied.phase, since_minute(&denied)), (VerificationPhase::Failed, 49), "{}", message(&denied));
+    }
+
+    #[test]
+    fn webhook_calls_that_failed_before_the_operator_started_do_not_count() {
+        let first = judge(&started(watched()), calls(4, 2), &spec(), minutes(2));
+        let stored = scheduled(None, first, Some(POLL), minutes(2)).unwrap();
+        let seen = |count: i32, last: i64| Facts { watched_since: minutes(38), ..calls(count, last) };
+        let back = judge(&stored, seen(50, 38), &spec(), minutes(39));
+        assert_eq!((back.phase, back.webhook_failures.get(WEBHOOK)), (VerificationPhase::Running, Some(&50)), "{}", message(&back));
+        assert!(back.checks.iter().any(|check| check.name == CALLS_CHECK && check.passed), "{:?}", back.checks);
+        let stored = scheduled(None, back, Some(POLL), minutes(39)).unwrap();
+        let more = judge(&stored, seen(53, 40), &spec(), minutes(40));
+        assert!(more.checks.iter().any(|check| check.name == CALLS_CHECK && check.message.starts_with("3 calls of webhook")), "{:?}", more.checks);
+    }
+
+    fn lasting(from: i64, to: i64, every: usize, text: &str) -> String {
+        (from..to).step_by(every).map(|second| logged(&[(second, &format!("{text} {second}"))])).collect()
+    }
+
+    async fn compared_logs(old: &str, new: &str) -> VerificationStatus {
+        let until = |log: &str, now: i64| log.split_inclusive('\n').filter(|line| line.split_once(' ').and_then(|(written, _)| parse_time(written)).is_none_or(|written| written <= at(now))).collect::<String>();
+        let mut known: Option<Baseline> = None;
+        for second in [-300, 0] {
+            let old_pod = PodState { state: json!({"running": {"startedAt": stamp(at(-86_400))}}), ..PodState::running(OLD_POD, at(-86_420)) };
+            let objects = cluster_with(&searxng_pod(977, "searxng:1"), Some(old_pod), Vec::new(), &until(old, second));
+            let (ctx, policy, _root) = stage_at(objects, Some(PullState::Open), at(second)).await;
+            known = Some(record(&ctx, &policy, &pending(), known.as_ref(), at(second)).await);
+        }
+        let known = known.unwrap();
+        let leaves = known.leaves.iter().cloned().map(|entry| TemplateLeaves { rendered: true, ..entry }).collect();
+        replay(Baseline { fields: vec![user(1000)], leaves, ..known }, 20, |minute| cluster_with(&hardened(), Some(PodState::running(NEW_POD, at(30))), Vec::new(), &until(new, minute * 60))).await
+    }
+
+    const DENIED: &str = "cp: cannot create regular file '/data/cache/index': Permission denied";
+    const REQUEST: &str = "INFO GET /search?q=weather&language=en 200 12ms upstream=searx-engine-duckduckgo agent=Mozilla/5.0";
+
+    #[tokio::test]
+    async fn an_error_in_a_part_of_the_old_log_that_was_not_read_is_not_new() {
+        let new = logged(&[(50, "INFO ready"), (300, DENIED)]);
+        let quiet = lasting(-86_395, 0, 600, "INFO ready");
+        assert_eq!(compared_logs(&quiet, &new).await.phase, VerificationPhase::Failed);
+        let middle = format!("{}{}{}", lasting(-86_395, -43_200, 10, REQUEST), logged(&[(-43_200, DENIED)]), lasting(-43_190, 0, 10, REQUEST));
+        let burst: String = (0..6000).map(|line| logged(&[(-290 + line / 22, if line == 3000 { DENIED } else { REQUEST })])).collect();
+        for old in [middle, format!("{}{burst}", lasting(-86_395, -300, 600, "INFO ready"))] {
+            let verdict = compared_logs(&old, &new).await;
+            assert_eq!(verdict.phase, VerificationPhase::Inconclusive, "{}", message(&verdict));
+            assert!(message(&verdict).ends_with(&format!("but only a part of the logs of {SEARXNG} from before the change is known")), "{}", message(&verdict));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_line_cut_by_the_byte_limit_is_not_new() {
+        let spam = |entry: i64| format!("WARN cache: could not write entry {entry}: EACCES: permission denied, mkdir '/app/.cache/fontconfig/{entry}' (retry in a second)");
+        let old = format!("{}{}", logged(&[(-86_395, "INFO ready")]), (-3600..0).step_by(60).map(|second| logged(&[(second, &spam(second + 4000))])).collect::<String>());
+        for lead in [0, 60, 120] {
+            let new: String = logged(&[(50, &format!("INFO ready{}", "x".repeat(lead)))]) + &(0..3600).map(|line| logged(&[(51 + line / 6, &spam(line % 100 + 100))])).collect::<String>();
+            let verdict = compared_logs(&old, &new).await;
+            assert_eq!(verdict.phase, VerificationPhase::Passed, "{lead} more bytes: {}", message(&verdict));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_log_cut_inside_a_character_is_still_read() {
+        let quiet = lasting(-86_395, 0, 600, "INFO ready");
+        for lead in ["", "x"] {
+            let new: String = logged(&[(50, &format!("INFO ready{lead}")), (51, DENIED)]) + &(0..6000).map(|line| logged(&[(52 + line / 11, &"ż".repeat(40))])).collect::<String>();
+            let verdict = compared_logs(&quiet, &new).await;
+            assert_eq!(verdict.phase, VerificationPhase::Failed, "{}", message(&verdict));
+        }
+        let requests: String = (0..3000).map(|line| logged(&[(52 + line / 11, "INFO GET /")])).collect();
+        let huge = format!("{}{requests}{}", logged(&[(50, "INFO ready"), (51, &"x".repeat(300_000))]), logged(&[(330, DENIED)]));
+        let verdict = compared_logs(&quiet, &huge).await;
+        assert_eq!(verdict.phase, VerificationPhase::Failed, "{}", message(&verdict));
     }
 }
