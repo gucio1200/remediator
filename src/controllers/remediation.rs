@@ -1052,6 +1052,8 @@ impl<'a> Orchestrator<'a> {
                     self.status.decision = None;
                 }
                 let chosen = self.chosen();
+                let texts = &proposal.spec.replacements;
+                let contained = |image: &ImageTarget| texts.is_empty() || image.digest.as_ref().is_none_or(|digest| texts.iter().any(|text| text.replace.contains(digest)));
                 let planned = self
                     .ctx
                     .api::<Research>()
@@ -1059,7 +1061,8 @@ impl<'a> Orchestrator<'a> {
                     .await?
                     .and_then(|research| research.status)
                     .and_then(|status| status.options.into_iter().find(|option| option.id == chosen))
-                    .and_then(|option| option.target);
+                    .and_then(|option| option.target)
+                    .map(|target| if contained(&target) { target } else { ImageTarget { digest: None, ..target } });
                 let patched = self
                     .ctx
                     .api::<Patch>()
@@ -1067,7 +1070,8 @@ impl<'a> Orchestrator<'a> {
                     .await?
                     .and_then(|patch| patch.status)
                     .filter(|status| status.phase == PatchPhase::Succeeded)
-                    .and_then(|status| status.patched);
+                    .and_then(|status| status.patched)
+                    .filter(contained);
                 let expected = match self.status.decision.as_ref().map(|decision| decision.action) {
                     Some(ActionKind::ImagePatch) => patched.or(planned),
                     _ => planned,
@@ -3144,6 +3148,40 @@ mod tests {
         case.cluster.remove::<Finding>(&format!("{}-kubescape", case.name));
         let (again, _) = case.reconcile(&allowed).await;
         assert_eq!(again.rejected, [HARDENING], "{:?}", again.history);
+    }
+
+    #[tokio::test]
+    async fn a_merged_pull_request_is_expected_to_bring_only_the_image_it_contains() {
+        let bumped = ImageTarget { name: IMAGE.into(), tag: Some("1.1.0".into()), digest: Some(NEW.into()) };
+        let patched = built().patched.unwrap_or_default();
+        let plans = [
+            (ActionKind::ImageBump, "bump:1.1.0", bumped.clone(), bumped),
+            (ActionKind::ImagePatch, "patch:1.0.0", ImageTarget { digest: None, ..patched.clone() }, patched),
+        ];
+        for (action, id, offered, newest) in plans {
+            for (contained, digest) in [(NEW, Some(NEW)), (OLD, None)] {
+                let (case, allowed) = patching(false).await;
+                let mut research: Research = case.cluster.get(&case.name);
+                let option = RemediationOption { id: id.into(), action, target: Some(offered.clone()), ..RemediationOption::default() };
+                research.status.get_or_insert_default().options.insert(0, option);
+                case.cluster.put(&research);
+                case.change_status(|status| status.proposed_decision = Some(DecisionSummary { action, option: id.into(), ..DecisionSummary::default() }));
+                let replace = ImageTarget { digest: Some(contained.into()), ..newest.clone() }.to_string();
+                let replacements = vec![Replacement { file: SONARR.into(), find: format!("{IMAGE}:1.0.0@{OLD}"), replace, count: 1 }];
+                let mut proposal = case.proposal();
+                proposal.spec = ProposalSpec { action, changes: Vec::new(), replacements, ..proposal.spec };
+                case.cluster.put(&proposal);
+
+                finish_patch(&case, built());
+                let forge = Arc::new(Repository { files: case.files.clone(), state: Some(PullState::Merged), ..Repository::default() });
+                assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.phase, Some(Phase::Proposed));
+                case.evaluate(&allowed, forge.clone()).await;
+                let verifying = case.reconcile_on(&allowed, forge).await;
+                assert_eq!(verifying.phase, Some(Phase::Verifying), "{:?}", verifying.message);
+                let expected = ImageTarget { digest: digest.map(String::from), ..newest.clone() };
+                assert_eq!(case.cluster.get::<Verification>(&case.name).spec.expected_images, [expected], "{id}");
+            }
+        }
     }
 
     #[tokio::test]
