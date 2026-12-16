@@ -62,9 +62,15 @@ rules:
       - ""
     resources:
       - persistentvolumeclaims
+    verbs:
+      - get
+  - apiGroups:
+      - ""
+    resources:
       - persistentvolumes
     verbs:
       - get
+      - list
   - apiGroups:
       - storage.k8s.io
     resources:

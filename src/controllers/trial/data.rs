@@ -62,9 +62,14 @@ async fn find(ctx: &Context, spec: &TrialSpec, claim: &str) -> Result<Result<Sou
     if let Err(reason) = read(Api::<CSIDriver>::all(ctx.client.clone()), "CSI driver", &source.driver).await? {
         return Ok(Err(uncopied(reason)));
     }
-    Ok(match read(Api::<StorageClass>::all(ctx.client.clone()), "storage class", &source.class).await? {
-        Ok(class) => source.unfit(&class).map_or(Ok(source), Err),
-        Err(reason) => Err(uncopied(reason)),
+    let class = read(Api::<StorageClass>::all(ctx.client.clone()), "storage class", &source.class).await?;
+    if let Err(reason) = class.map_err(uncopied).and_then(|class| source.unfit(&class).map_or(Ok(()), Err)) {
+        return Ok(Err(reason));
+    }
+    Ok(match Api::<PersistentVolume>::all(ctx.client.clone()).list(&ListParams::default()).await {
+        Ok(volumes) => source.diverted(&volumes.items).map_or(Ok(source), Err),
+        Err(kube::Error::Api(response)) if response.is_forbidden() => Err(uncopied("the volumes of the cluster cannot be listed".into())),
+        Err(error) => return Err(error).context("list the volumes of the cluster"),
     })
 }
 

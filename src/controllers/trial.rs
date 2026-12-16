@@ -561,6 +561,7 @@ mod tests {
             cluster.put(path::<PersistentVolumeClaim>("media", "music-data"), &claim("music-data", driver, "10Gi"));
             cluster.put(shared::<CSIDriver>(DRIVER), &json!({"metadata": {"name": DRIVER}, "spec": {}}));
             cluster.put(shared::<StorageClass>("block"), &json!({"metadata": {"name": "block"}, "provisioner": DRIVER, "reclaimPolicy": "Delete"}));
+            cluster.put(shared::<PersistentVolume>("other"), &json!({"metadata": {"name": "other"}, "spec": {"storageClassName": "files"}}));
             let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let address = listener.local_addr().unwrap();
             let app = Router::new().fallback(handle).with_state(cluster.clone());
@@ -787,11 +788,13 @@ mod tests {
     #[tokio::test]
     async fn a_claim_is_copied_only_by_its_own_csi_driver_and_a_class_that_deletes_its_volumes() {
         let class = |provisioner: &str, policy: &str| json!({"metadata": {"name": "block"}, "provisioner": provisioner, "reclaimPolicy": policy});
+        let spare = json!({"metadata": {"name": "spare"}, "spec": {"storageClassName": "block"}});
         let cases = [
             (shared::<CSIDriver>(DRIVER), None, "the CSI driver block.csi.example.com does not exist, so the claim music-data cannot be copied"),
             (shared::<StorageClass>("block"), None, "the storage class block does not exist, so the claim music-data cannot be copied"),
             (shared::<StorageClass>("block"), Some(class("example.com/local-path", "Delete")), "the storage class block belongs to example.com/local-path, but block.csi.example.com made the claim music-data"),
             (shared::<StorageClass>("block"), Some(class(DRIVER, "Retain")), "the storage class block keeps the volumes of deleted claims, so a copy would outlive its trial"),
+            (shared::<PersistentVolume>("spare"), Some(spare), "the cluster would give the unclaimed volume spare of the storage class block to a copy of the claim music-data"),
             (path::<PersistentVolumeClaim>("media", "music-data"), None, "the claim music-data does not exist"),
         ];
         for (path, object, expected) in cases {

@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use k8s_openapi::api::core::v1::{
-    Container, EphemeralVolumeSource, PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeClaimTemplate, Pod, PodSpec, TypedLocalObjectReference, Volume,
-    VolumeResourceRequirements,
+    Container, EphemeralVolumeSource, PersistentVolume, PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeClaimTemplate, Pod, PodSpec, TypedLocalObjectReference,
+    Volume, VolumeResourceRequirements,
 };
 use k8s_openapi::api::storage::v1::StorageClass;
 use kube::ResourceExt;
@@ -198,6 +198,13 @@ impl Source {
         }
         let kept = class.reclaim_policy.as_deref().is_some_and(|policy| policy != DELETE);
         kept.then(|| format!("the storage class {name} keeps the volumes of deleted claims, so a copy would outlive its trial"))
+    }
+
+    pub fn diverted(&self, volumes: &[PersistentVolume]) -> Option<String> {
+        let Source { claim, class, .. } = self;
+        let unclaimed = |volume: &&PersistentVolume| volume.spec.as_ref().is_some_and(|spec| spec.claim_ref.is_none() && spec.storage_class_name.as_ref() == Some(class));
+        let volume = volumes.iter().find(unclaimed)?.name_any();
+        Some(format!("the cluster would give the unclaimed volume {volume} of the storage class {class} to a copy of the claim {claim}"))
     }
 
     pub fn copy(&self, name: &str) -> Volume {
@@ -484,12 +491,18 @@ pub mod tests {
     }
 
     #[test]
-    fn a_storage_class_must_belong_to_the_driver_of_the_claim_and_delete_its_volumes() {
+    fn a_storage_class_must_belong_to_the_driver_of_the_claim_and_make_and_delete_every_volume() {
         let source = found(&claim("web-data", DRIVER, "10Gi")).unwrap();
         let unfit = |provisioner: &str, policy: Option<&str>| source.unfit(&serde_json::from_value(json!({"metadata": {"name": "block"}, "provisioner": provisioner, "reclaimPolicy": policy})).unwrap());
         assert_eq!((unfit(DRIVER, None), unfit(DRIVER, Some("Delete"))), (None, None));
         assert_eq!(unfit(DRIVER, Some("Retain")).unwrap(), "the storage class block keeps the volumes of deleted claims, so a copy would outlive its trial");
         assert_eq!(unfit("example.com/files", None).unwrap(), "the storage class block belongs to example.com/files, but block.csi.example.com made the claim web-data");
+        let volume = |name: &str, class: &str, claim: Value| serde_json::from_value(json!({"metadata": {"name": name}, "spec": {"storageClassName": class, "claimRef": claim}})).unwrap();
+        let others = [volume("pvc-1", "block", json!({"namespace": "shop", "name": "web-data"})), volume("pvc-2", "files", Value::Null)];
+        assert_eq!(source.diverted(&others), None);
+        let [claimed, other] = others;
+        let expected = "the cluster would give the unclaimed volume spare of the storage class block to a copy of the claim web-data";
+        assert_eq!(source.diverted(&[claimed, other, volume("spare", "block", Value::Null)]).unwrap(), expected);
     }
 
     #[test]
