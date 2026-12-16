@@ -24,23 +24,24 @@ const KEPT_VOLUMES: [&str; 6] = ["configMap", "secret", "projected", "downwardAP
 const CREDENTIAL_PROJECTIONS: [&str; 2] = ["serviceAccountToken", "podCertificate"];
 const NATIVE_RESOURCES: [&str; 3] = ["cpu", "memory", "ephemeral-storage"];
 const STUCK: [&str; 4] = ["InvalidImageName", "CreateContainerConfigError", "CreateContainerError", "RunContainerError"];
-const PULLING: [&str; 2] = ["ErrImagePull", "ImagePullBackOff"];
-const PERMISSION_MARKERS: [&str; 9] = [
+pub const PULLING: [&str; 2] = ["ErrImagePull", "ImagePullBackOff"];
+const CAPABILITY: &str = "capabilit";
+const PERMISSION_CODES: [&str; 2] = ["eacces", "eperm"];
+const PERMISSION_MARKERS: [&str; 7] = [
     "permission denied",
     "operation not permitted",
     "read-only file system",
-    "eacces",
-    "eperm",
     "readonly database",
     "unable to open database file",
     "access to the path",
-    "accessdeniedexception",
+    "java.nio.file.accessdeniedexception",
 ];
 const CAPABILITY_TROUBLE: [&str; 8] = ["fail", "unable", "cannot", "can't", "denied", "missing", "not permitted", "required"];
 const LINE_LIMIT: usize = 400;
 const EXCERPT_LIMIT: usize = 200;
 const EXCERPTS: usize = 3;
 const SCHEDULING_LIMIT: usize = 120;
+const POD: &str = "<pod>";
 
 static VOLATILE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [r"\b0x[0-9a-f]+\b", r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", r"\b[0-9a-f]*[0-9][0-9a-f]*[a-f][0-9a-f]*\b"]
@@ -286,14 +287,22 @@ pub fn observe(name: &str, pod: Option<&Pod>, clock: &Clock) -> (TrialPod, bool)
     (seen, settled)
 }
 
-pub fn permission_lines(log: &str) -> Vec<String> {
-    log.lines()
-        .filter(|line| {
-            let lower = line.to_ascii_lowercase();
-            PERMISSION_MARKERS.iter().any(|marker| lower.contains(marker)) || (lower.contains("capabilit") && CAPABILITY_TROUBLE.iter().any(|word| lower.contains(word)))
-        })
-        .map(|line| prompt::clip(line.trim(), LINE_LIMIT))
-        .collect()
+pub fn permission_lines(log: &str, pod: &str) -> Vec<String> {
+    log.lines().filter(|line| denied(line)).map(|line| anonymous(line, pod)).collect()
+}
+
+pub fn phrases() -> Vec<String> {
+    PERMISSION_MARKERS.into_iter().chain(PERMISSION_CODES).chain([CAPABILITY]).map(String::from).collect()
+}
+
+pub fn denied(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let coded = lower.split(|character: char| !character.is_ascii_alphanumeric()).any(|word| PERMISSION_CODES.contains(&word));
+    coded || PERMISSION_MARKERS.iter().any(|marker| lower.contains(marker)) || (lower.contains(CAPABILITY) && CAPABILITY_TROUBLE.iter().any(|word| lower.contains(word)))
+}
+
+pub fn anonymous(line: &str, pod: &str) -> String {
+    prompt::clip(&line.trim().replace(pod, POD), LINE_LIMIT)
 }
 
 pub fn signature(line: &str) -> String {
@@ -580,7 +589,7 @@ mod tests {
 
     #[test]
     fn permission_errors_are_counted_by_new_lines_and_redacted() {
-        let control = permission_lines("starting\n2026-12-14 10:00:01 open /config/a.db: permission denied\nready\n");
+        let control = permission_lines("starting\n2026-12-14 10:00:01 open /config/a.db: permission denied\nready\n", "web-1");
         assert_eq!(control, vec!["2026-12-14 10:00:01 open /config/a.db: permission denied"]);
         let log = [
             "2026-12-14 10:00:07 open /config/a.db: permission denied",
@@ -592,7 +601,7 @@ mod tests {
             "connect to https://admin:hunter2@db.example:5432 failed: EACCES",
         ]
         .join("\n");
-        let candidate = permission_lines(&log);
+        let candidate = permission_lines(&log, "web-1");
         assert_eq!(candidate.len(), 6);
         let new = new_lines(&control, &candidate);
         assert_eq!(new.len(), 5);
@@ -602,7 +611,27 @@ mod tests {
         assert!(shown[0].contains("[redacted]") && !shown[0].contains("hunter2"), "{}", shown[0]);
         let repeated: Vec<String> = vec!["open /x/1: permission denied".into(), "open /x/22: permission denied".into()];
         assert_eq!(new_lines(&[], &repeated).len(), 1);
-        assert!(permission_lines(&"y".repeat(10_000)).is_empty());
-        assert_eq!(permission_lines(&format!("{} permission denied", "z".repeat(1_000)))[0].chars().count(), 400);
+        assert!(permission_lines(&"y".repeat(10_000), "web-1").is_empty());
+        assert_eq!(permission_lines(&format!("{} permission denied", "z".repeat(1_000)), "web-1")[0].chars().count(), 400);
+    }
+
+    #[test]
+    fn a_log_line_with_the_name_of_its_trial_pod_is_not_new() {
+        let lines = |role| {
+            let pod = pod_name("sonarr-strict-0a1b2c3d4e", role);
+            permission_lines(&format!(r#"{{"level":50,"pid":1,"hostname":"{pod}","msg":"EACCES: permission denied, mkdir '/app/.cache'"}}"#), &pod)
+        };
+        let (control, candidate) = (lines(Role::Control), lines(Role::Candidate));
+        assert_eq!((control.len(), candidate.len()), (1, 1));
+        assert!(new_lines(&control, &candidate).is_empty());
+    }
+
+    #[test]
+    fn refused_requests_are_not_permission_errors() {
+        assert!(!denied("searx.exceptions.SearxEngineAccessDeniedException: HTTP error 403 (suspended_time=180)"));
+        assert!(!denied("software.amazon.awssdk.services.s3.model.S3Exception: AccessDeniedException: User is not authorized to perform: s3:GetObject"));
+        assert!(!denied("createPermission: RolePermission 12 updated"));
+        assert!(denied("java.nio.file.AccessDeniedException: /config/logs/app.log"));
+        assert!(denied(r#"{"errno":-13,"code":"EACCES","syscall":"mkdir"}"#) && denied("os error: EPERM (1)"));
     }
 }

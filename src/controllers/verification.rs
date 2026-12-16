@@ -10,7 +10,7 @@ use futures::StreamExt;
 use k8s_openapi::api::admissionregistration::v1::{MutatingWebhookConfiguration, ValidatingWebhookConfiguration};
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
 use k8s_openapi::api::batch::v1::{CronJob, Job};
-use k8s_openapi::api::core::v1::{Pod, PodSpec, Service};
+use k8s_openapi::api::core::v1::{ContainerStatus, Pod, PodSpec, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::events::v1::Event;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
@@ -22,7 +22,7 @@ use kube::runtime::watcher;
 use serde_json::Value;
 use tracing::{info, warn};
 
-use self::signals::{Consumer, Cron, Dependent, FailedCalls, JobState, STARTUP_GRACE, Seen};
+use self::signals::{Consumer, Cron, Dependent, FailedCalls, JobState, Line, Seen};
 use crate::api::{
     Baseline, ExpectedField, GateCheck, ImageTarget, Proposal, ProposalPhase, ProposalSpec, RemediationPolicy, TemplateLeaves, Verification, VerificationPhase, VerificationSpec, VerificationStatus,
     WorkloadRef,
@@ -40,10 +40,8 @@ use crate::tools::{posture, trial, work};
 const POLL: Duration = Duration::from_secs(60);
 const BASELINE_POLL: Duration = Duration::from_secs(300);
 const CONCURRENCY: u16 = 4;
-const PERSISTENT: TimeDelta = TimeDelta::seconds(60);
+const LAG: TimeDelta = TimeDelta::seconds(60);
 const SETTLED: TimeDelta = TimeDelta::minutes(3);
-const RECENT: TimeDelta = TimeDelta::minutes(6);
-const COMMON_WINDOW: TimeDelta = TimeDelta::minutes(15);
 const REPEATED_CALLS: i32 = 3;
 const RESTART_WINDOW: TimeDelta = TimeDelta::hours(1);
 const DEFAULT_DEADLINE_MINUTES: u32 = 30;
@@ -52,17 +50,20 @@ const CONTAINERS: &str = " containers";
 const DEPENDENTS_CHECK: &str = "dependents";
 const WEBHOOKS_CHECK: &str = "webhooks";
 const LOGS_CHECK: &str = "permission errors";
-const CONTAINER_ERRORS: [&str; 5] = ["CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError", "CreateContainerError"];
+const STARTING: [&str; 2] = ["ContainerCreating", "PodInitializing"];
+const UNFIXABLE: [&str; 2] = ["CreateContainerConfigError", "InvalidImageName"];
 const SUPPORTED_KINDS: [&str; 3] = ["Deployment", "StatefulSet", "DaemonSet"];
-const LOG_BYTES: i64 = 256 * 1024;
+const LOG_BYTES: usize = 256 * 1024;
 const LOG_LINES: i64 = 2_000;
-const LOG_PODS: usize = 6;
+const LOG_PODS: usize = 10;
+const SHAPES: usize = 1_000;
 const MARKER_MIN: usize = 6;
 const EVIDENCE: usize = 8;
 const NAMED: usize = 3;
 const LEAVES: usize = 5_000;
 const NOT_RENDERED: &str = "not rendered";
 const NO_BASELINE: &str = "no baseline from before the change exists to compare with";
+const UNCHECKED: &str = "so its rollout was not checked";
 const DEPENDENTS: [(&str, &str, &str, &str); 4] = [
     ("cert-manager.io", "v1", "Certificate", "certificates"),
     ("cert-manager.io", "v1", "Issuer", "issuers"),
@@ -351,7 +352,7 @@ async fn load(ctx: &Context, workload: &WorkloadRef) -> anyhow::Result<Option<(W
     }
     let selector = pod_selector(&state.selector)?;
     let pods = Api::<Pod>::namespaced(client, namespace).list(&ListParams::default().labels_from(&selector)).await.context("listing its pods")?;
-    Ok(Some((state, pods.items.into_iter().filter(|pod| pod.metadata.deletion_timestamp.is_none()).collect())))
+    Ok(Some((state, pods.items.into_iter().filter(|pod| pod.metadata.deletion_timestamp.is_none() && !ended(pod)).collect())))
 }
 
 async fn jobs_of(ctx: &Context, workload: &WorkloadRef, schedule: &Schedule) -> Vec<Job> {
@@ -389,21 +390,32 @@ fn pod_condition(pod: &Pod, kind: &str) -> bool {
     pod.status.as_ref().and_then(|status| status.conditions.as_ref()).is_some_and(|conditions| conditions.iter().any(|condition| condition.type_ == kind && condition.status == "True"))
 }
 
-fn restarts(pod: &Pod) -> i32 {
-    pod.status.as_ref().map_or(0, |status| status.init_container_statuses.iter().flatten().chain(status.container_statuses.iter().flatten()).map(|container| container.restart_count).sum())
+fn ended(pod: &Pod) -> bool {
+    pod.status.as_ref().and_then(|status| status.phase.as_deref()).is_some_and(|phase| matches!(phase, "Succeeded" | "Failed"))
 }
 
-fn restarted(pod: &Pod, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let status = pod.status.as_ref()?;
-    status
-        .init_container_statuses
-        .iter()
-        .flatten()
-        .chain(status.container_statuses.iter().flatten())
-        .filter_map(|container| container.last_state.as_ref()?.terminated.as_ref()?.finished_at.as_ref())
-        .filter_map(|time| DateTime::from_timestamp(time.0.as_second(), 0))
-        .filter(|at| now - *at <= RESTART_WINDOW)
-        .max()
+fn containers(pod: &Pod) -> impl Iterator<Item = &ContainerStatus> {
+    pod.status.iter().flat_map(|status| status.init_container_statuses.iter().flatten().chain(status.container_statuses.iter().flatten()))
+}
+
+fn waiting(container: &ContainerStatus) -> Option<&str> {
+    container.state.as_ref()?.waiting.as_ref()?.reason.as_deref()
+}
+
+fn restarts(pod: &Pod) -> i32 {
+    containers(pod).map(|container| container.restart_count).sum()
+}
+
+fn restarted(pod: &Pod) -> Option<DateTime<Utc>> {
+    let finished = containers(pod).filter_map(|container| container.last_state.as_ref()?.terminated.as_ref()?.finished_at.as_ref());
+    finished.filter_map(|time| DateTime::from_timestamp(time.0.as_second(), 0)).max()
+}
+
+fn started(pod: &Pod, container: &str) -> Option<DateTime<Utc>> {
+    let state = containers(pod).find(|status| status.name == container)?.state.as_ref()?;
+    let running = state.running.as_ref().and_then(|running| running.started_at.as_ref());
+    let time = running.or_else(|| state.terminated.as_ref()?.started_at.as_ref())?;
+    DateTime::from_timestamp(time.0.as_second(), 0)
 }
 
 fn pod_value(pod: &Pod) -> Value {
@@ -456,14 +468,20 @@ async fn warnings(api: Api<Event>) -> Vec<Seen> {
     }
 }
 
-async fn compare(known: Vec<String>, lines: Vec<String>, read: usize) -> Logs {
+async fn compare(baseline: &Baseline, label: &str, lines: Vec<Line>) -> Vec<Fresh> {
+    let known = baseline.permission_errors.clone();
+    let whole = baseline.whole_logs.get(label).copied();
+    let doubt = match whole {
+        Some(_) => format!("the logs of {label} from before the change do not reach back to its start"),
+        None => format!("no logs of {label} from before the change exist to compare with"),
+    };
     let scan = work::heavy(move || {
-        let fresh = signals::fresh(&known, &lines);
-        Logs { read, fresh: fresh.len(), excerpts: trial::excerpts(fresh) }
+        let sure = |repeats: bool| whole.is_some_and(|whole| whole || repeats);
+        signals::fresh(&known, &lines).into_iter().map(|(line, repeats)| Fresh { line: line.text.clone(), doubt: (!sure(repeats)).then(|| doubt.clone()) }).collect()
     });
     scan.await.unwrap_or_else(|error| {
         warn!(error = %format!("{error:#}"), "the logs could not be compared");
-        Logs::default()
+        Vec::new()
     })
 }
 
@@ -560,28 +578,22 @@ async fn still_open(ctx: &Context, policy: &RemediationPolicy, spec: &Verificati
     }
 }
 
-#[derive(Debug, Default)]
-struct Health {
-    problems: Vec<String>,
-    events: Vec<String>,
-}
-
-async fn examine(ctx: &Context, workload: &WorkloadRef, pods: &[Pod], events: &mut Events, now: DateTime<Utc>) -> Health {
-    let label = label(workload);
+fn examine(workload: &WorkloadRef, state: &Workload, pods: &[Pod], now: DateTime<Utc>) -> Vec<String> {
     let mut problems = Vec::new();
+    let (rolled_out, progress) = state.progress.verdict();
+    if !rolled_out {
+        problems.push(progress);
+    }
     for pod in pods {
         if !pod_condition(pod, "Ready") {
-            problems.push(format!("{label}: pod {} is not ready", pod.name_any()));
+            problems.push(format!("pod {} is not ready", pod.name_any()));
         }
-        if let Some(restarted) = restarted(pod, now) {
-            problems.push(format!("{label}: pod {} restarted at {}, {} restarts", pod.name_any(), stamp(restarted), restarts(pod)));
+        if let Some(restarted) = restarted(pod).filter(|at| now - *at <= RESTART_WINDOW) {
+            problems.push(format!("pod {} restarted at {}, {} restarts", pod.name_any(), stamp(restarted), restarts(pod)));
         }
+        problems.extend(container_errors(pod));
     }
-    problems.extend(container_errors(pods).into_iter().map(|error| format!("{label}: {error}")));
-    let starts: BTreeMap<String, Option<DateTime<Utc>>> = pods.iter().map(|pod| (pod.name_any(), created(pod).map(|at| at + STARTUP_GRACE))).collect();
-    let seen = events.namespace(ctx, &workload.namespace).await;
-    let events = signals::failures(&seen, &starts, &BTreeSet::new(), None).into_iter().map(|failure| format!("{label}: {failure}")).collect();
-    Health { problems, events }
+    problems.into_iter().map(|problem| format!("{}: {problem}", label(workload))).collect()
 }
 
 fn last_finished(jobs: &[Job]) -> Option<&Job> {
@@ -589,8 +601,6 @@ fn last_finished(jobs: &[Job]) -> Option<&Job> {
 }
 
 pub async fn healthy(ctx: &Context, workloads: &[WorkloadRef]) -> bool {
-    let now = Utc::now();
-    let mut events = Events::default();
     let mut checked = false;
     for workload in unique(workloads).iter().filter(|workload| supported(workload)) {
         let Ok(Some((state, pods))) = load(ctx, workload).await else {
@@ -598,10 +608,7 @@ pub async fn healthy(ctx: &Context, workloads: &[WorkloadRef]) -> bool {
         };
         let sound = match &state.cron {
             Some(schedule) => last_finished(&jobs_of(ctx, workload, schedule).await).is_some_and(|job| signals::job_state(job) == JobState::Succeeded),
-            None => {
-                let health = examine(ctx, workload, &pods, &mut events, now).await;
-                state.progress.verdict().0 && health.problems.is_empty() && health.events.is_empty()
-            }
+            None => examine(workload, &state, &pods, Utc::now()).is_empty(),
         };
         if !sound {
             return false;
@@ -628,8 +635,7 @@ async fn record(ctx: &Context, policy: &RemediationPolicy, verification: &Verifi
         Baseline { at: stamp(now), pull_request: spec.pull_request, change, fields: expected.fields, workloads: expected.workloads, rendered: expected.summary, ..Baseline::default() };
     let workloads = checked_workloads(spec, &baseline);
     let (mut comparable, mut carried) = (false, false);
-    let mut events = Events::default();
-    let mut log_pods: Vec<(String, String)> = Vec::new();
+    let mut log_pods: Vec<(String, &WorkloadRef, Vec<String>)> = Vec::new();
     let mut consumers: Vec<Consumer> = Vec::new();
     for workload in workloads.iter().filter(|workload| supported(workload)) {
         let label = label(workload);
@@ -644,7 +650,8 @@ async fn record(ctx: &Context, policy: &RemediationPolicy, verification: &Verifi
         baseline.templates.push(format!("{label}={}", flow::fingerprint(&state.pod.to_string())));
         let room = LEAVES.saturating_sub(baseline.leaves.iter().map(|entry| entry.leaves.len()).sum());
         let leaves = Some(state.prints()).filter(|leaves| leaves.len() <= room).unwrap_or_default();
-        baseline.leaves.push(TemplateLeaves { workload: label.clone(), rendered: known.contains(&label), leaves });
+        let recent = pods.iter().filter_map(created).min().filter(|at| now - *at < soak_of(spec)).map(stamp);
+        baseline.leaves.push(TemplateLeaves { workload: label.clone(), rendered: known.contains(&label), leaves, recent });
         consumers.push(Consumer::new(&workload.namespace, &state.labels, &state.pod));
         if let Some(schedule) = &state.cron {
             if let Some(job) = last_finished(&jobs_of(ctx, workload, schedule).await) {
@@ -654,15 +661,13 @@ async fn record(ctx: &Context, policy: &RemediationPolicy, verification: &Verifi
                 };
                 baseline.jobs.push(format!("{label}: Job {} {outcome}", job.name_any()));
                 let pods = job_pods(ctx, &workload.namespace, &job.name_any()).await;
-                log_pods.extend(pods.iter().map(|pod| (workload.namespace.clone(), pod.name_any())));
+                log_pods.push((label, workload, pods.iter().map(ResourceExt::name_any).collect()));
             }
             continue;
         }
         baseline.pods.extend(pods.iter().map(|pod| format!("{}/{}", workload.namespace, pod.name_any())));
-        let health = examine(ctx, workload, &pods, &mut events, now).await;
-        baseline.problems.extend(health.problems);
-        baseline.events.extend(health.events);
-        log_pods.extend(pods.iter().map(|pod| (workload.namespace.clone(), pod.name_any())));
+        baseline.problems.extend(examine(workload, &state, &pods, now));
+        log_pods.push((label, workload, pods.iter().map(ResourceExt::name_any).collect()));
     }
     baseline.before = if comparable { !carried } else { !merged };
     if let Some(earlier) = earlier.filter(|earlier| earlier.before && carried) {
@@ -674,30 +679,39 @@ async fn record(ctx: &Context, policy: &RemediationPolicy, verification: &Verifi
             Err(error) => warn!(platform = platform.name(), error = %format!("{error:#}"), "the owners could not be checked"),
         }
     }
-    let namespaces: BTreeSet<String> = workloads.iter().map(|workload| workload.namespace.clone()).collect();
-    baseline.ready = ready_states(ctx, Some(&namespaces)).await.into_iter().filter(|item| item.ready).map(|item| item.label).collect();
+    baseline.ready = ready_states(ctx, &consumers).await.into_iter().filter(|item| item.ready).map(|item| item.label).collect();
+    let mut events = Events::default();
     for hook in hooks(ctx, &consumers).await {
         let calls = signals::webhook_failures(&events.everywhere(ctx).await, &hook.name);
-        if !ongoing(&calls, now) && hook_problems(ctx, &hook).await.is_empty() {
+        if calls.last.is_none_or(|last| now - last >= SETTLED) && hook_problems(ctx, &hook).await.is_empty() {
             baseline.webhooks.push(hook.name);
         }
     }
     if baseline.before {
-        match earlier.filter(|earlier| earlier.logs && earlier.pods == baseline.pods && earlier.jobs == baseline.jobs) {
-            Some(earlier) => {
-                baseline.logs = true;
-                baseline.permission_errors = earlier.permission_errors.clone();
-                baseline.excerpts = earlier.excerpts.clone();
-            }
-            None => {
-                let (lines, read) = read_logs(ctx, &log_pods, None).await;
-                if let Ok((shapes, excerpts)) = work::heavy(move || (signals::signatures(&lines), trial::excerpts(lines.iter()))).await {
-                    baseline.logs = read > 0;
-                    baseline.permission_errors = shapes;
+        baseline.phrases = trial::phrases();
+        baseline.excerpts = earlier.map(|earlier| earlier.excerpts.clone()).unwrap_or_default();
+        let mut shapes: BTreeSet<String> = earlier.into_iter().flat_map(|earlier| earlier.permission_errors.iter().cloned()).collect();
+        let same = earlier.filter(|earlier| earlier.pods == baseline.pods && earlier.jobs == baseline.jobs && earlier.phrases == baseline.phrases);
+        for (label, workload, pods) in log_pods {
+            let known = same.and_then(|earlier| Some((*earlier.whole_logs.get(&label)?, parse_time(&earlier.at)?)));
+            let since = known.map(|(_, at)| (now - at + LAG).num_seconds());
+            let log = read_logs(ctx, &workload.namespace, &pods, since, &baseline.phrases).await;
+            let whole = match known {
+                Some((whole, _)) => (!log.missed).then_some(whole),
+                None => (log.read > 0).then_some(log.whole),
+            };
+            baseline.whole_logs.extend(whole.map(|whole| (label, whole)));
+            if let Ok((found, excerpts)) = work::heavy(move || (signals::shapes(&log.lines), trial::excerpts(log.lines.iter().map(|line| &line.text)))).await {
+                shapes.extend(found);
+                if baseline.excerpts.is_empty() {
                     baseline.excerpts = excerpts;
                 }
             }
         }
+        if shapes.len() > SHAPES {
+            baseline.whole_logs.values_mut().for_each(|whole| *whole = false);
+        }
+        baseline.permission_errors = shapes.into_iter().take(SHAPES).collect();
     }
     if !merged && !still_open(ctx, policy, spec).await {
         if let Some(earlier) = earlier {
@@ -709,66 +723,81 @@ async fn record(ctx: &Context, policy: &RemediationPolicy, verification: &Verifi
 }
 
 fn unproven(baseline: Baseline) -> Baseline {
-    let health = Baseline::default();
-    Baseline { owners: health.owners, problems: health.problems, events: health.events, logs: false, permission_errors: health.permission_errors, excerpts: health.excerpts, ..baseline }
+    let Baseline { owners, problems, whole_logs, phrases, permission_errors, excerpts, .. } = Baseline::default();
+    Baseline { owners, problems, whole_logs, phrases, permission_errors, excerpts, ..baseline }
 }
 
-async fn read_logs(ctx: &Context, pods: &[(String, String)], since: Option<i64>) -> (Vec<String>, usize) {
-    let mut lines = Vec::new();
-    let mut read = 0;
-    for (namespace, name) in pods.iter().take(LOG_PODS) {
-        let api = Api::<Pod>::namespaced(ctx.client.clone(), namespace);
+#[derive(Debug, Default)]
+struct Log {
+    lines: Vec<Line>,
+    read: usize,
+    missed: bool,
+    whole: bool,
+}
+
+async fn read_logs(ctx: &Context, namespace: &str, pods: &[String], since: Option<i64>, phrases: &[String]) -> Log {
+    let api = Api::<Pod>::namespaced(ctx.client.clone(), namespace);
+    let mut found = Log { whole: pods.len() <= LOG_PODS, ..Log::default() };
+    let mut source = 0;
+    for name in pods.iter().take(LOG_PODS) {
         let Ok(Some(pod)) = api.get_opt(name).await else {
+            found.missed = true;
             continue;
         };
         let containers: Vec<String> = pod.spec.iter().flat_map(|spec| spec.init_containers.iter().flatten().chain(spec.containers.iter())).map(|container| container.name.clone()).collect();
         for container in containers {
-            let tail = LogParams { container: Some(container.clone()), tail_lines: Some(LOG_LINES), limit_bytes: Some(LOG_BYTES), since_seconds: since, ..LogParams::default() };
-            let head = LogParams { container: Some(container), limit_bytes: Some(LOG_BYTES), since_seconds: since, ..LogParams::default() };
-            for params in [head, tail] {
-                if let Ok(log) = api.logs(name, &params).await {
-                    read += 1;
-                    lines.extend(work::heavy(move || trial::permission_lines(&log)).await.unwrap_or_default());
+            source += 1;
+            let started = started(&pod, &container);
+            let head = LogParams { container: Some(container), limit_bytes: i64::try_from(LOG_BYTES).ok(), since_seconds: since, timestamps: true, ..LogParams::default() };
+            let tail = LogParams { tail_lines: Some(LOG_LINES), ..head.clone() };
+            for (first, params) in [(true, head), (false, tail)] {
+                let Ok(log) = api.logs(name, &params).await else {
+                    found.missed = true;
+                    continue;
+                };
+                found.read += 1;
+                let complete = log.len() < LOG_BYTES / 2;
+                let (name, phrases) = (name.clone(), phrases.to_vec());
+                let scan = work::heavy(move || (signals::permission_lines(&log, &name, source, &phrases), signals::reaches_back(&log, started)));
+                let (lines, reaches_back) = scan.await.unwrap_or_default();
+                found.whole &= reaches_back || !first;
+                found.lines.extend(lines);
+                if complete {
+                    break;
                 }
             }
         }
     }
-    (lines, read)
+    found.whole &= found.read > 0 && !found.missed;
+    found
 }
 
-async fn ready_states(ctx: &Context, namespaces: Option<&BTreeSet<String>>) -> Vec<Dependent> {
+async fn new_errors(ctx: &Context, workloads: &[WorkloadRef], found: &[WorkloadFacts], baseline: &Baseline, since: i64) -> Logs {
+    let touched = found.iter().any(|workload| workload.touches);
+    let mut logs = Logs::default();
+    for (workload, facts) in workloads.iter().zip(found).filter(|(_, facts)| facts.touches || !touched) {
+        let pods: Vec<String> = facts.pods.iter().filter(|pod| pod.carries).map(|pod| pod.name.clone()).collect();
+        let log = read_logs(ctx, &workload.namespace, &pods, (!facts.touches).then_some(since), &baseline.phrases).await;
+        logs.read += log.read;
+        logs.fresh.extend(compare(baseline, &facts.label, log.lines).await);
+    }
+    logs
+}
+
+async fn ready_states(ctx: &Context, consumers: &[Consumer]) -> Vec<Dependent> {
     let mut states = Vec::new();
     for (group, version, kind, plural) in DEPENDENTS {
         let resource = ApiResource { group: group.into(), version: version.into(), api_version: format!("{group}/{version}"), kind: kind.into(), plural: plural.into() };
-        let apis: Vec<Api<DynamicObject>> = match namespaces {
-            Some(namespaces) => namespaces.iter().map(|namespace| Api::namespaced_with(ctx.client.clone(), namespace, &resource)).collect(),
-            None => vec![Api::all_with(ctx.client.clone(), &resource)],
-        };
-        for api in apis {
+        let namespaces: BTreeSet<&str> = consumers.iter().filter(|consumer| consumer.operates(group)).map(|consumer| consumer.namespace.as_str()).collect();
+        for namespace in namespaces {
+            let api: Api<DynamicObject> = Api::namespaced_with(ctx.client.clone(), namespace, &resource);
             let Ok(list) = api.list(&ListParams::default()).await else {
                 continue;
             };
-            states.extend(list.items.iter().filter_map(|item| serde_json::to_value(item).ok()).filter_map(|item| signals::dependent(&item, group, kind)));
+            states.extend(list.items.iter().filter_map(|item| serde_json::to_value(item).ok()).filter_map(|item| signals::dependent(&item, kind)));
         }
     }
     states
-}
-
-async fn broken_dependents(ctx: &Context, workloads: &[WorkloadRef], consumers: &[Consumer], baseline: &Baseline, applied: DateTime<Utc>) -> (Vec<String>, Vec<String>) {
-    let namespaces: BTreeSet<String> = workloads.iter().map(|workload| workload.namespace.clone()).collect();
-    let found = ready_states(ctx, Some(&namespaces)).await;
-    let used = signals::used(&found, consumers);
-    let broken: Vec<&Dependent> = found.iter().filter(|item| !item.ready && used.contains(&item.label) && baseline.ready.contains(&item.label)).collect();
-    let supplied: BTreeSet<&str> = broken.iter().map(|item| item.group).filter(|group| !consumers.iter().any(|consumer| consumer.operates(group))).collect();
-    let unrelated = match supplied.is_empty() {
-        true => Vec::new(),
-        false => {
-            let since = applied - COMMON_WINDOW;
-            let elsewhere = ready_states(ctx, None).await.into_iter();
-            elsewhere.filter(|item| supplied.contains(item.group) && !item.ready && !used.contains(&item.label) && item.since.is_some_and(|at| at >= since)).map(|item| item.label).collect()
-        }
-    };
-    (broken.iter().map(|item| format!("{} is no longer ready: {}", item.label, item.message)).collect(), unrelated)
 }
 
 async fn hooks(ctx: &Context, consumers: &[Consumer]) -> Vec<signals::Hook> {
@@ -821,17 +850,12 @@ async fn hook_problems(ctx: &Context, hook: &signals::Hook) -> Vec<String> {
     problems
 }
 
-fn ongoing(calls: &FailedCalls, now: DateTime<Utc>) -> bool {
-    calls.last.is_some_and(|last| now - last < RECENT)
-}
-
 #[derive(Debug, Default)]
 struct Facts {
     owners: Vec<(String, Rollout)>,
     involved: Option<(String, String)>,
     workloads: Vec<WorkloadFacts>,
     dependents: Vec<String>,
-    unrelated: Vec<String>,
     webhooks: Vec<String>,
     calls: BTreeMap<String, FailedCalls>,
     logs: Option<Logs>,
@@ -841,8 +865,13 @@ struct Facts {
 #[derive(Debug, Default)]
 struct Logs {
     read: usize,
-    fresh: usize,
-    excerpts: Vec<String>,
+    fresh: Vec<Fresh>,
+}
+
+#[derive(Clone, Debug)]
+struct Fresh {
+    line: String,
+    doubt: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -852,6 +881,7 @@ struct WorkloadFacts {
     problem: Option<String>,
     touches: bool,
     others: Vec<String>,
+    recent: Option<String>,
     missing: Vec<String>,
     progress: Option<(bool, String)>,
     pods: Vec<PodFacts>,
@@ -862,11 +892,20 @@ struct WorkloadFacts {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct PodFacts {
     name: String,
+    uid: String,
     carries: bool,
     ready: bool,
-    scheduled: bool,
+    failing: bool,
+    blocked: bool,
     restarts: i32,
+    restarted: Option<DateTime<Utc>>,
     errors: Vec<String>,
+}
+
+impl PodFacts {
+    fn state(&self) -> String {
+        if self.errors.is_empty() { self.name.clone() } else { self.errors.join(", ") }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -879,7 +918,8 @@ enum JobFacts {
 }
 
 fn deadline_of(status: &VerificationStatus, spec: &VerificationSpec, now: DateTime<Utc>) -> DateTime<Utc> {
-    status.started_at.as_deref().and_then(parse_time).unwrap_or(now) + TimeDelta::minutes(i64::from(deadline(spec.deadline_minutes)))
+    let from = status.applied_at.as_deref().or(status.started_at.as_deref()).and_then(parse_time).unwrap_or(now);
+    from + TimeDelta::minutes(i64::from(deadline(spec.deadline_minutes)))
 }
 
 fn soak_of(spec: &VerificationSpec) -> TimeDelta {
@@ -908,24 +948,16 @@ async fn observe(ctx: &Context, policy: &RemediationPolicy, verification: &Verif
     }
     let applied_at = previous.applied_at.as_deref().and_then(parse_time);
     let live_since = previous.live_since.as_deref().and_then(parse_time);
-    let cutoff = deadline_of(previous, spec, now);
     let mut events = Events::default();
     let mut consumers: Vec<Consumer> = Vec::new();
-    let mut log_pods: Vec<(String, String)> = Vec::new();
-    let mut untouched: Vec<(String, String)> = Vec::new();
     for workload in &workloads {
-        let (found, consumer) = inspect(ctx, workload, spec, &baseline, applied_at, cutoff, &mut events).await;
+        let (found, consumer) = inspect(ctx, workload, spec, previous, &markers, &mut events, now).await;
         consumers.extend(consumer);
-        let names = found.pods.iter().filter(|pod| pod.carries).map(|pod| (workload.namespace.clone(), pod.name.clone()));
-        if found.touches || found.job.is_some() {
-            log_pods.extend(names);
-        } else {
-            untouched.extend(names);
-        }
         facts.workloads.push(found);
     }
-    if let Some(applied) = applied_at {
-        (facts.dependents, facts.unrelated) = broken_dependents(ctx, &workloads, &consumers, &baseline, applied).await;
+    if applied_at.is_some() {
+        let broken = ready_states(ctx, &consumers).await.into_iter().filter(|item| !item.ready && baseline.ready.contains(&item.label));
+        facts.dependents = broken.map(|item| format!("{} is no longer ready: {}", item.label, item.message)).collect();
     }
     if live_since.is_some() && !baseline.webhooks.is_empty() {
         for hook in hooks(ctx, &consumers).await.into_iter().filter(|hook| baseline.webhooks.contains(&hook.name)) {
@@ -937,15 +969,8 @@ async fn observe(ctx: &Context, policy: &RemediationPolicy, verification: &Verif
     let soaked = live_since.is_some_and(|live| now - live >= soak_of(spec));
     let pods = facts.workloads.iter().any(|workload| workload.skipped.is_none() && workload.problem.is_none() && workload.job.is_none());
     let jobs_settled = facts.workloads.iter().all(|workload| !matches!(workload.job, Some(JobFacts::Pending | JobFacts::Running(_) | JobFacts::Waiting(Some(_)))));
-    if live_since.is_some() && (soaked || !pods) && jobs_settled {
-        let (mut lines, mut read) = read_logs(ctx, &log_pods, None).await;
-        if let Some(applied) = applied_at {
-            let since = (now - applied).num_seconds().max(1);
-            let (more, count) = read_logs(ctx, &untouched, Some(since)).await;
-            lines.extend(more);
-            read += count;
-        }
-        facts.logs = Some(compare(baseline.permission_errors.clone(), lines, read).await);
+    if let Some(applied) = applied_at.filter(|_| live_since.is_some() && (soaked || !pods) && jobs_settled) {
+        facts.logs = Some(new_errors(ctx, &workloads, &facts.workloads, &baseline, (now - applied + LAG).num_seconds()).await);
     }
     facts
 }
@@ -954,10 +979,10 @@ async fn inspect(
     ctx: &Context,
     workload: &WorkloadRef,
     spec: &VerificationSpec,
-    baseline: &Baseline,
-    applied_at: Option<DateTime<Utc>>,
-    cutoff: DateTime<Utc>,
+    previous: &VerificationStatus,
+    markers: &[Vec<String>],
     events: &mut Events,
+    now: DateTime<Utc>,
 ) -> (WorkloadFacts, Option<Consumer>) {
     let label = label(workload);
     let mut facts = WorkloadFacts { label: label.clone(), ..WorkloadFacts::default() };
@@ -976,6 +1001,9 @@ async fn inspect(
             return (facts, None);
         }
     };
+    let unknown = Baseline::default();
+    let baseline = previous.baseline.as_ref().unwrap_or(&unknown);
+    let applied_at = previous.applied_at.as_deref().and_then(parse_time);
     let consumer = Some(Consumer::new(&workload.namespace, &state.labels, &state.pod));
     let fields = checked_fields(&baseline.fields, &label);
     let images = &spec.expected_images;
@@ -986,7 +1014,9 @@ async fn inspect(
     let known = !fields.is_empty() || !images.is_empty();
     let spared = baseline.leaves.iter().any(|entry| entry.workload == label && entry.rendered) && baseline.fields.iter().all(|field| field.workload != label);
     facts.touches = known || (moved && !spared);
-    facts.others = others(&state, baseline, &label, images);
+    let own_images = own_images(&state, &fields, images);
+    facts.others = others(&state, baseline, &label, &own_images, markers);
+    facts.recent = baseline.leaves.iter().find(|entry| entry.workload == label).and_then(|entry| entry.recent.clone());
     let carries = |pod_spec: &Value, spec: Option<&PodSpec>, name: &str| {
         if known {
             signals::missing(pod_spec, &fields).is_empty() && missing_images(spec, images).is_empty()
@@ -996,6 +1026,7 @@ async fn inspect(
             true
         }
     };
+    let mut objects = BTreeSet::from([(workload.kind.clone(), workload.name.clone())]);
     let seen = events.namespace(ctx, &workload.namespace).await;
     if let Some(schedule) = &state.cron {
         if schedule.suspended {
@@ -1010,79 +1041,73 @@ async fn inspect(
         let first = jobs.iter().find(|job| {
             let template = job.spec.as_ref().and_then(|spec| spec.template.spec.clone());
             let value = template.as_ref().and_then(|spec| serde_json::to_value(spec).ok()).unwrap_or(Value::Null);
-            created_job(job).is_some_and(|at| at >= applied - PERSISTENT) && carries(&value, template.as_ref(), "")
+            created_job(job).is_some_and(|at| at >= applied - LAG) && carries(&value, template.as_ref(), "")
         });
         let Some(job) = first else {
-            let next = Cron::parse(&schedule.schedule).and_then(|cron| cron.next(applied, cutoff));
+            let next = Cron::parse(&schedule.schedule).and_then(|cron| cron.next(applied, deadline_of(previous, spec, now)));
             facts.job = Some(JobFacts::Waiting(next));
             return (facts, consumer);
         };
         let name = job.name_any();
         let pods = job_pods(ctx, &workload.namespace, &name).await;
-        facts.pods = pods.iter().map(|pod| pod_facts(pod, true)).collect();
-        let starts: BTreeMap<String, Option<DateTime<Utc>>> = pods.iter().map(|pod| (pod.name_any(), created(pod).map(|at| at + STARTUP_GRACE))).collect();
-        let objects = BTreeSet::from([("Job".to_string(), name.clone()), ("CronJob".to_string(), workload.name.clone())]);
-        facts.events = signals::failures(&seen, &starts, &objects, Some(applied));
+        facts.pods = pods.iter().map(|pod| pod_facts(pod, true, &own_images)).collect();
+        objects.insert(("Job".to_string(), name.clone()));
         facts.job = Some(match signals::job_state(job) {
             JobState::Running => JobFacts::Running(name),
             outcome => JobFacts::Finished(name, outcome),
         });
-        return (facts, consumer);
+    } else {
+        facts.progress = Some(state.progress.verdict());
+        facts.pods = pods.iter().map(|pod| pod_facts(pod, carries(&pod_value(pod), pod.spec.as_ref(), &pod.name_any()), &own_images)).collect();
+        objects.extend(seen.iter().filter(|event| event.kind == "ReplicaSet" && signals::replica_set(&workload.name, &event.name)).map(|event| (event.kind.clone(), event.name.clone())));
     }
-    facts.progress = Some(state.progress.verdict());
-    facts.pods = pods.iter().map(|pod| pod_facts(pod, carries(&pod_value(pod), pod.spec.as_ref(), &pod.name_any()))).collect();
-    let starts: BTreeMap<String, Option<DateTime<Utc>>> = pods
-        .iter()
-        .filter(|pod| facts.pods.iter().any(|seen| seen.name == pod.name_any() && seen.carries))
-        .map(|pod| {
-            let settled = created(pod).map(|at| at + STARTUP_GRACE);
-            let from = if facts.touches { settled } else { settled.max(applied_at) };
-            (pod.name_any(), from)
-        })
-        .filter(|(_, from)| facts.touches || from.is_some())
-        .collect();
-    let mut objects = BTreeSet::from([(workload.kind.clone(), workload.name.clone())]);
-    objects.extend(seen.iter().filter(|event| event.kind == "ReplicaSet" && event.name.starts_with(&format!("{}-", workload.name))).map(|event| (event.kind.clone(), event.name.clone())));
-    if applied_at.is_some() {
-        facts.events = signals::failures(&seen, &starts, &objects, applied_at);
-    }
+    objects.extend(facts.pods.iter().filter(|pod| pod.carries).map(|pod| ("Pod".to_string(), pod.name.clone())));
+    facts.events = applied_at.map(|applied| signals::failures(&seen, &objects, applied)).unwrap_or_default();
     (facts, consumer)
 }
 
-fn others(state: &Workload, baseline: &Baseline, label: &str, images: &[ImageTarget]) -> Vec<String> {
+fn own_images(state: &Workload, fields: &[&ExpectedField], images: &[ImageTarget]) -> BTreeSet<String> {
+    let expected = |image: &Value| image.as_str().and_then(ImageRef::parse).is_some_and(|image| images.iter().any(|wanted| deployed_as(wanted, &image)));
+    let own = |path: &str, image: &Value| signals::image_path(path) && (fields.iter().any(|field| field.path == path) || expected(image));
+    signals::leaves(&state.pod).into_iter().filter(|(path, image)| own(path, image)).map(|(path, _)| path).collect()
+}
+
+fn others(state: &Workload, baseline: &Baseline, label: &str, images: &BTreeSet<String>, markers: &[Vec<String>]) -> Vec<String> {
     let Some(before) = baseline.leaves.iter().find(|entry| entry.workload == label).filter(|_| baseline.before) else {
         return Vec::new();
     };
     let own: BTreeSet<&str> = baseline.fields.iter().filter(|field| field.workload == label).map(|field| field.path.as_str()).collect();
-    let others = signals::others(&before.leaves, &state.prints(), &own);
-    if before.rendered {
-        return others;
+    let mut others = signals::others(&before.leaves, &state.prints(), &own);
+    if !before.rendered {
+        let named = |path: &str| markers.iter().any(|marker| marker.iter().all(|part| path.split('/').any(|segment| segment == part)));
+        others.retain(|path| !images.contains(path) && !named(path));
     }
-    let live = signals::leaves(&state.pod);
-    let expected = |path: &String| {
-        let image = live.get(path).and_then(Value::as_str).and_then(ImageRef::parse);
-        image.is_some_and(|image| images.iter().any(|wanted| deployed_as(wanted, &image)))
-    };
-    others.into_iter().filter(|path| signals::image_path(path) && !expected(path)).collect()
+    others
 }
 
-fn pod_facts(pod: &Pod, carries: bool) -> PodFacts {
+fn pod_facts(pod: &Pod, carries: bool, own_images: &BTreeSet<String>) -> PodFacts {
+    let own = |container: &str| own_images.iter().any(|path| path.split('/').nth(2) == Some(container));
+    let pulls_other = containers(pod).any(|container| waiting(container).is_some_and(|reason| trial::PULLING.contains(&reason)) && !own(&container.name));
     PodFacts {
         name: pod.name_any(),
+        uid: pod.uid().unwrap_or_default(),
         carries,
         ready: pod_condition(pod, "Ready"),
-        scheduled: pod_condition(pod, "PodScheduled"),
+        failing: !pulls_other && containers(pod).any(|container| !container.ready),
+        blocked: containers(pod).filter_map(waiting).any(|reason| UNFIXABLE.contains(&reason)),
         restarts: restarts(pod),
-        errors: container_errors(std::slice::from_ref(pod)),
+        restarted: restarted(pod),
+        errors: container_errors(pod),
     }
 }
 
 fn markers(spec: &ProposalSpec) -> Vec<Vec<String>> {
     let mut found: BTreeSet<Vec<String>> = BTreeSet::new();
     for change in &spec.changes {
-        let leaf = change.key.rsplit(['.', '[', ']', '"']).find(|part| part.len() >= MARKER_MIN && part.chars().any(|character| character.is_ascii_alphabetic()));
-        if let Some(leaf) = leaf {
-            found.insert(vec![leaf.to_string()]);
+        let mut parts = change.key.rsplit(['.', '[', ']', '"']).filter(|part| part.chars().any(|character| character.is_ascii_alphabetic()));
+        if let Some(leaf) = parts.next() {
+            let parent = parts.next().filter(|_| leaf.len() < MARKER_MIN);
+            found.insert(parent.into_iter().chain([leaf]).map(String::from).collect());
         }
     }
     for file in &spec.files {
@@ -1096,7 +1121,7 @@ fn markers(spec: &ProposalSpec) -> Vec<Vec<String>> {
 }
 
 fn involves(message: &str, markers: &[Vec<String>]) -> bool {
-    markers.iter().any(|marker| marker.iter().all(|part| message.contains(part.as_str())))
+    !signals::transient(message) && markers.iter().any(|marker| marker.iter().all(|part| message.contains(part.as_str())))
 }
 
 #[derive(Debug)]
@@ -1106,8 +1131,11 @@ struct Signal {
     doubt: Option<String>,
 }
 
-fn signal(name: impl Into<String>, detail: impl Into<String>, doubts: impl IntoIterator<Item = Option<String>>) -> Signal {
-    Signal { name: name.into(), detail: detail.into(), doubt: doubts.into_iter().flatten().next() }
+struct Trouble<'a> {
+    name: String,
+    problem: String,
+    last: Option<DateTime<Utc>>,
+    workload: Option<&'a WorkloadFacts>,
 }
 
 fn named(items: &[String]) -> String {
@@ -1116,27 +1144,16 @@ fn named(items: &[String]) -> String {
 }
 
 fn foreign(workload: &WorkloadFacts) -> Option<String> {
-    (!workload.others.is_empty()).then(|| format!("other changes reached {} too ({})", workload.label, named(&workload.others)))
+    let others = (!workload.others.is_empty()).then(|| format!("other changes reached {} too ({})", workload.label, named(&workload.others)));
+    others.or_else(|| workload.recent.as_ref().map(|at| format!("the pods of {} ran only since {at} when the baseline was recorded", workload.label)))
 }
 
-fn lasting(previous: &VerificationStatus, name: &str, problems: &[String], now: DateTime<Utc>) -> (GateCheck, DateTime<Utc>) {
-    let since = previous.checks.iter().find(|old| old.name == name && !old.passed).and_then(since_of).unwrap_or(now);
-    let message = if problems.is_empty() { String::new() } else { stamped(&problems.join("; "), since) };
-    (check(name, problems.is_empty(), message), since)
+fn began(previous: &VerificationStatus, name: &str, now: DateTime<Utc>) -> DateTime<Utc> {
+    previous.checks.iter().find(|old| old.name == name && !old.passed).and_then(since_of).unwrap_or(now)
 }
 
-#[derive(Clone, Debug, Default)]
-struct Stuck {
-    label: String,
-    message: String,
-    scheduled: bool,
-    touches: bool,
-    doubt: Option<String>,
-}
-
-fn baseline_lines(label: &str, lines: &[String]) -> Vec<String> {
-    let prefix = format!("{label}: ");
-    lines.iter().filter(|line| line.starts_with(&prefix)).cloned().collect()
+fn explained(problem: &str, events: &[String]) -> String {
+    std::iter::once(problem).chain(events.iter().take(NAMED).map(String::as_str)).collect::<Vec<_>>().join("; ")
 }
 
 fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, now: DateTime<Utc>) -> VerificationStatus {
@@ -1171,186 +1188,158 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
             checks.push(check(format!("{} change", workload.label), workload.missing.is_empty(), message));
         }
     }
-    let carried = facts.workloads.iter().any(|workload| workload.skipped.is_none() && workload.problem.is_none() && workload.touches && workload.missing.is_empty());
+    let checked = || facts.workloads.iter().filter(|workload| workload.skipped.is_none() && workload.problem.is_none());
+    let touched = checked().any(|workload| workload.touches);
+    let carried = checked().any(|workload| workload.touches && workload.missing.is_empty());
     let applied = templates_live && (owners_applied || carried);
     if applied && status.applied_at.is_none() {
         status.applied_at = Some(stamp(now));
     }
     let applied_at = status.applied_at.as_deref().and_then(parse_time);
-    let checked = || facts.workloads.iter().filter(|workload| workload.skipped.is_none() && workload.problem.is_none());
-    let no_baseline = (!baseline.before).then(|| NO_BASELINE.to_string());
-    let mixed = checked().find_map(foreign);
     let mut notes = facts.notes.clone();
     notes.extend(checked().filter_map(foreign));
+    notes.extend(checked().filter(|workload| !workload.events.is_empty()).map(|workload| format!("warnings about {}: {}", workload.label, named(&workload.events))));
+    let no_baseline = (!baseline.before).then(|| NO_BASELINE.to_string());
+    let mixed = checked().find_map(foreign);
+    let doubt = |workload: &WorkloadFacts, since: DateTime<Utc>| {
+        let failed_jobs = baseline.jobs.iter().filter(|line| line.contains(" failed"));
+        let known: Vec<&str> = baseline.problems.iter().chain(failed_jobs).filter_map(|line| line.strip_prefix(&workload.label)?.strip_prefix(": ")).collect();
+        let unproven = (!known.is_empty()).then(|| format!("{} was not known to be healthy before the change ({})", workload.label, known.join("; ")));
+        let elsewhere = (touched && !workload.touches).then(|| format!("the change does not touch {}", workload.label));
+        let earlier = (!workload.touches && applied_at.is_some_and(|at| since < at)).then(|| "it began before the change was applied".to_string());
+        [no_baseline.clone(), unproven, foreign(workload), elsewhere, earlier].into_iter().flatten().next()
+    };
     let mut rolled = applied;
-    let mut stuck: Vec<Stuck> = Vec::new();
+    let mut unready = None;
+    let mut stalled = None;
     for workload in checked().filter(|workload| workload.job.is_none()) {
+        let name = format!("{} pods", workload.label);
         let (progress_ok, progress) = workload.progress.clone().unwrap_or((true, String::new()));
-        let old: Vec<&str> = workload.pods.iter().filter(|pod| !pod.carries).map(|pod| pod.name.as_str()).collect();
-        let unready: Vec<&PodFacts> = workload.pods.iter().filter(|pod| pod.carries && !pod.ready).collect();
-        let done = applied && progress_ok && (old.is_empty() || !workload.touches) && unready.is_empty();
-        let message = if !old.is_empty() && workload.touches {
-            format!("{} without the change: {}; {progress}", plural(old.len(), "pod", "pods"), old.join(", "))
-        } else if !unready.is_empty() {
-            format!("not ready: {}; {progress}", unready.iter().map(|pod| pod.name.as_str()).collect::<Vec<_>>().join(", "))
-        } else {
-            progress
-        };
-        checks.push(check(format!("{} pods", workload.label), done, message.clone()));
-        if !done {
-            rolled = false;
-            let failing = baseline_lines(&workload.label, &baseline.problems);
-            let failed_before = (!failing.is_empty()).then(|| format!("the pods were already failing before the change ({})", failing.join("; ")));
-            let doubt = [no_baseline.clone(), failed_before, foreign(workload)].into_iter().flatten().next();
-            stuck.push(Stuck { label: workload.label.clone(), message, scheduled: unready.iter().any(|pod| pod.scheduled), touches: workload.touches, doubt });
+        let old: Vec<&str> = workload.pods.iter().filter(|pod| workload.touches && !pod.carries).map(|pod| pod.name.as_str()).collect();
+        let waiting: Vec<&PodFacts> = workload.pods.iter().filter(|pod| pod.carries && !pod.ready).collect();
+        let mut message = Vec::new();
+        if !old.is_empty() {
+            message.push(format!("{} without the change: {}", plural(old.len(), "pod", "pods"), old.join(", ")));
         }
+        if !waiting.is_empty() {
+            message.push(format!("not ready: {}", waiting.iter().map(|pod| pod.state()).collect::<Vec<_>>().join(", ")));
+        }
+        message.push(progress);
+        let message = message.join("; ");
+        if progress_ok && old.is_empty() && waiting.is_empty() {
+            checks.push(check(&name, true, message));
+            continue;
+        }
+        let since = began(previous, &name, now);
+        checks.push(check(&name, false, stamped(&message, since)));
+        let problem = format!("{name}: {}", explained(&message, &workload.events));
+        let blamed = waiting.iter().any(|pod| pod.failing) || (waiting.is_empty() && workload.events.iter().any(|line| signals::refused(line)));
+        let lasts = blamed && applied_at.is_some_and(|at| now - since.max(at) >= SETTLED);
+        let doubt = doubt(workload, since).filter(|_| lasts);
+        if lasts && doubt.is_none() {
+            stalled.get_or_insert(problem.clone());
+        }
+        unready.get_or_insert(doubt.map_or_else(|| problem.clone(), |doubt| format!("{problem}, but {doubt}")));
+        rolled = false;
     }
     if rolled && status.live_since.is_none() {
         status.live_since = Some(stamp(now));
     }
     let live = status.live_since.as_deref().and_then(parse_time);
+    if applied || live.is_some() {
+        status.stalled = stalled.filter(|_| live.is_none());
+    }
     if live.is_some() {
-        let current: BTreeSet<String> = checked().flat_map(|workload| workload.pods.iter().filter(|pod| pod.carries).map(|pod| pod.name.clone())).collect();
-        status.restarts.retain(|name, _| current.contains(name));
-        for pod in checked().flat_map(|workload| workload.pods.iter().filter(|pod| pod.carries)) {
-            status.restarts.entry(pod.name.clone()).or_insert(pod.restarts);
+        let current: Vec<&PodFacts> = checked().filter(|workload| workload.job.is_none()).flat_map(|workload| &workload.pods).filter(|pod| pod.carries).collect();
+        status.restarts.retain(|uid, _| current.iter().any(|pod| pod.uid == *uid));
+        for pod in current.iter().filter(|pod| pod.ready) {
+            status.restarts.entry(pod.uid.clone()).or_insert(pod.restarts);
         }
     }
     let mut signals = Vec::new();
     let mut unsettled: Vec<String> = Vec::new();
+    let mut troubles = Vec::new();
     for workload in checked() {
-        let problems = baseline_lines(&workload.label, &baseline.problems);
-        let earlier_events = baseline_lines(&workload.label, &baseline.events);
-        let failing_before = (!problems.is_empty()).then(|| format!("the pods were already failing before the change ({})", problems.join("; ")));
-        let cron = workload.job.is_some();
-        let errors: Vec<String> = workload.pods.iter().filter(|pod| pod.carries).flat_map(|pod| pod.errors.iter().cloned()).collect();
-        let name = format!("{}{CONTAINERS}", workload.label);
-        let (found, since) = lasting(previous, &name, &errors, now);
-        if applied && !cron && !errors.is_empty() {
-            if now - since >= PERSISTENT {
-                let earlier = applied_at.filter(|at| since < *at).map(|_| format!("the containers were already failing before the change was applied, since {}", stamp(since)));
-                let doubts = [earlier, no_baseline.clone(), failing_before.clone(), foreign(workload)];
-                signals.push(signal(&name, format!("{} for at least a minute", errors.join("; ")), doubts));
-            } else {
-                unsettled.push(format!("{name}: {}", errors.join("; ")));
-            }
-        }
-        checks.push(found);
-        if live.is_some() && workload.job.is_none() {
-            let climbing: Vec<String> = workload
-                .pods
-                .iter()
-                .filter(|pod| pod.carries)
-                .filter_map(|pod| status.restarts.get(&pod.name).filter(|before| pod.restarts > **before).map(|before| format!("{} restarted {} times", pod.name, pod.restarts - before)))
-                .collect();
-            if !climbing.is_empty() {
-                let doubts = [no_baseline.clone(), failing_before.clone(), foreign(workload)];
-                signals.push(signal(format!("{} restarts", workload.label), format!("{} since the change went live", climbing.join(", ")), doubts));
-            }
-            checks.push(check(format!("{} restarts", workload.label), climbing.is_empty(), climbing.join("; ")));
-        }
-        if applied {
-            let failing: Vec<&str> = workload.events.iter().filter(|line| !signals::unscheduled(line)).map(String::as_str).collect();
-            if !cron && !failing.is_empty() {
-                let seen_before = (!earlier_events.is_empty()).then(|| format!("the same kind of events were seen before the change ({})", earlier_events.join("; ")));
-                signals.push(signal(format!("{} events", workload.label), failing.join("; "), [no_baseline.clone(), seen_before, foreign(workload)]));
-            }
-            checks.push(check(format!("{} events", workload.label), workload.events.is_empty(), workload.events.join("; ")));
+        let pods = || workload.pods.iter().filter(|pod| pod.carries);
+        let soaking = live.is_some() && workload.job.is_none();
+        let broke = |pod: &&PodFacts| pod.blocked || (soaking && pod.failing && (pod.restarts > 0 || status.restarts.contains_key(&pod.uid)));
+        let failing: Vec<String> = pods().filter(broke).map(PodFacts::state).collect();
+        let problem = if failing.is_empty() { String::new() } else { format!("not ready: {}", failing.join(", ")) };
+        troubles.push(Trouble { name: format!("{}{CONTAINERS}", workload.label), problem, last: Some(now), workload: Some(workload) });
+        if soaking {
+            let climbing: Vec<(&PodFacts, i32)> = pods().filter_map(|pod| Some((pod, pod.restarts - status.restarts.get(&pod.uid)?))).filter(|(_, count)| *count > 0).collect();
+            let problem = climbing.iter().map(|(pod, count)| format!("{} restarted {}", pod.name, plural(usize::try_from(*count).unwrap_or_default(), "time", "times"))).collect::<Vec<_>>().join("; ");
+            let last = climbing.iter().filter_map(|(pod, _)| pod.restarted).max();
+            troubles.push(Trouble { name: format!("{} restarts", workload.label), problem, last, workload: Some(workload) });
         }
         if let Some(JobFacts::Finished(job, JobState::Failed(reason))) = &workload.job {
-            let before = baseline_lines(&workload.label, &baseline.jobs);
-            let failed_before = before.iter().any(|line| line.contains(" failed")).then(|| format!("the last Job before the change failed too ({})", before.join("; ")));
-            let mut detail = vec![format!("Job {job} failed: {reason}")];
-            detail.extend(workload.events.iter().cloned());
-            detail.extend(errors.iter().cloned());
-            signals.push(signal(format!("{} job", workload.label), detail.join("; "), [no_baseline.clone(), failed_before, foreign(workload)]));
+            signals.push(Signal { name: format!("{} job", workload.label), detail: explained(&format!("Job {job} failed: {reason}"), &workload.events), doubt: doubt(workload, now) });
         }
     }
-    let mut refusing = facts.webhooks.clone();
-    if live.is_some() {
+    if applied {
+        troubles.push(Trouble { name: DEPENDENTS_CHECK.into(), problem: facts.dependents.join("; "), last: Some(now), workload: None });
+    }
+    if live.is_some() && !baseline.webhooks.is_empty() {
+        let mut problems = facts.webhooks.clone();
+        let mut last = (!problems.is_empty()).then_some(now);
         for (webhook, calls) in &facts.calls {
             let known = status.webhook_failures.entry(webhook.clone()).or_insert(calls.count);
             *known = calls.count.min(*known);
             let failed = calls.count - *known;
             let line = format!("{} of webhook {webhook} failed, the last one: {}", plural(usize::try_from(failed).unwrap_or_default(), "call", "calls"), calls.line);
-            match (failed, ongoing(calls, now)) {
-                (REPEATED_CALLS.., true) => refusing.push(line),
-                (1.., true) => unsettled.push(line),
-                (1.., false) => notes.push(line),
+            match failed {
+                REPEATED_CALLS.. => {
+                    problems.push(line);
+                    last = last.max(calls.last);
+                }
+                1.. if calls.last.is_some_and(|last| now - last < SETTLED) => unsettled.push(line),
+                1.. => notes.push(line),
                 _ => {}
             }
         }
+        troubles.push(Trouble { name: WEBHOOKS_CHECK.into(), problem: problems.join("; "), last, workload: None });
     }
-    let common = (!facts.unrelated.is_empty()).then(|| format!("objects that do not depend on these workloads stopped being ready at the same time ({})", named(&facts.unrelated)));
-    for (name, judged, problems, common) in
-        [(DEPENDENTS_CHECK, applied, &facts.dependents, common), (WEBHOOKS_CHECK, live.is_some() && !baseline.webhooks.is_empty(), &refusing, None)]
-    {
-        if !judged {
+    for Trouble { name, problem, last, workload } in troubles {
+        if problem.is_empty() {
+            checks.push(check(name, true, ""));
             continue;
         }
-        let (found, since) = lasting(previous, name, problems, now);
-        if !problems.is_empty() {
-            if now - since >= SETTLED {
-                signals.push(signal(name, problems.join("; "), [no_baseline.clone(), common, mixed.clone()]));
-            } else {
-                unsettled.push(format!("{name}: {}", problems.join("; ")));
-            }
+        let since = began(previous, &name, now);
+        let last = last.unwrap_or(since);
+        let problem = stamped(&problem, since);
+        checks.push(check(&name, false, &problem));
+        if !applied {
+            continue;
         }
-        checks.push(found);
+        if last - since >= SETTLED {
+            let doubt = workload.map_or_else(|| no_baseline.clone().or(mixed.clone()), |workload| doubt(workload, since));
+            signals.push(Signal { name, detail: explained(&problem, workload.map_or(&[], |workload| &workload.events)), doubt });
+        } else if now - last < SETTLED {
+            unsettled.push(format!("{name}: {problem}"));
+        } else {
+            notes.push(format!("{name}: {problem}"));
+        }
     }
     if let Some(logs) = &facts.logs {
-        let message = match (logs.read, logs.fresh) {
+        let sure: Vec<&Fresh> = logs.fresh.iter().filter(|found| found.doubt.is_none()).collect();
+        let found = if sure.is_empty() { logs.fresh.iter().collect() } else { sure };
+        let message = match (logs.read, found.len()) {
             (0, _) => "no container logs could be read".to_string(),
             (_, 0) => format!("no new permission errors in {}", plural(logs.read, "log read", "log reads")),
-            (_, fresh) => format!("{}: {}", plural(fresh, "new permission error line", "new permission error lines"), logs.excerpts.join(" | ")),
+            (_, fresh) => format!("{}: {}", plural(fresh, "new permission error line", "new permission error lines"), trial::excerpts(found.iter().map(|found| &found.line)).join(" | ")),
         };
-        if logs.fresh > 0 {
-            let unread = (!baseline.logs || !baseline.before).then(|| "no logs from before the change exist to compare with".to_string());
-            signals.push(signal(LOGS_CHECK, message.clone(), [unread, mixed.clone()]));
+        checks.push(check(LOGS_CHECK, found.is_empty(), &message));
+        if let Some(first) = found.first() {
+            signals.push(Signal { name: LOGS_CHECK.into(), detail: message, doubt: no_baseline.clone().or(first.doubt.clone()).or(mixed.clone()) });
         }
-        checks.push(check(LOGS_CHECK, logs.fresh == 0, message));
     }
     if let Some((owner, involved)) = &facts.involved {
-        let failing_before = (!baseline.owners.is_empty()).then(|| format!("the owners were already failing before the change ({})", baseline.owners.join("; ")));
-        signals.push(signal(owner, format!("the change could not be applied: {involved}"), [no_baseline.clone(), failing_before]));
+        let failed_before = (!baseline.owners.is_empty()).then(|| format!("the owners were already failing before the change ({})", baseline.owners.join("; ")));
+        signals.push(Signal { name: owner.clone(), detail: format!("the change could not be applied: {involved}"), doubt: no_baseline.clone().or(failed_before) });
     }
     status.checks = checks;
-    if let Some(found) = signals.iter().find(|found| found.doubt.is_none()).or(signals.first()) {
-        status.evidence = evidence(&baseline, &status, &found.detail, &notes);
-        return match &found.doubt {
-            None => finish(status, VerificationPhase::Failed, format!("after the change: {}: {}", found.name, found.detail), now),
-            Some(doubt) => finish(status, VerificationPhase::Inconclusive, format!("{}: {}, but {doubt}", found.name, found.detail), now),
-        };
-    }
-    let deadline_at = deadline_of(previous, spec, now);
     let minutes = deadline(spec.deadline_minutes);
-    if !applied {
-        let waiting = status.checks.iter().find(|check| !check.passed).map(|check| format!("{}{}", check.name, detail(check))).unwrap_or_default();
-        if now >= deadline_at {
-            status.evidence = evidence(&baseline, &status, &waiting, &notes);
-            return finish(status, VerificationPhase::Inconclusive, format!("the change never became live within {minutes} minutes: {waiting}"), now);
-        }
-        return running(status, format!("waiting for the change to go live: {waiting}"));
-    }
-    if facts.workloads.is_empty() {
-        status.evidence = evidence(&baseline, &status, "", &notes);
-        return finish(status, VerificationPhase::Inconclusive, "the change is applied, but none of its workloads is known, so its rollout was not checked".into(), now);
-    }
-    let Some(live) = live else {
-        let first = stuck.first().cloned().unwrap_or_default();
-        if now < deadline_at {
-            return running(status, format!("waiting for {} pods: {}", first.label, first.message));
-        }
-        let culprit = stuck.into_iter().find(|found| found.scheduled && found.touches && found.doubt.is_none());
-        if let Some(Stuck { label, message, .. }) = culprit {
-            status.evidence = evidence(&baseline, &status, &message, &notes);
-            return finish(status, VerificationPhase::Failed, format!("after the change: {label} pods did not become ready within {minutes} minutes: {message}"), now);
-        }
-        status.evidence = evidence(&baseline, &status, &first.message, &notes);
-        return finish(status, VerificationPhase::Inconclusive, format!("{} pods did not finish rolling out within {minutes} minutes: {}", first.label, first.message), now);
-    };
-    let soak = soak_of(spec);
-    let cutoff = deadline_at.max(live + soak + TimeDelta::minutes(2));
+    let deadline_at = deadline_of(&status, spec, now);
     let mut waiting_for = None;
     for workload in checked() {
         match &workload.job {
@@ -1360,58 +1349,91 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
             Some(JobFacts::Waiting(None)) => notes.push(format!("{} has no run before {}, the next Job is not checked", workload.label, stamp(deadline_at))),
             Some(JobFacts::Running(job)) => waiting_for = Some(format!("Job {job} of {} to finish", workload.label)),
             Some(JobFacts::Finished(job, _)) => notes.push(format!("{}: Job {job} succeeded after the change", workload.label)),
+            None if workload.pods.is_empty() => notes.push(format!("{} runs no pods, {UNCHECKED}", workload.label)),
             None => {}
         }
     }
-    let pods = checked().any(|workload| workload.job.is_none());
-    let soaking = pods && now - live < soak;
-    let reason = match (waiting_for, soaking, facts.logs.is_some()) {
-        (Some(job), _, _) => Some(format!("waiting for {job}")),
-        (None, true, _) => Some(format!("soaking: live since {}, {} of {} minutes", stamp(live), (now - live).num_minutes(), soak.num_minutes())),
-        (None, false, false) => Some("reading the logs of the new pods".to_string()),
-        (None, false, true) => unsettled.first().map(|problem| format!("watching whether this lasts: {problem}")),
-    };
-    if let Some(reason) = reason {
-        if now >= cutoff {
-            status.evidence = evidence(&baseline, &status, &reason, &notes);
-            return finish(status, VerificationPhase::Inconclusive, format!("not finished by the deadline: {reason}"), now);
+    let decide = || {
+        if let Some(found) = signals.iter().find(|found| found.doubt.is_none()) {
+            return (VerificationPhase::Failed, format!("after the change: {}: {}", found.name, found.detail));
         }
-        return running(status, reason);
-    }
-    let failed_owner = facts.owners.iter().find(|(_, state)| matches!(state, Rollout::Failed(_)));
-    let pending_owner = facts.owners.iter().find(|(_, state)| matches!(state, Rollout::Pending(_)));
-    if let Some((name, Rollout::Failed(message) | Rollout::Pending(message))) = failed_owner.or(pending_owner) {
-        let failed = failed_owner.is_some();
-        if failed || now >= cutoff {
-            let state = if failed { "failed" } else { "did not finish" };
-            let finding = format!("{name} {state}: {message}");
-            status.evidence = evidence(&baseline, &status, &finding, &notes);
-            return finish(status, VerificationPhase::Inconclusive, format!("the workloads stayed healthy with the change, but {finding}"), now);
+        let unsure = |reason: String| {
+            let doubted = signals.iter().find_map(|found| Some(format!("{}: {}, but {}", found.name, found.detail, found.doubt.as_ref()?)));
+            (VerificationPhase::Inconclusive, doubted.unwrap_or(reason))
+        };
+        if applied && checked().next().is_none() {
+            return unsure(format!("the change is applied, but none of its workloads is known, {UNCHECKED}"));
         }
-        return running(status, format!("the workloads are healthy, waiting for {name}: {message}"));
-    }
-    status.evidence = evidence(&baseline, &status, "", &notes);
-    let ran = checked().any(|workload| matches!(workload.job, Some(JobFacts::Finished(..))));
-    let message = match (pods, ran) {
-        (true, _) => format!("the change is live since {} and stayed healthy for {} minutes", stamp(live), soak.num_minutes()),
-        (false, true) => "the change is live and the first Job after it succeeded".to_string(),
-        (false, false) => "the change is live, no Job runs before the deadline to check".to_string(),
+        let Some(live) = live.filter(|_| applied) else {
+            let failing = status.checks.iter().find(|check| !check.passed).map(|check| format!("{}{}", check.name, detail(check))).unwrap_or_default();
+            let (waiting, late) = match unready.filter(|_| applied) {
+                Some(unready) => (format!("waiting for {unready}"), format!("the rollout did not finish within {minutes} minutes: {unready}")),
+                None if live.is_some() => (format!("the change is gone from the workloads: {failing}"), format!("the change was live, but it is gone from the workloads: {failing}")),
+                None => (format!("waiting for the change to go live: {failing}"), format!("the change never became live within {minutes} minutes: {failing}")),
+            };
+            return match &status.stalled {
+                _ if now < deadline_at => (VerificationPhase::Running, waiting),
+                Some(stalled) => (VerificationPhase::Failed, format!("after the change: the rollout did not finish within {minutes} minutes: {stalled}")),
+                None => unsure(late),
+            };
+        };
+        let soak = soak_of(spec);
+        let cutoff = deadline_at.max(live + soak + SETTLED + LAG);
+        let pods = checked().any(|workload| workload.job.is_none());
+        let reason = if let Some(job) = waiting_for {
+            Some(format!("waiting for {job}"))
+        } else if pods && now - live < soak {
+            Some(format!("soaking: live since {}, {} of {} minutes", stamp(live), (now - live).num_minutes(), soak.num_minutes()))
+        } else if facts.logs.is_none() {
+            Some("reading the logs of the new pods".to_string())
+        } else {
+            unsettled.first().map(|problem| format!("watching whether this lasts: {problem}")).or(unready.map(|unready| format!("waiting for {unready}")))
+        };
+        if let Some(reason) = reason {
+            return if now < cutoff { (VerificationPhase::Running, reason) } else { unsure(format!("not finished by the deadline: {reason}")) };
+        }
+        if !signals.is_empty() {
+            return unsure(String::new());
+        }
+        let failed_owner = facts.owners.iter().find(|(_, state)| matches!(state, Rollout::Failed(_)));
+        let pending_owner = facts.owners.iter().find(|(_, state)| matches!(state, Rollout::Pending(_)));
+        if let Some((name, Rollout::Failed(message) | Rollout::Pending(message))) = failed_owner.or(pending_owner) {
+            let state = if failed_owner.is_some() { "failed" } else { "did not finish" };
+            if failed_owner.is_none() && now < cutoff {
+                return (VerificationPhase::Running, format!("the workloads are healthy, waiting for {name}: {message}"));
+            }
+            return unsure(format!("the workloads stayed healthy with the change, but {name} {state}: {message}"));
+        }
+        let finished = checked().any(|workload| matches!(workload.job, Some(JobFacts::Finished(..))));
+        let idle = checked().filter(|workload| workload.touches || !touched).all(|workload| workload.job.is_none() && workload.pods.is_empty());
+        match (pods, finished) {
+            _ if idle => unsure(format!("the change is live, but its workloads run no pods, {UNCHECKED}")),
+            (true, _) => (VerificationPhase::Passed, format!("the change is live since {} and stayed healthy for {} minutes", stamp(live), soak.num_minutes())),
+            (false, true) => (VerificationPhase::Passed, "the change is live and the first Job after it succeeded".to_string()),
+            (false, false) => (VerificationPhase::Passed, "the change is live, no Job runs before the deadline to check".to_string()),
+        }
     };
-    finish(status, VerificationPhase::Passed, message, now)
+    let (phase, message) = decide();
+    if phase.finished() {
+        status.evidence = evidence(&baseline, &status, &notes);
+        status.completed_at = Some(stamp(now));
+    }
+    VerificationStatus { phase, message: Some(message), ..status }
 }
 
-fn evidence(baseline: &Baseline, status: &VerificationStatus, finding: &str, notes: &[String]) -> Vec<String> {
+fn evidence(baseline: &Baseline, status: &VerificationStatus, notes: &[String]) -> Vec<String> {
     let mut lines = Vec::new();
     let taken = if baseline.before { "before the change" } else { "after the change was merged" };
-    let health = match (baseline.owners.is_empty(), baseline.problems.is_empty() && baseline.events.is_empty()) {
-        (true, true) if baseline.before => "owners and pods healthy".to_string(),
-        (true, true) => "owners not failing, pod health before the change unknown".to_string(),
-        _ => format!("already failing: {}", baseline.owners.iter().chain(&baseline.problems).chain(&baseline.events).cloned().collect::<Vec<_>>().join("; ")),
+    let problems = baseline.owners.iter().chain(&baseline.problems).cloned().collect::<Vec<_>>().join("; ");
+    let health = match (problems.is_empty(), baseline.before) {
+        (true, true) => "owners and pods healthy".to_string(),
+        (true, false) => "owners not failing, pod health before the change unknown".to_string(),
+        (false, _) => format!("not healthy: {problems}"),
     };
     if !baseline.at.is_empty() {
         lines.push(format!("baseline at {} ({taken}): {health}", baseline.at));
     }
-    if baseline.logs {
+    if !baseline.whole_logs.is_empty() {
         lines.push(format!("baseline logs: {}", plural(baseline.permission_errors.len(), "permission error shape", "permission error shapes")));
     }
     if !baseline.rendered.is_empty() {
@@ -1422,30 +1444,14 @@ fn evidence(baseline: &Baseline, status: &VerificationStatus, finding: &str, not
         (Some(applied), None) => lines.push(format!("change applied at {applied}, rollout not finished")),
         _ => lines.push("the change never reached the workloads".to_string()),
     }
-    if !finding.is_empty() {
-        lines.push(flow::text(finding, 400));
-    }
     lines.extend(notes.iter().cloned());
     lines.truncate(EVIDENCE);
     lines
 }
 
-fn running(status: VerificationStatus, message: String) -> VerificationStatus {
-    VerificationStatus { phase: VerificationPhase::Running, message: Some(message), ..status }
-}
-
-fn container_errors(pods: &[Pod]) -> Vec<String> {
-    let mut errors = Vec::new();
-    for pod in pods {
-        let Some(status) = &pod.status else { continue };
-        for container in status.init_container_statuses.iter().flatten().chain(status.container_statuses.iter().flatten()) {
-            let reason = container.state.as_ref().and_then(|state| state.waiting.as_ref()).and_then(|waiting| waiting.reason.as_deref());
-            if let Some(reason) = reason.filter(|reason| CONTAINER_ERRORS.contains(reason)) {
-                errors.push(format!("{} {}: {reason}", pod.name_any(), container.name));
-            }
-        }
-    }
-    errors
+fn container_errors(pod: &Pod) -> Vec<String> {
+    let error = |container: &ContainerStatus| waiting(container).filter(|reason| !STARTING.contains(reason)).map(|reason| format!("{} {}: {reason}", pod.name_any(), container.name));
+    containers(pod).filter_map(error).collect()
 }
 
 fn missing_images(template: Option<&PodSpec>, expected: &[ImageTarget]) -> Vec<String> {
@@ -1473,10 +1479,6 @@ fn pod_selector(selector: &LabelSelector) -> anyhow::Result<Selector> {
         bail!("the pod selector is empty");
     }
     Ok(selector)
-}
-
-fn finish(status: VerificationStatus, phase: VerificationPhase, message: String, now: DateTime<Utc>) -> VerificationStatus {
-    VerificationStatus { phase, message: Some(message), completed_at: Some(stamp(now)), ..status }
 }
 
 fn deadline(minutes: u32) -> u32 {
@@ -1611,7 +1613,7 @@ mod tests {
     }
 
     fn baseline() -> Baseline {
-        let old = ["2026-12-13 22:31:07 chown: /etc/searxng/settings.yml: Operation not permitted".to_string()];
+        let old = "2026-12-13 22:31:07 chown: /etc/searxng/settings.yml: Operation not permitted";
         Baseline {
             at: stamp(at(-300)),
             pull_request: Some(5050),
@@ -1619,8 +1621,9 @@ mod tests {
             fields: vec![ExpectedField { workload: SEARXNG.into(), path: "/securityContext/seccompProfile/type".into(), value: Some("\"RuntimeDefault\"".into()) }],
             rendered: "1 changed pod template fields in 1 workloads".into(),
             pods: vec![format!("selfhosted/{OLD_POD}")],
-            logs: true,
-            permission_errors: signals::signatures(&old),
+            whole_logs: BTreeMap::from([(SEARXNG.to_string(), true)]),
+            phrases: trial::phrases(),
+            permission_errors: signals::shapes(&signals::permission_lines(old, OLD_POD, 0, &[])).into_iter().collect(),
             ..Baseline::default()
         }
     }
@@ -1634,7 +1637,11 @@ mod tests {
     }
 
     fn running_pod(name: &str, carries: bool) -> PodFacts {
-        PodFacts { name: name.into(), carries, ready: true, scheduled: true, ..PodFacts::default() }
+        PodFacts { name: name.into(), uid: name.into(), carries, ready: true, ..PodFacts::default() }
+    }
+
+    fn failing_pod(name: &str, reason: &str) -> PodFacts {
+        PodFacts { ready: false, failing: true, errors: vec![format!("{name} app: {reason}")], ..running_pod(name, true) }
     }
 
     fn rollout(missing: &[&str], pods: Vec<PodFacts>) -> WorkloadFacts {
@@ -1675,6 +1682,26 @@ mod tests {
 
     fn message(status: &VerificationStatus) -> &str {
         status.message.as_deref().unwrap_or_default()
+    }
+
+    fn follow(baseline: Baseline, found: impl Fn(i64) -> Facts) -> VerificationStatus {
+        let mut status = started(baseline);
+        for minute in 1..=60 {
+            status = judge(&status, soaked(found(minute), quiet(2)), &spec(), minutes(minute));
+            if status.phase.finished() {
+                break;
+            }
+        }
+        status
+    }
+
+    fn logged(lines: &[(i64, &str)]) -> String {
+        lines.iter().map(|(second, line)| format!("{} {line}\n", at(*second).to_rfc3339_opts(SecondsFormat::Nanos, true))).collect()
+    }
+
+    async fn reading(baseline: &Baseline, log: &[(i64, &str)]) -> Logs {
+        let lines = signals::permission_lines(&logged(log), NEW_POD, 1, &baseline.phrases);
+        Logs { read: 2, fresh: compare(baseline, SEARXNG, lines).await }
     }
 
     fn verification(generation: i64, merged_sha: &str, pull_request: Option<u64>, status: Option<VerificationStatus>) -> Verification {
@@ -1738,30 +1765,43 @@ mod tests {
     }
 
     #[test]
-    fn waiting_containers_with_errors_are_reported() {
-        let pods = [pod("sonarr-1", None, Some("CrashLoopBackOff")), pod("sonarr-2", Some("ErrImagePull"), Some("PodInitializing")), pod("sonarr-3", None, Some("ContainerCreating"))];
-        assert_eq!(container_errors(&pods), ["sonarr-1 app: CrashLoopBackOff", "sonarr-2 init: ErrImagePull"]);
-        assert!(container_errors(&[pod("sonarr-4", None, None)]).is_empty());
-        assert_eq!(pod_facts(&pods[0], true).errors, ["sonarr-1 app: CrashLoopBackOff"]);
+    fn containers_that_wait_for_an_image_of_others_are_not_failing() {
+        let facts = |pod: &Pod, images: &[&str]| {
+            let found = pod_facts(pod, true, &images.iter().map(ToString::to_string).collect());
+            (found.failing, found.blocked, found.errors)
+        };
+        assert_eq!(facts(&pod("sonarr-1", None, Some("CrashLoopBackOff")), &[]), (true, false, vec!["sonarr-1 app: CrashLoopBackOff".to_string()]));
+        let pulling = pod("sonarr-2", Some("ErrImagePull"), Some("PodInitializing"));
+        assert_eq!(facts(&pulling, &["/containers/app/image"]), (false, false, vec!["sonarr-2 init: ErrImagePull".to_string()]));
+        assert!(facts(&pulling, &["/initContainers/init/image"]).0);
+        assert_eq!(facts(&pod("sonarr-3", None, Some("ContainerCreating")), &[]), (true, false, Vec::new()));
+        assert_eq!(facts(&pod("sonarr-4", None, None), &[]), (false, false, Vec::new()));
+        assert!(facts(&pod("sonarr-5", None, Some("CreateContainerConfigError")), &[]).1);
     }
 
     #[test]
-    fn recent_restarts_are_dated_and_old_ones_ignored() {
+    fn only_recent_restarts_are_problems() {
         let restarted_pod: Pod = serde_json::from_value(json!({
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": {"name": OLD_POD, "namespace": "selfhosted"},
-            "status": {"containerStatuses": [{
-                "name": "app", "image": "searxng", "imageID": "", "ready": true, "restartCount": 3,
-                "state": {"running": {}},
-                "lastState": {"terminated": {"exitCode": 1, "finishedAt": "2026-12-13T22:30:00Z"}}
-            }]}
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "containerStatuses": [{
+                    "name": "app", "image": "searxng", "imageID": "", "ready": true, "restartCount": 3,
+                    "state": {"running": {}},
+                    "lastState": {"terminated": {"exitCode": 1, "finishedAt": "2026-12-13T22:30:00Z"}}
+                }]
+            }
         }))
         .unwrap();
-        assert_eq!(restarted(&restarted_pod, at(0)), parse_time("2026-12-13T22:30:00Z"));
-        assert_eq!(restarted(&restarted_pod, minutes(41)), None);
-        assert_eq!(restarts(&restarted_pod), 3);
-        assert_eq!(restarted(&pod("sonarr-1", None, None), at(0)), None);
+        assert_eq!((restarts(&restarted_pod), restarted(&restarted_pod)), (3, parse_time("2026-12-13T22:30:00Z")));
+        let workload = pending().spec.workloads.remove(0);
+        let problems = |now| examine(&workload, &Workload::from(deployment(1, 1, 2)), std::slice::from_ref(&restarted_pod), now);
+        assert_eq!(problems(at(0)), [format!("{SEARXNG}: pod {OLD_POD} restarted at 2026-12-13T22:30:00Z, 3 restarts")]);
+        assert!(problems(minutes(41)).is_empty());
+        let unfinished = examine(&workload, &Workload::from(deployment(1, 1, 1)), &[], at(0));
+        assert_eq!(unfinished, [format!("{SEARXNG}: 2/2 updated, 1 ready, 1 available")]);
     }
 
     #[test]
@@ -1830,11 +1870,15 @@ mod tests {
             ..ProposalSpec::default()
         };
         let found = markers(&proposal);
-        assert_eq!(found, [vec!["NetworkPolicy/".to_string(), "searxng".to_string()], vec!["runAsUser".to_string()], vec!["seccompProfile".to_string()]]);
+        assert_eq!(found, [vec!["NetworkPolicy/", "searxng"], vec!["runAsUser"], vec!["seccompProfile", "type"]]);
         assert!(involves("Deployment.apps \"searxng\" is invalid: spec.template.spec.securityContext.seccompProfile.type: Unsupported value", &found));
         assert!(involves("NetworkPolicy/selfhosted/searxng dry-run failed: field not declared in schema", &found));
         assert!(!involves("Deployment/selfhosted/searxng status: 'InProgress'", &found));
         assert!(!involves("NetworkPolicy/selfhosted/other dry-run failed", &found));
+        assert!(!involves("NetworkPolicy/selfhosted/searxng dry-run failed: Internal error occurred: failed calling webhook \"validate.kyverno.svc-fail\": no endpoints available", &found));
+        let tag = markers(&ProposalSpec { changes: vec![change("spec.values.controllers.searxng.containers[0].image.tag")], ..ProposalSpec::default() });
+        assert_eq!(tag, [["image", "tag"]]);
+        assert!(!involves("Helm upgrade failed: values don't meet the specifications of the schema(s): persistence: Additional property config is not allowed", &tag));
     }
 
     struct Pull(Option<PullState>);
@@ -1885,7 +1929,7 @@ mod tests {
         let pod = json!({
             "apiVersion": "v1",
             "kind": "Pod",
-            "metadata": {"name": name, "namespace": "selfhosted", "creationTimestamp": "2026-12-13T22:30:00Z"},
+            "metadata": {"name": name, "namespace": "selfhosted", "uid": name, "creationTimestamp": "2026-12-13T22:30:00Z"},
             "spec": spec,
             "status": {
                 "conditions": [{"type": "Ready", "status": ready}, {"type": "PodScheduled", "status": "True"}],
@@ -1931,7 +1975,7 @@ mod tests {
         };
         let before = searxng_objects(OLD_POD, &searxng_pod(977, "searxng:1"), false);
         let first = recorded(before.clone(), Some(PullState::Open), None).await;
-        assert_eq!((first.before, first.logs, first.pods.as_slice()), (true, true, [format!("selfhosted/{OLD_POD}")].as_slice()));
+        assert_eq!((first.before, first.whole_logs.len(), first.pods.as_slice()), (true, 1, [format!("selfhosted/{OLD_POD}")].as_slice()));
         assert_eq!((first.leaves.len(), first.leaves[0].workload.as_str(), first.leaves[0].rendered), (1, SEARXNG, false));
         assert!(first.leaves[0].leaves.iter().any(|entry| entry.starts_with("/containers/app/image=")), "{:?}", first.leaves);
 
@@ -1943,7 +1987,7 @@ mod tests {
         assert_eq!(refreshed.pods, [format!("selfhosted/{NEW_POD}")]);
         assert_eq!(refreshed.problems, [format!("{SEARXNG}: pod {NEW_POD} is not ready"), format!("{SEARXNG}: {NEW_POD} app: CrashLoopBackOff")]);
         let late = recorded(after, Some(PullState::Merged), None).await;
-        assert!(!late.before && late.problems.is_empty() && !late.logs, "{late:?}");
+        assert!(!late.before && late.problems.is_empty() && late.whole_logs.is_empty(), "{late:?}");
     }
 
     #[test]
@@ -1987,13 +2031,12 @@ mod tests {
     }
 
     fn recorded(fields: Vec<ExpectedField>) -> Baseline {
-        let objects = searxng_objects(OLD_POD, &searxng_pod(977, "searxng:1"), false);
-        let workload = Workload::from(serde_json::from_value::<Deployment>(objects[0].1.clone()).unwrap());
+        let workload = searxng(&searxng_pod(977, "searxng:1"));
         Baseline {
             change: "0a1b2c3d4e5f".into(),
             fields,
             templates: vec![format!("{SEARXNG}={}", flow::fingerprint(&workload.pod.to_string()))],
-            leaves: vec![TemplateLeaves { workload: SEARXNG.into(), rendered: true, leaves: workload.prints() }],
+            leaves: vec![TemplateLeaves { workload: SEARXNG.into(), rendered: true, leaves: workload.prints(), recent: None }],
             ..baseline()
         }
     }
@@ -2002,44 +2045,48 @@ mod tests {
         ExpectedField { workload: SEARXNG.into(), path: "/containers/app/securityContext/runAsUser".into(), value: Some(value.to_string()) }
     }
 
-    async fn followed(objects: Vec<(String, Value)>, baseline: Baseline, until: i64) -> VerificationStatus {
-        let (ctx, policy, _root) = stage(objects, Some(PullState::Merged)).await;
-        let spec = VerificationSpec { merged_sha: "0748786".into(), ..pending().spec };
-        let verification = Verification::new("searxng", spec.clone());
-        let mut status = started(baseline);
-        for minute in 1..=until {
-            let facts = observe(&ctx, &policy, &verification, None, &status, minutes(minute)).await;
-            status = judge(&status, facts, &spec, minutes(minute));
-            if status.phase.finished() {
-                break;
-            }
-        }
-        status
-    }
-
     #[tokio::test]
     async fn a_crash_next_to_another_change_of_the_pod_template_is_not_reverted() {
-        let alone = followed(searxng_objects(NEW_POD, &searxng_pod(1000, "searxng:1"), true), recorded(vec![user(1000)]), 5).await;
-        assert_eq!((alone.phase, message(&alone)), (VerificationPhase::Failed, format!("after the change: {SEARXNG} containers: {NEW_POD} app: CrashLoopBackOff for at least a minute").as_str()));
-        let bumped = searxng_pod(1000, "searxng:2");
-        let burst = followed(searxng_objects(NEW_POD, &bumped, true), recorded(vec![user(1000)]), 5).await;
-        assert_eq!(burst.phase, VerificationPhase::Inconclusive);
-        assert_eq!(
-            message(&burst),
-            format!("{SEARXNG} containers: {NEW_POD} app: CrashLoopBackOff for at least a minute, but other changes reached {SEARXNG} too (/containers/app/image)")
-        );
-        let healthy = followed(searxng_objects(NEW_POD, &bumped, false), recorded(vec![user(1000)]), 15).await;
+        let crashing = |image: &str| searxng_objects(NEW_POD, &searxng_pod(1000, image), true);
+        let alone = replay(recorded(vec![user(1000)]), 31, |_| crashing("searxng:1")).await;
+        let stalled = format!("the rollout did not finish within 30 minutes: {SEARXNG} pods: not ready: {NEW_POD} app: CrashLoopBackOff; 1/1 updated, 1 ready, 1 available");
+        assert_eq!((alone.phase, message(&alone)), (VerificationPhase::Failed, format!("after the change: {stalled}").as_str()));
+        assert_eq!(alone.completed_at.as_deref(), Some(stamp(minutes(31)).as_str()));
+        let burst = replay(recorded(vec![user(1000)]), 31, |_| crashing("searxng:2")).await;
+        assert_eq!((burst.phase, message(&burst)), (VerificationPhase::Inconclusive, format!("{stalled}, but other changes reached {SEARXNG} too (/containers/app/image)").as_str()));
+        let healthy = replay(recorded(vec![user(1000)]), 15, |_| searxng_objects(NEW_POD, &searxng_pod(1000, "searxng:2"), false)).await;
         assert_eq!(healthy.phase, VerificationPhase::Passed, "{}", message(&healthy));
-        assert!(healthy.evidence.contains(&format!("other changes reached {SEARXNG} too (/containers/app/image)")), "{:?}", healthy.evidence);
+        for verdict in [burst, healthy] {
+            assert!(verdict.evidence.contains(&format!("other changes reached {SEARXNG} too (/containers/app/image)")), "{:?}", verdict.evidence);
+        }
     }
 
     #[tokio::test]
     async fn a_change_replaced_before_the_merge_is_judged_by_its_pods() {
-        let replaced = searxng_objects(NEW_POD, &searxng_pod(1000, "searxng:1"), true);
-        let stale = followed(replaced.clone(), recorded(vec![user(568)]), 5).await;
+        let hardened = |user: i64, read_only: bool| json!({"containers": [{"name": "app", "image": "searxng:1", "securityContext": {"runAsUser": user, "readOnlyRootFilesystem": read_only}}]});
+        let known = || {
+            let workload = Workload { pod: hardened(977, false), ..searxng(&hardened(977, false)) };
+            let leaves = vec![TemplateLeaves { workload: SEARXNG.into(), rendered: true, leaves: workload.prints(), recent: None }];
+            Baseline { leaves, templates: vec![format!("{SEARXNG}={}", flow::fingerprint(&workload.pod.to_string()))], ..recorded(vec![user(568)]) }
+        };
+        let change = ValueChange { key: "spec.values.defaultPodOptions.containers.app.securityContext.runAsUser".into(), ..ValueChange::default() };
+        let plan = ProposalSpec { changes: vec![change], ..ProposalSpec::default() };
+        let crashing = |user: i64, read_only: bool| searxng_objects(NEW_POD, &hardened(user, read_only), true);
+        let stale = replay_of(Some(&plan), known(), 5, |_| crashing(1000, false)).await;
         assert_eq!((stale.phase, message(&stale)), (VerificationPhase::Running, format!("waiting for the change to go live: {SEARXNG} change: /containers/app/securityContext/runAsUser is 1000, expected 568").as_str()));
-        let failed = followed(replaced, matching(recorded(vec![user(568)]), Some("99aa88bb77cc")), 5).await;
-        assert_eq!((failed.phase, message(&failed)), (VerificationPhase::Failed, format!("after the change: {SEARXNG} containers: {NEW_POD} app: CrashLoopBackOff for at least a minute").as_str()));
+        let replaced = || matching(known(), Some("99aa88bb77cc"));
+        let failed = replay_of(Some(&plan), replaced(), 31, |_| crashing(1000, false)).await;
+        assert_eq!(failed.phase, VerificationPhase::Failed, "{}", message(&failed));
+        for (user, read_only) in [(1000, true), (977, true)] {
+            let mixed = replay_of(Some(&plan), replaced(), 31, |_| crashing(user, read_only)).await;
+            assert_eq!(mixed.phase, VerificationPhase::Inconclusive, "{}", message(&mixed));
+            let others = format!("other changes reached {SEARXNG} too (/containers/app/securityContext/readOnlyRootFilesystem)");
+            assert!(mixed.evidence.contains(&others), "{:?}", mixed.evidence);
+        }
+    }
+
+    fn searxng(spec: &Value) -> Workload {
+        Workload::from(serde_json::from_value::<Deployment>(searxng_objects(NEW_POD, spec, false)[0].1.clone()).unwrap())
     }
 
     #[test]
@@ -2056,22 +2103,22 @@ mod tests {
     }
 
     #[test]
-    fn unexpected_images_count_even_when_the_change_was_not_rendered() {
-        let running = |image: &str, user: i64| {
-            let objects = searxng_objects(NEW_POD, &searxng_pod(user, image), false);
-            Workload::from(serde_json::from_value::<Deployment>(objects[0].1.clone()).unwrap())
-        };
+    fn without_a_rendering_only_the_named_fields_and_images_belong_to_the_change() {
+        let running = |image: &str, user: i64| searxng(&searxng_pod(user, image));
+        let found = |workload: &Workload, baseline: &Baseline, images: &[ImageTarget], markers: &[Vec<String>]| others(workload, baseline, SEARXNG, &own_images(workload, &[], images), markers);
         let rendered = recorded(vec![user(1000)]);
-        assert!(others(&running("searxng:1", 1000), &rendered, SEARXNG, &[]).is_empty());
-        assert_eq!(others(&running("searxng:2", 1000), &rendered, SEARXNG, &[]), ["/containers/app/image"]);
-        assert!(others(&running("searxng:2", 1000), &rendered, "Deployment selfhosted/redis", &[]).is_empty());
+        assert!(found(&running("searxng:1", 1000), &rendered, &[], &[]).is_empty());
+        assert_eq!(found(&running("searxng:2", 1000), &rendered, &[], &[]), ["/containers/app/image"]);
+        assert!(others(&running("searxng:2", 1000), &rendered, "Deployment selfhosted/redis", &BTreeSet::new(), &[]).is_empty());
         let late = Baseline { before: false, ..rendered.clone() };
-        assert!(others(&running("searxng:2", 1000), &late, SEARXNG, &[]).is_empty());
+        assert!(found(&running("searxng:2", 1000), &late, &[], &[]).is_empty());
         let unrendered = matching(rendered, Some("99aa88bb77cc"));
-        assert!(others(&running("searxng:1", 1000), &unrendered, SEARXNG, &[]).is_empty());
-        assert_eq!(others(&running("searxng:2", 1000), &unrendered, SEARXNG, &[]), ["/containers/app/image"]);
+        let markers = [vec!["runAsUser".to_string()]];
+        assert!(found(&running("searxng:1", 1000), &unrendered, &[], &markers).is_empty());
+        assert_eq!(found(&running("searxng:1", 1000), &unrendered, &[], &[]), ["/containers/app/securityContext/runAsUser"]);
+        assert_eq!(found(&running("searxng:2", 1000), &unrendered, &[], &markers), ["/containers/app/image"]);
         let wanted = ImageTarget { name: "searxng".into(), tag: Some("2".into()), digest: None };
-        assert!(others(&running("searxng:2", 1000), &unrendered, SEARXNG, &[wanted]).is_empty());
+        assert!(found(&running("searxng:2", 1000), &unrendered, &[wanted], &markers).is_empty());
     }
 
     #[test]
@@ -2097,14 +2144,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn logs_compare_with_the_baseline_by_shape() {
-        let lines = vec![
-            "2026-12-13 23:02:41 chown: /etc/searxng/settings.yml: Operation not permitted".to_string(),
-            "2026-12-13 23:02:42 mkdir /etc/searxng/cache: permission denied".to_string(),
-        ];
-        let logs = compare(baseline().permission_errors, lines, 2).await;
-        assert_eq!((logs.read, logs.fresh), (2, 1));
-        assert_eq!(logs.excerpts, ["2026-12-13 23:02:42 mkdir /etc/searxng/cache: permission denied"]);
+    async fn new_log_lines_count_once_they_cannot_be_old() {
+        const KNOWN: &str = "chown: /etc/searxng/settings.yml: Operation not permitted";
+        const NEW: &str = "mkdir /etc/searxng/cache: permission denied";
+        let found = async |baseline: &Baseline, log: &[(i64, &str)]| reading(baseline, log).await.fresh.into_iter().map(|found| (found.line, found.doubt)).collect::<Vec<_>>();
+        let whole = Baseline { permission_errors: signals::shapes(&signals::permission_lines(KNOWN, OLD_POD, 0, &[])).into_iter().collect(), ..baseline() };
+        assert_eq!(found(&whole, &[(31, KNOWN), (32, NEW), (33, NEW)]).await, [(NEW.to_string(), None)]);
+        let rotated = Baseline { whole_logs: BTreeMap::from([(SEARXNG.to_string(), false)]), ..whole.clone() };
+        let doubt = format!("the logs of {SEARXNG} from before the change do not reach back to its start");
+        assert_eq!(found(&rotated, &[(31, KNOWN), (32, NEW), (33, NEW)]).await, [(NEW.to_string(), Some(doubt))]);
+        assert_eq!(found(&rotated, &[(32, NEW), (212, NEW)]).await, [(NEW.to_string(), None)]);
+        let unread = Baseline { whole_logs: BTreeMap::new(), ..whole.clone() };
+        assert_eq!(found(&unread, &[(32, NEW), (212, NEW)]).await, [(NEW.to_string(), Some(format!("no logs of {SEARXNG} from before the change exist to compare with")))]);
+        let fewer = Baseline { phrases: vec!["operation not permitted".into()], ..whole };
+        assert_eq!(found(&fewer, &[(32, NEW), (40, "setgroups: Operation not permitted")]).await, [("setgroups: Operation not permitted".to_string(), None)]);
     }
 
     #[test]
@@ -2157,7 +2210,6 @@ mod tests {
                 "baseline logs: 1 permission error shape",
                 "expected fields: 1 changed pod template fields in 1 workloads",
                 "the change never reached the workloads",
-                format!("flux rollout: {STUCK}").as_str(),
             ]
         );
         let names: Vec<(&str, bool)> = late.checks.iter().map(|check| (check.name.as_str(), check.passed)).collect();
@@ -2176,7 +2228,7 @@ mod tests {
         assert_eq!(message(&owner_waits), format!("the workloads are healthy, waiting for flux rollout: {STUCK}"));
         let passed = judge(&owner_waits, soaked(applied(vec![live()]), quiet(2)), &spec(), minutes(13));
         assert_eq!(passed.phase, VerificationPhase::Passed);
-        let late = judge(&owner_waits, soaked(facts(Rollout::Pending(STUCK.into()), vec![live()]), quiet(2)), &spec(), minutes(30));
+        let late = judge(&owner_waits, soaked(facts(Rollout::Pending(STUCK.into()), vec![live()]), quiet(2)), &spec(), minutes(32));
         assert_eq!(late.phase, VerificationPhase::Inconclusive);
         assert_eq!(message(&late), format!("the workloads stayed healthy with the change, but flux rollout did not finish: {STUCK}"));
     }
@@ -2204,100 +2256,94 @@ mod tests {
                 "Deployment selfhosted/searxng pods",
                 "Deployment selfhosted/searxng containers",
                 "Deployment selfhosted/searxng restarts",
-                "Deployment selfhosted/searxng events",
                 "dependents",
                 "permission errors"
             ]
         );
         assert!(passed.checks.iter().all(|check| check.passed), "{:?}", passed.checks);
         assert_eq!(passed.checks[1].message, "the pod template carries the change");
-        assert_eq!(passed.checks[7].message, "no new permission errors in 2 log reads");
+        assert_eq!(passed.checks[6].message, "no new permission errors in 2 log reads");
         assert_eq!(passed.evidence.last().map(String::as_str), Some("change applied at 2026-12-13T22:52:00Z, live since 2026-12-13T22:52:00Z"));
     }
 
     #[tokio::test]
     async fn new_permission_errors_after_the_change_fail_it() {
-        let known = baseline().permission_errors;
-        let lines = [
-            "2026-12-13 23:02:41 chown: /etc/searxng/settings.yml: Operation not permitted".to_string(),
-            "2026-12-13 23:02:42 mkdir /etc/searxng/cache: permission denied".to_string(),
-        ];
-        let first = judge(&started(baseline()), applied(vec![live()]), &spec(), minutes(2));
-        let failed = judge(&first, soaked(applied(vec![live()]), compare(known.clone(), lines.to_vec(), 2).await), &spec(), minutes(12));
+        const KNOWN: (i64, &str) = (761, "2026-12-13 23:02:41 chown: /etc/searxng/settings.yml: Operation not permitted");
+        const NEW: (i64, &str) = (762, "2026-12-13 23:02:42 mkdir /etc/searxng/cache: permission denied");
+        let verdict = async |baseline: Baseline, log: &[(i64, &str)]| {
+            let logs = reading(&baseline, log).await;
+            let first = judge(&started(baseline), applied(vec![live()]), &spec(), minutes(2));
+            judge(&first, soaked(applied(vec![live()]), logs), &spec(), minutes(13))
+        };
+        let failed = verdict(baseline(), &[KNOWN, NEW]).await;
         assert_eq!(failed.phase, VerificationPhase::Failed);
         let excerpt = "1 new permission error line: 2026-12-13 23:02:42 mkdir /etc/searxng/cache: permission denied";
         assert_eq!(message(&failed), format!("after the change: permission errors: {excerpt}"));
         assert!(failed.checks.iter().any(|check| check.name == LOGS_CHECK && !check.passed && check.message == excerpt));
-        assert!(failed.evidence.iter().any(|line| line == excerpt), "{:?}", failed.evidence);
+        assert_eq!(verdict(baseline(), &[KNOWN]).await.phase, VerificationPhase::Passed);
 
-        let same = soaked(applied(vec![live()]), compare(known, lines[..1].to_vec(), 2).await);
-        assert_eq!(judge(&first, same, &spec(), minutes(12)).phase, VerificationPhase::Passed);
+        let rotated = || Baseline { whole_logs: BTreeMap::from([(SEARXNG.to_string(), false)]), ..baseline() };
+        let once = verdict(rotated(), &[KNOWN, NEW]).await;
+        assert_eq!((once.phase, message(&once)), (VerificationPhase::Inconclusive, format!("permission errors: {excerpt}, but the logs of {SEARXNG} from before the change do not reach back to its start").as_str()));
+        let repeated = verdict(rotated(), &[(200, "mkdir /var/cache: permission denied"), (300, NEW.1), (600, NEW.1)]).await;
+        assert_eq!((repeated.phase, message(&repeated)), (VerificationPhase::Failed, format!("after the change: permission errors: {excerpt}").as_str()));
 
-        let unknown = Baseline { logs: false, permission_errors: Vec::new(), ..baseline() };
-        let first = judge(&started(unknown), applied(vec![live()]), &spec(), minutes(2));
-        let inconclusive = judge(&first, soaked(applied(vec![live()]), compare(Vec::new(), lines.to_vec(), 2).await), &spec(), minutes(12));
-        assert_eq!(inconclusive.phase, VerificationPhase::Inconclusive);
-        assert!(message(&inconclusive).ends_with(", but no logs from before the change exist to compare with"), "{}", message(&inconclusive));
+        let shared = || WorkloadFacts { others: vec!["/containers/app/image".into()], ..live() };
+        let logs = reading(&baseline(), &[NEW]).await;
+        let first = judge(&started(baseline()), applied(vec![shared()]), &spec(), minutes(2));
+        let mixed = judge(&first, soaked(applied(vec![shared()]), logs), &spec(), minutes(13));
+        assert_eq!((mixed.phase, message(&mixed)), (VerificationPhase::Inconclusive, format!("permission errors: {excerpt}, but other changes reached {SEARXNG} too (/containers/app/image)").as_str()));
     }
 
     #[test]
-    fn crashing_new_pods_fail_once_the_error_persists() {
-        let crashing = || {
-            let mut workload = live();
-            workload.pods[0].ready = false;
-            workload.pods[0].errors = vec![format!("{NEW_POD} app: CrashLoopBackOff")];
-            applied(vec![workload])
-        };
-        let first = judge(&started(baseline()), crashing(), &spec(), minutes(3));
+    fn containers_that_stay_broken_after_the_change_went_live_fail_it() {
+        let crashing = || applied(vec![rollout(&[], vec![PodFacts { restarts: 2, ..failing_pod(NEW_POD, "CrashLoopBackOff") }])]);
+        let soaking = |baseline: Baseline| judge(&started(baseline), applied(vec![live()]), &spec(), minutes(2));
+        let first = judge(&soaking(baseline()), crashing(), &spec(), minutes(4));
         assert_eq!(first.phase, VerificationPhase::Running);
         let containers = first.checks.iter().find(|check| check.name == format!("{SEARXNG} containers")).unwrap();
-        assert_eq!(containers.message, format!("{NEW_POD} app: CrashLoopBackOff (since 2026-12-13T22:53:00Z)"));
-        assert_eq!(judge(&first, crashing(), &spec(), at(210)).phase, VerificationPhase::Running);
-        let failed = judge(&first, crashing(), &spec(), minutes(4));
-        assert_eq!(failed.phase, VerificationPhase::Failed);
-        assert_eq!(message(&failed), format!("after the change: {SEARXNG} containers: {NEW_POD} app: CrashLoopBackOff for at least a minute"));
-        assert_eq!(judge(&first, applied(vec![live()]), &spec(), minutes(4)).phase, VerificationPhase::Running);
+        let broken = format!("not ready: {NEW_POD} app: CrashLoopBackOff (since 2026-12-13T22:54:00Z)");
+        assert_eq!(containers.message, broken);
+        assert_eq!(judge(&first, crashing(), &spec(), at(410)).phase, VerificationPhase::Running);
+        let failed = judge(&first, crashing(), &spec(), minutes(7));
+        assert_eq!((failed.phase, message(&failed)), (VerificationPhase::Failed, format!("after the change: {SEARXNG} containers: {broken}").as_str()));
+        let healed = judge(&first, applied(vec![live()]), &spec(), minutes(6));
+        assert_eq!(judge(&healed, crashing(), &spec(), minutes(7)).phase, VerificationPhase::Running);
 
         let unhealthy = Baseline { problems: vec![format!("{SEARXNG}: pod {OLD_POD} is not ready")], ..baseline() };
-        let first = judge(&started(unhealthy), crashing(), &spec(), minutes(3));
-        let inconclusive = judge(&first, crashing(), &spec(), minutes(4));
-        assert_eq!(inconclusive.phase, VerificationPhase::Inconclusive);
-        assert_eq!(
-            message(&inconclusive),
-            format!("{SEARXNG} containers: {NEW_POD} app: CrashLoopBackOff for at least a minute, but the pods were already failing before the change ({SEARXNG}: pod {OLD_POD} is not ready)")
-        );
+        let doubted = follow(unhealthy, |minute| if minute < 4 { applied(vec![live()]) } else { crashing() });
+        assert_eq!(doubted.phase, VerificationPhase::Inconclusive);
+        assert_eq!(message(&doubted), format!("{SEARXNG} containers: {broken}, but {SEARXNG} was not known to be healthy before the change (pod {OLD_POD} is not ready)"));
     }
 
     #[test]
-    fn restarts_after_the_change_went_live_fail_it() {
+    fn restarts_fail_the_change_only_when_they_go_on() {
+        let restarted = |count: i32, last: i64| applied(vec![rollout(&[], vec![PodFacts { restarts: count, restarted: Some(at(last)), ..running_pod(NEW_POD, true) }])]);
         let first = judge(&started(baseline()), applied(vec![live()]), &spec(), minutes(2));
-        let mut restarting = live();
-        restarting.pods[0].restarts = 2;
-        let failed = judge(&first, applied(vec![restarting]), &spec(), minutes(6));
-        assert_eq!(failed.phase, VerificationPhase::Failed);
-        assert_eq!(message(&failed), format!("after the change: {SEARXNG} restarts: {NEW_POD} restarted 2 times since the change went live"));
-        let mut replaced = live();
-        replaced.pods = vec![PodFacts { name: "searxng-7c4b5d6f9-m2n7c".into(), restarts: 1, ..running_pod("", true) }];
-        let moved_on = judge(&first, applied(vec![replaced]), &spec(), minutes(6));
-        assert_eq!(moved_on.phase, VerificationPhase::Running);
-        assert_eq!(moved_on.restarts, BTreeMap::from([("searxng-7c4b5d6f9-m2n7c".to_string(), 1)]));
+        let once = judge(&first, restarted(1, 290), &spec(), minutes(5));
+        assert_eq!(once.phase, VerificationPhase::Running);
+        let failed = judge(&once, restarted(4, 500), &spec(), minutes(9));
+        assert_eq!((failed.phase, message(&failed)), (VerificationPhase::Failed, format!("after the change: {SEARXNG} restarts: {NEW_POD} restarted 4 times (since 2026-12-13T22:55:00Z)").as_str()));
+        let passed = judge(&once, soaked(restarted(1, 290), quiet(2)), &spec(), minutes(12));
+        assert_eq!(passed.phase, VerificationPhase::Passed, "{}", message(&passed));
+        assert!(passed.evidence.contains(&format!("{SEARXNG} restarts: {NEW_POD} restarted 1 time (since 2026-12-13T22:55:00Z)")), "{:?}", passed.evidence);
+        let late = judge(&first, soaked(restarted(1, 700), quiet(2)), &spec(), minutes(12));
+        assert_eq!((late.phase, message(&late)), (VerificationPhase::Running, format!("watching whether this lasts: {SEARXNG} restarts: {NEW_POD} restarted 1 time (since 2026-12-13T23:02:00Z)").as_str()));
+        let moved = rollout(&[], vec![PodFacts { restarts: 1, ..running_pod("searxng-7c4b5d6f9-m2n7c", true) }]);
+        let moved_on = judge(&first, applied(vec![moved]), &spec(), minutes(6));
+        assert_eq!((moved_on.phase, moved_on.restarts), (VerificationPhase::Running, BTreeMap::from([("searxng-7c4b5d6f9-m2n7c".to_string(), 1)])));
     }
 
     #[test]
-    fn failure_events_fail_unless_the_baseline_saw_them() {
+    fn warnings_explain_a_failure_but_never_decide_alone() {
         let event = format!("Unhealthy on Pod {NEW_POD} (x4): Readiness probe failed: Get \"http://pod:8080/healthz\": context deadline exceeded");
-        let warned = || {
-            let mut workload = live();
-            workload.events = vec![event.clone()];
-            applied(vec![workload])
-        };
-        let failed = judge(&started(baseline()), warned(), &spec(), minutes(4));
-        assert_eq!(failed.phase, VerificationPhase::Failed);
-        assert_eq!(message(&failed), format!("after the change: {SEARXNG} events: {event}"));
-        let seen = Baseline { events: vec![format!("{SEARXNG}: Unhealthy on Pod {OLD_POD} (x9): Readiness probe failed")], ..baseline() };
-        let inconclusive = judge(&started(seen), warned(), &spec(), minutes(4));
-        assert_eq!(inconclusive.phase, VerificationPhase::Inconclusive);
-        assert!(message(&inconclusive).contains(", but the same kind of events were seen before the change"), "{}", message(&inconclusive));
+        let warned = |pod: PodFacts| applied(vec![WorkloadFacts { events: vec![event.clone()], ..rollout(&[], vec![pod]) }]);
+        let passed = follow(baseline(), |_| warned(running_pod(NEW_POD, true)));
+        assert_eq!(passed.phase, VerificationPhase::Passed, "{}", message(&passed));
+        assert!(passed.evidence.contains(&format!("warnings about {SEARXNG}: {event}")), "{:?}", passed.evidence);
+        let unready = || PodFacts { ready: false, failing: true, ..running_pod(NEW_POD, true) };
+        let failed = follow(baseline(), |minute| warned(if minute < 5 { running_pod(NEW_POD, true) } else { unready() }));
+        assert_eq!((failed.phase, message(&failed)), (VerificationPhase::Failed, format!("after the change: {SEARXNG} containers: not ready: {NEW_POD} (since 2026-12-13T22:55:00Z); {event}").as_str()));
     }
 
     #[test]
@@ -2325,25 +2371,33 @@ mod tests {
 
     #[test]
     fn pods_with_the_change_that_never_become_ready_fail_at_the_deadline() {
-        let unready = |scheduled: bool| {
-            let mut workload = live();
-            workload.pods[0].ready = false;
-            workload.pods[0].scheduled = scheduled;
-            workload.progress = Some((false, "1/1 updated, 0 ready, 0 available".into()));
-            applied(vec![workload])
+        let unready = |failing: bool| {
+            let pod = PodFacts { ready: false, failing, ..running_pod(NEW_POD, true) };
+            applied(vec![WorkloadFacts { progress: Some((false, "1/1 updated, 0 ready, 0 available".into())), ..rollout(&[], vec![pod]) }])
         };
-        let waiting = judge(&started(baseline()), unready(true), &spec(), minutes(10));
+        let progress = format!("{SEARXNG} pods: not ready: {NEW_POD}; 1/1 updated, 0 ready, 0 available");
+        let first = judge(&started(baseline()), unready(true), &spec(), minutes(2));
+        assert_eq!((first.phase, message(&first)), (VerificationPhase::Running, format!("waiting for {progress}").as_str()));
+        let waiting = judge(&first, unready(true), &spec(), minutes(31));
         assert_eq!(waiting.phase, VerificationPhase::Running);
-        let progress = format!("not ready: {NEW_POD}; 1/1 updated, 0 ready, 0 available");
-        assert_eq!(message(&waiting), format!("waiting for {SEARXNG} pods: {progress}"));
-        let failed = judge(&waiting, unready(true), &spec(), minutes(30));
-        assert_eq!(failed.phase, VerificationPhase::Failed);
-        assert_eq!(message(&failed), format!("after the change: {SEARXNG} pods did not become ready within 30 minutes: {progress}"));
-        let unscheduled = judge(&waiting, unready(false), &spec(), minutes(30));
-        assert_eq!(unscheduled.phase, VerificationPhase::Inconclusive);
-        assert_eq!(message(&unscheduled), format!("{SEARXNG} pods did not finish rolling out within 30 minutes: {progress}"));
+        let failed = judge(&waiting, unready(true), &spec(), minutes(32));
+        let late = format!("the rollout did not finish within 30 minutes: {progress}");
+        assert_eq!((failed.phase, message(&failed)), (VerificationPhase::Failed, format!("after the change: {late}").as_str()));
+        let unscheduled = judge(&waiting, unready(false), &spec(), minutes(32));
+        assert_eq!((unscheduled.phase, message(&unscheduled)), (VerificationPhase::Inconclusive, late.as_str()));
         let old = judge(&waiting, applied(vec![rollout(&[], vec![running_pod(NEW_POD, true), running_pod(OLD_POD, false)])]), &spec(), minutes(12));
         assert_eq!(message(&old), format!("waiting for {SEARXNG} pods: 1 pod without the change: {OLD_POD}; 1/1 updated, 1 ready, 1 available"));
+    }
+
+    #[test]
+    fn pods_that_are_refused_fail_the_change_at_the_deadline() {
+        let event = "FailedCreate on ReplicaSet searxng-7c4b5d6f9 (x12): Error creating: pods \"searxng-\" is forbidden: violates PodSecurity \"restricted:latest\"";
+        let refused = |pods: Vec<PodFacts>| applied(vec![WorkloadFacts { events: vec![event.into()], progress: Some((false, "0/1 updated, 1 ready, 1 available".into())), ..rollout(&[], pods) }]);
+        let failed = follow(baseline(), |_| refused(vec![running_pod(OLD_POD, false)]));
+        assert_eq!(failed.phase, VerificationPhase::Failed, "{}", message(&failed));
+        assert!(message(&failed).ends_with(event), "{}", message(&failed));
+        let created = follow(baseline(), |_| refused(vec![running_pod(OLD_POD, false), PodFacts { ready: false, ..running_pod(NEW_POD, true) }]));
+        assert_eq!(created.phase, VerificationPhase::Inconclusive, "{}", message(&created));
     }
 
     const WEBHOOK: &str = "webhook.cert-manager.io";
@@ -2353,10 +2407,9 @@ mod tests {
         Baseline { ready: vec![TLS.into()], webhooks: vec![WEBHOOK.into()], ..baseline() }
     }
 
-    fn dependents(broken: &[&str], unrelated: &[&str]) -> Facts {
+    fn dependents(broken: &[&str]) -> Facts {
         let mut found = applied(vec![live()]);
         found.dependents = broken.iter().map(|name| format!("{name} is no longer ready: Issuing certificate as Secret does not exist")).collect();
-        found.unrelated = unrelated.iter().map(ToString::to_string).collect();
         found
     }
 
@@ -2369,14 +2422,14 @@ mod tests {
 
     #[test]
     fn broken_dependents_and_webhooks_fail_once_they_persist() {
-        let first = judge(&started(watched()), dependents(&[TLS], &[]), &spec(), minutes(2));
-        let second = judge(&first, dependents(&[TLS], &[]), &spec(), minutes(4));
+        let first = judge(&started(watched()), dependents(&[TLS]), &spec(), minutes(2));
+        let second = judge(&first, dependents(&[TLS]), &spec(), minutes(4));
         assert_eq!((first.phase, second.phase), (VerificationPhase::Running, VerificationPhase::Running));
-        let failed = judge(&second, dependents(&[TLS], &[]), &spec(), minutes(5));
+        let failed = judge(&second, dependents(&[TLS]), &spec(), minutes(5));
         assert_eq!(failed.phase, VerificationPhase::Failed);
-        assert_eq!(message(&failed), format!("after the change: dependents: {TLS} is no longer ready: Issuing certificate as Secret does not exist"));
-        let recovered = judge(&second, dependents(&[], &[]), &spec(), minutes(5));
-        let again = judge(&recovered, dependents(&[TLS], &[]), &spec(), minutes(6));
+        assert_eq!(message(&failed), format!("after the change: dependents: {TLS} is no longer ready: Issuing certificate as Secret does not exist (since 2026-12-13T22:52:00Z)"));
+        let recovered = judge(&second, dependents(&[]), &spec(), minutes(5));
+        let again = judge(&recovered, dependents(&[TLS]), &spec(), minutes(6));
         assert_eq!(again.phase, VerificationPhase::Running);
         let hooked = || {
             let mut found = applied(vec![live()]);
@@ -2392,24 +2445,37 @@ mod tests {
     }
 
     #[test]
-    fn dependents_that_break_together_with_unrelated_ones_are_inconclusive() {
-        let others = ["ExternalSecret media/sonarr", "ExternalSecret media/radarr", "ExternalSecret ai/litellm", "ExternalSecret network/unifi"];
-        let first = judge(&started(watched()), dependents(&[TLS], &others), &spec(), minutes(2));
-        let verdict = judge(&first, dependents(&[TLS], &others), &spec(), minutes(5));
-        assert_eq!(verdict.phase, VerificationPhase::Inconclusive);
-        let reason = "objects that do not depend on these workloads stopped being ready at the same time (ExternalSecret media/sonarr, ExternalSecret media/radarr, ExternalSecret ai/litellm and 1 more)";
-        assert!(message(&verdict).ends_with(&format!(", but {reason}")), "{}", message(&verdict));
-    }
-
-    #[test]
     fn a_problem_seen_late_in_the_soak_holds_the_verdict_until_it_settles() {
         let logged = |facts: Facts| soaked(facts, quiet(2));
-        let first = judge(&started(watched()), dependents(&[], &[]), &spec(), minutes(2));
-        let late = judge(&first, logged(dependents(&[TLS], &[])), &spec(), minutes(12));
+        let first = judge(&started(watched()), dependents(&[]), &spec(), minutes(2));
+        let late = judge(&first, logged(dependents(&[TLS])), &spec(), minutes(12));
         assert_eq!(late.phase, VerificationPhase::Running);
         assert!(message(&late).starts_with(&format!("watching whether this lasts: dependents: {TLS} is no longer ready")), "{}", message(&late));
-        assert_eq!(judge(&late, logged(dependents(&[], &[])), &spec(), minutes(13)).phase, VerificationPhase::Passed);
-        assert_eq!(judge(&late, logged(dependents(&[TLS], &[])), &spec(), minutes(15)).phase, VerificationPhase::Failed);
+        assert_eq!(judge(&late, logged(dependents(&[])), &spec(), minutes(13)).phase, VerificationPhase::Passed);
+        assert_eq!(judge(&late, logged(dependents(&[TLS])), &spec(), minutes(15)).phase, VerificationPhase::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_webhook_that_failed_just_before_the_baseline_is_not_watched() {
+        let healthy = async |failed: i64| {
+            let list = |kind: &str, items: Vec<Value>| json!({"apiVersion": "v1", "kind": kind, "metadata": {"resourceVersion": "1"}, "items": items});
+            let hook = json!({"name": WEBHOOK, "clientConfig": {"caBundle": "Q0E=", "service": {"namespace": "selfhosted", "name": "searxng"}}, "sideEffects": "None", "admissionReviewVersions": ["v1"]});
+            let service = json!({"metadata": {"name": "searxng", "namespace": "selfhosted"}, "spec": {"selector": {"app": "searxng"}}});
+            let slice = json!({"metadata": {"name": "searxng-1", "namespace": "selfhosted"}, "addressType": "FQDN", "endpoints": [{"addresses": ["searxng"], "conditions": {"ready": true}}]});
+            let event = warning("CertificateRequest", "web-1", "FailedCreate", &format!("failed calling webhook \"{WEBHOOK}\": context deadline exceeded"), 1, at(failed));
+            let mut objects = cluster_with(&searxng_pod(977, "searxng:1"), Some(PodState::running(OLD_POD, at(-86400))), Vec::new(), "started");
+            objects.extend([
+                ("/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations".into(), list("ValidatingWebhookConfigurationList", vec![json!({"metadata": {"name": "searxng"}, "webhooks": [hook]})])),
+                ("/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations".into(), list("MutatingWebhookConfigurationList", Vec::new())),
+                ("/api/v1/namespaces/selfhosted/services".into(), list("ServiceList", vec![service])),
+                ("/apis/discovery.k8s.io/v1/namespaces/selfhosted/endpointslices".into(), list("EndpointSliceList", vec![slice])),
+                ("/apis/events.k8s.io/v1/events".into(), list("EventList", vec![event])),
+            ]);
+            let (ctx, policy, _root) = stage(objects, Some(PullState::Open)).await;
+            record(&ctx, &policy, &pending(), None, at(0)).await.webhooks
+        };
+        assert_eq!(healthy(-240).await, vec![WEBHOOK]);
+        assert!(healthy(-60).await.is_empty());
     }
 
     #[test]
@@ -2422,7 +2488,7 @@ mod tests {
         assert_eq!(passed.phase, VerificationPhase::Passed, "{}", message(&passed));
         let note = format!("1 call of webhook {WEBHOOK} failed, the last one: FailedCreate on CertificateRequest web-1: failed calling webhook");
         assert!(passed.evidence.contains(&note), "{:?}", passed.evidence);
-        let recent = judge(&single, soaked(calls(5, 8), quiet(2)), &spec(), minutes(12));
+        let recent = judge(&single, soaked(calls(5, 10), quiet(2)), &spec(), minutes(12));
         assert_eq!((recent.phase, message(&recent)), (VerificationPhase::Running, format!("watching whether this lasts: {note}").as_str()));
 
         let repeated = judge(&single, calls(8, 4), &spec(), minutes(4));
@@ -2471,114 +2537,63 @@ mod tests {
         );
         let flaky = Baseline { jobs: vec![format!("{DISK}: Job disk-health-29434980 failed: BackoffLimitExceeded: Job has reached the specified backoff limit")], ..cron_baseline() };
         let first = judge(&started(flaky), applied(vec![cron(JobFacts::Pending)]), &spec(), minutes(2));
-        let inconclusive = judge(&first, failed_job(), &spec(), minutes(7));
+        let inconclusive = judge(&first, soaked(failed_job(), quiet(1)), &spec(), minutes(7));
         assert_eq!(inconclusive.phase, VerificationPhase::Inconclusive);
-        assert!(message(&inconclusive).contains(", but the last Job before the change failed too"), "{}", message(&inconclusive));
+        assert!(message(&inconclusive).contains(&format!(", but {DISK} was not known to be healthy before the change (Job disk-health-29434980 failed: ")), "{}", message(&inconclusive));
     }
 
     #[test]
-    fn review_unscheduled_new_pod_is_inconclusive_not_failed() {
+    fn a_pod_without_a_node_is_explained_but_not_blamed_on_the_change() {
         let note = "0/6 nodes are available: 6 Insufficient memory. preemption: 0/6 nodes are available: 6 No preemption victims found for incoming pod.";
-        let event = signals::Seen { kind: "Pod".into(), name: NEW_POD.into(), reason: "FailedScheduling".into(), note: note.into(), count: 1, at: Some(minutes(5)) };
-        let starts = BTreeMap::from([(NEW_POD.to_string(), Some(minutes(1) + STARTUP_GRACE))]);
-        let events = signals::failures(&[event], &starts, &BTreeSet::new(), Some(minutes(1)));
-        assert_eq!(events.len(), 1, "{events:?}");
-        let pending = PodFacts { name: NEW_POD.into(), carries: true, ready: false, scheduled: false, ..PodFacts::default() };
-        let mut workload = rollout(&[], vec![pending]);
-        workload.progress = Some((false, "1/1 updated, 0 ready, 0 available".into()));
-        workload.events = events;
-        let verdict = judge(&started(baseline()), applied(vec![workload]), &spec(), minutes(5));
-        assert_ne!(verdict.phase, VerificationPhase::Failed, "{}", message(&verdict));
+        let event = Seen { kind: "Pod".into(), name: NEW_POD.into(), reason: "FailedScheduling".into(), note: note.into(), count: 1, at: Some(minutes(5)) };
+        let events = signals::failures(&[event], &BTreeSet::from([("Pod".to_string(), NEW_POD.to_string())]), minutes(1));
+        let pending = || WorkloadFacts { events: events.clone(), progress: Some((false, "1/1 updated, 0 ready, 0 available".into())), ..rollout(&[], vec![PodFacts { ready: false, ..running_pod(NEW_POD, true) }]) };
+        let verdict = follow(baseline(), |_| applied(vec![pending()]));
+        assert_eq!(verdict.phase, VerificationPhase::Inconclusive, "{}", message(&verdict));
+        assert!(message(&verdict).contains(&format!("FailedScheduling on Pod {NEW_POD}: 0/6 nodes are available")), "{}", message(&verdict));
     }
 
     #[test]
-    fn unscheduled_events_are_listed_but_other_failure_events_still_count() {
-        let unscheduled = format!("FailedScheduling on Pod {NEW_POD}: 0/6 nodes are available: 6 Insufficient memory.");
-        let crashing = format!("BackOff on Pod {NEW_POD} (x3): Back-off restarting failed container app");
-        assert!(signals::unscheduled(&unscheduled));
-        assert!(!signals::unscheduled(&crashing));
-        assert!(!signals::unscheduled("FailedSchedulingPolicy on Pod x: y"));
-        let warned = |events: Vec<String>| {
-            let mut workload = live();
-            workload.events = events;
-            applied(vec![workload])
+    fn trouble_from_before_the_change_was_applied_is_not_blamed_on_it() {
+        let unrendered = || Baseline { fields: Vec::new(), rendered: "0 changed pod template fields in 0 workloads".into(), ..baseline() };
+        let broken = |reason: &str, owner: Rollout| {
+            let pod = PodFacts { blocked: reason == UNFIXABLE[0], ..failing_pod(OLD_POD, reason) };
+            facts(owner, vec![WorkloadFacts { touches: false, ..rollout(&[], vec![pod]) }])
         };
-        let listed = judge(&started(baseline()), warned(vec![unscheduled.clone()]), &spec(), minutes(4));
-        assert_eq!(listed.phase, VerificationPhase::Running, "{}", message(&listed));
-        assert!(listed.checks.iter().any(|check| check.name == format!("{SEARXNG} events") && !check.passed));
-        let failed = judge(&started(baseline()), warned(vec![unscheduled, crashing.clone()]), &spec(), minutes(4));
-        assert_eq!(message(&failed), format!("after the change: {SEARXNG} events: {crashing}"));
-    }
-
-    #[test]
-    fn containers_failing_before_the_change_was_applied_are_not_blamed_on_it() {
-        let unrendered = Baseline { fields: Vec::new(), rendered: "0 changed pod template fields in 0 workloads".into(), ..baseline() };
-        let crashing = |owner: Rollout| {
-            let pod = PodFacts { name: OLD_POD.into(), carries: true, ready: false, scheduled: true, errors: vec![format!("{OLD_POD} app: CrashLoopBackOff")], ..PodFacts::default() };
-            let workload = WorkloadFacts { label: SEARXNG.into(), touches: false, progress: Some((true, "1/1 updated, 1 ready, 1 available".into())), pods: vec![pod], ..WorkloadFacts::default() };
-            facts(owner, vec![workload])
-        };
-        let pending = judge(&started(unrendered), crashing(Rollout::Pending(STUCK.into())), &spec(), minutes(1));
-        let later = judge(&pending, crashing(Rollout::Applied), &spec(), minutes(3));
-        assert_eq!(later.applied_at.as_deref(), Some(stamp(minutes(3)).as_str()));
-        assert_eq!(later.phase, VerificationPhase::Inconclusive, "{}", message(&later));
-        assert!(message(&later).contains("but the containers were already failing before the change was applied"), "{}", message(&later));
+        let pending = || Rollout::Pending(STUCK.into());
+        for reason in ["CrashLoopBackOff", UNFIXABLE[0]] {
+            let applied_late = follow(unrendered(), |minute| broken(reason, if minute < 3 { pending() } else { Rollout::Applied }));
+            assert_eq!((applied_late.phase, applied_late.applied_at.as_deref()), (VerificationPhase::Inconclusive, Some(stamp(minutes(3)).as_str())), "{}", message(&applied_late));
+            let never = follow(unrendered(), |_| broken(reason, pending()));
+            assert_eq!((never.phase, never.applied_at.as_deref()), (VerificationPhase::Inconclusive, None), "{}", message(&never));
+        }
+        let healthy = || facts(Rollout::Applied, vec![WorkloadFacts { touches: false, ..rollout(&[], vec![running_pod(OLD_POD, true)]) }]);
+        let after = follow(unrendered(), |minute| if minute < 3 { healthy() } else { broken("CrashLoopBackOff", Rollout::Applied) });
+        assert_eq!(after.phase, VerificationPhase::Failed, "{}", message(&after));
     }
 
     #[test]
     fn without_a_baseline_from_before_the_change_nothing_is_reverted() {
-        let after_merge = Baseline { before: false, ..baseline() };
-        let warned = || {
-            let mut workload = live();
-            workload.events = vec![format!("BackOff on Pod {NEW_POD} (x3): Back-off restarting failed container app")];
-            let mut found = applied(vec![workload]);
-            found.dependents = vec!["Certificate selfhosted/searxng is no longer ready: Issuing: the issuer is not ready".into()];
-            found
-        };
-        let first = judge(&started(after_merge), warned(), &spec(), minutes(3));
-        assert_eq!(first.phase, VerificationPhase::Inconclusive, "{}", message(&first));
-        assert!(message(&first).ends_with(&format!(", but {NO_BASELINE}")), "{}", message(&first));
+        let after_merge = || Baseline { fields: Vec::new(), pods: Vec::new(), rendered: format!("{NOT_RENDERED}: the merge came before the baseline"), ..unproven(Baseline { before: false, ..baseline() }) };
+        let crashing = || applied(vec![rollout(&[], vec![failing_pod(NEW_POD, "CrashLoopBackOff")])]);
+        let verdict = follow(after_merge(), |minute| if minute < 3 { applied(vec![live()]) } else { crashing() });
+        assert_eq!(verdict.phase, VerificationPhase::Inconclusive, "{}", message(&verdict));
+        assert!(message(&verdict).ends_with(&format!(", but {NO_BASELINE}")), "{}", message(&verdict));
+        let stuck = follow(after_merge(), |_| crashing());
+        assert_eq!(stuck.phase, VerificationPhase::Inconclusive, "{}", message(&stuck));
+        let refused = follow(Baseline { ready: vec![TLS.into()], ..after_merge() }, |_| dependents(&[TLS]));
+        assert_eq!(refused.phase, VerificationPhase::Inconclusive, "{}", message(&refused));
     }
 
     #[test]
-    fn review_container_errors_before_the_change_is_applied_do_not_fail() {
-        let unrendered = Baseline { fields: Vec::new(), rendered: "0 changed pod template fields in 0 workloads".into(), ..baseline() };
-        let crashing = || {
-            let pod = PodFacts { name: OLD_POD.into(), carries: true, ready: false, scheduled: true, errors: vec![format!("{OLD_POD} app: CrashLoopBackOff")], ..PodFacts::default() };
-            let workload = WorkloadFacts { label: SEARXNG.into(), touches: false, progress: Some((true, "1/1 updated, 1 ready, 1 available".into())), pods: vec![pod], ..WorkloadFacts::default() };
-            facts(Rollout::Pending(STUCK.into()), vec![workload])
-        };
-        let first = judge(&started(unrendered), crashing(), &spec(), minutes(1));
-        let second = judge(&first, crashing(), &spec(), minutes(2));
-        assert_eq!(second.applied_at, None);
-        assert_ne!(second.phase, VerificationPhase::Failed, "{}", message(&second));
-    }
-
-    #[test]
-    fn review_unknown_health_before_the_change_is_not_attributable() {
-        let after_merge = Baseline { before: false, fields: Vec::new(), pods: Vec::new(), logs: false, permission_errors: Vec::new(), rendered: format!("{NOT_RENDERED}: the merge came before the baseline"), ..baseline() };
-        let crashing = || {
-            let mut workload = live();
-            workload.pods[0].ready = false;
-            workload.pods[0].errors = vec![format!("{NEW_POD} app: CrashLoopBackOff")];
-            applied(vec![workload])
-        };
-        let first = judge(&started(after_merge), crashing(), &spec(), minutes(3));
-        let second = judge(&first, crashing(), &spec(), minutes(4));
-        assert_ne!(second.phase, VerificationPhase::Failed, "{} / {:?}", message(&second), second.evidence);
-    }
-
-    #[test]
-    fn review_an_untouched_workload_does_not_decide_the_deadline_verdict() {
-        const OTHER_LABEL: &str = "Deployment selfhosted/a-redis";
-        let untouched = || {
-            let flaky = PodFacts { name: "a-redis-0".into(), carries: true, ready: false, scheduled: true, ..PodFacts::default() };
-            WorkloadFacts { label: OTHER_LABEL.into(), touches: false, progress: Some((true, "1/1 updated, 0 ready, 0 available".into())), pods: vec![flaky], ..WorkloadFacts::default() }
-        };
-        let found = || applied(vec![untouched(), live()]);
-        let first = judge(&started(baseline()), found(), &spec(), minutes(2));
-        let late = judge(&first, found(), &spec(), minutes(30));
-        assert_ne!(late.phase, VerificationPhase::Failed, "{}", message(&late));
+    fn a_workload_the_change_does_not_touch_does_not_fail_it() {
+        let redis = |pod: PodFacts| WorkloadFacts { label: "Deployment selfhosted/a-redis".into(), touches: false, ..rollout(&[], vec![pod]) };
+        for broken in [1, 4] {
+            let pod = |minute: i64| if minute < broken { running_pod("a-redis-0", true) } else { failing_pod("a-redis-0", "CrashLoopBackOff") };
+            let verdict = follow(baseline(), |minute| applied(vec![live(), redis(pod(minute))]));
+            assert_eq!(verdict.phase, VerificationPhase::Inconclusive, "{}", message(&verdict));
+            assert!(message(&verdict).ends_with("but the change does not touch Deployment selfhosted/a-redis"), "{}", message(&verdict));
+        }
     }
 
     #[test]
@@ -2587,11 +2602,549 @@ mod tests {
         let passed = judge(&first, soaked(applied(vec![cron(JobFacts::Waiting(None))]), quiet(0)), &spec(), minutes(3));
         assert_eq!(passed.phase, VerificationPhase::Passed);
         assert_eq!(message(&passed), "the change is live, no Job runs before the deadline to check");
-        assert!(passed.evidence.iter().any(|line| *line == format!("{DISK} has no run before 2026-12-13T23:20:00Z, the next Job is not checked")), "{:?}", passed.evidence);
+        assert!(passed.evidence.iter().any(|line| *line == format!("{DISK} has no run before 2026-12-13T23:22:00Z, the next Job is not checked")), "{:?}", passed.evidence);
         let suspended = judge(&first, soaked(applied(vec![cron(JobFacts::Suspended)]), quiet(0)), &spec(), minutes(3));
         assert_eq!(suspended.phase, VerificationPhase::Passed);
         let overdue = judge(&first, applied(vec![cron(JobFacts::Waiting(Some(minutes(5))))]), &spec(), minutes(32));
         assert_eq!(overdue.phase, VerificationPhase::Inconclusive);
         assert_eq!(message(&overdue), format!("not finished by the deadline: waiting for the first Job of {DISK} after the change, due at 2026-12-13T22:55:00Z"));
+    }
+
+    struct PodState {
+        name: &'static str,
+        created: DateTime<Utc>,
+        ready: bool,
+        state: Value,
+        restarts: i32,
+        ended: Option<DateTime<Utc>>,
+    }
+
+    impl PodState {
+        fn running(name: &'static str, created: DateTime<Utc>) -> PodState {
+            PodState { name, created, ready: true, state: json!({"running": {"startedAt": stamp(created + TimeDelta::seconds(20))}}), restarts: 0, ended: None }
+        }
+
+        fn waiting(name: &'static str, created: DateTime<Utc>, reason: &str) -> PodState {
+            PodState { ready: false, state: json!({"waiting": {"reason": reason}}), ..PodState::running(name, created) }
+        }
+    }
+
+    fn warning(kind: &str, name: &str, reason: &str, note: &str, count: i32, last: DateTime<Utc>) -> Value {
+        json!({
+            "apiVersion": "events.k8s.io/v1",
+            "kind": "Event",
+            "metadata": {"name": format!("{name}.{reason}").to_lowercase(), "namespace": "selfhosted", "creationTimestamp": stamp(last)},
+            "type": "Warning",
+            "reason": reason,
+            "note": note,
+            "regarding": {"kind": kind, "name": name, "namespace": "selfhosted"},
+            "deprecatedCount": count,
+            "deprecatedLastTimestamp": stamp(last)
+        })
+    }
+
+    fn cluster_with(template: &Value, pod: Option<PodState>, events: Vec<Value>, log: &str) -> Vec<(String, Value)> {
+        let ready = i32::from(pod.as_ref().is_some_and(|pod| pod.ready));
+        let updated = i32::from(pod.is_some());
+        let mut objects = searxng_objects(pod.as_ref().map_or(NEW_POD, |pod| pod.name), template, false);
+        objects[0].1["status"] = json!({"observedGeneration": 1, "replicas": updated, "updatedReplicas": updated, "readyReplicas": ready, "availableReplicas": ready});
+        objects[1].1["items"] = json!(events);
+        match pod {
+            Some(pod) => {
+                let mut item = objects[3].1.clone();
+                item["metadata"]["creationTimestamp"] = json!(stamp(pod.created));
+                item["status"]["conditions"][0]["status"] = json!(if pod.ready { "True" } else { "False" });
+                let container = &mut item["status"]["containerStatuses"][0];
+                container["ready"] = json!(pod.ready);
+                container["state"] = pod.state;
+                container["restartCount"] = json!(pod.restarts);
+                if let Some(ended) = pod.ended {
+                    container["lastState"] = json!({"terminated": {"exitCode": 255, "reason": "Unknown", "finishedAt": stamp(ended)}});
+                }
+                objects[2].1["items"] = json!([item.clone()]);
+                objects[3].1 = item;
+                objects[4].1 = json!(log);
+            }
+            None => {
+                objects[2].1["items"] = json!([]);
+                objects.truncate(3);
+            }
+        }
+        objects
+    }
+
+    async fn replay(baseline: Baseline, until: i64, cluster: impl Fn(i64) -> Vec<(String, Value)>) -> VerificationStatus {
+        replay_of(None, baseline, until, cluster).await
+    }
+
+    async fn replay_of(plan: Option<&ProposalSpec>, baseline: Baseline, until: i64, cluster: impl Fn(i64) -> Vec<(String, Value)>) -> VerificationStatus {
+        let spec = VerificationSpec { merged_sha: "0748786".into(), ..pending().spec };
+        let verification = Verification::new("searxng", spec.clone());
+        let mut status = started(baseline);
+        for minute in 1..=until {
+            let (ctx, policy, _root) = stage(cluster(minute), Some(PullState::Merged)).await;
+            let facts = observe(&ctx, &policy, &verification, plan, &status, minutes(minute)).await;
+            status = judge(&status, facts, &spec, minutes(minute));
+            if status.phase.finished() {
+                break;
+            }
+        }
+        status
+    }
+
+    fn hardened() -> Value {
+        searxng_pod(1000, "searxng:1")
+    }
+
+    #[tokio::test]
+    async fn a_slow_image_pull_passes() {
+        let verdict = replay(recorded(vec![user(1000)]), 20, |minute| {
+            let created = at(30);
+            let probe = |count: i32, last: i64| vec![warning("Pod", NEW_POD, "Unhealthy", "Readiness probe failed: dial tcp: connection refused", count, at(last))];
+            match minute {
+                1..=3 => cluster_with(&hardened(), Some(PodState::waiting(NEW_POD, created, "ContainerCreating")), Vec::new(), ""),
+                _ => cluster_with(&hardened(), Some(PodState::running(NEW_POD, created)), probe(4, 225), "started"),
+            }
+        })
+        .await;
+        assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
+    }
+
+    #[tokio::test]
+    async fn a_slow_volume_attach_passes() {
+        let verdict = replay(recorded(vec![user(1000)]), 20, |minute| {
+            let created = at(30);
+            let mount = vec![warning("Pod", NEW_POD, "FailedMount", "Unable to attach or mount volumes: unmounted volumes=[config], unattached volumes=[], failed to process volumes=[]: timed out waiting for the condition", 1, at(155))];
+            match minute {
+                1..=2 => cluster_with(&hardened(), Some(PodState::waiting(NEW_POD, created, "ContainerCreating")), Vec::new(), ""),
+                3 => cluster_with(&hardened(), Some(PodState::waiting(NEW_POD, created, "ContainerCreating")), mount, ""),
+                _ => cluster_with(&hardened(), Some(PodState::running(NEW_POD, created)), mount, "started"),
+            }
+        })
+        .await;
+        assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
+    }
+
+    #[tokio::test]
+    async fn an_admission_webhook_that_was_down_during_the_rollout_passes() {
+        let refused = |count: i32, last: i64| vec![warning("ReplicaSet", "searxng-7c4b5d6f9", "FailedCreate", "Error creating: Internal error occurred: failed calling webhook \"mutate.kyverno.svc-fail\": failed to call webhook: no endpoints available for service \"kyverno-svc\"", count, at(last))];
+        let verdict = replay(recorded(vec![user(1000)]), 20, |minute| match minute {
+            1 => cluster_with(&hardened(), None, refused(5, 50), ""),
+            2 => cluster_with(&hardened(), None, refused(6, 90), ""),
+            _ => cluster_with(&hardened(), Some(PodState::running(NEW_POD, at(125))), refused(6, 90), "started"),
+        })
+        .await;
+        assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
+    }
+
+    #[tokio::test]
+    async fn a_registry_outage_during_the_rollout_passes() {
+        let verdict = replay(recorded(vec![user(1000)]), 20, |minute| match minute {
+            1..=4 => cluster_with(&hardened(), Some(PodState::waiting(NEW_POD, at(30), "ImagePullBackOff")), Vec::new(), ""),
+            _ => cluster_with(&hardened(), Some(PodState::running(NEW_POD, at(30))), Vec::new(), "started"),
+        })
+        .await;
+        assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
+    }
+
+    #[tokio::test]
+    async fn a_node_that_restarts_during_the_soak_passes() {
+        let verdict = replay(recorded(vec![user(1000)]), 20, |minute| match minute {
+            1..=5 => cluster_with(&hardened(), Some(PodState::running(NEW_POD, at(30))), Vec::new(), "started"),
+            _ => cluster_with(&hardened(), Some(PodState { restarts: 1, ended: Some(at(330)), ..PodState::running(NEW_POD, at(30)) }), Vec::new(), "started"),
+        })
+        .await;
+        assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
+    }
+
+    #[tokio::test]
+    async fn warnings_of_a_sibling_whose_name_starts_the_same_are_not_counted() {
+        let sibling = vec![warning("ReplicaSet", "searxng-exporter-5d8f7c6b9", "FailedCreate", "Error creating: pods \"searxng-exporter-5d8f7c6b9-\" is forbidden: exceeded quota", 3, at(150))];
+        let verdict = replay(recorded(vec![user(1000)]), 20, |_| cluster_with(&hardened(), Some(PodState::running(NEW_POD, at(30))), sibling.clone(), "started")).await;
+        assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
+    }
+
+    #[tokio::test]
+    async fn pods_that_could_not_be_created_before_the_change_are_not_blamed_on_it() {
+        let refused = |name: &str, last: i64| vec![warning("ReplicaSet", name, "FailedCreate", "Error creating: pods \"searxng-\" is forbidden: violates PodSecurity \"restricted:latest\"", 12, at(last))];
+        let (ctx, policy, _root) = stage(cluster_with(&searxng_pod(977, "searxng:1"), None, refused("searxng-6d9f7c9b8", -60), ""), Some(PullState::Open)).await;
+        let before = record(&ctx, &policy, &pending(), None, at(0)).await;
+        let verdict = replay(Baseline { fields: vec![user(1000)], ..before }, 35, |minute| cluster_with(&hardened(), None, refused("searxng-7c4b5d6f9", minute * 60 - 10), "")).await;
+        assert_ne!(verdict.phase, VerificationPhase::Failed, "{}", message(&verdict));
+    }
+
+    #[test]
+    fn pods_that_restarted_before_the_change_are_not_blamed_on_it() {
+        let failing = Baseline { problems: vec![format!("{SEARXNG}: pod {OLD_POD} restarted at 2026-12-13T22:20:00Z, 9 restarts")], ..baseline() };
+        let verdict = follow(failing, |minute| {
+            let restarts = i32::try_from(minute / 3).unwrap();
+            applied(vec![rollout(&[], vec![PodFacts { restarts, restarted: Some(minutes(minute)), ..running_pod(NEW_POD, true) }])])
+        });
+        assert_eq!(verdict.phase, VerificationPhase::Inconclusive, "{}", message(&verdict));
+        assert!(message(&verdict).contains("was not known to be healthy before the change"), "{}", message(&verdict));
+    }
+
+    #[test]
+    fn a_short_burst_of_failed_webhook_calls_passes() {
+        let verdict = follow(watched(), |minute| if minute < 2 { calls(0, 0) } else { calls(3, 2) });
+        assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
+        assert!(verdict.evidence.iter().any(|line| line.starts_with("webhooks: 3 calls of webhook")), "{:?}", verdict.evidence);
+    }
+
+    #[tokio::test]
+    async fn an_external_secret_the_workload_only_reads_does_not_fail_the_change() {
+        let template = || {
+            let mut pod = hardened();
+            pod["containers"][0]["envFrom"] = json!([{"secretRef": {"name": "searxng"}}]);
+            pod
+        };
+        let external = |ready: &str, since: i64| {
+            json!({
+                "apiVersion": "external-secrets.io/v1",
+                "kind": "ExternalSecret",
+                "metadata": {"name": "searxng", "namespace": "selfhosted"},
+                "spec": {"secretStoreRef": {"kind": "ClusterSecretStore", "name": "onepassword-connect"}, "target": {"name": "searxng"}},
+                "status": {"conditions": [{"type": "Ready", "status": ready, "reason": "SecretSyncedError", "message": "could not get secret data from provider", "lastTransitionTime": stamp(at(since))}]}
+            })
+        };
+        let list = |items: Vec<Value>| json!({"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecretList", "metadata": {"resourceVersion": "1"}, "items": items});
+        let before = Baseline { ready: vec!["ExternalSecret selfhosted/searxng".into()], fields: vec![user(1000)], leaves: Vec::new(), ..recorded(Vec::new()) };
+        let verdict = replay(before, 20, |minute| {
+            let mut objects = cluster_with(&template(), Some(PodState::running(NEW_POD, at(30))), Vec::new(), "started");
+            let found = if minute < 4 { external("True", -3600) } else { external("False", 200) };
+            objects.push(("/apis/external-secrets.io/v1/namespaces/selfhosted/externalsecrets".into(), list(vec![found.clone()])));
+            objects.push(("/apis/external-secrets.io/v1/externalsecrets".into(), list(vec![found])));
+            objects
+        })
+        .await;
+        assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
+    }
+
+    #[tokio::test]
+    async fn a_permission_error_an_older_build_did_not_look_for_is_not_new() {
+        let log = logged(&[(-86375, "sqlite3.OperationalError: attempt to write a readonly database")]);
+        let logging = |user: i64, pod: &'static str, created: i64| cluster_with(&searxng_pod(user, "searxng:1"), Some(PodState::running(pod, at(created))), Vec::new(), &log);
+        let stored = |phrases: &[&str]| Baseline { phrases: phrases.iter().map(ToString::to_string).collect(), whole_logs: if phrases.is_empty() { BTreeMap::new() } else { baseline().whole_logs }, ..recorded(vec![user(1000)]) };
+        let verdict = async |baseline: Baseline| replay(baseline, 20, |_| logging(1000, NEW_POD, 30)).await.phase;
+        let (ctx, policy, _root) = stage(logging(977, OLD_POD, -86400), Some(PullState::Open)).await;
+        let refreshed = record(&ctx, &policy, &pending(), Some(&stored(&[])), at(0)).await;
+        assert_eq!((refreshed.permission_errors.len(), refreshed.whole_logs.get(SEARXNG), refreshed.phrases.clone()), (2, Some(&true), trial::phrases()));
+        assert_eq!(verdict(refreshed).await, VerificationPhase::Passed);
+        assert_eq!(verdict(stored(&["permission denied", "operation not permitted"])).await, VerificationPhase::Passed);
+        assert_eq!(verdict(stored(&[])).await, VerificationPhase::Inconclusive);
+        assert_eq!(verdict(recorded(vec![user(1000)])).await, VerificationPhase::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_permission_error_that_began_after_the_first_baseline_is_not_new() {
+        const LINE: &str = "cp: /data/cache: Permission denied";
+        const UNREADABLE: &str = "unreadable";
+        let logging = |user: i64, pod: &'static str, created: i64, log: &str| cluster_with(&searxng_pod(user, "searxng:1"), Some(PodState::running(pod, at(created))), Vec::new(), log);
+        let recorded_at = async |pod: &'static str, log: &str, earlier: Option<&Baseline>, second: i64| {
+            let (mut ctx, policy, _root) = stage(Vec::new(), Some(PullState::Open)).await;
+            let mut objects = logging(977, pod, -86400, log);
+            objects.retain(|(path, _)| log != UNREADABLE || !path.ends_with("/log"));
+            let (client, requests) = storage(objects.iter().map(|(path, body)| (path.as_str(), axum::http::StatusCode::OK, body.clone())).collect()).await;
+            ctx.client = client;
+            let baseline = record(&ctx, &policy, &pending(), earlier, at(second)).await;
+            let reads: Vec<String> = requests.lock().unwrap().iter().filter(|request| request.contains("/log?")).cloned().collect();
+            (baseline, reads)
+        };
+        let (first, reads) = recorded_at(OLD_POD, &logged(&[(-86375, "started")]), None, -7200).await;
+        assert_eq!((first.permission_errors.len(), first.whole_logs.get(SEARXNG), reads.len()), (0, Some(&true), 1));
+        assert!(!reads[0].contains("sinceSeconds"), "{reads:?}");
+        let (last, reads) = recorded_at(OLD_POD, &logged(&[(-6500, LINE)]), Some(&first), -60).await;
+        assert_eq!((last.permission_errors.len(), last.whole_logs.get(SEARXNG), reads.len()), (1, Some(&true), 1));
+        assert!(reads[0].contains("sinceSeconds=7200"), "{reads:?}");
+        let (quiet, _) = recorded_at(OLD_POD, "", Some(&last), 0).await;
+        assert_eq!(quiet.permission_errors, last.permission_errors);
+        let verdict = replay(quiet, 20, |_| logging(1000, NEW_POD, 30, &logged(&[(55, LINE)]))).await;
+        assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
+        let (missed, _) = recorded_at(OLD_POD, UNREADABLE, Some(&last), 0).await;
+        assert_eq!((&missed.permission_errors, missed.whole_logs.get(SEARXNG)), (&last.permission_errors, None));
+        let (again, reads) = recorded_at(OLD_POD, &logged(&[(-86375, "started")]), Some(&missed), 300).await;
+        assert_eq!((again.permission_errors.len(), again.whole_logs.get(SEARXNG)), (1, Some(&true)));
+        assert!(!reads[0].contains("sinceSeconds"), "{reads:?}");
+        let (moved, reads) = recorded_at(NEW_POD, &logged(&[(-6500, "ready")]), Some(&last), 0).await;
+        assert_eq!((&moved.permission_errors, moved.whole_logs.get(SEARXNG)), (&last.permission_errors, Some(&false)));
+        assert!(!reads[0].contains("sinceSeconds"), "{reads:?}");
+        let word = |index: usize| index.to_string().bytes().map(|digit| char::from(digit + b'g' - b'0')).collect::<String>();
+        let lines: Vec<String> = (0..=SHAPES).map(|index| format!("open /data/{}: permission denied", word(index))).collect();
+        let many = |count: usize| logged(&lines.iter().take(count).map(|line| (-86375, line.as_str())).collect::<Vec<_>>());
+        let (full, _) = recorded_at(OLD_POD, &many(SHAPES), None, 0).await;
+        assert_eq!((full.permission_errors.len(), full.whole_logs.get(SEARXNG)), (SHAPES, Some(&true)));
+        let (over, _) = recorded_at(OLD_POD, &many(SHAPES + 1), None, 0).await;
+        assert_eq!((over.permission_errors.len(), over.whole_logs.get(SEARXNG)), (SHAPES, Some(&false)));
+    }
+
+    #[test]
+    fn changes_that_were_not_checked_do_not_pass() {
+        let skipped = follow(baseline(), |_| applied(vec![WorkloadFacts { label: "Cluster database/postgres".into(), skipped: Some("not checked".into()), ..WorkloadFacts::default() }]));
+        let idle = || WorkloadFacts { progress: Some((true, "0/0 updated, 0 ready, 0 available".into())), ..rollout(&[], Vec::new()) };
+        let asleep = follow(baseline(), |_| applied(vec![idle()]));
+        assert_eq!((skipped.phase, asleep.phase), (VerificationPhase::Inconclusive, VerificationPhase::Inconclusive), "{} {}", message(&skipped), message(&asleep));
+        let untouched = || WorkloadFacts { label: "Deployment selfhosted/valkey".into(), touches: false, ..live() };
+        let neighbour = follow(baseline(), |_| applied(vec![idle(), untouched()]));
+        assert_eq!((neighbour.phase, message(&neighbour)), (VerificationPhase::Inconclusive, "the change is live, but its workloads run no pods, so its rollout was not checked"));
+        let outside = follow(baseline(), |_| applied(vec![WorkloadFacts { touches: false, ..idle() }, untouched()]));
+        assert_eq!(outside.phase, VerificationPhase::Passed, "{}", message(&outside));
+    }
+
+    #[test]
+    fn a_change_that_is_gone_after_it_was_live_is_inconclusive() {
+        let verdict = follow(baseline(), |minute| applied(vec![if minute < 5 { live() } else { rollout(&["/securityContext/seccompProfile/type is not set"], vec![running_pod(OLD_POD, false)]) }]));
+        assert_eq!(verdict.phase, VerificationPhase::Inconclusive);
+        assert_eq!(message(&verdict), format!("the change was live, but it is gone from the workloads: {SEARXNG} change: /securityContext/seccompProfile/type is not set"));
+    }
+
+    #[tokio::test]
+    async fn an_application_that_needs_three_minutes_to_start_passes() {
+        let verdict = replay(recorded(vec![user(1000)]), 20, |minute| {
+            let created = at(30);
+            let probes = |count: i32, last: i64| vec![warning("Pod", NEW_POD, "Unhealthy", "Startup probe failed: dial tcp: connection refused", count, at(last))];
+            let starting = || PodState { ready: false, ..PodState::running(NEW_POD, created) };
+            match minute {
+                1 => cluster_with(&hardened(), Some(starting()), probes(1, 55), "started"),
+                2 => cluster_with(&hardened(), Some(starting()), probes(7, 115), "started"),
+                3 => cluster_with(&hardened(), Some(starting()), probes(13, 175), "started"),
+                _ => cluster_with(&hardened(), Some(PodState::running(NEW_POD, created)), probes(16, 205), "started"),
+            }
+        })
+        .await;
+        assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
+    }
+
+    #[tokio::test]
+    async fn one_failed_probe_after_a_normal_start_passes() {
+        let verdict = replay(recorded(vec![user(1000)]), 20, |minute| {
+            let probes = |count: i32, last: i64| vec![warning("Pod", NEW_POD, "Unhealthy", "Readiness probe failed: HTTP probe failed with statuscode: 503", count, at(last))];
+            let events = if minute < 6 { probes(3, 60) } else { probes(4, 330) };
+            cluster_with(&hardened(), Some(PodState::running(NEW_POD, at(30))), events, "started")
+        })
+        .await;
+        assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
+    }
+
+    #[tokio::test]
+    async fn a_slow_container_an_admission_webhook_added_passes() {
+        let verdict = replay(recorded(vec![user(1000)]), 20, |minute| {
+            let mut objects = cluster_with(&hardened(), Some(PodState { ready: minute > 3, ..PodState::running(NEW_POD, at(30)) }), Vec::new(), "started");
+            let state = if minute > 3 { json!({"terminated": {"exitCode": 0, "reason": "Completed"}}) } else { json!({"waiting": {"reason": "ImagePullBackOff"}}) };
+            let mut pod = objects[3].1.clone();
+            pod["spec"]["initContainers"] = json!([{"name": "provide-timezone", "image": "quay.io/k8tz/k8tz:0.22.0"}]);
+            pod["status"]["initContainerStatuses"] = json!([{"name": "provide-timezone", "image": "k8tz", "imageID": "", "ready": minute > 3, "restartCount": 0, "state": state}]);
+            if minute <= 3 {
+                pod["status"]["containerStatuses"][0]["state"] = json!({"waiting": {"reason": "PodInitializing"}});
+            }
+            objects[2].1["items"] = json!([pod.clone()]);
+            objects[3].1 = pod;
+            objects
+        })
+        .await;
+        assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
+    }
+
+    #[test]
+    fn a_change_applied_just_before_the_deadline_gets_time_to_start() {
+        let verdict = follow(baseline(), |minute| match minute {
+            1..=28 => facts(Rollout::Pending(STUCK.into()), vec![rollout(&["/securityContext/seccompProfile/type is missing"], vec![running_pod(OLD_POD, false)])]),
+            29..=33 => applied(vec![WorkloadFacts { progress: Some((false, "1/1 updated, 0 ready, 0 available".into())), ..rollout(&[], vec![failing_pod(NEW_POD, "CrashLoopBackOff")]) }]),
+            _ => applied(vec![live()]),
+        });
+        assert_eq!((verdict.phase, verdict.applied_at), (VerificationPhase::Passed, Some(stamp(minutes(29)))));
+    }
+
+    #[tokio::test]
+    async fn a_log_line_with_the_name_of_its_pod_is_not_new() {
+        let line = |pod: &str| format!(r#"{{"level":50,"time":1797202260000,"pid":1,"hostname":"{pod}","msg":"EACCES: permission denied, mkdir '/app/.cache'"}}"#);
+        let logging = |user: i64, pod: &'static str, created: i64| cluster_with(&searxng_pod(user, "searxng:1"), Some(PodState::running(pod, at(created))), Vec::new(), &line(pod));
+        let (ctx, policy, _root) = stage(logging(977, OLD_POD, -86400), Some(PullState::Open)).await;
+        let known = record(&ctx, &policy, &pending(), None, at(0)).await;
+        assert_eq!(known.permission_errors.len(), 1, "the baseline knows the line");
+        let verdict = replay(known, 20, |_| logging(1000, NEW_POD, 30)).await;
+        assert_ne!(verdict.phase, VerificationPhase::Failed, "{}", message(&verdict));
+    }
+
+    #[tokio::test]
+    async fn a_start_line_the_old_pod_lost_to_log_rotation_is_not_new() {
+        const LINE: &str = "chown: /config: Operation not permitted";
+        let logging = |user: i64, pod: &'static str, created: i64, log: &str| cluster_with(&searxng_pod(user, "searxng:1"), Some(PodState::running(pod, at(created))), Vec::new(), log);
+        let (ctx, policy, _root) = stage(logging(977, OLD_POD, -30 * 86400, &logged(&[(-3600, "GET /search 200")])), Some(PullState::Open)).await;
+        let known = record(&ctx, &policy, &pending(), None, at(0)).await;
+        let once = replay(known.clone(), 20, |_| logging(1000, NEW_POD, 30, &logged(&[(51, LINE)]))).await;
+        assert_eq!(once.phase, VerificationPhase::Inconclusive, "{}", message(&once));
+        assert!(message(&once).contains("do not reach back to its start"), "{}", message(&once));
+        let lasting = Baseline { fields: vec![user(1000)], ..known };
+        let lasting = replay(Baseline { leaves: lasting.leaves.iter().cloned().map(|entry| TemplateLeaves { rendered: true, ..entry }).collect(), ..lasting }, 20, |_| logging(1000, NEW_POD, 30, &logged(&[(51, LINE), (351, LINE)]))).await;
+        assert_eq!(lasting.phase, VerificationPhase::Failed, "{}", message(&lasting));
+    }
+
+    #[tokio::test]
+    async fn a_database_that_restarts_in_the_same_batch_of_merges_passes() {
+        for back in [4, 25] {
+            let verdict = replay(recorded(vec![user(1000)]), 40, |minute| {
+                let created = at(30);
+                let pod = if minute == 1 {
+                    PodState { ready: false, ..PodState::running(NEW_POD, created) }
+                } else if minute < back {
+                    PodState { restarts: 3, ..PodState::waiting(NEW_POD, created, "CrashLoopBackOff") }
+                } else {
+                    PodState { restarts: 4, ..PodState::running(NEW_POD, created) }
+                };
+                cluster_with(&hardened(), Some(pod), Vec::new(), "could not connect to server: Connection refused")
+            })
+            .await;
+            assert_eq!((verdict.phase, verdict.live_since), (VerificationPhase::Passed, Some(stamp(minutes(back)))), "{:?}", verdict.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_workload_without_a_ready_pod_at_the_end_does_not_pass() {
+        let verdict = replay(recorded(vec![user(1000)]), 31, |minute| {
+            if minute < 5 {
+                return cluster_with(&hardened(), Some(PodState::running(NEW_POD, at(30))), Vec::new(), "started");
+            }
+            let replaced = "searxng-7c4b5d6f9-zzzzz";
+            let events = vec![warning("Pod", replaced, "FailedScheduling", "0/5 nodes are available: 5 Insufficient memory.", 1, at(60 * minute))];
+            let mut objects = cluster_with(&hardened(), Some(PodState::waiting(replaced, at(300), "ContainerCreating")), events, "");
+            let mut pod = objects[3].1.clone();
+            pod["status"]["conditions"][1]["status"] = json!("False");
+            pod["status"]["containerStatuses"] = json!([]);
+            objects[2].1["items"] = json!([pod.clone()]);
+            objects[3].1 = pod;
+            objects
+        })
+        .await;
+        assert_eq!(verdict.phase, VerificationPhase::Inconclusive, "{}", message(&verdict));
+    }
+
+    #[test]
+    fn a_daemonset_pod_on_a_node_that_went_down_is_not_blamed_on_the_change() {
+        let down = || PodFacts { ready: false, ..running_pod("searxng-node-5", true) };
+        let verdict = follow(baseline(), |_| applied(vec![WorkloadFacts { progress: Some((false, "5/5 updated, 4 ready, 4 available".into())), ..rollout(&[], vec![running_pod(NEW_POD, true), down()]) }]));
+        assert_eq!(verdict.phase, VerificationPhase::Inconclusive, "{}", message(&verdict));
+    }
+
+    #[tokio::test]
+    async fn every_changed_workload_is_compared_with_its_own_logs() {
+        const LINE: &str = "chown: /config: Operation not permitted";
+        let cache = WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "cache".into(), name: "a-cache".into(), container: None };
+        let cluster = |user: i64, pod: &'static str, created: i64| {
+            let mut objects = cluster_with(&searxng_pod(user, "searxng:1"), Some(PodState::running(pod, at(created))), Vec::new(), LINE);
+            let template = json!({"containers": [{"name": "app", "image": "redis:8"}]});
+            let names: Vec<String> = (1..=6).map(|index| format!("a-cache-5f6d7c8b9-{index}")).collect();
+            let items: Vec<Value> = names
+                .iter()
+                .map(|name| {
+                    let mut item = objects[3].1.clone();
+                    item["metadata"] = json!({"name": name, "namespace": "cache", "creationTimestamp": "2026-12-01T00:00:00Z"});
+                    item["spec"] = template.clone();
+                    item
+                })
+                .collect();
+            let mut deployment = objects[0].1.clone();
+            deployment["metadata"] = json!({"name": "a-cache", "namespace": "cache", "generation": 1});
+            deployment["spec"] = json!({"replicas": 6, "selector": {"matchLabels": {"app": "a-cache"}}, "template": {"metadata": {"labels": {"app": "a-cache"}}, "spec": template}});
+            deployment["status"] = json!({"observedGeneration": 1, "replicas": 6, "updatedReplicas": 6, "readyReplicas": 6, "availableReplicas": 6});
+            objects.push(("/apis/apps/v1/namespaces/cache/deployments/a-cache".into(), deployment));
+            objects.push(("/apis/events.k8s.io/v1/namespaces/cache/events".into(), json!({"apiVersion": "v1", "kind": "EventList", "metadata": {"resourceVersion": "1"}, "items": []})));
+            objects.push(("/api/v1/namespaces/cache/pods".into(), json!({"apiVersion": "v1", "kind": "PodList", "metadata": {"resourceVersion": "1"}, "items": items.clone()})));
+            for (name, item) in names.iter().zip(items) {
+                objects.push((format!("/api/v1/namespaces/cache/pods/{name}"), item));
+                let log = if user == 977 { "Ready to accept connections" } else { "open /data/dump.rdb: Permission denied" };
+                objects.push((format!("/api/v1/namespaces/cache/pods/{name}/log"), json!(log)));
+            }
+            objects
+        };
+        let mut verification = pending();
+        verification.spec.workloads.push(cache);
+        let (ctx, policy, _root) = stage(cluster(977, OLD_POD, -86400), Some(PullState::Open)).await;
+        let known = record(&ctx, &policy, &verification, None, at(0)).await;
+        let leaves = known.leaves.into_iter().map(|entry| TemplateLeaves { rendered: true, ..entry }).collect();
+        let mut status = started(Baseline { fields: vec![user(1000)], leaves, ..known });
+        verification.spec.merged_sha = "0748786".into();
+        for minute in 1..=20 {
+            let (ctx, policy, _root) = stage(cluster(1000, NEW_POD, 30), Some(PullState::Merged)).await;
+            let facts = observe(&ctx, &policy, &verification, None, &status, minutes(minute)).await;
+            status = judge(&status, facts, &verification.spec, minutes(minute));
+            if status.phase.finished() {
+                break;
+            }
+        }
+        assert_eq!(status.phase, VerificationPhase::Passed, "{}", message(&status));
+    }
+
+    #[tokio::test]
+    async fn a_quiet_rollout_passes() {
+        let verdict = replay(recorded(vec![user(1000)]), 20, |_| cluster_with(&hardened(), Some(PodState::running(NEW_POD, at(30))), Vec::new(), "started")).await;
+        assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
+    }
+
+    #[tokio::test]
+    async fn a_change_rolled_out_minutes_before_the_baseline_is_not_blamed_on_the_next_one() {
+        let bumped = |user: i64| searxng_pod(user, "searxng:2");
+        let (ctx, policy, _root) = stage(cluster_with(&bumped(977), Some(PodState::running(OLD_POD, at(-240))), Vec::new(), "started"), Some(PullState::Open)).await;
+        let last = record(&ctx, &policy, &pending(), None, at(-60)).await;
+        let leaves = last.leaves.iter().cloned().map(|entry| TemplateLeaves { rendered: true, ..entry }).collect();
+        let verdict = replay(Baseline { fields: vec![user(1000)], leaves, ..last }, 35, |minute| {
+            let pod = match minute {
+                1..=3 => PodState::running(NEW_POD, at(30)),
+                _ => PodState { restarts: i32::try_from(minute).unwrap() - 2, ended: Some(at(minute * 60 - 20)), ..PodState::waiting(NEW_POD, at(30), "CrashLoopBackOff") },
+            };
+            cluster_with(&bumped(1000), Some(pod), Vec::new(), "started")
+        })
+        .await;
+        assert_eq!(verdict.phase, VerificationPhase::Inconclusive, "{}", message(&verdict));
+        assert!(message(&verdict).ends_with(&format!("but the pods of {SEARXNG} ran only since 2026-12-13T22:46:00Z when the baseline was recorded")), "{}", message(&verdict));
+    }
+
+    #[tokio::test]
+    async fn a_container_that_keeps_crashing_until_the_end_of_the_soak_fails_the_change() {
+        let crashed = |minute: i64| PodState { restarts: i32::try_from(minute).unwrap() - 3, ended: Some(at(minute * 60 - 30)), ..PodState::running(NEW_POD, at(30)) };
+        let waiting = |minute: i64| PodState { ready: false, state: json!({"waiting": {"reason": "CrashLoopBackOff"}}), ..crashed(minute) };
+        let ready_again = |minute: i64| PodState { ready: minute % 2 == 0, ..crashed(minute) };
+        let replaced = |minute: i64| PodState { name: "searxng-7c4b5d6f9-m2n7c", ..waiting(minute) };
+        let crashes: [&dyn Fn(i64) -> PodState; 3] = [&waiting, &ready_again, &replaced];
+        for crash in crashes {
+            let verdict = replay(recorded(vec![user(1000)]), 20, |minute| cluster_with(&hardened(), Some(if minute < 4 { PodState::running(NEW_POD, at(30)) } else { crash(minute) }), Vec::new(), "started")).await;
+            assert_eq!(verdict.phase, VerificationPhase::Failed, "{}", message(&verdict));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_container_that_cannot_be_created_fails_the_change_within_minutes() {
+        let verdict = replay(recorded(vec![user(1000)]), 31, |_| cluster_with(&hardened(), Some(PodState::waiting(NEW_POD, at(30), "CreateContainerConfigError")), Vec::new(), "")).await;
+        assert_eq!((verdict.phase, verdict.completed_at.as_deref()), (VerificationPhase::Failed, Some(stamp(minutes(4)).as_str())), "{}", message(&verdict));
+        assert_eq!(message(&verdict), format!("after the change: {SEARXNG} containers: not ready: {NEW_POD} app: CreateContainerConfigError (since 2026-12-13T22:51:00Z)"));
+    }
+
+    #[tokio::test]
+    async fn a_change_that_is_rolled_back_after_its_pods_crashed_fails() {
+        let rolled_back = async |reason: &'static str, gone: i64| {
+            let old = || cluster_with(&searxng_pod(977, "searxng:1"), Some(PodState::running(OLD_POD, at(-86400))), Vec::new(), "started");
+            replay(recorded(vec![user(1000)]), 35, |minute| if minute < gone { cluster_with(&hardened(), Some(PodState::waiting(NEW_POD, at(30), reason)), Vec::new(), "") } else { old() }).await
+        };
+        let crashed = rolled_back("CrashLoopBackOff", 6).await;
+        assert_eq!(crashed.phase, VerificationPhase::Failed, "{}", message(&crashed));
+        assert!(message(&crashed).contains("CrashLoopBackOff"), "{}", message(&crashed));
+        for (reason, gone) in [("ImagePullBackOff", 6), ("CrashLoopBackOff", 3)] {
+            let verdict = rolled_back(reason, gone).await;
+            assert_eq!(verdict.phase, VerificationPhase::Inconclusive, "{}", message(&verdict));
+        }
+    }
+
+    #[tokio::test]
+    async fn pods_a_node_shutdown_left_behind_do_not_count() {
+        let verdict = replay(recorded(vec![user(1000)]), 20, |_| {
+            let mut objects = cluster_with(&hardened(), Some(PodState::running(NEW_POD, at(30))), Vec::new(), "started");
+            let mut ended = objects[3].1.clone();
+            ended["metadata"]["name"] = json!("searxng-7c4b5d6f9-gone1");
+            ended["metadata"]["uid"] = json!("gone1");
+            ended["status"] = json!({"phase": "Failed", "reason": "Terminated", "conditions": [{"type": "Ready", "status": "False"}]});
+            objects[2].1["items"].as_array_mut().unwrap().push(ended);
+            objects
+        })
+        .await;
+        assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
     }
 }

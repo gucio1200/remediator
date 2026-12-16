@@ -70,6 +70,8 @@ pub struct TemplateLeaves {
     pub rendered: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leaves: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -98,10 +100,10 @@ pub struct Baseline {
     pub owners: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub whole_logs: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub events: Vec<String>,
-    #[serde(default)]
-    pub logs: bool,
+    pub phrases: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permission_errors: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -131,6 +133,8 @@ pub struct VerificationStatus {
     pub applied_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_since: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub restarts: BTreeMap<String, i32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

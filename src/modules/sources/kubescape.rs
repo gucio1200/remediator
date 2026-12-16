@@ -1138,10 +1138,12 @@ pub(crate) mod tests {
         let app = Router::new().fallback(move |uri: Uri| {
             let (objects, seen) = (objects.clone(), seen.clone());
             async move {
-                seen.lock().unwrap().push(uri.path().to_string());
+                let log = uri.path().ends_with("/log");
+                seen.lock().unwrap().push(if log { uri.to_string() } else { uri.path().to_string() });
                 let missing = (StatusCode::NOT_FOUND, json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure", "reason": "NotFound", "code": 404}));
                 let (status, body) = objects.get(uri.path()).cloned().unwrap_or(missing);
-                (status, [(header::CONTENT_TYPE, "application/json")], serde_json::to_vec(&body).unwrap())
+                let body = body.as_str().filter(|_| log).map_or_else(|| serde_json::to_vec(&body).unwrap(), |text| text.as_bytes().to_vec());
+                (status, [(header::CONTENT_TYPE, "application/json")], body)
             }
         });
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
