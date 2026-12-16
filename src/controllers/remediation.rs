@@ -413,7 +413,7 @@ impl<'a> Orchestrator<'a> {
         }
         let proposal = self.ctx.api::<Proposal>().get_opt(&self.name).await?;
         let earlier = proposal.and_then(|proposal| proposal.status).is_some_and(|status| status.earlier_change);
-        let planned = self.before.decision.as_ref().filter(|_| !earlier).map(|decision| decision.option.clone()).unwrap_or_default();
+        let planned = self.planned().filter(|_| !earlier).map(|decision| decision.option).unwrap_or_default();
         let note = self.declined(&format!("PR #{number}"), closing, &planned);
         self.unfollow().await?;
         self.explain(&note);
@@ -478,7 +478,15 @@ impl<'a> Orchestrator<'a> {
         self.notice = Some(Message { title, lines, url: self.status.pull_request_url.clone() });
     }
 
+    fn planned(&self) -> Option<DecisionSummary> {
+        let replaced = self.before.phase == Some(Phase::Patching);
+        self.before.proposed_decision.clone().or_else(|| self.before.decision.clone().filter(|_| !replaced))
+    }
+
     async fn restart(&mut self, message: String) -> Result<Option<Duration>> {
+        if self.status.refreshing {
+            self.status.decision = self.planned();
+        }
         self.transition(Phase::Pending, message);
         Ok(Some(SOON))
     }
@@ -552,13 +560,14 @@ impl<'a> Orchestrator<'a> {
 
     async fn refresh(&mut self, policy: &RemediationPolicy, findings: &[Finding], seed: &str, cause: Cause) -> Result<Option<Duration>> {
         self.status.refreshing = true;
+        self.status.proposed_decision = self.status.decision.clone();
         self.status.sources = Some(policy.spec.sources.fingerprint());
         self.research(findings, seed, cause).await
     }
 
     fn resume(&mut self, message: String) {
         self.status.refreshing = false;
-        self.status.decision = self.before.decision.clone();
+        self.status.decision = self.planned();
         self.status.build = self.ctx.settings.build.clone();
         self.transition(Phase::Proposed, message);
     }
@@ -852,10 +861,11 @@ impl<'a> Orchestrator<'a> {
                 self.ended(number, state);
                 return Ok(());
             }
-            let planned = self.before.decision.as_ref().map(|decision| decision.option.clone());
-            if let Some(planned) = planned.filter(|planned| dry_run && *planned != option.id) {
-                let offered = research.status.iter().flat_map(|status| &status.options).any(|other| other.id == planned);
-                if offered && !self.status.rejected.contains(&planned) {
+            let planned = self.planned().map(|decision| decision.option);
+            if dry_run && planned.as_ref() != Some(&option.id) {
+                let offered = |planned: &str| research.status.iter().flat_map(|status| &status.options).any(|other| other.id == planned);
+                let dropped = planned.is_some_and(|planned| !offered(&planned) || self.status.rejected.contains(&planned));
+                if !dropped {
                     self.keep(&format!("{} is only checked as a dry run", option.id));
                     return Ok(());
                 }
@@ -914,6 +924,7 @@ impl<'a> Orchestrator<'a> {
         self.clear_stale_proposal(&self.name).await?;
         self.ctx.apply(&proposal).await?;
         self.status.proposal = Some(self.name.clone());
+        self.status.proposed_decision = None;
         self.status.build = self.ctx.settings.build.clone();
         self.status.sources = Some(policy.spec.sources.fingerprint());
         self.transition(Phase::Proposing, if dry_run { "Checking the change (dry run)" } else { "Checking the change before opening a pull request" });
@@ -1447,6 +1458,9 @@ impl<'a> Orchestrator<'a> {
 
     async fn save(mut self, policy: Option<&RemediationPolicy>, wait: Option<Duration>) -> Result<Action> {
         let phase = self.phase();
+        if !self.status.refreshing {
+            self.status.proposed_decision = None;
+        }
         if self.status != self.before {
             self.status.updated_at = Some(now());
             self.ctx.apply_status::<Remediation, _>(&self.name, &self.status).await?;
@@ -3017,6 +3031,119 @@ mod tests {
             let verification: Verification = case.cluster.get(&case.name);
             assert_eq!((verification.spec.pull_request, verification.spec.merged_sha.as_str()), (Some(7), "c0ffee"));
         }
+    }
+
+    async fn patching(stored: bool) -> (Case, RemediationPolicy) {
+        let image = |tag: &str, digest: Option<&str>| ImageTarget { name: IMAGE.into(), tag: Some(tag.into()), digest: digest.map(String::from) };
+        let target = ImageTarget { name: format!("{PATCHED}/{IMAGE}"), ..image("1.0.0-patched", None) };
+        let patch = RemediationOption { id: "patch:1.0.0".into(), action: ActionKind::ImagePatch, base: Some(image("1.0.0", Some(OLD))), target: Some(target), rank: 30, ..RemediationOption::default() };
+        let mut allowed = analysed();
+        allowed.spec.actions.image_patch = Mode::Propose;
+        allowed.spec.patching = Some(serde_json::from_value(json!({"registryPrefix": PATCHED})).unwrap());
+        let mut case = Case::hardening();
+        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+        case.open_pull(Some("b1"));
+        case.build = Some("b2".into());
+        case.check_again(&allowed, completed(false, vec![case.option(), patch.clone()], EVIDENCE)).await;
+        case.analysed(Decision { option: patch.id.clone(), action: ActionKind::ImagePatch, ..Decision::default() });
+        let (patching, _) = case.reconcile(&allowed).await;
+        let options = [patching.decision, patching.proposed_decision].map(|decision| decision.map(|decision| decision.option));
+        assert_eq!((patching.phase, options), (Some(Phase::Patching), [Some(patch.id), Some(HARDENING.to_string())]), "{:?}", patching.message);
+        if stored {
+            case.change_status(|status| status.proposed_decision = None);
+        }
+        (case, allowed)
+    }
+
+    fn built() -> PatchStatus {
+        let patched = ImageTarget { name: format!("{PATCHED}/{IMAGE}"), tag: Some("1.0.0-patched".into()), digest: Some(NEW.into()) };
+        PatchStatus { observed_generation: Some(1), phase: PatchPhase::Succeeded, patched: Some(patched), ..PatchStatus::default() }
+    }
+
+    fn finish_patch(case: &Case, status: PatchStatus) {
+        let mut patch: Patch = case.cluster.get(&case.name);
+        patch.status = Some(PatchStatus { observed_generation: patch.metadata.generation, ..status });
+        case.cluster.put(&patch);
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_that_ends_while_a_patch_is_built_keeps_its_own_option() {
+        for stored in [false, true] {
+            let own = (!stored).then(|| HARDENING.to_string());
+            for (state, works) in [(PullState::Merged, false), (PullState::Merged, true), (PullState::Closed, false), (PullState::Closed, true)] {
+                let (case, allowed) = patching(stored).await;
+                finish_patch(&case, if works { built() } else { PatchStatus { phase: PatchPhase::Failed, ..PatchStatus::default() } });
+                let forge = Arc::new(Repository { files: case.files.clone(), state: Some(state), unmerged: unmerged(7), ..Repository::default() });
+                let kept = case.reconcile_on(&allowed, forge.clone()).await;
+                assert_eq!((kept.phase, kept.decision.map(|decision| decision.option), kept.proposed_decision), (Some(Phase::Proposed), own.clone(), None), "{:?}", kept.message);
+
+                case.evaluate(&allowed, forge.clone()).await;
+                let mut ended = case.reconcile_on(&allowed, forge.clone()).await;
+                if state == PullState::Merged {
+                    assert_eq!((ended.phase, ended.message.as_deref()), (Some(Phase::Verifying), Some("PR #7 merged, checking the rollout")));
+                    let verification: Verification = case.cluster.get(&case.name);
+                    assert!(verification.spec.expected_images.is_empty(), "{:?}", verification.spec.expected_images);
+                    case.cluster.put(&verified(&case, VerificationPhase::Failed, "the outcome"));
+                    ended = case.reconcile_on(&allowed, forge).await;
+                } else {
+                    assert_eq!((ended.phase, &ended.rejections), (Some(Phase::Rejected), &Some(vec![closed_with(7, &HARDENED)])), "{:?}", ended.message);
+                }
+                assert_eq!(ended.rejected, own.iter().cloned().collect::<Vec<_>>(), "{:?}", ended.message);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_that_starts_again_keeps_the_option_of_the_open_pull_request() {
+        for stored in [false, true] {
+            let (case, allowed) = patching(stored).await;
+            case.cluster.remove::<Patch>(&case.name);
+            let (again, _) = case.reconcile(&allowed).await;
+            let own = (!stored).then_some(HARDENING);
+            assert_eq!((again.phase, again.refreshing, again.pull_request), (Some(Phase::Pending), true, Some(7)), "{:?}", again.message);
+            assert_eq!(again.decision.as_ref().map(|decision| decision.option.as_str()), own);
+            case.cluster.remove::<Finding>(&format!("{}-kubescape", case.name));
+            let (kept, _) = case.reconcile(&allowed).await;
+            assert_eq!((kept.phase, kept.refreshing, kept.proposed_decision), (Some(Phase::Proposed), false, None), "{:?}", kept.message);
+            assert_eq!(kept.decision.map(|decision| decision.option).as_deref(), own);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_keeps_a_pull_request_whose_option_is_offered_or_not_known() {
+        for stored in [false, true] {
+            let (case, mut allowed) = patching(stored).await;
+            allowed.spec.actions.image_patch = Mode::DryRun;
+            finish_patch(&case, built());
+            let (kept, forge) = case.reconcile(&allowed).await;
+            assert_eq!((kept.phase, kept.message.as_deref()), (Some(Phase::Proposed), Some("PR #7 keeps its change: patch:1.0.0 is only checked as a dry run")));
+            assert_eq!(kept.decision.map(|decision| decision.option).as_deref(), (!stored).then_some(HARDENING));
+            assert!(forge.closed.lock().unwrap().is_empty() && !case.proposal().spec.dry_run);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_option_of_a_pull_request_is_kept_only_until_its_proposal_changes() {
+        let allowed = analysed();
+        let mut case = Case::hardening();
+        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+        case.open_pull(Some("b1"));
+        case.change_status(|status| status.decision = Some(DecisionSummary { action: ActionKind::NetworkPolicy, option: NETPOL.into(), ..DecisionSummary::default() }));
+        case.build = Some("b2".into());
+        let (_, analyzing, _) = case.check_again(&allowed, completed(false, vec![case.option()], EVIDENCE)).await;
+        assert_eq!((analyzing.phase, analyzing.proposed_decision.map(|decision| decision.option).as_deref()), (Some(Phase::Analyzing), Some(NETPOL)));
+        case.analysed(case.decision.clone());
+        let (proposing, _) = case.reconcile(&allowed).await;
+        assert_eq!((proposing.phase, proposing.refreshing, proposing.proposed_decision), (Some(Phase::Proposing), true, None), "{:?}", proposing.message);
+        assert_eq!(proposing.decision.map(|decision| decision.option).as_deref(), Some(HARDENING));
+
+        let observed_generation = case.proposal().metadata.generation;
+        case.report(ProposalStatus { observed_generation, phase: ProposalPhase::Blocked, message: Some("the outcome".into()), ..ProposalStatus::default() });
+        let (blocked, _) = case.reconcile(&allowed).await;
+        assert_eq!((blocked.phase, blocked.rejected), (Some(Phase::Pending), vec![HARDENING.to_string()]), "{:?}", blocked.message);
+        case.cluster.remove::<Finding>(&format!("{}-kubescape", case.name));
+        let (again, _) = case.reconcile(&allowed).await;
+        assert_eq!(again.rejected, [HARDENING], "{:?}", again.history);
     }
 
     #[tokio::test]
