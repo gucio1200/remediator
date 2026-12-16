@@ -3508,6 +3508,8 @@ mod tests {
             ("/apis/example.com/v1", StatusCode::OK, json!({"groupVersion": "example.com/v1", "resources": kinds})),
             ("/apis/example.com/v1/namespaces/shop/workers/web", status, object.clone()),
             ("/apis/apps/v1/namespaces/shop/deployments/web", status, object.clone()),
+            ("/apis/apps/v1/namespaces/shop/statefulsets/web", StatusCode::FORBIDDEN, refusal(StatusCode::FORBIDDEN)),
+            ("/apis/apps/v1/namespaces/shop/daemonsets/web", StatusCode::INTERNAL_SERVER_ERROR, refusal(StatusCode::INTERNAL_SERVER_ERROR)),
             ("/api/v1/namespaces/shop/pods", StatusCode::OK, list(vec![pod])),
             ("/apis/events.k8s.io/v1/namespaces/shop/events", StatusCode::OK, list(Vec::new())),
         ])
@@ -3553,9 +3555,12 @@ mod tests {
         }
         let uncounted = web_object(json!({"template": {"spec": {"containers": [{"name": "app"}]}}}), json!({"observedGeneration": 2}));
         let bare = web_object(json!({"containers": [{"name": "app"}]}), json!({"observedGeneration": 2}));
+        let mut unselected = rolled_out();
+        unselected["spec"]["selector"] = Value::Null;
         let unread = [
             (StatusCode::OK, uncounted, "it has no update strategy and no count of updated pods"),
             (StatusCode::OK, bare, "it has no pod template"),
+            (StatusCode::OK, unselected, "the pod selector is empty"),
             (StatusCode::FORBIDDEN, refusal(StatusCode::FORBIDDEN), "the operator may not get workers.example.com"),
             (StatusCode::NOT_FOUND, refusal(StatusCode::NOT_FOUND), "not found"),
         ];
@@ -3575,17 +3580,19 @@ mod tests {
     #[tokio::test]
     async fn only_workloads_that_could_be_checked_are_healthy() {
         let (deployment, worker, unserved) = (web("apps/v1", "Deployment"), web("example.com/v1", "Worker"), web("example.com/v1", "Database"));
-        let (served, forbidden, broken) = (StatusCode::OK, StatusCode::FORBIDDEN, StatusCode::INTERNAL_SERVER_ERROR);
+        let (forbidden, broken) = (web("apps/v1", "StatefulSet"), web("apps/v1", "DaemonSet"));
+        let gone = WorkloadRef { name: "api".into(), ..deployment.clone() };
         let cases = [
-            ("a custom kind", vec![&worker], served, rolled_out(), true, true),
-            ("a pod that is not ready", vec![&worker], served, rolled_out(), false, false),
-            ("a kind the cluster does not serve next to a healthy one", vec![&deployment, &unserved], served, rolled_out(), true, true),
-            ("only a kind the cluster does not serve", vec![&unserved], served, rolled_out(), true, false),
-            ("a built-in kind the operator may not read", vec![&deployment], forbidden, refusal(forbidden), true, false),
-            ("an API that answers with an error", vec![&worker], broken, refusal(broken), true, false),
+            ("a custom kind", vec![&worker], true, true),
+            ("a pod that is not ready", vec![&worker], false, false),
+            ("only a kind the cluster does not serve", vec![&unserved], true, false),
+            ("a kind the cluster does not serve next to a healthy workload", vec![&deployment, &unserved], true, true),
+            ("a workload that is gone next to a healthy one", vec![&deployment, &gone], true, false),
+            ("a built-in kind the operator may not read next to a healthy workload", vec![&deployment, &forbidden], true, false),
+            ("an error of the API next to a healthy workload", vec![&deployment, &broken], true, false),
         ];
-        for (case, workloads, status, object, ready, expected) in cases {
-            let (ctx, _root) = shop(status, &object, ready).await;
+        for (case, workloads, ready, expected) in cases {
+            let (ctx, _root) = shop(StatusCode::OK, &rolled_out(), ready).await;
             let workloads: Vec<WorkloadRef> = workloads.into_iter().cloned().collect();
             assert_eq!(healthy(&ctx, &workloads).await, expected, "{case}");
         }

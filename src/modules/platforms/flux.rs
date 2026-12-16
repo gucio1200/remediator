@@ -1656,6 +1656,26 @@ spec:
     }
 
     #[tokio::test]
+    async fn unreadable_workloads_have_no_owner_but_a_failing_api_is_an_error() {
+        let refused = |status: axum::http::StatusCode| json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure", "message": "no", "reason": "no", "code": status.as_u16()});
+        let (forbidden, broken) = (axum::http::StatusCode::FORBIDDEN, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let owned = json!({"metadata": {"name": "web", "namespace": "shop", "labels": {KUSTOMIZE_LABELS.0: "web", KUSTOMIZE_LABELS.1: "flux-system"}}});
+        let objects = vec![
+            ("/apis/apps/v1/namespaces/shop/deployments/web", axum::http::StatusCode::OK, owned),
+            ("/apis/apps/v1/namespaces/shop/statefulsets/web", forbidden, refused(forbidden)),
+            ("/apis/apps/v1/namespaces/shop/daemonsets/web", broken, refused(broken)),
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = crate::context::tests::context(root.path(), "exit 0");
+        ctx.client = crate::modules::sources::kubescape::tests::storage(objects).await.0;
+        let custom = WorkloadRef { api_version: "example.com/v1".into(), ..workload("Worker", "shop", "web", None) };
+        let found = owners(&ctx, &[workload("StatefulSet", "shop", "web", None), custom, workload("Deployment", "shop", "api", None), workload("Deployment", "shop", "web", None)]).await.unwrap();
+        assert_eq!((found.kustomizations, found.releases), (BTreeSet::from([Key::new("flux-system", "web")]), BTreeSet::new()));
+        let failed = owners(&ctx, &[workload("DaemonSet", "shop", "web", None)]).await.map_err(|error| format!("{error:#}"));
+        assert!(failed.as_ref().is_err_and(|error| error.starts_with("reading DaemonSet shop/web: ")), "{failed:?}");
+    }
+
+    #[tokio::test]
     async fn a_burst_of_merges_counts_each_app_applied_once_its_own_digest_is() {
         let burst = [(MERGED, "searxng", "1a"), (BETWEEN, "ghostfolio", "2b"), (HEAD, "litellm-operator", "3c")];
         for (index, (merged, app, digest)) in burst.into_iter().enumerate() {
