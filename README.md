@@ -105,12 +105,13 @@ Every capability sits behind a trait in `src/modules/<kind>/mod.rs`.
 | Sources | Kubescape, values audit | `Source` | `sources/mod.rs` `all()` |
 | Platforms | Flux, Argo CD | `Platform` | `platforms/mod.rs` `all()`; `select()` picks by `platform` |
 | Actions | image bump, image patch, values override, chart bump, hardening, network policy, exception, wait | `ActionModule` | `actions/mod.rs` `all()` |
+| Network policy APIs | NetworkPolicy, CiliumNetworkPolicy | `PolicyApi` | `actions/network_policy/policies/mod.rs` `all()` |
 | Analysts | OpenAI-compatible, kagent A2A | `Analyst` | `analysts/mod.rs` `build()` |
 | Forges | GitHub | `Forge` | `forges/mod.rs` `build()` |
 | Patchers | Copa Job | `Patcher` | `patchers/mod.rs` `select()` |
 | Notifiers | Discord | `Notifier` | `notifiers/mod.rs` `notify()` |
 
-The network policy action builds the policy from the workload's Kubescape container profiles with a Rust port of the Kubescape storage generator, so it also works when the storage serves no `GeneratedNetworkPolicy` (`storage.disableVirtualCRDs`). It reads each profile by name in the workload's namespace and proposes nothing when a profile is larger than 5 MiB or the profiles record more than 1,000 neighbors, 10,000 ports or 10,000 addresses. The port and its fixtures are under the Apache License 2.0; see `src/modules/actions/network_policy/NOTICE`.
+The network policy action builds the policy from the workload's Kubescape container profiles with a Rust port of the Kubescape storage generator, so it also works when the storage serves no `GeneratedNetworkPolicy` (`storage.disableVirtualCRDs`). It reads each profile by name in the workload's namespace and proposes nothing when a profile is larger than 5 MiB or the profiles record more than 1,000 neighbors, 10,000 ports or 10,000 addresses. It also proposes nothing when a policy of one of the network policy APIs already selects the pods; an API the cluster does not serve selects none. The port and its fixtures are under the Apache License 2.0; see `src/modules/actions/network_policy/NOTICE`.
 
 Research takes its runtime evidence from the same profiles: it lists them by the workload label, which returns metadata only, and reads the newest profile of each container by name, at most 5 MiB. When a profile is larger or cannot be read, the research records no runtime facts and says why in its message.
 
