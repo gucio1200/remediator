@@ -24,6 +24,7 @@ pub const LABELS: &str = "labels";
 pub const ANNOTATIONS: &str = "annotations";
 const NAME_LIMIT: usize = 63;
 const HASH_LENGTH: usize = 10;
+const CHECKS: &str = "ports";
 const NOTED_CHANGES: usize = 3;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -136,7 +137,7 @@ pub fn combine(results: &[TrialResult]) -> Outcome {
 }
 
 pub fn unmeasured(result: &TrialResult) -> bool {
-    result.phase == TrialPhase::Passed && result.untested.is_none()
+    result.phase == TrialPhase::Passed && (result.untested.is_none() || result.start_only.is_none())
 }
 
 pub fn unproven(pairs: &[Pair]) -> Option<String> {
@@ -160,7 +161,22 @@ pub fn notes(results: &[TrialResult], candidate: &str) -> Vec<String> {
         notes.truncate(NOTED_CHANGES);
         notes.push(format!("not tested: {more} more {} with data that the trial could not copy", if more == 1 { "container" } else { "containers" }));
     }
+    notes.extend(start_note(results, candidate));
     notes
+}
+
+fn start_note(results: &[TrialResult], candidate: &str) -> Option<String> {
+    let names: BTreeSet<&String> = results.iter().filter(|result| result.candidate == candidate).flat_map(|result| result.start_only.iter().flatten()).collect();
+    let ports = if names.len() == 1 { "its port" } else { "their ports" };
+    let note = |who: &str| format!("the trial only covered the start of {who}, because the current version did not open {ports} there");
+    let named = note(&volumes::listed(&names.iter().map(|name| sanitize::code(name)).collect::<Vec<_>>()));
+    let safe = names.len() <= NOTED_CHANGES && names.iter().all(|name| sanitize::name(name)) && sanitize::public_text(&named).is_empty();
+    match names.len() {
+        0 => None,
+        _ if safe => Some(named),
+        1 => Some(note("a container")),
+        count => Some(note(&format!("{count} containers"))),
+    }
 }
 
 fn note(change: &UntestedChange) -> String {
@@ -184,7 +200,8 @@ pub fn trial_name(proposal: &Proposal, spec: &TrialSpec) -> String {
         spec.timeout_seconds,
         spec.ready_seconds,
         spec.copy_volumes,
-        spec.cephfs_clone_limit_gi
+        spec.cephfs_clone_limit_gi,
+        CHECKS
     ]);
     let digest = Sha256::digest(serde_json::to_vec(&content).unwrap_or_default());
     let hash = &hex::encode(digest)[..HASH_LENGTH];
@@ -219,6 +236,7 @@ pub fn result_of(trial: &Trial) -> TrialResult {
         phase: status.phase,
         reason: status.reason,
         untested: status.untested,
+        start_only: status.start_only,
     }
 }
 
@@ -367,7 +385,7 @@ mod tests {
     const CONTROL: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: nginx:1\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: web\nspec:\n  ports:\n    - port: 80\n---\napiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: db\n  namespace: data\nspec:\n  template:\n    spec:\n      containers:\n        - name: db\n          image: postgres:17\n";
 
     fn result(workload: &str, phase: TrialPhase, reason: &str) -> TrialResult {
-        TrialResult { candidate: "strict".into(), workload: workload.into(), trial: "t".into(), phase, reason: Some(reason.into()), untested: Some(Vec::new()) }
+        TrialResult { candidate: "strict".into(), workload: workload.into(), trial: "t".into(), phase, reason: Some(reason.into()), untested: Some(Vec::new()), start_only: Some(Vec::new()) }
     }
 
     fn rendered(control: &str, candidate: &str, namespace: Option<&str>) -> Rendering {
@@ -435,6 +453,7 @@ mod tests {
         assert_eq!(combine(&[result("a", TrialPhase::Untested, "no copy"), result("b", TrialPhase::Failed, "crashed")]), Outcome::Failed("b: crashed".into()));
         let older = TrialResult { untested: None, ..result("a", TrialPhase::Passed, "") };
         assert!(unmeasured(&older) && !unmeasured(&result("a", TrialPhase::Passed, "")) && !unmeasured(&TrialResult { phase: TrialPhase::Failed, ..older }));
+        assert!(unmeasured(&TrialResult { start_only: None, ..result("a", TrialPhase::Passed, "") }));
     }
 
     fn untested(container: &str, settings: &[&str], volumes: &[&str]) -> TrialResult {
@@ -458,6 +477,23 @@ mod tests {
         for note in shown {
             assert!(sanitize::public_text(&note).is_empty(), "{note}");
         }
+    }
+
+    #[test]
+    fn notes_say_when_the_trial_only_covered_the_start() {
+        let started = |names: &[&str]| TrialResult { start_only: Some(names.iter().map(|name| name.to_string()).collect()), ..result("a", TrialPhase::Passed, "") };
+        let cases = [
+            (vec![started(&["app"]), started(&["app"])], "the trial only covered the start of `app`, because the current version did not open its port there"),
+            (vec![started(&["web", "app"])], "the trial only covered the start of `app` and `web`, because the current version did not open their ports there"),
+            (vec![started(&["nas.internal"])], "the trial only covered the start of a container, because the current version did not open its port there"),
+            (vec![started(&["a", "b"]), started(&["c", "d"])], "the trial only covered the start of 4 containers, because the current version did not open their ports there"),
+        ];
+        for (results, expected) in cases {
+            assert_eq!(notes(&results, "strict"), [expected]);
+            assert!(notes(&results, "minimal").is_empty() && sanitize::public_text(expected).is_empty(), "{expected}");
+        }
+        let both = notes(&[started(&["app"]), untested("app", &["capabilities"], &["media"])], "strict");
+        assert_eq!(both.iter().map(|note| note.split(' ').next().unwrap()).collect::<Vec<_>>(), ["not", "the"]);
     }
 
     #[test]

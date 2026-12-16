@@ -8,11 +8,12 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
 use regex::Regex;
 use serde_json::Value;
 
-use crate::api::{LABEL_TRIAL, LABEL_TRIAL_ROLE, PodOutcome, TrialPhase, TrialPod};
+use crate::api::{LABEL_TRIAL, LABEL_TRIAL_ROLE, PodOutcome, TrialPhase, TrialPod, TrialPort};
 use crate::modules::analysts::prompt;
 use crate::tools::posture::normalize_capability;
 use crate::tools::{process, schema};
 
+pub mod ports;
 pub mod volumes;
 
 pub const STARTUP_CAPABILITIES: [&str; 5] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"];
@@ -222,8 +223,8 @@ fn seconds(time: &Time) -> i64 {
     time.0.as_second()
 }
 
-pub fn observe(name: &str, pod: Option<&Pod>, clock: &Clock) -> (TrialPod, bool) {
-    let mut seen = TrialPod { name: name.to_string(), ..TrialPod::default() };
+pub fn observe(name: &str, pod: Option<&Pod>, clock: &Clock, checks: &[TrialPort]) -> (TrialPod, bool) {
+    let mut seen = TrialPod { name: name.to_string(), ports: checks.to_vec(), ..TrialPod::default() };
     let Some(pod) = pod else {
         seen.outcome = PodOutcome::Missing;
         return (seen, true);
@@ -240,6 +241,8 @@ pub fn observe(name: &str, pod: Option<&Pod>, clock: &Clock) -> (TrialPod, bool)
     }
     let init = status.init_container_statuses.iter().flatten();
     let main: Vec<_> = status.container_statuses.iter().flatten().collect();
+    let started: Vec<_> = init.clone().chain(main.iter().copied()).collect();
+    seen.ports = ports::opened(checks, &started);
     let restarts: i32 = init.clone().chain(main.iter().copied()).map(|container| container.restart_count).sum();
     seen.restarts = u32::try_from(restarts).unwrap_or(0);
     let terminated = init
@@ -281,6 +284,7 @@ pub fn observe(name: &str, pod: Option<&Pod>, clock: &Clock) -> (TrialPod, bool)
             seen.terminated = waiting.iter().find(|reason| PULLING.contains(reason)).map(|reason| reason.to_string());
             (PodOutcome::Blocked, true)
         }
+        _ if ports::only_closed(&seen.ports, &started) => (PodOutcome::Running, true),
         _ => (PodOutcome::NotReady, true),
     };
     seen.outcome = outcome;
@@ -345,6 +349,14 @@ fn describe(pod: &TrialPod) -> String {
             Some(seconds) => format!("became ready after {seconds} s"),
             None => "became ready".into(),
         },
+        PodOutcome::Running => {
+            let closed: Vec<String> = pod.ports.iter().filter(|port| !port.opened).map(|port| port.port.to_string()).collect();
+            let ports = format!("{} {}", if closed.len() == 1 { "port" } else { "ports" }, volumes::listed(&closed));
+            match pod.restarts {
+                0 => format!("kept running without opening {ports}"),
+                count => format!("restarted {count} times without opening {ports}"),
+            }
+        }
         PodOutcome::Completed => "completed".into(),
         PodOutcome::Crashed => match (pod.exit_code, pod.terminated.as_deref()) {
             (Some(code), Some(reason)) => format!("stopped with exit code {code} ({reason})"),
@@ -363,24 +375,41 @@ fn describe(pod: &TrialPod) -> String {
     }
 }
 
+pub fn start_only(control: &TrialPod) -> Vec<String> {
+    let closed = control.ports.iter().filter(|port| control.outcome == PodOutcome::Running && !port.opened);
+    closed.map(|port| port.container.clone()).collect()
+}
+
 pub fn verdict(control: &TrialPod, candidate: &TrialPod, new_errors: usize) -> (TrialPhase, String) {
-    if !matches!(control.outcome, PodOutcome::Healthy | PodOutcome::Completed) {
+    let kept_running = control.outcome == PodOutcome::Running && control.restarts == 0;
+    if !kept_running && !matches!(control.outcome, PodOutcome::Healthy | PodOutcome::Completed) {
         return (TrialPhase::Inconclusive, format!("the current version {} in a trial pod, so the trial proves nothing", describe(control)));
     }
     if candidate.outcome == PodOutcome::Unscheduled {
         return (TrialPhase::Inconclusive, format!("the candidate {}", describe(candidate)));
     }
-    if candidate.outcome != control.outcome {
-        return (TrialPhase::Failed, format!("the candidate {} while the current version {}", describe(candidate), describe(control)));
-    }
-    if candidate.restarts > control.restarts {
-        return (TrialPhase::Failed, format!("the candidate restarted {} times, the current version {}", candidate.restarts, control.restarts));
-    }
-    if new_errors > 0 {
+    let alike = candidate.outcome == control.outcome;
+    let worse = if !alike && !(kept_running && candidate.outcome == PodOutcome::Healthy) {
+        Some(format!("the candidate {} while the current version {}", describe(candidate), describe(control)))
+    } else if candidate.restarts > control.restarts {
+        Some(format!("the candidate restarted {} times, the current version {}", candidate.restarts, control.restarts))
+    } else if new_errors > 0 {
         let lines = if new_errors == 1 { "1 new permission error line".to_string() } else { format!("{new_errors} new permission error lines") };
-        return (TrialPhase::Failed, format!("the candidate logged {lines} that the current version did not"));
+        Some(format!("the candidate logged {lines} that the current version did not"))
+    } else {
+        None
+    };
+    match worse {
+        Some(_) if control.restarts > 0 => {
+            let times = if control.restarts == 1 { "once".to_string() } else { format!("{} times", control.restarts) };
+            (TrialPhase::Inconclusive, format!("the current version restarted {times} by itself, so the trial proves nothing"))
+        }
+        Some(problem) => (TrialPhase::Failed, problem),
+        None => {
+            let compared = if alike { "like the current version".into() } else { format!("while the current version {}", describe(control)) };
+            (TrialPhase::Passed, format!("the candidate {} {compared}", describe(candidate)))
+        }
     }
-    (TrialPhase::Passed, format!("the candidate {} like the current version", describe(candidate)))
 }
 
 #[cfg(test)]
@@ -523,42 +552,97 @@ mod tests {
         assert_eq!(at(0), 1_797_242_400);
         let ready = json!([scheduled(), {"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-14T10:00:12Z"}]);
         let pod = status("Running", ready.clone(), running(true));
-        let (early, settled) = observe("p", Some(&pod), &clock(20));
+        let (early, settled) = observe("p", Some(&pod), &clock(20), &[]);
         assert!(!settled && early.outcome == PodOutcome::Waiting && early.ready);
-        let (healthy, settled) = observe("p", Some(&pod), &clock(42));
+        let (healthy, settled) = observe("p", Some(&pod), &clock(42), &[]);
         assert!(settled);
         assert_eq!((healthy.outcome, healthy.seconds_to_ready, healthy.scheduled), (PodOutcome::Healthy, Some(12), true));
         let late = status("Running", json!([scheduled(), {"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-14T10:04:59Z"}]), running(true));
-        assert_eq!(observe("p", Some(&late), &clock(300)).0.outcome, PodOutcome::Healthy);
+        assert_eq!(observe("p", Some(&late), &clock(300), &[]).0.outcome, PodOutcome::Healthy);
         let never = status("Running", json!([scheduled()]), running(false));
-        assert_eq!(observe("p", Some(&never), &clock(100)), (TrialPod { name: "p".into(), scheduled: true, ..TrialPod::default() }, false));
-        assert_eq!(observe("p", Some(&never), &clock(300)).0.outcome, PodOutcome::NotReady);
+        assert_eq!(observe("p", Some(&never), &clock(100), &[]), (TrialPod { name: "p".into(), scheduled: true, ..TrialPod::default() }, false));
+        assert_eq!(observe("p", Some(&never), &clock(300), &[]).0.outcome, PodOutcome::NotReady);
         let pending = status("Pending", json!([]), json!([]));
-        assert_eq!(observe("p", Some(&pending), &clock(300)).0.outcome, PodOutcome::Unscheduled);
-        assert_eq!(observe("p", None, &clock(1)), (TrialPod { name: "p".into(), outcome: PodOutcome::Missing, ..TrialPod::default() }, true));
+        assert_eq!(observe("p", Some(&pending), &clock(300), &[]).0.outcome, PodOutcome::Unscheduled);
+        assert_eq!(observe("p", None, &clock(1), &[]), (TrialPod { name: "p".into(), outcome: PodOutcome::Missing, ..TrialPod::default() }, true));
     }
 
     #[test]
     fn crashes_completions_and_stuck_containers_settle_at_once() {
         let crashed = json!([{"name": "app", "image": "app", "imageID": "", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 1, "reason": "Error"}}}]);
-        let (seen, settled) = observe("p", Some(&status("Running", json!([scheduled()]), crashed)), &clock(10));
+        let (seen, settled) = observe("p", Some(&status("Running", json!([scheduled()]), crashed)), &clock(10), &[]);
         assert!(settled);
         assert_eq!((seen.outcome, seen.exit_code, seen.terminated.as_deref()), (PodOutcome::Crashed, Some(1), Some("Error")));
         let done = json!([{"name": "app", "image": "app", "imageID": "", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}]);
-        assert_eq!(observe("p", Some(&status("Succeeded", json!([scheduled()]), done)), &clock(10)).0.outcome, PodOutcome::Completed);
+        assert_eq!(observe("p", Some(&status("Succeeded", json!([scheduled()]), done)), &clock(10), &[]).0.outcome, PodOutcome::Completed);
         let failed: Pod = serde_json::from_value(json!({"metadata": {"name": "p"}, "status": {"phase": "Failed", "reason": "DeadlineExceeded"}})).unwrap();
-        let (seen, _) = observe("p", Some(&failed), &clock(10));
+        let (seen, _) = observe("p", Some(&failed), &clock(10), &[]);
         assert_eq!((seen.outcome, seen.terminated.as_deref()), (PodOutcome::Crashed, Some("DeadlineExceeded")));
         let config = json!([{"name": "app", "image": "app", "imageID": "", "ready": false, "restartCount": 0, "state": {"waiting": {"reason": "CreateContainerConfigError"}}}]);
-        let (seen, settled) = observe("p", Some(&status("Pending", json!([scheduled()]), config)), &clock(10));
+        let (seen, settled) = observe("p", Some(&status("Pending", json!([scheduled()]), config)), &clock(10), &[]);
         assert!(settled);
         assert_eq!((seen.outcome, seen.terminated.as_deref()), (PodOutcome::Blocked, Some("CreateContainerConfigError")));
         let pulling = json!([{"name": "app", "image": "app", "imageID": "", "ready": false, "restartCount": 0, "state": {"waiting": {"reason": "ImagePullBackOff"}}}]);
         let pod = status("Pending", json!([scheduled()]), pulling);
-        assert!(!observe("p", Some(&pod), &clock(10)).1);
-        assert_eq!(observe("p", Some(&pod), &clock(300)).0.outcome, PodOutcome::Blocked);
+        assert!(!observe("p", Some(&pod), &clock(10), &[]).1);
+        assert_eq!(observe("p", Some(&pod), &clock(300), &[]).0.outcome, PodOutcome::Blocked);
         let restarted = json!([{"name": "app", "image": "app", "imageID": "", "ready": true, "restartCount": 2, "state": {"running": {}}}]);
-        assert_eq!(observe("p", Some(&status("Running", json!([scheduled()]), restarted)), &clock(10)).0.restarts, 2);
+        assert_eq!(observe("p", Some(&status("Running", json!([scheduled()]), restarted)), &clock(10), &[]).0.restarts, 2);
+    }
+
+    fn check(opened: bool) -> TrialPort {
+        TrialPort { container: "app".into(), service: "web".into(), port: 8443, opened }
+    }
+
+    fn with_sidecar(app: Value, sidecar_ready: bool) -> Value {
+        let mut containers = app;
+        let mut sidecar = running(sidecar_ready)[0].clone();
+        sidecar["name"] = json!("sidecar");
+        containers.as_array_mut().unwrap().push(sidecar);
+        containers
+    }
+
+    #[test]
+    fn only_a_port_the_trial_checks_may_stay_closed() {
+        let checks = [check(false)];
+        let seen = |containers: Value, offset: i64| observe("p", Some(&status("Running", json!([scheduled()]), containers)), &clock(offset), &checks);
+        let (early, settled) = seen(running(false), 100);
+        assert!(!settled && early.outcome == PodOutcome::Waiting);
+        assert_eq!(early.ports, checks);
+        let (closed, settled) = seen(running(false), 300);
+        assert!(settled);
+        assert_eq!((closed.outcome, closed.ports, closed.restarts), (PodOutcome::Running, checks.to_vec(), 0));
+        assert_eq!(seen(with_sidecar(running(false), true), 300).0.outcome, PodOutcome::Running);
+        assert_eq!(seen(with_sidecar(running(false), false), 300).0.outcome, PodOutcome::NotReady);
+        let (own, _) = seen(with_sidecar(running(true), false), 300);
+        assert_eq!((own.outcome, own.ports), (PodOutcome::NotReady, vec![check(true)]));
+        let starting = json!([{"name": "app", "image": "app", "imageID": "", "ready": false, "restartCount": 0, "state": {"waiting": {"reason": "PodInitializing"}}}]);
+        assert_eq!(seen(starting, 300).0.outcome, PodOutcome::NotReady);
+        let ready = json!([scheduled(), {"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-14T10:01:01Z"}]);
+        let (opened, settled) = observe("p", Some(&status("Running", ready, running(true))), &clock(100), &checks);
+        assert!(settled);
+        assert_eq!((opened.outcome, opened.ports, opened.seconds_to_ready), (PodOutcome::Healthy, vec![check(true)], Some(61)));
+    }
+
+    #[test]
+    fn a_port_the_current_version_never_opens_leaves_the_verdict_to_the_start() {
+        let opened = TrialPod { ports: vec![check(true)], ..pod(PodOutcome::Healthy) };
+        let closed = TrialPod { ports: vec![check(false)], seconds_to_ready: None, ..pod(PodOutcome::Running) };
+        assert_eq!(verdict(&opened, &opened, 0).0, TrialPhase::Passed);
+        assert_eq!(verdict(&opened, &closed, 0), (TrialPhase::Failed, "the candidate kept running without opening port 8443 while the current version became ready after 12 s".into()));
+        assert_eq!(verdict(&closed, &closed, 0), (TrialPhase::Passed, "the candidate kept running without opening port 8443 like the current version".into()));
+        assert_eq!(verdict(&closed, &opened, 0), (TrialPhase::Passed, "the candidate became ready after 12 s while the current version kept running without opening port 8443".into()));
+        for outcome in [PodOutcome::Crashed, PodOutcome::NotReady, PodOutcome::Completed, PodOutcome::Blocked, PodOutcome::Missing] {
+            assert_eq!(verdict(&closed, &pod(outcome), 0).0, TrialPhase::Failed, "{outcome:?}");
+        }
+        assert_eq!(verdict(&closed, &pod(PodOutcome::Unscheduled), 0).0, TrialPhase::Inconclusive);
+        assert_eq!(verdict(&closed, &closed, 1), (TrialPhase::Failed, "the candidate logged 1 new permission error line that the current version did not".into()));
+        let restarted = TrialPod { restarts: 2, ..closed.clone() };
+        assert_eq!(verdict(&closed, &restarted, 0), (TrialPhase::Failed, "the candidate restarted 2 times, the current version 0".into()));
+        let unstable = "the current version restarted 2 times without opening port 8443 in a trial pod, so the trial proves nothing";
+        assert_eq!(verdict(&restarted, &closed, 0), (TrialPhase::Inconclusive, unstable.into()));
+        assert_eq!((start_only(&closed), start_only(&opened)), (vec!["app".to_string()], Vec::new()));
+        assert!(start_only(&TrialPod { ports: vec![check(false)], ..pod(PodOutcome::Completed) }).is_empty());
     }
 
     fn pod(outcome: PodOutcome) -> TrialPod {
@@ -585,6 +669,21 @@ mod tests {
             assert!(reason.starts_with("the current version "), "{reason}");
         }
         assert_eq!(verdict(&healthy, &pod(PodOutcome::Unscheduled), 0), (TrialPhase::Inconclusive, "the candidate was not scheduled".into()));
+    }
+
+    #[test]
+    fn a_current_version_that_restarts_by_itself_does_not_fail_the_candidate() {
+        let restarted = |outcome, restarts| TrialPod { restarts, ..pod(outcome) };
+        let unstable = restarted(PodOutcome::Healthy, 3);
+        for (candidate, new_errors) in [(restarted(PodOutcome::NotReady, 2), 0), (pod(PodOutcome::Crashed), 0), (restarted(PodOutcome::Healthy, 4), 0), (pod(PodOutcome::Healthy), 1)] {
+            assert_eq!(verdict(&unstable, &candidate, new_errors), (TrialPhase::Inconclusive, "the current version restarted 3 times by itself, so the trial proves nothing".into()));
+            assert_eq!(verdict(&pod(PodOutcome::Healthy), &candidate, new_errors).0, TrialPhase::Failed);
+        }
+        for restarts in 0..=3 {
+            assert_eq!(verdict(&unstable, &restarted(PodOutcome::Healthy, restarts), 0).0, TrialPhase::Passed);
+        }
+        let (_, reason) = verdict(&restarted(PodOutcome::Healthy, 1), &pod(PodOutcome::NotReady), 0);
+        assert_eq!(reason, "the current version restarted once by itself, so the trial proves nothing");
     }
 
     #[test]

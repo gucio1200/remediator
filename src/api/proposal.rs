@@ -177,6 +177,8 @@ pub struct TrialResult {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untested: Option<Vec<UntestedChange>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_only: Option<Vec<String>>,
 }
 
 #[cfg(test)]
