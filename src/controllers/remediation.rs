@@ -1052,8 +1052,11 @@ impl<'a> Orchestrator<'a> {
                     self.status.decision = None;
                 }
                 let chosen = self.chosen();
-                let texts = &proposal.spec.replacements;
-                let contained = |image: &ImageTarget| texts.is_empty() || image.digest.as_ref().is_none_or(|digest| texts.iter().any(|text| text.replace.contains(digest)));
+                let texts: Vec<&str> = match proposal.spec.action {
+                    ActionKind::ValuesImageOverride => proposal.spec.changes.iter().map(|change| change.value.as_str()).collect(),
+                    _ => proposal.spec.replacements.iter().map(|text| text.replace.as_str()).collect(),
+                };
+                let contained = |image: &ImageTarget| texts.is_empty() || image.digest.as_ref().is_none_or(|digest| texts.iter().any(|text| text.contains(digest)));
                 let planned = self
                     .ctx
                     .api::<Research>()
@@ -3155,7 +3158,8 @@ mod tests {
         let bumped = ImageTarget { name: IMAGE.into(), tag: Some("1.1.0".into()), digest: Some(NEW.into()) };
         let patched = built().patched.unwrap_or_default();
         let plans = [
-            (ActionKind::ImageBump, "bump:1.1.0", bumped.clone(), bumped),
+            (ActionKind::ImageBump, "bump:1.1.0", bumped.clone(), bumped.clone()),
+            (ActionKind::ValuesImageOverride, "override:1.1.0", bumped.clone(), bumped),
             (ActionKind::ImagePatch, "patch:1.0.0", ImageTarget { digest: None, ..patched.clone() }, patched),
         ];
         for (action, id, offered, newest) in plans {
@@ -3167,9 +3171,11 @@ mod tests {
                 case.cluster.put(&research);
                 case.change_status(|status| status.proposed_decision = Some(DecisionSummary { action, option: id.into(), ..DecisionSummary::default() }));
                 let replace = ImageTarget { digest: Some(contained.into()), ..newest.clone() }.to_string();
-                let replacements = vec![Replacement { file: SONARR.into(), find: format!("{IMAGE}:1.0.0@{OLD}"), replace, count: 1 }];
+                let mut replacements = vec![Replacement { file: SONARR.into(), find: format!("{IMAGE}:1.0.0@{OLD}"), replace, count: 1 }];
+                let mut changes = vec![ValueChange { key: "spec.values.image.tag".into(), value: format!("1.1.0@{contained}"), ..change("tag", "") }];
+                if action == ActionKind::ValuesImageOverride { replacements.clear() } else { changes.clear() }
                 let mut proposal = case.proposal();
-                proposal.spec = ProposalSpec { action, changes: Vec::new(), replacements, ..proposal.spec };
+                proposal.spec = ProposalSpec { action, changes, replacements, ..proposal.spec };
                 case.cluster.put(&proposal);
 
                 finish_patch(&case, built());
