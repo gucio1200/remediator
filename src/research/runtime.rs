@@ -28,6 +28,7 @@ const API_NAMESPACE: &str = "default";
 const API_SERVICE: &str = "kubernetes";
 const API_NAMES: [&str; 2] = ["kubernetes.default", "kube-apiserver"];
 const API_PORT: i32 = 6443;
+const ANY_LABEL: [&str; 2] = ["*", "\u{22EF}"];
 
 pub struct Profile {
     complete: bool,
@@ -122,7 +123,7 @@ impl ApiServer {
         let own = |wanted: &BTreeMap<String, String>| wanted.iter().all(|(key, value)| self.labels.get(key) == Some(value));
         !neighbor.entity.is_empty()
             || (neighbor.service_ref_namespace == API_NAMESPACE && neighbor.service_ref_name == API_SERVICE)
-            || names.any(|name| API_NAMES.iter().any(|known| name.to_ascii_lowercase().contains(known)))
+            || names.any(|name| names_api(name))
             || neighbor.ports.iter().flatten().any(|port| number(port) == Some(API_PORT))
             || [pods, services].into_iter().flatten().any(own)
             || addresses(neighbor).any(|block| self.addresses.iter().any(|address| holds(block, *address)))
@@ -265,6 +266,13 @@ fn library(path: &str) -> Option<String> {
 
 fn labels(selector: Option<&Selector>) -> Option<&BTreeMap<String, String>> {
     selector?.match_labels.as_ref().filter(|labels| !labels.is_empty())
+}
+
+fn names_api(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let mut labels = name.split('.');
+    let mut next = |wanted: &str| labels.next().is_some_and(|label| label == wanted || ANY_LABEL.contains(&label));
+    API_NAMES.iter().any(|known| name.contains(known)) || (next(API_SERVICE) && next(API_NAMESPACE))
 }
 
 fn dns_names(neighbor: &Neighbor) -> impl Iterator<Item = &String> {
@@ -467,6 +475,9 @@ mod tests {
             json!({"ipAddress": "198.51.100.7", "ports": [{"name": "TCP-6443", "protocol": "TCP", "port": null}]}),
             json!({"dnsNames": ["cache.example.com.", "Kubernetes.default.svc.cluster.local."]}),
             json!({"dns": "_https._tcp.kubernetes.default.svc"}),
+            json!({"dnsNames": ["*.default.svc.cluster.local."]}),
+            json!({"dnsNames": ["kubernetes.*"]}),
+            json!({"dnsNames": ["kubernetes.\u{22EF}.svc.cluster.local."]}),
             json!({"serviceRefNamespace": "default", "serviceRefName": "kubernetes", "ports": web}),
             json!({"serviceSelector": {"matchLabels": {"component": "apiserver"}}}),
             json!({"entity": "host"}),
@@ -484,6 +495,7 @@ mod tests {
             json!({"ipAddress": "198.51.100.7", "ports": [{"name": "TCP-16443", "protocol": "TCP", "port": null}]}),
             json!({"ipAddresses": ["192.0.2.12/30", "198.51.100.0/24", "fd00:1::/64"], "ports": web}),
             json!({"dnsNames": ["updates.example.com."], "ipAddress": "198.51.100.7", "ports": web}),
+            json!({"dnsNames": ["*.example.com.", "kubernetes.example.com.", "default.*", "*.svc.cluster.local."], "ports": web}),
             json!({"serviceRefNamespace": "default", "serviceRefName": "kubernetes-dashboard"}),
             json!({"serviceRefNamespace": "shop", "serviceRefName": "kubernetes"}),
             json!({"podSelector": {}, "namespaceSelector": {"matchLabels": {NAMESPACE_NAME_LABEL: "default"}}, "ports": web}),
