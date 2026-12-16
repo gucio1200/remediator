@@ -406,9 +406,18 @@ fn restarts(pod: &Pod) -> i32 {
     containers(pod).map(|container| container.restart_count).sum()
 }
 
+fn ended_at(container: &ContainerStatus) -> Option<DateTime<Utc>> {
+    let finished = container.last_state.as_ref()?.terminated.as_ref()?.finished_at.as_ref()?;
+    DateTime::from_timestamp(finished.0.as_second(), 0)
+}
+
 fn restarted(pod: &Pod) -> Option<DateTime<Utc>> {
-    let finished = containers(pod).filter_map(|container| container.last_state.as_ref()?.terminated.as_ref()?.finished_at.as_ref());
-    finished.filter_map(|time| DateTime::from_timestamp(time.0.as_second(), 0)).max()
+    containers(pod).filter_map(ended_at).max()
+}
+
+fn crashed_again(pod: &Pod) -> Option<DateTime<Utc>> {
+    let again = |container: &&ContainerStatus| !container.ready && container.restart_count + i32::from(waiting(container).is_some()) > 1;
+    containers(pod).filter(again).filter_map(ended_at).max()
 }
 
 fn started(pod: &Pod, container: &str) -> Option<DateTime<Utc>> {
@@ -899,6 +908,7 @@ struct PodFacts {
     blocked: bool,
     restarts: i32,
     restarted: Option<DateTime<Utc>>,
+    crashed: Option<DateTime<Utc>>,
     errors: Vec<String>,
 }
 
@@ -1097,6 +1107,7 @@ fn pod_facts(pod: &Pod, carries: bool, own_images: &BTreeSet<String>) -> PodFact
         blocked: containers(pod).filter_map(waiting).any(|reason| UNFIXABLE.contains(&reason)),
         restarts: restarts(pod),
         restarted: restarted(pod),
+        crashed: crashed_again(pod),
         errors: container_errors(pod),
     }
 }
@@ -1212,6 +1223,7 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
     let mut rolled = applied;
     let mut unready = None;
     let mut stalled = None;
+    let mut signals = Vec::new();
     for workload in checked().filter(|workload| workload.job.is_none()) {
         let name = format!("{} pods", workload.label);
         let (progress_ok, progress) = workload.progress.clone().unwrap_or((true, String::new()));
@@ -1232,11 +1244,18 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
         }
         let since = began(previous, &name, now);
         checks.push(check(&name, false, stamped(&message, since)));
-        let problem = format!("{name}: {}", explained(&message, &workload.events));
+        let detail = explained(&message, &workload.events);
+        let problem = format!("{name}: {detail}");
         let blamed = waiting.iter().any(|pod| pod.failing) || (waiting.is_empty() && workload.events.iter().any(|line| signals::refused(line)));
         let lasts = blamed && applied_at.is_some_and(|at| now - since.max(at) >= SETTLED);
         let doubt = doubt(workload, since).filter(|_| lasts);
         if lasts && doubt.is_none() {
+            let crashed = waiting.iter().filter(|pod| pod.failing).filter_map(|pod| pod.crashed).max();
+            if let Some(at) = applied_at.filter(|_| status.live_since.is_none())
+                && crashed.is_some_and(|crashed| crashed - at >= soak_of(spec))
+            {
+                signals.push(Signal { name, detail: format!("still crashing {} minutes after it was applied: {detail}", (now - at).num_minutes()), doubt: None });
+            }
             stalled.get_or_insert(problem.clone());
         }
         unready.get_or_insert(doubt.map_or_else(|| problem.clone(), |doubt| format!("{problem}, but {doubt}")));
@@ -1256,7 +1275,6 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
             status.restarts.entry(pod.uid.clone()).or_insert(pod.restarts);
         }
     }
-    let mut signals = Vec::new();
     let mut unsettled: Vec<String> = Vec::new();
     let mut troubles = Vec::new();
     for workload in checked() {
@@ -2309,6 +2327,9 @@ mod tests {
         assert_eq!((failed.phase, message(&failed)), (VerificationPhase::Failed, format!("after the change: {SEARXNG} containers: {broken}").as_str()));
         let healed = judge(&first, applied(vec![live()]), &spec(), minutes(6));
         assert_eq!(judge(&healed, crashing(), &spec(), minutes(7)).phase, VerificationPhase::Running);
+        let late = || applied(vec![rollout(&[], vec![PodFacts { restarts: 2, crashed: Some(at(725)), ..failing_pod(NEW_POD, "CrashLoopBackOff") }])]);
+        let failed = judge(&judge(&soaking(baseline()), late(), &spec(), minutes(13)), late(), &spec(), minutes(16));
+        assert_eq!((failed.phase, message(&failed)), (VerificationPhase::Failed, format!("after the change: {SEARXNG} containers: {}", broken.replace("22:54", "23:03")).as_str()));
 
         let unhealthy = Baseline { problems: vec![format!("{SEARXNG}: pod {OLD_POD} is not ready")], ..baseline() };
         let doubted = follow(unhealthy, |minute| if minute < 4 { applied(vec![live()]) } else { crashing() });
@@ -2979,22 +3000,111 @@ mod tests {
         assert_eq!(lasting.phase, VerificationPhase::Failed, "{}", message(&lasting));
     }
 
+    const CRASHES: [i64; 9] = [40, 55, 80, 125, 210, 375, 680, 985, 1290];
+
+    fn crash_loop(minute: i64, crashes: &[i64]) -> PodState {
+        let past: Vec<i64> = crashes.iter().copied().filter(|second| *second <= minute * 60).collect();
+        PodState { restarts: i32::try_from(past.len()).unwrap() - 1, ended: past.last().map(|second| at(*second)), ..PodState::waiting(NEW_POD, at(30), "CrashLoopBackOff") }
+    }
+
     #[tokio::test]
     async fn a_database_that_restarts_in_the_same_batch_of_merges_passes() {
-        for back in [4, 25] {
+        for back in [4, 9] {
             let verdict = replay(recorded(vec![user(1000)]), 40, |minute| {
-                let created = at(30);
-                let pod = if minute == 1 {
-                    PodState { ready: false, ..PodState::running(NEW_POD, created) }
-                } else if minute < back {
-                    PodState { restarts: 3, ..PodState::waiting(NEW_POD, created, "CrashLoopBackOff") }
-                } else {
-                    PodState { restarts: 4, ..PodState::running(NEW_POD, created) }
-                };
+                let pod = if minute < back { crash_loop(minute, &CRASHES) } else { PodState { restarts: 6, ended: Some(at(375)), ..PodState::running(NEW_POD, at(30)) } };
                 cluster_with(&hardened(), Some(pod), Vec::new(), "could not connect to server: Connection refused")
             })
             .await;
             assert_eq!((verdict.phase, verdict.live_since), (VerificationPhase::Passed, Some(stamp(minutes(back)))), "{:?}", verdict.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_that_still_crashes_after_the_soak_time_fails_before_the_deadline() {
+        let verdict = replay(recorded(vec![user(1000)]), 40, |minute| cluster_with(&hardened(), Some(crash_loop(minute, &CRASHES)), Vec::new(), "started")).await;
+        assert_eq!((verdict.phase, verdict.applied_at, verdict.completed_at), (VerificationPhase::Failed, Some(stamp(minutes(1))), Some(stamp(minutes(12)))), "{:?}", verdict.message);
+        let detail = format!("not ready: {NEW_POD} app: CrashLoopBackOff; 1/1 updated, 0 ready, 0 available");
+        assert_eq!(verdict.message, Some(format!("after the change: {SEARXNG} pods: still crashing 11 minutes after it was applied: {detail}")));
+    }
+
+    #[tokio::test]
+    async fn a_container_still_in_back_off_after_an_early_crash_passes_once_it_recovers() {
+        let verdict = async |until: i64| {
+            let pod = |minute: i64| if minute < 12 { crash_loop(minute, &CRASHES[..6]) } else { PodState { restarts: 6, ended: Some(at(375)), ..PodState::running(NEW_POD, at(30)) } };
+            replay(recorded(vec![user(1000)]), until, |minute| cluster_with(&hardened(), Some(pod(minute)), Vec::new(), "started")).await
+        };
+        let waiting = verdict(11).await;
+        assert_eq!((waiting.phase, waiting.applied_at.as_deref()), (VerificationPhase::Running, Some(stamp(minutes(1)).as_str())), "{:?}", waiting.message);
+        assert!(message(&waiting).contains("CrashLoopBackOff"), "{}", message(&waiting));
+        let passed = verdict(40).await;
+        assert_eq!((passed.phase, passed.live_since), (VerificationPhase::Passed, Some(stamp(minutes(12)))), "{:?}", passed.message);
+    }
+
+    #[tokio::test]
+    async fn a_slow_start_has_until_the_deadline() {
+        for crashed in [None, Some(at(770))] {
+            let verdict = async |until: i64| {
+                let pod = |minute: i64| {
+                    let ended = crashed.filter(|_| minute > 12);
+                    PodState { ready: minute >= 25, restarts: i32::from(ended.is_some()), ended, ..PodState::running(NEW_POD, at(30)) }
+                };
+                replay(recorded(vec![user(1000)]), until, |minute| cluster_with(&hardened(), Some(pod(minute)), Vec::new(), "started")).await
+            };
+            let waiting = verdict(20).await;
+            assert_eq!(waiting.phase, VerificationPhase::Running, "{}", message(&waiting));
+            let passed = verdict(40).await;
+            assert_eq!((passed.phase, passed.live_since), (VerificationPhase::Passed, Some(stamp(minutes(25)))), "{:?}", passed.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crash_after_the_soak_time_with_another_possible_cause_is_inconclusive_at_the_deadline() {
+        let proxy = json!({"name": "proxy", "image": "proxy", "imageID": "", "ready": false, "restartCount": 0, "state": {"waiting": {"reason": "ImagePullBackOff"}}});
+        let known = || recorded(vec![user(1000)]);
+        let cases = [
+            (known(), searxng_pod(1000, "searxng:2"), None, format!("but other changes reached {SEARXNG} too (/containers/app/image)")),
+            (Baseline { before: false, ..known() }, hardened(), None, format!("but {NO_BASELINE}")),
+            (known(), hardened(), Some(proxy), "proxy: ImagePullBackOff; 1/1 updated, 0 ready, 0 available".into()),
+        ];
+        for (baseline, template, beside, reason) in cases {
+            let looping = |minute: i64| {
+                let mut objects = cluster_with(&template, Some(crash_loop(minute, &CRASHES)), Vec::new(), "started");
+                objects[3].1["status"]["containerStatuses"].as_array_mut().unwrap().extend(beside.clone());
+                objects[2].1["items"] = json!([objects[3].1.clone()]);
+                objects
+            };
+            let waiting = replay(baseline.clone(), 30, looping).await;
+            assert_eq!(waiting.phase, VerificationPhase::Running, "{}", message(&waiting));
+            let verdict = replay(baseline, 31, looping).await;
+            assert_eq!(verdict.phase, VerificationPhase::Inconclusive, "{}", message(&verdict));
+            assert!(message(&verdict).ends_with(&reason), "{}", message(&verdict));
+        }
+    }
+
+    #[test]
+    fn only_the_second_crash_of_a_container_that_is_not_ready_counts() {
+        let crashed = |restarts: i32, ready: bool, state: Value| {
+            let container = json!({"name": "app", "image": "searxng", "imageID": "", "ready": ready, "restartCount": restarts, "state": state, "lastState": {"terminated": {"exitCode": 1, "finishedAt": stamp(at(680))}}});
+            let starting = json!({"name": "metrics", "image": "metrics", "imageID": "", "ready": false, "restartCount": 0, "state": {"running": {}}});
+            crashed_again(&serde_json::from_value(json!({"apiVersion": "v1", "kind": "Pod", "metadata": {}, "status": {"containerStatuses": [container, starting]}})).unwrap())
+        };
+        let waiting = |reason: &str| json!({"waiting": {"reason": reason}});
+        let running = || json!({"running": {}});
+        assert_eq!(crashed(1, false, waiting("CrashLoopBackOff")), Some(at(680)));
+        assert_eq!(crashed(2, false, running()), Some(at(680)));
+        assert_eq!(crashed(1, false, running()), None);
+        assert_eq!(crashed(0, false, waiting("ContainerCreating")), None);
+        assert_eq!(crashed(2, true, running()), None);
+    }
+
+    #[test]
+    fn a_late_crash_counts_only_in_a_pod_that_waits_for_no_image_of_another_change() {
+        for (failing, phase) in [(true, VerificationPhase::Failed), (false, VerificationPhase::Running)] {
+            let beside = || PodFacts { failing, crashed: Some(at(680)), ..failing_pod("searxng-node-5", "CrashLoopBackOff") };
+            let pods = || applied(vec![rollout(&[], vec![failing_pod(NEW_POD, "starting"), beside()])]);
+            let first = judge(&started(baseline()), pods(), &spec(), minutes(1));
+            let late = judge(&first, pods(), &spec(), minutes(12));
+            assert_eq!((first.phase, late.phase), (VerificationPhase::Running, phase), "{}", message(&late));
         }
     }
 
