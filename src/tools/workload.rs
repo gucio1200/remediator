@@ -19,7 +19,6 @@ const STRATEGIES: [&str; 2] = ["/spec/strategy", "/spec/updateStrategy"];
 const UPDATED: [&str; 2] = ["/status/updatedNumberScheduled", "/status/updatedReplicas"];
 const READY: [&str; 2] = ["/status/numberReady", "/status/readyReplicas"];
 const AVAILABLE: [&str; 2] = ["/status/numberAvailable", "/status/availableReplicas"];
-const PER_NODE: [&str; 4] = ["/status/currentNumberScheduled", "/status/updatedNumberScheduled", "/status/numberReady", "/status/numberAvailable"];
 
 pub struct Builtin {
     pub kind: &'static str,
@@ -125,7 +124,7 @@ impl<'a> View<'a> {
     pub fn replicas(&self) -> i64 {
         let owner = at(self.object, &self.path[..self.path.len().saturating_sub(2)]);
         let wanted = ["replicas", "parallelism"].iter().find_map(|field| whole(owner?.get(field)?));
-        self.first(&["/status/desiredNumberScheduled"]).or(wanted).unwrap_or_else(|| i64::from(self.first(&PER_NODE).is_none()))
+        self.first(&["/status/desiredNumberScheduled"]).or(wanted).unwrap_or(1)
     }
 
     pub fn claims(&self) -> Vec<String> {
@@ -255,4 +254,235 @@ async fn resource(client: &Client, reference: &WorkloadRef) -> kube::Result<Opti
 
 fn full_name(resource: &ApiResource) -> String {
     if resource.group.is_empty() { resource.plural.clone() } else { format!("{}.{}", resource.plural, resource.group) }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+    use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
+    use k8s_openapi::api::batch::v1::{CronJob, Job};
+    use k8s_openapi::api::core::v1::{Pod, ReplicationController};
+    use serde_json::json;
+
+    use super::*;
+    use crate::modules::sources::kubescape::tests::storage;
+
+    const GROUP: &str = "/apis/example.com/v1";
+
+    fn pod() -> Value {
+        json!({"containers": [{"name": "app", "image": "example/app:1"}]})
+    }
+
+    fn object(api_version: &str, kind: &str, spec: Value, status: Value) -> Value {
+        json!({"apiVersion": api_version, "kind": kind, "metadata": {"name": "web", "namespace": "shop", "generation": 2, "uid": "c0ffee"}, "spec": spec, "status": status})
+    }
+
+    fn verdict(object: &Value) -> Result<(bool, String), String> {
+        let progress = View::of(object).expect("a pod template").progress();
+        progress.map(|progress| progress.verdict()).map_err(|reason| reason.to_string())
+    }
+
+    fn refused(code: u16, reason: &str) -> Value {
+        json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure", "message": reason, "reason": reason, "code": code})
+    }
+
+    #[test]
+    fn a_pod_template_is_found_by_structure() {
+        let cases = [
+            ("apps/v1", "Deployment", json!({"template": {"spec": pod()}}), Some("spec.template.spec")),
+            ("batch/v1", "CronJob", json!({"jobTemplate": {"spec": {"template": {"spec": pod()}}}}), Some("spec.jobTemplate.spec.template.spec")),
+            ("v1", "Pod", pod(), Some("spec")),
+            ("example.com/v1", "Runner", json!({"template": {"spec": pod()}}), Some("spec.template.spec")),
+            ("example.com/v1", "Nightly", json!({"jobTemplate": {"spec": {"template": {"spec": pod()}}}}), Some("spec.jobTemplate.spec.template.spec")),
+            ("example.com/v1", "Database", pod(), None),
+            ("example.com/v1", "Pod", pod(), None),
+            ("example.com/v1", "Fleet", json!({"template": {"spec": {"project": "web"}}}), None),
+            ("example.com/v1", "Database", json!({"containers": [{"name": "app"}], "template": {"spec": {"containers": []}}}), None),
+            ("v1", "ConfigMap", Value::Null, None),
+        ];
+        for (api_version, kind, spec, path) in cases {
+            let object = object(api_version, kind, spec, json!({}));
+            let found = View::of(&object).map(|view| (view.path.join("."), view.pod.clone()));
+            assert_eq!(found, path.map(|path| (path.to_string(), pod())), "{api_version} {kind}");
+        }
+    }
+
+    #[test]
+    fn a_patch_body_needs_only_the_path_to_its_pod() {
+        let settings = json!({"automountServiceAccountToken": false});
+        let cases = [
+            ("apps/v1", "Deployment", json!({"template": {"spec": settings}}), Some("spec.template.spec")),
+            ("batch/v1", "CronJob", json!({"jobTemplate": {"spec": {"template": {"spec": settings}}}}), Some("spec.jobTemplate.spec.template.spec")),
+            ("v1", "Pod", settings.clone(), Some("spec")),
+            ("example.com/v1", "Database", settings.clone(), None),
+        ];
+        for (api_version, kind, spec, path) in cases {
+            let body = object(api_version, kind, spec, Value::Null);
+            assert_eq!(pod_path(&body).map(|path| path.join(".")).as_deref(), path, "{api_version} {kind}");
+            assert!(View::of(&body).is_none(), "{api_version} {kind}");
+        }
+    }
+
+    #[test]
+    fn dotted_keys_split_behind_the_pod_spec() {
+        let cases = [
+            ("spec.jobTemplate.spec.template.spec.containers[0].image", Some(("spec.jobTemplate.spec.template.spec", "containers[0].image"))),
+            ("spec.template.spec.hostPID", Some(("spec.template.spec", "hostPID"))),
+            ("spec.template.spec", Some(("spec.template.spec", ""))),
+            ("spec.hostPID", Some(("spec", "hostPID"))),
+            ("spec.template.special.hostPID", Some(("spec", "template.special.hostPID"))),
+            ("special.hostPID", None),
+            ("metadata.name", None),
+        ];
+        for (key, parts) in cases {
+            assert_eq!(split_pod_key(key), parts, "{key}");
+        }
+    }
+
+    #[test]
+    fn labels_and_annotations_belong_to_the_pods() {
+        let template = json!({"metadata": {"labels": {"app": "web"}, "annotations": {"checksum": "1a"}}, "spec": pod()});
+        let labelled = |api_version: &str, kind: &str, spec: Value| {
+            let mut object = object(api_version, kind, spec, Value::Null);
+            object["metadata"]["labels"] = json!({"own": "yes"});
+            object
+        };
+        let found = |object: Value| View::of(&object).map(|view| (view.labels(), view.annotations())).unwrap();
+        let entries = |key: &str, value: &str| BTreeMap::from([(key.to_string(), value.to_string())]);
+        assert_eq!(found(labelled("apps/v1", "Deployment", json!({"template": template}))), (entries("app", "web"), entries("checksum", "1a")));
+        assert_eq!(found(labelled("batch/v1", "CronJob", json!({"jobTemplate": {"spec": {"template": template}}}))), (entries("app", "web"), entries("checksum", "1a")));
+        assert_eq!(found(labelled("v1", "Pod", pod())), (entries("own", "yes"), BTreeMap::new()));
+        assert_eq!(found(labelled("apps/v1", "Deployment", json!({"template": {"spec": pod()}}))), (BTreeMap::new(), BTreeMap::new()));
+    }
+
+    #[test]
+    fn missing_counts_are_zero_and_never_finish_a_rollout_early() {
+        let replicas = json!({"replicas": 2, "template": {"spec": pod()}});
+        let nodes = json!({"template": {"spec": pod()}});
+        let cases = [
+            ("Deployment", &replicas, json!({}), (false, "generation 2 is not observed yet")),
+            ("Deployment", &replicas, json!({"observedGeneration": 1, "updatedReplicas": 2, "readyReplicas": 2, "availableReplicas": 2}), (false, "generation 2 is not observed yet")),
+            ("Deployment", &replicas, json!({"observedGeneration": 2}), (false, "0/2 updated, 0 ready, 0 available")),
+            ("Deployment", &replicas, json!({"observedGeneration": 2, "updatedReplicas": 2, "readyReplicas": 2}), (false, "2/2 updated, 2 ready, 0 available")),
+            ("StatefulSet", &replicas, json!({"observedGeneration": 2, "updatedReplicas": 2, "readyReplicas": 2, "availableReplicas": 2}), (true, "2/2 updated, 2 ready, 2 available")),
+            ("StatefulSet", &nodes, json!({"observedGeneration": 2, "readyReplicas": 1, "availableReplicas": 1}), (false, "0/1 updated, 1 ready, 1 available")),
+            ("DaemonSet", &nodes, json!({}), (false, "generation 2 is not observed yet")),
+            ("DaemonSet", &nodes, json!({"observedGeneration": 2, "desiredNumberScheduled": 3, "numberReady": 3}), (false, "0/3 updated, 3 ready, 0 available")),
+            ("DaemonSet", &nodes, json!({"observedGeneration": 2, "desiredNumberScheduled": 0, "numberReady": 0}), (true, "0/0 updated, 0 ready, 0 available")),
+        ];
+        for (kind, spec, status, (done, text)) in cases {
+            assert_eq!(verdict(&object("apps/v1", kind, spec.clone(), status.clone())), Ok((done, text.to_string())), "{kind} {status}");
+        }
+    }
+
+    #[test]
+    fn other_kinds_are_followed_when_their_status_says_enough() {
+        let rolling = json!({"replicas": 2, "strategy": {}, "template": {"spec": pod()}});
+        let plain = json!({"replicas": 2, "template": {"spec": pod()}});
+        let counts = |observed: Value| json!({"observedGeneration": observed, "updatedReplicas": 2, "readyReplicas": 2, "availableReplicas": 2});
+        let unfollowed = Err("it has no update strategy and no count of updated pods".to_string());
+        let undated = Err("its status does not say which generation is rolled out".to_string());
+        let done = Ok((true, "2/2 updated, 2 ready, 2 available".to_string()));
+        let cases = [
+            ("example.com/v1", "Runner", &rolling, counts(json!(2)), &done),
+            ("example.com/v1", "Runner", &plain, counts(json!("2")), &done),
+            ("example.com/v1", "Runner", &rolling, json!({"observedGeneration": 2}), &Ok((false, "0/2 updated, 0 ready, 0 available".to_string()))),
+            ("example.com/v1", "Runner", &rolling, json!({}), &undated),
+            ("example.com/v1", "Runner", &plain, counts(json!("7c4b5d6f9")), &undated),
+            ("example.com/v1", "Deployment", &plain, json!({"observedGeneration": 2}), &unfollowed),
+            ("apps/v1", "ReplicaSet", &plain, json!({"observedGeneration": 2, "readyReplicas": 2, "availableReplicas": 2}), &unfollowed),
+        ];
+        for (api_version, kind, spec, status, expected) in cases {
+            assert_eq!(&verdict(&object(api_version, kind, spec.clone(), status.clone())), expected, "{api_version} {kind} {status}");
+        }
+    }
+
+    #[test]
+    fn a_schedule_needs_a_job_template() {
+        let template = json!({"spec": {"parallelism": 3, "template": {"spec": pod()}}});
+        let schedule = |spec: Value| {
+            let object = object("batch/v1", "CronJob", spec, Value::Null);
+            View::of(&object).map(|view| (view.schedule(), view.replicas())).unwrap()
+        };
+        let nightly = |suspended: bool| Some(Schedule { schedule: "@daily".into(), suspended, uid: "c0ffee".into() });
+        assert_eq!(schedule(json!({"schedule": "@daily", "jobTemplate": template})), (nightly(false), 3));
+        assert_eq!(schedule(json!({"schedule": "@daily", "suspend": true, "jobTemplate": {"spec": {"template": {"spec": pod()}}}})), (nightly(true), 1));
+        assert_eq!(schedule(json!({"schedule": "@daily", "template": {"spec": pod()}})), (None, 1));
+    }
+
+    #[test]
+    fn plain_selectors_select_by_label() {
+        let selector = |spec: Value| {
+            let object = object("v1", "ReplicationController", spec, Value::Null);
+            View::of(&object).map(|view| view.selector()).unwrap()
+        };
+        let template = json!({"spec": pod()});
+        let labels = LabelSelector { match_labels: Some(BTreeMap::from([("app".to_string(), "web".to_string())])), ..LabelSelector::default() };
+        assert_eq!(selector(json!({"selector": {"app": "web"}, "template": template})), labels);
+        assert_eq!(selector(json!({"selector": {"matchLabels": {"app": "web"}}, "template": template})), labels);
+        assert_eq!(selector(json!({"template": template})).match_labels, Some(BTreeMap::new()));
+    }
+
+    #[test]
+    fn the_table_matches_the_types_of_the_api() {
+        let typed = [
+            ApiResource::erase::<Deployment>(&()),
+            ApiResource::erase::<StatefulSet>(&()),
+            ApiResource::erase::<DaemonSet>(&()),
+            ApiResource::erase::<ReplicaSet>(&()),
+            ApiResource::erase::<Job>(&()),
+            ApiResource::erase::<CronJob>(&()),
+            ApiResource::erase::<Pod>(&()),
+            ApiResource::erase::<ReplicationController>(&()),
+        ];
+        let table = BUILTIN.iter().map(|known| {
+            let version = known.api_version.rsplit('/').next().unwrap_or_default();
+            ApiResource::from_gvk(&GroupVersion::gv(known.group(), version).with_kind(known.kind))
+        });
+        assert_eq!(table.collect::<Vec<_>>(), typed);
+    }
+
+    #[tokio::test]
+    async fn live_objects_are_read_as_the_cluster_serves_them() {
+        let served = |name: &str, kind: &str, namespaced: bool| json!({"name": name, "singularName": "", "namespaced": namespaced, "kind": kind, "verbs": ["get", "list"]});
+        let resources = [served("runnerpool", "Runner", true), served("runnerpool/status", "Runner", true), served("vaults", "Vault", true), served("fleets", "Fleet", false)];
+        let runner = json!({"apiVersion": "example.com/v1", "kind": "Runner", "metadata": {"name": "web", "namespace": "shop"}, "spec": {"template": {"spec": pod()}}});
+        let deployment = json!({"metadata": {"name": "web", "namespace": "shop"}, "spec": {"template": {"spec": pod()}}});
+        let objects = || {
+            let list = json!({"kind": "APIResourceList", "apiVersion": "v1", "groupVersion": "example.com/v1", "resources": resources});
+            [
+                (GROUP.to_string(), StatusCode::OK, list),
+                (format!("{GROUP}/namespaces/shop/runnerpool/web"), StatusCode::OK, runner.clone()),
+                (format!("{GROUP}/namespaces/shop/vaults/web"), StatusCode::FORBIDDEN, refused(403, "Forbidden")),
+                ("/apis/apps/v1/namespaces/shop/deployments/web".to_string(), StatusCode::OK, deployment.clone()),
+                ("/apis/apps/v1/namespaces/shop/daemonsets/web".to_string(), StatusCode::FORBIDDEN, refused(403, "Forbidden")),
+                ("/apis/locked.example.com/v1".to_string(), StatusCode::FORBIDDEN, refused(403, "Forbidden")),
+                ("/apis/broken.example.com/v1".to_string(), StatusCode::INTERNAL_SERVER_ERROR, refused(500, "InternalError")),
+            ]
+        };
+        let read = async |api_version: &str, kind: &str, name: &str| {
+            let stored = objects();
+            let (client, requests) = storage(stored.iter().map(|(path, status, body)| (path.as_str(), *status, body.clone())).collect()).await;
+            let reference = WorkloadRef { api_version: api_version.into(), kind: kind.into(), namespace: "shop".into(), name: name.into(), container: None };
+            let found = live(&client, &reference).await.map_err(|error| format!("{error:#}"));
+            (found, requests.lock().unwrap().len())
+        };
+        let absent = |kind: &str, api_version: &str| Ok(Live::Unreadable(format!("the cluster offers the operator no namespaced {kind} in API version {api_version:?}")));
+        assert_eq!(read("example.com/v1", "runner", "web").await, (Ok(Live::Found(runner.clone())), 2));
+        assert_eq!(read("example.com/v1", "Runner", "api").await, (Ok(Live::Missing), 2));
+        assert_eq!(read("example.com/v1", "Vault", "web").await, (Ok(Live::Unreadable("the operator may not get vaults.example.com".into())), 2));
+        for (api_version, kind) in [("example.com/v1", "Fleet"), ("example.com/v1", "Database"), ("other.example.com/v1", "Runner"), ("locked.example.com/v1", "Runner")] {
+            assert_eq!(read(api_version, kind, "web").await, (absent(kind, api_version), 1));
+        }
+        assert_eq!(read("", "Runner", "web").await, (absent("Runner", ""), 0));
+        for api_version in ["apps/v1", ""] {
+            let (found, requests) = read(api_version, "Deployment", "web").await;
+            let Ok(Live::Found(object)) = found else { panic!("{found:?}") };
+            assert_eq!((&object["apiVersion"], &object["kind"], requests), (&json!("apps/v1"), &json!("Deployment"), 1));
+        }
+        assert_eq!(read("apps/v1", "Deployment", "api").await, (Ok(Live::Missing), 1));
+        assert_eq!(read("apps/v1", "DaemonSet", "web").await.0, Ok(Live::Unreadable("the operator may not get daemonsets.apps".into())));
+        let (broken, _) = read("broken.example.com/v1", "Runner", "web").await;
+        assert!(broken.as_ref().is_err_and(|error| error.starts_with("reading Runner shop/web: ")), "{broken:?}");
+    }
 }
