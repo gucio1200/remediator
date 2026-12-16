@@ -25,16 +25,13 @@ const PLATFORM: &str = "flux";
 const KUSTOMIZE_LABELS: (&str, &str) = ("kustomize.toolkit.fluxcd.io/name", "kustomize.toolkit.fluxcd.io/namespace");
 const HELM_LABELS: (&str, &str) = ("helm.toolkit.fluxcd.io/name", "helm.toolkit.fluxcd.io/namespace");
 const HELM_ANNOTATIONS: (&str, &str) = ("meta.helm.sh/release-name", "meta.helm.sh/release-namespace");
-const CONTROLLER_LABEL: &str = "app.kubernetes.io/controller";
-const CHART_LABEL: &str = "helm.sh/chart";
-const APP_TEMPLATE: &str = "app-template";
 const HELM_RELEASE_API: &str = "helm.toolkit.fluxcd.io/v2";
 const KUSTOMIZATION_API: &str = "kustomize.toolkit.fluxcd.io/v1";
 const ORIGIN_REVISION: &str = "/status/artifact/metadata/org.opencontainers.image.revision";
 const KUSTOMIZATION_FILES: [&str; 2] = ["kustomization.yaml", "kustomization.yml"];
 const WAITING_REASONS: [&str; 3] = ["Progressing", "ProgressingWithRetry", "DependencyNotReady"];
+const IMAGE_FIELDS: [&str; 4] = ["/digest", "/tag", "/repository", ""];
 const MESSAGE_LIMIT: usize = 300;
-const NAME_LIMIT: usize = 63;
 
 pub type Labels = BTreeMap<String, String>;
 pub type Defaults = HashMap<ChartRef, Option<ChartDefaults>>;
@@ -67,7 +64,7 @@ impl Platform for Flux {
             let labels = meta.labels.unwrap_or_default();
             let annotations = meta.annotations.unwrap_or_default();
             let found = if let Some(release) = releases.owner(&ctx.client, &labels, &annotations).await? {
-                helm_locations(ctx, snapshot, &release, workload, &labels, image.as_ref(), &mut defaults).await?
+                helm_locations(ctx, snapshot, &release, image.as_ref(), &mut defaults).await?
             } else if let Some(kustomization) = owner_key(&labels, KUSTOMIZE_LABELS) {
                 let directory = kustomization_directory(ctx, &kustomization).await?;
                 let owner = kustomization.reference(KUSTOMIZATION_API, "Kustomization");
@@ -382,6 +379,7 @@ pub struct Source {
 pub struct Release {
     pub platform: &'static str,
     pub name: String,
+    pub namespace: String,
     pub owner: ObjectRef,
     pub chart: Option<ChartRef>,
     pub sources: Vec<Source>,
@@ -414,11 +412,6 @@ impl Release {
         }
         locations
     }
-
-    fn app_template(&self, labels: &Labels) -> bool {
-        self.chart.as_ref().is_some_and(|chart| chart.name == APP_TEMPLATE)
-            || labels.get(CHART_LABEL).is_some_and(|chart| chart.starts_with(&format!("{APP_TEMPLATE}-")))
-    }
 }
 
 fn merge(base: &mut Value, overlay: &Value) {
@@ -431,12 +424,11 @@ fn merge(base: &mut Value, overlay: &Value) {
     *base = overlay.clone();
 }
 
-pub async fn release_locations(release: &Release, workload: &WorkloadRef, labels: &Labels, image: Option<&ImageRef>, defaults: &mut Defaults) -> Vec<Location> {
-    if release.app_template(labels) {
-        return app_template_locations(release, workload, labels, image);
-    }
+pub async fn release_locations(release: &Release, image: Option<&ImageRef>, defaults: &mut Defaults) -> Vec<Location> {
     let Some(image) = image else {
-        return vec![release.location(LocationForm::HelmValues, &release.fallback, None)];
+        let mut locations = vec![release.location(LocationForm::HelmValues, &release.fallback, None)];
+        extend_unique(&mut locations, release.source_locations());
+        return locations;
     };
     let configured = configured_locations(release, image);
     if !configured.is_empty() {
@@ -458,185 +450,16 @@ pub async fn release_locations(release: &Release, workload: &WorkloadRef, labels
     let Some(loaded) = defaults.get(chart).and_then(Option::as_ref) else {
         return Vec::new();
     };
-    default_locations(release, loaded.image_paths(&release.merged(), &release.name, &workload.namespace, image).await)
+    default_locations(release, loaded.image_paths(&release.merged(), &release.name, &release.namespace, image).await)
 }
 
 fn configured_locations(release: &Release, image: &ImageRef) -> Vec<Location> {
-    release
-        .sources
-        .iter()
-        .rev()
-        .map(|source| {
-            render::image_paths(&source.values, image)
-                .into_iter()
-                .map(|path| release.location(LocationForm::HelmValues, &source.path, Some(path.key)))
-                .collect::<Vec<_>>()
-        })
-        .find(|found| !found.is_empty())
-        .unwrap_or_default()
+    let defining = |pointer: &str| IMAGE_FIELDS.iter().find_map(|field| release.defining(&format!("{pointer}{field}"))).unwrap_or(&release.fallback);
+    render::image_paths(&release.merged(), image).into_iter().map(|path| release.location(LocationForm::HelmValues, defining(&path.pointer), Some(path.key))).collect()
 }
 
 fn default_locations(release: &Release, paths: Vec<ValuesPath>) -> Vec<Location> {
     paths.into_iter().map(|path| release.location(LocationForm::ChartDefault, &release.overrides, Some(path.key))).collect()
-}
-
-struct Container {
-    section: &'static str,
-    key: String,
-    name: String,
-    image: Option<ImageRef>,
-}
-
-fn app_template_locations(release: &Release, workload: &WorkloadRef, labels: &Labels, image: Option<&ImageRef>) -> Vec<Location> {
-    let merged = release.merged();
-    let Some(controller) = controller_of(&merged, &release.name, workload, labels) else {
-        if workload.container.is_none() && image.is_none() {
-            return vec![release.location(LocationForm::HelmValues, &release.fallback, None)];
-        }
-        return Vec::new();
-    };
-    let base = vec!["controllers".to_string(), controller.clone()];
-    let wanted = |container: &Container| match (&workload.container, image) {
-        (Some(name), _) => container.name == *name,
-        (None, Some(image)) => container.image.as_ref().is_some_and(|found| found.name() == image.name()),
-        (None, None) => false,
-    };
-    if workload.container.is_none() && image.is_none() {
-        let path = release.defining(&pointer(&base)).unwrap_or(&release.fallback);
-        return vec![release.location(LocationForm::HelmValues, path, Some(dotted(&base)))];
-    }
-    containers_of(&merged, &controller)
-        .into_iter()
-        .filter(wanted)
-        .map(|container| {
-            let steps = [base.clone(), vec![container.section.to_string(), container.key.clone()]].concat();
-            let image_steps = [steps.clone(), vec!["image".to_string()]].concat();
-            let path = release.defining(&pointer(&image_steps)).or_else(|| release.defining(&pointer(&steps))).unwrap_or(&release.fallback);
-            release.location(LocationForm::HelmValues, path, Some(dotted(&steps)))
-        })
-        .collect()
-}
-
-fn containers_of(merged: &Value, controller: &str) -> Vec<Container> {
-    let mut found = Vec::new();
-    for section in ["containers", "initContainers"] {
-        let Some(map) = merged.pointer(&pointer(&["controllers", controller, section])).and_then(Value::as_object) else {
-            continue;
-        };
-        for (key, values) in map {
-            if !values.is_object() || !enabled(values) {
-                continue;
-            }
-            let name = text(values, "/nameOverride").filter(|name| !name.is_empty()).unwrap_or(key).to_string();
-            found.push(Container { section, key: key.clone(), name, image: values.get("image").and_then(image_of) });
-        }
-    }
-    found
-}
-
-fn image_of(image: &Value) -> Option<ImageRef> {
-    if let Some(reference) = image.as_str() {
-        return ImageRef::parse(reference);
-    }
-    let repository = text(image, "/repository")?;
-    let registry = text(image, "/registry").unwrap_or_default().trim_end_matches('/');
-    if registry.is_empty() || repository.starts_with(&format!("{registry}/")) {
-        ImageRef::parse(repository)
-    } else {
-        ImageRef::parse(&format!("{registry}/{repository}"))
-    }
-}
-
-fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(flag)) => *flag,
-        Some(Value::Number(number)) => number.as_f64().is_some_and(|number| number != 0.0),
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(Value::Array(items)) => !items.is_empty(),
-        Some(Value::Object(map)) => !map.is_empty(),
-    }
-}
-
-fn enabled(values: &Value) -> bool {
-    values.get("enabled").is_none_or(|flag| truthy(Some(flag)))
-}
-
-fn controller_kind(values: &Value) -> &'static str {
-    match text(values, "/type").unwrap_or("deployment") {
-        "statefulset" => "StatefulSet",
-        "daemonset" => "DaemonSet",
-        "cronjob" => "CronJob",
-        "job" => "Job",
-        _ => "Deployment",
-    }
-}
-
-fn shorten_name(name: &str) -> String {
-    let truncated: String = name.chars().take(NAME_LIMIT).collect();
-    truncated.strip_suffix('-').map(String::from).unwrap_or(truncated)
-}
-
-fn fullname(merged: &Value, release: &str) -> String {
-    let setting = |pointer: &str| text(merged, pointer).filter(|value| !value.is_empty());
-    let name = shorten_name(setting("/global/nameOverride").unwrap_or(release));
-    let full = match setting("/global/fullnameOverride").or_else(|| setting("/fullnameOverride")) {
-        Some(full) => full.to_string(),
-        None if release.contains(&name) => release.to_string(),
-        None => format!("{release}-{name}"),
-    };
-    shorten_name(&full)
-}
-
-fn resource_name(fullname: &str, key: &str, values: &Value, count: usize, always: bool) -> Option<String> {
-    let setting = |name: &str| text(values, &format!("/{name}")).filter(|value| !value.is_empty());
-    let templated = |value: &str| value.contains("{{");
-    if let Some(forced) = setting("forceRename") {
-        return (!templated(forced)).then(|| forced.to_lowercase());
-    }
-    let mut name = fullname.to_string();
-    if let Some(prefix) = setting("prefix") {
-        if templated(prefix) {
-            return None;
-        }
-        if prefix != name {
-            name = format!("{prefix}-{name}");
-        }
-    }
-    if (count > 1 || always) && !name.ends_with(&format!("-{key}")) && key != name {
-        name = format!("{name}-{key}");
-    }
-    if let Some(suffix) = setting("suffix") {
-        if templated(suffix) {
-            return None;
-        }
-        if !name.ends_with(&format!("-{suffix}")) {
-            name = format!("{name}-{suffix}");
-        }
-    }
-    Some(name.to_lowercase())
-}
-
-fn controller_of(merged: &Value, release: &str, workload: &WorkloadRef, labels: &Labels) -> Option<String> {
-    let controllers: Vec<(&String, &Value)> = merged
-        .get("controllers")
-        .and_then(Value::as_object)
-        .map(|map| map.iter().filter(|(_, values)| values.is_object() && enabled(values)).collect())
-        .unwrap_or_default();
-    if let Some(key) = labels.get(CONTROLLER_LABEL)
-        && controllers.iter().any(|(name, _)| *name == key)
-    {
-        return Some(key.clone());
-    }
-    let fullname = fullname(merged, release);
-    let always = truthy(merged.pointer("/global/alwaysAppendIdentifierToResourceName"));
-    controllers
-        .iter()
-        .find(|(key, values)| {
-            controller_kind(values).eq_ignore_ascii_case(&workload.kind)
-                && resource_name(&fullname, key, values, controllers.len(), always).as_deref() == Some(workload.name.as_str())
-        })
-        .map(|(key, _)| (*key).clone())
 }
 
 fn pod_spec(kind: &str) -> &'static [&'static str] {
@@ -798,7 +621,8 @@ pub fn flux_release(files: &Files, directory: Option<&str>, live: &Value) -> Opt
     }
     let fallback = sources.last().map_or_else(|| path.clone(), |source| source.path.clone());
     let owner = Key::new(namespace, name).reference(HELM_RELEASE_API, "HelmRelease");
-    Some(FluxRelease { release: Release { platform: PLATFORM, name: release_name, owner, chart, sources, fallback, overrides: path }, chart_source })
+    let namespace = release_namespace(live);
+    Some(FluxRelease { release: Release { platform: PLATFORM, name: release_name, namespace, owner, chart, sources, fallback, overrides: path }, chart_source })
 }
 
 async fn live_chart_with(client: &kube::Client, source: &ChartSource) -> Option<ChartRef> {
@@ -812,26 +636,17 @@ async fn live_chart_with(client: &kube::Client, source: &ChartSource) -> Option<
     }
 }
 
-async fn helm_locations(
-    ctx: &Context,
-    snapshot: &Snapshot,
-    key: &Key,
-    workload: &WorkloadRef,
-    labels: &Labels,
-    image: Option<&ImageRef>,
-    defaults: &mut Defaults,
-) -> Result<Vec<Location>> {
+async fn helm_locations(ctx: &Context, snapshot: &Snapshot, key: &Key, image: Option<&ImageRef>, defaults: &mut Defaults) -> Result<Vec<Location>> {
     let Some(resolved) = resolve(&ctx.client, &snapshot.files, key).await? else {
         return Ok(Vec::new());
     };
-    Ok(release_locations(&resolved.found.release, workload, labels, image, defaults).await)
+    Ok(release_locations(&resolved.found.release, image, defaults).await)
 }
 
 pub struct Resolved {
     pub live: Value,
     pub directory: Option<String>,
     pub found: FluxRelease,
-    pub namespace: String,
 }
 
 impl Resolved {
@@ -853,7 +668,7 @@ pub fn git_document(files: &Files, release: &Release) -> Option<Value> {
     find_document(files, Some(parent(&release.overrides)), "HelmRelease", &release.owner.name, namespace).map(|(_, document)| document)
 }
 
-pub fn release_namespace(live: &Value) -> String {
+fn release_namespace(live: &Value) -> String {
     ["/status/history/0/namespace", "/spec/targetNamespace", "/metadata/namespace"]
         .iter()
         .find_map(|pointer| text(live, pointer).filter(|namespace| !namespace.is_empty()))
@@ -877,8 +692,7 @@ pub async fn resolve(client: &kube::Client, files: &Files, key: &Key) -> Result<
     {
         found.release.chart = live_chart_with(client, source).await;
     }
-    let namespace = release_namespace(&live);
-    Ok(Some(Resolved { live, directory, found, namespace }))
+    Ok(Some(Resolved { live, directory, found }))
 }
 
 pub struct Wanted {
@@ -1337,59 +1151,88 @@ spec:
         assert!(elsewhere.release.chart.is_none() && elsewhere.chart_source.is_none());
     }
 
-    #[test]
-    fn app_template_containers_resolve_to_their_values() {
-        let release = kodi();
-        let workload_labels = labels(&[(CONTROLLER_LABEL, "kodi-mcp"), (CHART_LABEL, "app-template-5.3.0_0e13b1456564")]);
-        let target = image("mcr.microsoft.com/dotnet/runtime-deps");
-        let found = app_template_locations(&release, &workload("Deployment", "ai", "kodi-mcp", None), &workload_labels, Some(&target));
-        let helmrelease = format!("{APP}/helmrelease.yaml");
-        assert_eq!(values_paths(&found), [(helmrelease.as_str(), "controllers.kodi-mcp.containers.app")]);
-        assert_eq!(found[0].form, LocationForm::HelmValues);
-        assert_eq!(found[0].chart.as_ref().map(|chart| chart.name.as_str()), Some("app-template"));
-        let init = app_template_locations(&release, &workload("Deployment", "ai", "kodi-mcp", None), &Labels::new(), Some(&image("alpine")));
-        assert_eq!(values_paths(&init), [(helmrelease.as_str(), "controllers.kodi-mcp.initContainers.download")]);
-        let renamed = app_template_locations(&release, &workload("Deployment", "ai", "kodi-mcp", Some("exporter")), &Labels::new(), Some(&target));
-        assert_eq!(values_paths(&renamed), [(helmrelease.as_str(), "controllers.kodi-mcp.containers.metrics")]);
-        let posture = app_template_locations(&release, &workload("Deployment", "ai", "kodi-mcp", None), &Labels::new(), None);
-        assert_eq!(values_paths(&posture), [(helmrelease.as_str(), "controllers.kodi-mcp")]);
-        assert!(app_template_locations(&release, &workload("Deployment", "ai", "kodi-mcp", None), &Labels::new(), Some(&image("ghcr.io/example/unused"))).is_empty());
-        assert!(app_template_locations(&release, &workload("StatefulSet", "ai", "kodi-mcp-dragonfly", None), &Labels::new(), Some(&target)).is_empty());
-        assert!(app_template_locations(&release, &workload("StatefulSet", "ai", "kodi-mcp", None), &Labels::new(), Some(&target)).is_empty());
+    fn charted(name: &str) -> Files {
+        let release = "apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: web
+spec:
+  chartRef:
+    kind: OCIRepository
+    name: web
+  values:
+    sidecars:
+      - name: proxy
+        image: ghcr.io/example/proxy:1.0.0
+    web:
+      prepare:
+        image:
+          repository: ghcr.io/example/web
+          tag: 1.0.0
+      serve:
+        image:
+          repository: ghcr.io/example/web
+          tag: 1.0.0
+";
+        let source = format!("apiVersion: source.toolkit.fluxcd.io/v1\nkind: OCIRepository\nmetadata:\n  name: web\nspec:\n  ref:\n    tag: 1.0.0\n  url: oci://registry.example.com/charts/{name}\n");
+        files(&[("k8s/web/release.yaml", release), ("k8s/web/source.yaml", &source)])
+    }
+
+    #[tokio::test]
+    async fn every_chart_finds_an_image_at_all_its_places() {
+        for chart in ["generic", "web"] {
+            let release = flux_release(&charted(chart), Some("k8s/web"), &live_release("apps", "web")).unwrap().release;
+            assert_eq!(release.chart.as_ref().map(|found| found.name.as_str()), Some(chart));
+            let cases = [
+                ("ghcr.io/example/web", vec!["web.prepare.image", "web.serve.image"]),
+                ("ghcr.io/example/proxy", vec!["sidecars[name=proxy].image"]),
+            ];
+            for (name, expected) in cases {
+                let found = release_locations(&release, Some(&image(name)), &mut Defaults::new()).await;
+                let expected: Vec<(&str, &str)> = expected.into_iter().map(|path| ("k8s/web/release.yaml", path)).collect();
+                assert_eq!(values_paths(&found), expected, "{name} in {chart}");
+                assert!(found.iter().all(|location| location.form == LocationForm::HelmValues && location.chart == release.chart), "{name} in {chart}");
+            }
+        }
+    }
+
+    fn layered(values: &[(&str, Value)]) -> Release {
+        let sources: Vec<Source> = values.iter().map(|(path, values)| Source { path: path.to_string(), values: values.clone() }).collect();
+        Release {
+            platform: PLATFORM,
+            name: "web".into(),
+            namespace: "apps".into(),
+            owner: Key::new("apps", "web").reference(HELM_RELEASE_API, "HelmRelease"),
+            chart: None,
+            fallback: sources.last().map(|source| source.path.clone()).unwrap_or_default(),
+            overrides: "release.yaml".into(),
+            sources,
+        }
     }
 
     #[test]
-    fn app_template_names_follow_the_chart_rules() {
-        let values = json!({"controllers": {
-            "immich": {"containers": {}},
-            "machine-learning": {"containers": {}},
-            "redis": {"type": "statefulset"},
-            "backup": {"type": "cronjob", "suffix": "nightly"},
-            "renamed": {"forceRename": "Custom-Name"},
-            "prefixed": {"prefix": "edge"},
-            "off": {"enabled": false},
-            "templated": {"forceRename": "{{ .Release.Name }}-x"}
-        }});
-        let find = |kind: &str, name: &str| controller_of(&values, "immich", &workload(kind, "media", name, None), &Labels::new());
-        assert_eq!(find("Deployment", "immich").as_deref(), Some("immich"));
-        assert_eq!(find("Deployment", "immich-machine-learning").as_deref(), Some("machine-learning"));
-        assert_eq!(find("StatefulSet", "immich-redis").as_deref(), Some("redis"));
-        assert_eq!(find("Deployment", "immich-redis"), None);
-        assert_eq!(find("CronJob", "immich-backup-nightly").as_deref(), Some("backup"));
-        assert_eq!(find("Deployment", "custom-name").as_deref(), Some("renamed"));
-        assert_eq!(find("Deployment", "edge-immich-prefixed").as_deref(), Some("prefixed"));
-        assert_eq!(find("Deployment", "immich-off"), None);
-        assert_eq!(find("Deployment", "immich-templated-x"), None);
-        let single = json!({"controllers": {"main": {}}, "global": {"fullnameOverride": "web"}});
-        assert_eq!(controller_of(&single, "demo", &workload("Deployment", "default", "web", None), &Labels::new()).as_deref(), Some("main"));
-        let appended = json!({"controllers": {"main": {}}, "global": {"alwaysAppendIdentifierToResourceName": true}});
-        assert_eq!(controller_of(&appended, "demo", &workload("Deployment", "default", "demo-main", None), &Labels::new()).as_deref(), Some("main"));
-        let named = json!({"controllers": {"main": {}}, "global": {"nameOverride": "api"}});
-        assert_eq!(controller_of(&named, "demo", &workload("Deployment", "default", "demo-api", None), &Labels::new()).as_deref(), Some("main"));
-        assert_eq!(controller_of(&named, "my-api", &workload("Deployment", "default", "my-api", None), &Labels::new()).as_deref(), Some("main"));
-        let labelled = labels(&[(CONTROLLER_LABEL, "redis")]);
-        assert_eq!(controller_of(&values, "immich", &workload("StatefulSet", "media", "anything", None), &labelled).as_deref(), Some("redis"));
-        assert_eq!(fullname(&json!({}), &"x".repeat(70)).len(), NAME_LIMIT);
+    fn the_file_that_pins_an_image_wins() {
+        let base = json!({"image": {"repository": "ghcr.io/example/web", "tag": "1.0.0"}});
+        let cases = [
+            (json!({"image": {"tag": "1.1.0"}}), vec![("release.yaml", "image")]),
+            (json!({"image": {"pullPolicy": "Always"}}), vec![("values.yaml", "image")]),
+            (json!({"replicas": 2}), vec![("values.yaml", "image")]),
+            (json!({"image": {"repository": "ghcr.io/example/other"}}), Vec::new()),
+            (json!({"worker": {"image": "ghcr.io/example/web:1.0.0"}}), vec![("values.yaml", "image"), ("release.yaml", "worker.image")]),
+        ];
+        for (overlay, expected) in cases {
+            let release = layered(&[("values.yaml", base.clone()), ("release.yaml", overlay.clone())]);
+            assert_eq!(values_paths(&configured_locations(&release, &image("ghcr.io/example/web"))), expected, "overlay: {overlay}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_workload_without_an_image_names_every_values_file() {
+        let release = layered(&[("common.yaml", json!({"a": 1})), ("values.yaml", json!({"b": 1}))]);
+        let found = release_locations(&release, None, &mut Defaults::new()).await;
+        assert_eq!(values_paths(&found), [("values.yaml", ""), ("common.yaml", ""), ("release.yaml", "")]);
+        let missing = release_locations(&release, Some(&image("ghcr.io/example/web")), &mut Defaults::new()).await;
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     #[test]
@@ -1796,16 +1639,10 @@ spec:
     }
 
     #[test]
-    fn chart_default_names_still_resolve_to_the_release() {
+    fn release_targets_name_their_values_files() {
         let release = kodi();
-        let defaulted = workload("Deployment", "ai", "kodi-mcp-chart-default", None);
-        let found = app_template_locations(&release, &defaulted, &Labels::new(), None);
-        let helmrelease = format!("{APP}/helmrelease.yaml");
-        assert_eq!(values_paths(&found), [(helmrelease.as_str(), "")]);
-        assert!(app_template_locations(&release, &defaulted, &Labels::new(), Some(&image("ghcr.io/example/exporter"))).is_empty());
         let sources = release.source_locations();
-        assert_eq!(sources.len(), 1);
-        assert_eq!(sources[0].path, helmrelease);
+        assert_eq!(values_paths(&sources), [(format!("{APP}/helmrelease.yaml").as_str(), "")]);
         assert_eq!(sources[0].owner.as_ref().map(|owner| owner.name.as_str()), Some("kodi-mcp"));
         assert_eq!(release_namespace(&live_release("ai", "kodi-mcp")), "ai");
         assert_eq!(release_namespace(&json!({"metadata": {"namespace": "flux-apps"}, "spec": {"targetNamespace": "media"}})), "media");

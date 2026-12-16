@@ -65,7 +65,7 @@ impl Platform for ArgoCd {
                         Deployment::Manifests { owner, directory } => {
                             flux::manifest_locations(PLATFORM, &owner, &snapshot.files, Some(&directory), workload, image.as_ref())
                         }
-                        Deployment::Helm(release) => flux::release_locations(&release, workload, &labels, image.as_ref(), &mut defaults).await,
+                        Deployment::Helm(release) => flux::release_locations(&release, image.as_ref(), &mut defaults).await,
                     };
                     flux::extend_unique(&mut locations, found);
                 }
@@ -161,11 +161,12 @@ fn same_repository(url: &str, repository: &RepositorySpec) -> bool {
 
 enum Deployment {
     Manifests { owner: ObjectRef, directory: String },
-    Helm(Release),
+    Helm(Box<Release>),
 }
 
 struct Application<'a> {
     owner: ObjectRef,
+    namespace: String,
     definition: Option<String>,
     sources: Vec<&'a Value>,
 }
@@ -210,9 +211,10 @@ impl Application<'_> {
         sources
     }
 
-    fn release(&self, source: &Value, chart: Option<ChartRef>, sources: Vec<Source>, fallback: Option<String>) -> Option<Release> {
+    fn release(&self, source: &Value, chart: Option<ChartRef>, sources: Vec<Source>, fallback: Option<String>) -> Option<Box<Release>> {
         let fallback = sources.last().map(|source| source.path.clone()).or(fallback)?;
-        Some(Release { platform: PLATFORM, name: self.release_name(source), owner: self.owner.clone(), chart, sources, overrides: fallback.clone(), fallback })
+        let namespace = text(source, "/helm/namespace").filter(|namespace| !namespace.is_empty()).unwrap_or(&self.namespace).to_string();
+        Some(Box::new(Release { platform: PLATFORM, name: self.release_name(source), namespace, owner: self.owner.clone(), chart, sources, overrides: fallback.clone(), fallback }))
     }
 }
 
@@ -230,6 +232,7 @@ fn deployments(object: &Value, files: &Files, repository: &RepositorySpec) -> Ve
     };
     let application = Application {
         owner: Key::new(namespace, name).reference(APPLICATION_API, "Application"),
+        namespace: text(object, "/spec/destination/namespace").unwrap_or_default().to_string(),
         definition: flux::find_document(files, None, "Application", name, Some(namespace)).map(|(path, _)| path),
         sources,
     };
@@ -327,10 +330,6 @@ mod tests {
         json!({"apiVersion": APPLICATION_API, "kind": "Application", "metadata": {"name": name, "namespace": "argocd"}, "spec": spec, "status": status})
     }
 
-    fn workload(name: &str, container: Option<&str>) -> WorkloadRef {
-        WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "web".into(), name: name.into(), container: container.map(String::from) }
-    }
-
     #[test]
     fn workloads_name_their_application() {
         let tracking = labels(&[(TRACKING_ANNOTATION, "web:apps/Deployment:web/web")]);
@@ -403,26 +402,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn helm_deployments_locate_app_template_containers() {
-        let repo = files(&[("k8s/apps/web/values.yaml", "controllers:\n  web:\n    containers:\n      app:\n        image:\n          repository: ghcr.io/example/web\n")]);
-        let multi = application(
-            "web",
-            json!({"sources": [
-                {"repoURL": "ghcr.io/bjw-s-labs/helm", "chart": "app-template", "targetRevision": "5.3.0", "helm": {"valueFiles": ["$values/k8s/apps/web/values.yaml"]}},
-                {"repoURL": OURS, "ref": "values"}
-            ]}),
-            json!({}),
-        );
-        let mut found = deployments(&multi, &repo, &repository());
-        assert_eq!(found.len(), 1);
-        let Some(Deployment::Helm(release)) = found.pop() else { panic!("expected one Helm deployment") };
+    async fn helm_deployments_locate_their_images() {
+        let repo = files(&[("k8s/web/values.yaml", "web:\n  image:\n    repository: ghcr.io/example/web\n")]);
+        let sources = json!([
+            {"repoURL": "registry.example.com/charts", "chart": "generic", "targetRevision": "1.0.0", "helm": {"valueFiles": ["$values/k8s/web/values.yaml"]}},
+            {"repoURL": OURS, "ref": "values"}
+        ]);
+        let object = application("web", json!({"destination": {"namespace": "apps"}, "sources": sources}), json!({}));
+        let found = deployments(&object, &repo, &repository());
+        let [Deployment::Helm(release)] = found.as_slice() else { panic!("expected one Helm deployment") };
+        assert_eq!(release.namespace, "apps");
         let image = ImageRef::parse("ghcr.io/example/web").unwrap();
-        let found = flux::release_locations(&release, &workload("web", None), &Labels::new(), Some(&image), &mut Defaults::new()).await;
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].platform, PLATFORM);
-        assert_eq!(found[0].form, LocationForm::HelmValues);
-        assert_eq!(found[0].path, "k8s/apps/web/values.yaml");
-        assert_eq!(found[0].values_path.as_deref(), Some("controllers.web.containers.app"));
+        let found = flux::release_locations(release, Some(&image), &mut Defaults::new()).await;
+        let places: Vec<_> = found.iter().map(|location| (location.platform.as_str(), location.form, location.path.as_str(), location.values_path.as_deref())).collect();
+        assert_eq!(places, [(PLATFORM, LocationForm::HelmValues, "k8s/web/values.yaml", Some("web.image"))]);
     }
 
     fn status(revision: &str, sync: &str, health: &str) -> Value {

@@ -216,7 +216,7 @@ pub async fn audit_release(
 ) -> anyhow::Result<audit::Audit> {
     let release = &resolved.found.release;
     let chart = release.chart.as_ref().with_context(|| format!("the chart of HelmRelease {} is not known", release.owner.name))?;
-    let helm = audit::HelmChart::pull(chart, &release.name, &resolved.namespace).await?;
+    let helm = audit::HelmChart::pull(chart, &release.name, &release.namespace).await?;
     let git = flux::git_document(files, release).map(|document| flux::renderers(&document)).unwrap_or_default();
     let live = resolved.live_renderers();
     let patching = if live == git { audit::Patching::Allowed } else { audit::Patching::Refused(REFUSED_PATCHES.into()) };

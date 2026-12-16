@@ -235,6 +235,5 @@ fn offline_release(files: &tools::repo::Files, key: &modules::platforms::flux::K
         metadata.insert("namespace".into(), serde_json::Value::String(key.namespace.clone()));
     }
     let found = flux::flux_release(files, None, &live)?;
-    let namespace = flux::release_namespace(&live);
-    Some(flux::Resolved { live, directory: None, found, namespace })
+    Some(flux::Resolved { live, directory: None, found })
 }

@@ -352,10 +352,10 @@ impl Templates for Cluster {
             let unknown = || format!("the chart of HelmRelease {} is not known", key.name);
             let control_chart = before.chart.as_ref().with_context(unknown)?;
             let candidate_chart = after.release.chart.as_ref().with_context(unknown)?;
-            let control = helm(control_chart, &before.name, &resolved.namespace, &control_values, &control_renderers).await?;
-            let candidate = helm(candidate_chart, &after.release.name, &resolved.namespace, &candidate_values, &candidate_renderers).await?;
-            let source = format!("HelmRelease {}/{}", resolved.namespace, key.name);
-            renderings.push(Rendering { source, namespace: Some(resolved.namespace.clone()), control, candidate });
+            let control = helm(control_chart, &before.name, &before.namespace, &control_values, &control_renderers).await?;
+            let candidate = helm(candidate_chart, &after.release.name, &before.namespace, &candidate_values, &candidate_renderers).await?;
+            let source = format!("HelmRelease {}/{}", before.namespace, key.name);
+            renderings.push(Rendering { source, namespace: Some(before.namespace.clone()), control, candidate });
         }
         let directories: Vec<String> = changed.keys().filter_map(|path| nearest_kustomization(files, path)).filter(|directory| has_kustomization(base, directory)).collect();
         if directories.is_empty() {
