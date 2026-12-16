@@ -17,8 +17,11 @@ use crate::tools::repo::{Files, relevant};
 const PLATFORM: &str = "argocd";
 const APPLICATION_API: &str = "argoproj.io/v1alpha1";
 const APPLICATION: &str = "Application";
+const HELM: &str = "Helm";
 const VALUES: &str = ".helm.valuesObject";
 const NO_PATCHES: &str = "Argo CD runs no post-renderers";
+const IN_CLUSTER: &str = "in-cluster";
+const IN_CLUSTER_SERVER: &str = "https://kubernetes.default.svc";
 const TRACKING_ANNOTATION: &str = "argocd.argoproj.io/tracking-id";
 const INSTANCE_LABEL: &str = "app.kubernetes.io/instance";
 const FLUX_LABELS: [&str; 2] = ["helm.toolkit.fluxcd.io/name", "kustomize.toolkit.fluxcd.io/name"];
@@ -57,6 +60,15 @@ impl Platform for ArgoCd {
     fn values_key<'k>(&self, key: &'k str) -> Option<&'k str> {
         let (source, rest) = key.split_once(VALUES)?;
         rest.strip_prefix('.').filter(|_| source == "spec.source" || source.starts_with("spec.sources["))
+    }
+
+    async fn releases(&self, client: &kube::Client) -> Result<Vec<(ObjectRef, Vec<WorkloadRef>)>> {
+        let applications = match list_applications(client).await {
+            Err(error) if matches!(error.downcast_ref::<kube::Error>(), Some(kube::Error::Api(status)) if status.is_not_found()) => Vec::new(),
+            listed => listed?,
+        };
+        let charts = applications.iter().filter(|application| in_cluster(application) && renders_charts(application));
+        Ok(charts.map(|application| (reference(application), inventory(application))).collect())
     }
 
     async fn release(&self, client: Option<&kube::Client>, repository: &RepositorySpec, files: &Files, owner: &ObjectRef) -> Result<Option<Deployed>> {
@@ -379,6 +391,15 @@ fn deployed(application: Value, files: &Files, repository: &RepositorySpec) -> R
     Ok(Deployed { release, workloads, live_renderers: Vec::new(), patching: Patching::Refused(NO_PATCHES.into()), reread: Box::new(reread) })
 }
 
+fn in_cluster(application: &Value) -> bool {
+    text(application, "/spec/destination/server") == Some(IN_CLUSTER_SERVER) || text(application, "/spec/destination/name") == Some(IN_CLUSTER)
+}
+
+fn renders_charts(application: &Value) -> bool {
+    let types = application.pointer("/status/sourceTypes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    types.chain(text(application, "/status/sourceType")).any(|kind| kind == HELM) || sources(application).iter().any(|(_, source)| text(source, "/chart").is_some_and(|chart| !chart.is_empty()))
+}
+
 fn inventory(application: &Value) -> Vec<WorkloadRef> {
     let resources = application.pointer("/status/resources").and_then(Value::as_array).into_iter().flatten();
     let kept = resources.filter(|resource| !["hook", "requiresPruning"].iter().any(|field| resource.get(field).and_then(Value::as_bool) == Some(true)));
@@ -666,6 +687,30 @@ mod tests {
             let found = ArgoCd.release(Some(&client), &repository(), &repo, &owner).await.unwrap_or_else(|error| panic!("{owner:?}: {error:#}"));
             assert_eq!(found.is_some(), read, "{owner:?}");
         }
+        assert!(ArgoCd.releases(&client).await.expect("a cluster without Argo CD is no error").is_empty());
+    }
+
+    #[tokio::test]
+    async fn applications_with_a_chart_are_listed_with_their_workloads() {
+        let here = json!({"server": IN_CLUSTER_SERVER, "namespace": "shop"});
+        let resource = |group: &str, kind: &str, name: &str| json!({"group": group, "version": "v1", "kind": kind, "namespace": "shop", "name": name});
+        let mut hook = resource("batch", "Job", "migrate");
+        hook["hook"] = json!(true);
+        let mut pruned = resource("apps", "Deployment", "old");
+        pruned["requiresPruning"] = json!(true);
+        let resources = json!([resource("apps", "StatefulSet", "worker"), resource("apps", "Deployment", "web"), resource("", "Service", "web"), resource("batch", "CronJob", "backup"), hook, pruned]);
+        let items = [
+            application("web", json!({"destination": here, "source": chart(json!({}))}), json!({"resources": resources})),
+            application("api", json!({"destination": {"name": IN_CLUSTER}, "source": {"repoURL": OURS, "path": "charts/api"}}), json!({"sourceType": HELM})),
+            application("data", json!({"destination": here, "sources": [{"repoURL": OURS, "path": "charts/data"}]}), json!({"sourceTypes": ["Directory", HELM]})),
+            application("plain", json!({"destination": here, "source": {"repoURL": OURS, "path": "plain"}}), json!({"sourceType": "Directory"})),
+            application("remote", json!({"destination": {"server": "https://192.0.2.1:6443"}, "source": chart(json!({}))}), json!({})),
+        ];
+        let list = json!({"apiVersion": APPLICATION_API, "kind": "ApplicationList", "metadata": {}, "items": items});
+        let found = ArgoCd.releases(&serving("/apis/argoproj.io/v1alpha1/applications", list).await).await.expect("the applications are listed");
+        let workload = |api_version: &str, kind: &str, name: &str| WorkloadRef { api_version: api_version.into(), kind: kind.into(), namespace: "shop".into(), name: name.into(), container: None };
+        let workloads = vec![workload("apps/v1", "Deployment", "web"), workload("apps/v1", "StatefulSet", "worker"), workload("batch/v1", "CronJob", "backup")];
+        assert_eq!(found, [(ArgoCd.owner("argocd", "web"), workloads), (ArgoCd.owner("argocd", "api"), Vec::new()), (ArgoCd.owner("argocd", "data"), Vec::new())]);
     }
 
     fn status(revision: &str, sync: &str, health: &str) -> Value {

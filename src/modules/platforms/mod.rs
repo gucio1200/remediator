@@ -24,9 +24,7 @@ pub trait Platform: Send + Sync {
     async fn detect(&self, ctx: &Context) -> bool;
     fn owner(&self, namespace: &str, name: &str) -> ObjectRef;
     fn values_key<'k>(&self, key: &'k str) -> Option<&'k str>;
-    async fn releases(&self, _client: &kube::Client) -> anyhow::Result<Vec<(ObjectRef, Vec<WorkloadRef>)>> {
-        Ok(Vec::new())
-    }
+    async fn releases(&self, client: &kube::Client) -> anyhow::Result<Vec<(ObjectRef, Vec<WorkloadRef>)>>;
     async fn release(&self, client: Option<&kube::Client>, repository: &RepositorySpec, files: &Files, owner: &ObjectRef) -> anyhow::Result<Option<Deployed>>;
     async fn locate(&self, ctx: &Context, snapshot: &Snapshot, target: &Target, workloads: &[WorkloadRef]) -> anyhow::Result<Vec<Location>>;
     async fn rollout(&self, ctx: &Context, merged_sha: &str, workloads: &[WorkloadRef]) -> anyhow::Result<Rollout>;
