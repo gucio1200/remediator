@@ -302,7 +302,7 @@ async fn attempt(ctx: &Context, proposal: &Proposal, followed: Option<&Followed>
         return Ok(None);
     };
     let spec = &policed;
-    let opening = Opening { ctx, proposal, policy: &policy, forge: forge.as_ref() };
+    let opening = Opening { ctx, proposal, followed, policy: &policy, forge: forge.as_ref() };
     let waits = proposal.status.as_ref().is_some_and(|before| before.phase == ProposalPhase::Outdated && current(proposal, before.observed_generation));
     if waits && let ControlFlow::Break(wait) = opening.planned(status).await? {
         return Ok(wait);
@@ -388,6 +388,7 @@ fn exhausted(ended: &[(String, Outcome)]) -> (ProposalPhase, String) {
 struct Opening<'a> {
     ctx: &'a Context,
     proposal: &'a Proposal,
+    followed: Option<&'a Followed>,
     policy: &'a RemediationPolicy,
     forge: &'a dyn Forge,
 }
@@ -414,6 +415,7 @@ impl Opening<'_> {
         }
         match self.planned(status).await? {
             ControlFlow::Break(wait) => Ok(wait),
+            ControlFlow::Continue(()) if finished(self.ctx, self.followed, status).await? => Ok(None),
             ControlFlow::Continue(()) => open(spec, gate, base, self.forge, status).await,
         }
     }

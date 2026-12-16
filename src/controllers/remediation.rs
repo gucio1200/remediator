@@ -3860,6 +3860,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pull_request_that_ends_while_its_new_change_is_checked_gets_no_successor() {
+        let allowed = policy(false, |_| {});
+        for (state, phase, settled, rejections) in [
+            (PullState::Merged, ProposalPhase::Merged, Phase::Verifying, None),
+            (PullState::Closed, ProposalPhase::Closed, Phase::Pending, Some(vec![closed_with(7, &HARDENED)])),
+        ] {
+            let mut case = Case::hardening();
+            case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+            superseded(&case, followed(ProposalPhase::Draft, false));
+            let states = Mutex::new(vec![PullState::Open]);
+            let forge = Arc::new(Repository { files: case.files.clone(), states, state: Some(state), unmerged: unmerged(7), ..Repository::default() });
+            case.evaluate(&allowed, forge.clone()).await;
+            let ended = case.proposal().status.unwrap_or_default();
+            assert!(forge.proposed.lock().unwrap().is_empty(), "{:?}", ended.message);
+            assert_eq!((ended.phase, ended.earlier_change), (phase, true), "{:?}", ended.message);
+            let after = case.reconcile_on(&allowed, forge).await;
+            assert_eq!((after.phase, after.rejections), (Some(settled), rejections), "{:?}", after.message);
+        }
+    }
+
+    #[tokio::test]
     async fn a_change_that_cannot_be_tried_waits_for_the_next_evaluation() {
         for dry_run in [false, true] {
             let case = Case::hardening();
