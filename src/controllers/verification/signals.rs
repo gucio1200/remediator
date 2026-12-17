@@ -21,6 +21,7 @@ const FAILURE_REASONS: [&str; 10] =
     ["BackOff", "CrashLoopBackOff", "Failed", "FailedAttachVolume", "FailedCreatePodSandBox", "FailedMount", "OOMKilling", "Unhealthy", "FailedScheduling", REFUSED];
 const TRANSIENT_NOTES: [&str; 3] = ["waiting for ephemeral volume controller", "unbound immediate persistentvolumeclaims", "failed calling webhook"];
 const NOTE_LIMIT: usize = 160;
+const OMITTED_AT_ZERO: [&str; 9] = ["hostIPC", "hostNetwork", "hostPID", "hostPort", "initialDelaySeconds", "readOnly", "stdin", "stdinOnce", "tty"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Seen {
@@ -337,7 +338,10 @@ fn walk(value: &Value, path: String, found: &mut BTreeMap<String, Value>) {
 pub fn changed_fields(workload: &str, control: &Value, candidate: &Value) -> Vec<ExpectedField> {
     let before = leaves(control);
     let after = leaves(candidate);
-    let field = |path: &String, value: &Value| ExpectedField { workload: workload.to_string(), path: path.clone(), value: Some(value.to_string()) };
+    let field = |path: &String, value: &Value| {
+        let visible = !unset(path, Some(value)) || !unset(path, before.get(path));
+        ExpectedField { workload: workload.to_string(), path: path.clone(), value: visible.then(|| value.to_string()) }
+    };
     let mut fields: Vec<ExpectedField> = after.iter().filter(|(path, value)| before.get(*path) != Some(*value)).map(|(path, value)| field(path, value)).collect();
     fields.extend(before.keys().filter(|path| !after.contains_key(*path)).map(|path| field(path, &Value::Null)));
     fields
@@ -350,7 +354,8 @@ pub fn missing(spec: &Value, fields: &[&ExpectedField]) -> Vec<String> {
         .filter_map(|field| {
             let expected: Value = serde_json::from_str(field.value.as_deref()?).unwrap_or(Value::Null);
             let actual = found.get(&field.path);
-            if same(&expected, actual) {
+            let cleared = unset(&field.path, Some(&expected));
+            if same(&expected, actual) || cleared && unset(&field.path, actual) {
                 return None;
             }
             Some(match (actual, expected.is_null()) {
@@ -360,6 +365,18 @@ pub fn missing(spec: &Value, fields: &[&ExpectedField]) -> Vec<String> {
             })
         })
         .collect()
+}
+
+fn unset(path: &str, value: Option<&Value>) -> bool {
+    let omitted = || path.rsplit('/').next().is_some_and(|field| OMITTED_AT_ZERO.contains(&field));
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(items)) => items.is_empty(),
+        Some(Value::Object(entries)) => entries.is_empty(),
+        Some(Value::String(text)) => text.is_empty(),
+        Some(Value::Bool(set)) => !set && omitted(),
+        Some(Value::Number(number)) => number.as_f64() == Some(0.0) && omitted(),
+    }
 }
 
 fn same(expected: &Value, actual: Option<&Value>) -> bool {
@@ -789,6 +806,52 @@ mod tests {
             ]
         );
         assert!(changed_fields("x", &control, &control).is_empty());
+    }
+
+    #[test]
+    fn values_the_api_server_leaves_out_count_as_unset() {
+        let control = json!({"hostNetwork": true, "containers": [{"name": "app", "securityContext": {"capabilities": {"add": ["CHOWN"]}}, "volumeMounts": [{"name": "data", "mountPath": "/data", "readOnly": true}]}]});
+        let candidate = json!({
+            "hostNetwork": false,
+            "hostPID": false,
+            "nodeSelector": {},
+            "containers": [{
+                "name": "app",
+                "command": [],
+                "securityContext": {"allowPrivilegeEscalation": false, "capabilities": {"add": []}},
+                "volumeMounts": [{"name": "data", "mountPath": "/data", "readOnly": false}]
+            }]
+        });
+        let fields = changed_fields("Deployment store/shop", &control, &candidate);
+        let values: Vec<(&str, Option<&str>)> = fields.iter().map(|field| (field.path.as_str(), field.value.as_deref())).collect();
+        assert_eq!(
+            values,
+            [
+                ("/containers/app/command", None),
+                ("/containers/app/securityContext/allowPrivilegeEscalation", Some("false")),
+                ("/containers/app/securityContext/capabilities/add", Some("[]")),
+                ("/containers/app/volumeMounts/data/readOnly", Some("false")),
+                ("/hostNetwork", Some("false")),
+                ("/hostPID", None),
+                ("/nodeSelector", None),
+            ]
+        );
+        let all: Vec<&ExpectedField> = fields.iter().collect();
+        assert_eq!(
+            missing(&control, &all),
+            [
+                "/containers/app/securityContext/allowPrivilegeEscalation is not set, expected false",
+                "/containers/app/securityContext/capabilities/add is [\"CHOWN\"], expected []",
+                "/containers/app/volumeMounts/data/readOnly is true, expected false",
+                "/hostNetwork is true, expected false",
+            ]
+        );
+        let live = json!({"containers": [{"name": "app", "securityContext": {"allowPrivilegeEscalation": false, "capabilities": {}}, "volumeMounts": [{"name": "data", "mountPath": "/data"}]}]});
+        assert!(missing(&live, &all).is_empty(), "{:?}", missing(&live, &all));
+        let removed = changed_fields("Deployment store/shop", &json!({"nodeSelector": {"disk": "ssd"}, "tolerations": [{"key": "a"}]}), &json!({}));
+        assert!(missing(&json!({"nodeSelector": {}, "tolerations": []}), &removed.iter().collect::<Vec<_>>()).is_empty());
+        assert!(unset("/hostPort", Some(&json!(0))) && unset("/workingDir", Some(&json!(""))) && unset("/x", Some(&Value::Null)) && unset("/x", None));
+        assert!(!unset("/runAsUser", Some(&json!(0))) && !unset("/hostPort", Some(&json!(80))) && !unset("/tty", Some(&json!(true))) && !unset("/privileged", Some(&json!(false))));
     }
 
     #[test]
