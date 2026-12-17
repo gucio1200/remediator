@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow};
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use k8s_openapi::NamespaceResourceScope;
 use k8s_openapi::api::core::v1::Secret;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -146,6 +146,7 @@ pub struct Context {
     pub settings: Settings,
     pub recorder: Recorder,
     pub metrics: Arc<Metrics>,
+    pub started: DateTime<Utc>,
     forge: Mutex<Option<(String, Arc<dyn Forge>)>>,
     snapshot: Mutex<Option<(String, Arc<Snapshot>)>>,
     scans: Mutex<HashMap<String, (Instant, Arc<Report>)>>,
@@ -162,6 +163,7 @@ impl Context {
             settings,
             recorder,
             metrics,
+            started: Utc::now(),
             forge: Mutex::new(None),
             snapshot: Mutex::new(None),
             scans: Mutex::new(HashMap::new()),
@@ -414,7 +416,7 @@ exit 1"#;
             volume_copies: false,
         };
         let client = Client::try_from(kube::Config::new("http://127.0.0.1:9".parse().unwrap())).unwrap();
-        Context::new(client, settings, Arc::new(Metrics::new()))
+        Context { started: DateTime::default(), ..Context::new(client, settings, Arc::new(Metrics::new())) }
     }
 
     pub fn calls(root: &Path) -> Vec<String> {

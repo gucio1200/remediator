@@ -1132,16 +1132,22 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn storage(objects: Vec<(&str, StatusCode, Value)>) -> (kube::Client, Arc<Mutex<Vec<String>>>) {
+        serving(objects, |log, _| log.into()).await
+    }
+
+    pub(crate) async fn serving(objects: Vec<(&str, StatusCode, Value)>, read: impl Fn(&str, &str) -> Vec<u8> + Clone + Send + Sync + 'static) -> (kube::Client, Arc<Mutex<Vec<String>>>) {
         let objects: Arc<BTreeMap<String, (StatusCode, Value)>> = Arc::new(objects.into_iter().map(|(path, status, body)| (path.to_string(), (status, body))).collect());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = requests.clone();
         let app = Router::new().fallback(move |uri: Uri| {
-            let (objects, seen) = (objects.clone(), seen.clone());
+            let (objects, seen, read) = (objects.clone(), seen.clone(), read.clone());
             async move {
-                seen.lock().unwrap().push(uri.path().to_string());
+                let log = uri.path().ends_with("/log");
+                seen.lock().unwrap().push(if log { uri.to_string() } else { uri.path().to_string() });
                 let missing = (StatusCode::NOT_FOUND, json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure", "reason": "NotFound", "code": 404}));
                 let (status, body) = objects.get(uri.path()).cloned().unwrap_or(missing);
-                (status, [(header::CONTENT_TYPE, "application/json")], serde_json::to_vec(&body).unwrap())
+                let body = body.as_str().filter(|_| log).map_or_else(|| serde_json::to_vec(&body).unwrap(), |text| read(text, uri.query().unwrap_or_default()));
+                (status, [(header::CONTENT_TYPE, "application/json")], body)
             }
         });
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
