@@ -254,7 +254,7 @@ fn scoped(scope: KeyScope, rest: &str, run_as_id: Option<u32>) -> Option<Allowed
                 _ => None,
             }
         }
-        KeyScope::PodSecurityContext | KeyScope::CommonSecurityContext => None,
+        KeyScope::PodSecurityContext | KeyScope::CommonSecurityContext | KeyScope::Unknown => None,
     }
 }
 
@@ -496,7 +496,7 @@ fn option_facts(option: &RemediationOption, budget: &Budget) -> Value {
             "value": clip(&change.value, budget.text),
             "reason": clip(&change.reason, budget.text),
         })).collect::<Vec<_>>(),
-        "allowedKeys": option.allowed_keys.iter().take(budget.items).map(|allowed| json!({
+        "allowedKeys": option.allowed_keys.iter().filter(|allowed| allowed.scope != KeyScope::Unknown).take(budget.items).map(|allowed| json!({
             "file": allowed.file,
             "document": allowed.document,
             "key": allowed.key,
@@ -1051,6 +1051,26 @@ pub mod tests {
         assert!(request.system.contains("the key's runAsId") && !request.system.contains("a numeric id from 1"), "{}", request.system);
         assert!(request.system.contains("allowedKeys"));
         assert!(request.system.contains("When every open setting is too risky to change now, choose Wait."));
+    }
+
+    #[test]
+    fn a_key_with_a_scope_of_another_version_allows_nothing() {
+        let key = |key: &str, scope: KeyScope| AllowedKey { file: VALUES.into(), document: None, key: key.into(), scope, run_as_id: Some(1000) };
+        let mut offering = option("harden-review:read-only", ActionKind::Hardening, true, 15);
+        offering.allowed_keys = vec![key("spec.values.persistence", KeyScope::Unknown), key("spec.values.securityContext", KeyScope::Unknown)];
+        let asked = |offering: &RemediationOption| serde_json::from_str::<Value>(&request(&research(vec![offering.clone()]), &policy()).prompt).unwrap()["options"][0]["allowedKeys"].clone();
+        for (key, value) in [
+            ("spec.values.persistence.tmp.type", "emptyDir"),
+            ("spec.values.persistence", "false"),
+            ("spec.values.securityContext.runAsNonRoot", "true"),
+            ("spec.values.securityContext.runAsUser", "1000"),
+        ] {
+            let error = check_change(&ValueChange { value: value.into(), ..change(key) }, &offering).unwrap_err().to_string();
+            assert!(error.contains("is not a security context setting"), "{key}: {error}");
+        }
+        assert_eq!(asked(&offering), Value::Null);
+        offering.allowed_keys.push(key("spec.values.web.securityContext", KeyScope::PodSecurityContext));
+        assert_eq!(asked(&offering).as_array().map(|keys| keys.iter().map(|key| key["key"].clone()).collect::<Vec<_>>()), Some(vec![json!("spec.values.web.securityContext")]));
     }
 
     #[test]
