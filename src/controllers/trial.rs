@@ -206,6 +206,10 @@ async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<Acti
     let candidate_pod = pods.get_opt(&candidate_name).await.with_context(|| format!("read pod {candidate_name}"))?;
     let control_data = data::follow(ctx, control_pod.as_ref(), current).await?;
     let candidate_data = data::follow(ctx, candidate_pod.as_ref(), current).await?;
+    if let Some(reason) = [&control_data.seal, &candidate_data.seal].into_iter().find_map(seal::State::stale) {
+        remove_pods(ctx, trial).await?;
+        return conclude(ctx, trial, status, TrialPhase::Inconclusive, reason.into(), seconds).await;
+    }
     let refused = [control_data.refused.as_slice(), &candidate_data.refused].concat();
     if !refused.is_empty() {
         return refuse(ctx, trial, status, &refused).await;
@@ -604,6 +608,7 @@ mod tests {
             let mut case = Case::new(DRIVER, strict()).await;
             case.ctx.settings.trial_policies = true;
             case.ctx.settings.seal = Some(Seal { image: "operator".into(), peer: (Ipv4Addr::LOCALHOST, 8080).into() });
+            case.ctx.started = BEGUN.with(|begun| *begun) - TimeDelta::hours(1);
             case
         }
 
@@ -1067,11 +1072,45 @@ mod tests {
         assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
         for role in [Role::Control, Role::Candidate] {
             case.run(role, true);
-            case.check(role, json!({"terminated": {"exitCode": 0, "reason": "Completed", "finishedAt": ago(65)}}));
+            case.check(role, json!({"terminated": {"exitCode": 0, "reason": "Completed", "startedAt": ago(70), "finishedAt": ago(65)}}));
         }
         let status = case.step().await.status.unwrap();
         let control = status.control.unwrap();
         assert_eq!((status.phase, control.seconds_to_ready, control.terminated, control.exit_code), (TrialPhase::Passed, Some(5), None, None));
+    }
+
+    #[tokio::test]
+    async fn a_check_that_did_not_face_the_running_operator_ends_the_trial() {
+        let gone = "the check that trial pods are cut off looked for an operator that is gone, so it proves nothing";
+        let earlier = "the check that trial pods are cut off began before the operator last started, so it proves nothing";
+        for (replaced, restarted, reason) in [(true, false, gone), (false, true, earlier), (true, true, gone)] {
+            let mut case = Case::begun().await;
+            for role in [Role::Control, Role::Candidate] {
+                case.report(role, true);
+                case.check(role, json!({"terminated": {"exitCode": 0, "reason": "Completed", "startedAt": ago(70), "finishedAt": ago(65)}}));
+            }
+            if replaced {
+                case.ctx.settings.seal = Some(Seal { image: "operator".into(), peer: (Ipv4Addr::LOCALHOST, 9090).into() });
+            }
+            if restarted {
+                case.ctx.started = BEGUN.with(|begun| *begun) - TimeDelta::seconds(68);
+            }
+            let status = case.step().await.status.unwrap();
+            assert_eq!((status.phase, status.reason.as_deref(), status.volumes[0].data), (TrialPhase::Inconclusive, Some(reason), VolumeData::Copy), "{replaced} {restarted}");
+            assert_eq!(case.left(), source());
+        }
+        let mut case = Case::begun().await;
+        case.ctx.settings.seal = Some(Seal { image: "operator".into(), peer: (Ipv4Addr::LOCALHOST, 9090).into() });
+        case.ctx.started = BEGUN.with(|begun| *begun);
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.reason.as_deref(), case.left()), (TrialPhase::Inconclusive, Some(gone), source()));
+        let mut case = Case::begun().await;
+        case.ctx.started = BEGUN.with(|begun| *begun) - TimeDelta::seconds(70);
+        for role in [Role::Control, Role::Candidate] {
+            case.report(role, true);
+            case.check(role, json!({"terminated": {"exitCode": 0, "reason": "Completed", "startedAt": ago(70), "finishedAt": ago(65)}}));
+        }
+        assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Passed);
     }
 
     #[tokio::test]

@@ -110,7 +110,7 @@ pub async fn follow(ctx: &Context, pod: Option<&Pod>, now: i64) -> Result<Progre
             State::Refused(refusal) => progress.refused.push((copied, refusal)),
         }
     }
-    progress.seal = seal::State::of(pod);
+    progress.seal = seal::State::of(pod, ctx.settings.seal.as_ref(), ctx.started.timestamp());
     if let seal::State::Sealed(since) = progress.seal {
         progress.ready = progress.ready.max(Some(since));
     }

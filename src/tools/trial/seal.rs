@@ -17,6 +17,8 @@ const QUIET: Duration = Duration::from_secs(5);
 const LIMIT: Duration = Duration::from_secs(60);
 const HANGING_SECONDS: i64 = 120;
 const OPEN: i32 = 1;
+const GONE: &str = "the check that trial pods are cut off looked for an operator that is gone, so it proves nothing";
+const EARLIER: &str = "the check that trial pods are cut off began before the operator last started, so it proves nothing";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seal {
@@ -56,27 +58,47 @@ pub enum State {
     Sealed(i64),
     Open,
     Ended(String),
+    Stale(&'static str),
 }
 
 impl State {
-    pub fn of(pod: &Pod) -> State {
-        let statuses = pod.status.iter().flat_map(|status| status.init_container_statuses.iter().flatten());
-        let Some(state) = statuses.filter(|status| status.name == NAME).find_map(|status| status.state.as_ref()) else {
+    pub fn of(pod: &Pod, current: Option<&Seal>, since: i64) -> State {
+        let checks = pod.spec.iter().flat_map(|spec| spec.init_containers.iter().flatten());
+        let Some(check) = checks.into_iter().find(|container| container.name == NAME) else {
             return State::Unknown;
         };
-        let seconds = |time: Option<&Time>| time.map(|time| time.0.as_second()).unwrap_or_default();
-        if let Some(ended) = &state.terminated {
-            return match ended.exit_code {
-                0 => State::Sealed(seconds(ended.finished_at.as_ref())),
-                OPEN => State::Open,
-                code => State::Ended(format!("exit code {code}, {}", ended.reason.as_deref().unwrap_or("unknown reason"))),
-            };
+        let statuses = pod.status.iter().flat_map(|status| status.init_container_statuses.iter().flatten());
+        let state = statuses.filter(|status| status.name == NAME).find_map(|status| status.state.as_ref());
+        let ended = state.and_then(|state| state.terminated.as_ref());
+        match ended.map(|ended| ended.exit_code) {
+            Some(OPEN) => return State::Open,
+            Some(0) | None => {}
+            Some(code) => return State::Ended(format!("exit code {code}, {}", ended.and_then(|ended| ended.reason.as_deref()).unwrap_or("unknown reason"))),
         }
-        if let Some(running) = &state.running {
-            return State::Checking(seconds(running.started_at.as_ref()));
+        if check.args.as_ref().and_then(|args| args.get(1)) != current.map(|seal| seal.peer.to_string()).as_ref() {
+            return State::Stale(GONE);
         }
-        let waiting = state.waiting.as_ref().and_then(|waiting| waiting.reason.clone());
+        let seconds = |time: Option<&Time>| time.map(|time| time.0.as_second());
+        let running = state.and_then(|state| state.running.as_ref());
+        let begun = running.map(|running| running.started_at.as_ref()).or(ended.map(|ended| ended.started_at.as_ref()));
+        if begun.is_some_and(|begun| seconds(begun).is_none_or(|begun| begun < since)) {
+            return State::Stale(EARLIER);
+        }
+        if let Some(ended) = ended {
+            return State::Sealed(seconds(ended.finished_at.as_ref()).unwrap_or_default());
+        }
+        if let Some(running) = running {
+            return State::Checking(seconds(running.started_at.as_ref()).unwrap_or_default());
+        }
+        let waiting = state.and_then(|state| state.waiting.as_ref()).and_then(|waiting| waiting.reason.clone());
         waiting.filter(|reason| STUCK.contains(&reason.as_str()) || PULLING.contains(&reason.as_str())).map_or(State::Unknown, State::Blocked)
+    }
+
+    pub fn stale(&self) -> Option<&'static str> {
+        match self {
+            State::Stale(reason) => Some(reason),
+            _ => None,
+        }
     }
 
     pub fn problem(&self, clock: &Clock) -> Option<String> {
@@ -135,12 +157,29 @@ mod tests {
 
     use super::*;
 
-    fn pod(state: &Value) -> Pod {
-        serde_json::from_value(json!({"status": {"initContainerStatuses": [
-            {"name": "setup", "image": "", "imageID": "", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 3}}},
-            {"name": NAME, "image": "", "imageID": "", "ready": false, "restartCount": 0, "state": state}
-        ]}}))
+    const PEER: &str = "[fd00::7]:8080";
+
+    fn seal() -> Seal {
+        Seal { image: "registry.example.com/operator:1.0.0".into(), peer: PEER.parse().unwrap() }
+    }
+
+    fn checked(peer: &str, state: &Value) -> Pod {
+        serde_json::from_value(json!({
+            "spec": {"initContainers": [{"name": "setup"}, {"name": NAME, "args": [COMMAND, peer]}], "containers": [{"name": "web"}]},
+            "status": {"initContainerStatuses": [
+                {"name": "setup", "image": "", "imageID": "", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 3}}},
+                {"name": NAME, "image": "", "imageID": "", "ready": false, "restartCount": 0, "state": state}
+            ]}
+        }))
         .unwrap()
+    }
+
+    fn pod(state: &Value) -> Pod {
+        checked(PEER, state)
+    }
+
+    fn stamp(seconds: i64) -> String {
+        chrono::DateTime::from_timestamp(seconds, 0).unwrap().to_rfc3339()
     }
 
     #[test]
@@ -174,7 +213,7 @@ mod tests {
 
     #[test]
     fn the_check_comes_first_and_has_no_more_rights_than_the_application() {
-        let seal = Seal { image: "registry.example.com/operator:1.0.0".into(), peer: "[fd00::7]:8080".parse().unwrap() };
+        let seal = seal();
         let mut spec: PodSpec = serde_json::from_value(json!({
             "initContainers": [{"name": "setup"}],
             "containers": [
@@ -212,16 +251,47 @@ mod tests {
             (json!({"waiting": {"reason": "PodInitializing"}}), State::Unknown, [None, None, None]),
             (json!({"waiting": {"reason": "ErrImagePull"}}), State::Blocked("ErrImagePull".into()), [None, blocked, None]),
             (json!({"running": {"startedAt": "1970-01-01T00:01:00Z"}}), State::Checking(60), [None, None, hanging]),
-            (json!({"terminated": {"exitCode": 0, "finishedAt": "1970-01-01T00:01:40Z"}}), State::Sealed(100), [None, None, None]),
+            (json!({"terminated": {"exitCode": 0, "startedAt": "1970-01-01T00:01:35Z", "finishedAt": "1970-01-01T00:01:40Z"}}), State::Sealed(100), [None, None, None]),
             (json!({"terminated": {"exitCode": 1, "reason": "Error"}}), State::Open, [open, open, open]),
             (json!({"terminated": {"exitCode": 137, "reason": "OOMKilled"}}), State::Ended("exit code 137, OOMKilled".into()), [killed, killed, killed]),
+            (json!({"terminated": {"exitCode": 0, "finishedAt": "1970-01-01T00:01:40Z"}}), State::Stale(EARLIER), [None, None, None]),
         ];
         for (state, expected, problems) in cases {
-            let found = State::of(&pod(&state));
+            let found = State::of(&pod(&state), Some(&seal()), 0);
             let seen = [at(179, 180), at(179, 179), at(180, i64::MAX)].map(|clock| found.problem(&clock));
             assert_eq!(seen.each_ref().map(Option::as_deref), problems, "{state}");
             assert_eq!(found, expected, "{state}");
         }
-        assert_eq!(State::of(&Pod::default()), State::Unknown);
+        assert_eq!(State::of(&Pod::default(), Some(&seal()), 0), State::Unknown);
+    }
+
+    #[test]
+    fn only_a_check_against_the_running_operator_counts() {
+        let sealed = json!({"terminated": {"exitCode": 0, "reason": "Completed", "startedAt": stamp(100), "finishedAt": stamp(106)}});
+        let checking = json!({"running": {"startedAt": stamp(100)}});
+        let waiting = json!({"waiting": {"reason": "PodInitializing"}});
+        let gone = "[fd00::6]:8080";
+        let cases = [
+            (PEER, &sealed, 100, State::Sealed(106)),
+            (PEER, &sealed, 101, State::Stale(EARLIER)),
+            (PEER, &checking, 100, State::Checking(100)),
+            (PEER, &checking, 101, State::Stale(EARLIER)),
+            (PEER, &waiting, 101, State::Unknown),
+            (gone, &waiting, 0, State::Stale(GONE)),
+            (gone, &json!({"waiting": {"reason": "ErrImagePull"}}), 0, State::Stale(GONE)),
+            (gone, &checking, 0, State::Stale(GONE)),
+            (gone, &sealed, 0, State::Stale(GONE)),
+            (gone, &json!({"terminated": {"exitCode": 1, "reason": "Error", "startedAt": stamp(50)}}), 101, State::Open),
+            (gone, &json!({"terminated": {"exitCode": 2, "reason": "Error"}}), 101, State::Ended("exit code 2, Error".into())),
+        ];
+        for (peer, state, since, expected) in cases {
+            assert_eq!(State::of(&checked(peer, state), Some(&seal()), since), expected, "{peer} {state} {since}");
+        }
+        assert_eq!(State::of(&pod(&sealed), None, 0), State::Stale(GONE));
+        let unchecked: Pod = serde_json::from_value(json!({"spec": {"containers": [{"name": "web"}]}})).unwrap();
+        assert_eq!(State::of(&unchecked, Some(&seal()), 0), State::Unknown);
+        let stale = [State::Stale(GONE), State::Sealed(106), State::Open].map(|state| state.stale());
+        assert_eq!(stale, [Some(GONE), None, None]);
+        assert_eq!(State::Stale(EARLIER).problem(&Clock { now: 1_000, deadline: 0, ready_seconds: 10, copied: None }), None);
     }
 }
