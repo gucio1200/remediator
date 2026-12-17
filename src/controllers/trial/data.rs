@@ -111,7 +111,9 @@ pub async fn follow(ctx: &Context, pod: Option<&Pod>, now: i64) -> Result<Progre
         }
     }
     progress.seal = seal::State::of(pod);
-    progress.ready = progress.ready.max(progress.seal.since());
+    if let seal::State::Sealed(since) = progress.seal {
+        progress.ready = progress.ready.max(Some(since));
+    }
     Ok(progress)
 }
 

@@ -1,13 +1,13 @@
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use k8s_openapi::api::core::v1::{Capabilities, Container, Pod, PodSpec, SecurityContext};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use tokio::net::TcpStream;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{sleep, timeout};
 
-use super::{PULLING, STUCK};
+use super::{Clock, PULLING, STUCK};
 
 pub const COMMAND: &str = "await-isolation";
 pub const NAME: &str = "trial-isolation";
@@ -15,6 +15,7 @@ const ATTEMPT: Duration = Duration::from_secs(1);
 const PAUSE: Duration = Duration::from_millis(250);
 const QUIET: Duration = Duration::from_secs(5);
 const LIMIT: Duration = Duration::from_secs(60);
+const HANGING_SECONDS: i64 = 120;
 const OPEN: i32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,19 +79,12 @@ impl State {
         waiting.filter(|reason| STUCK.contains(&reason.as_str()) || PULLING.contains(&reason.as_str())).map_or(State::Unknown, State::Blocked)
     }
 
-    pub fn since(&self) -> Option<i64> {
-        match self {
-            State::Checking(since) | State::Sealed(since) => Some(*since),
-            _ => None,
-        }
-    }
-
-    pub fn problem(&self, late: bool) -> Option<String> {
+    pub fn problem(&self, clock: &Clock) -> Option<String> {
         match self {
             State::Open => Some(format!("trial pods could still reach the operator {} s after they started", LIMIT.as_secs())),
             State::Ended(how) => Some(format!("the check that trial pods are cut off failed ({how})")),
-            State::Blocked(reason) if late => Some(format!("the check that trial pods are cut off could not start ({reason})")),
-            State::Checking(_) if late => Some("the check that trial pods are cut off did not end in time".into()),
+            State::Blocked(reason) if clock.now >= clock.deadline => Some(format!("the check that trial pods are cut off could not start ({reason})")),
+            State::Checking(since) if clock.now - since >= HANGING_SECONDS => Some(format!("the check that trial pods are cut off did not end within {HANGING_SECONDS} s")),
             _ => None,
         }
     }
@@ -98,8 +92,14 @@ impl State {
 
 pub async fn run(args: &[String]) -> Result<()> {
     let peer: SocketAddr = args.first().context("the address of a peer is required")?.parse().context("the peer needs an IP address and a port")?;
-    if !cut_off(async || reached(peer).await, PAUSE, QUIET, LIMIT).await {
-        bail!("{peer} could still be reached after {} s", LIMIT.as_secs());
+    let mut silence = Silence::from(Instant::now());
+    loop {
+        let reached = reached(peer).await;
+        match silence.lasts(Instant::now(), reached) {
+            Some(true) => break,
+            Some(false) => bail!("{peer} could still be reached after {} s", LIMIT.as_secs()),
+            None => sleep(PAUSE).await,
+        }
     }
     println!("{peer} could not be reached for {} s", QUIET.as_secs());
     Ok(())
@@ -109,25 +109,28 @@ async fn reached(peer: SocketAddr) -> bool {
     timeout(ATTEMPT, TcpStream::connect(peer)).await.is_ok_and(|attempt| attempt.is_ok())
 }
 
-async fn cut_off(reached: impl AsyncFn() -> bool, pause: Duration, quiet: Duration, limit: Duration) -> bool {
-    let begun = Instant::now();
-    let mut last = begun;
-    while last.elapsed() < quiet {
-        if reached().await {
-            last = Instant::now();
-        }
-        if begun.elapsed() >= limit {
-            return false;
-        }
-        sleep(pause).await;
+struct Silence {
+    begun: Instant,
+    answered: Instant,
+}
+
+impl From<Instant> for Silence {
+    fn from(begun: Instant) -> Silence {
+        Silence { begun, answered: begun }
     }
-    true
+}
+
+impl Silence {
+    fn lasts(&mut self, now: Instant, reached: bool) -> Option<bool> {
+        if reached {
+            self.answered = now;
+        }
+        if now - self.answered >= QUIET { Some(true) } else { (now - self.begun >= LIMIT).then_some(false) }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-
     use serde_json::{Value, json};
 
     use super::*;
@@ -140,21 +143,21 @@ mod tests {
         .unwrap()
     }
 
-    #[tokio::test]
-    async fn the_wait_ends_only_after_a_quiet_time_without_any_answer() {
-        let answers = RefCell::new(vec![false, true, false, true]);
-        let last = RefCell::new(Instant::now());
-        let reached = async || {
-            let answer = answers.borrow_mut().pop().unwrap_or(false);
-            if answer {
-                *last.borrow_mut() = Instant::now();
+    #[test]
+    fn the_wait_ends_after_a_quiet_time_without_any_answer_or_at_its_limit() {
+        let cases: [&[(u64, bool, Option<bool>)]; 4] = [
+            &[(0, false, None), (4_999, false, None), (5_000, false, Some(true))],
+            &[(0, true, None), (300, false, None), (4_000, true, None), (8_999, false, None), (9_000, false, Some(true))],
+            &[(0, true, None), (59_999, true, None), (60_000, true, Some(false))],
+            &[(56_000, true, None), (60_000, false, Some(false))],
+        ];
+        for steps in cases {
+            let begun = Instant::now();
+            let mut silence = Silence::from(begun);
+            for (after, reached, expected) in steps {
+                assert_eq!(silence.lasts(begun + Duration::from_millis(*after), *reached), *expected, "{after} ms of {steps:?}");
             }
-            answer
-        };
-        let quiet = Duration::from_millis(40);
-        assert!(cut_off(reached, Duration::from_millis(1), quiet, Duration::from_secs(20)).await);
-        assert!(answers.borrow().is_empty() && last.borrow().elapsed() >= quiet);
-        assert!(!cut_off(async || true, Duration::from_millis(1), quiet, Duration::from_millis(80)).await);
+        }
     }
 
     #[tokio::test]
@@ -198,23 +201,25 @@ mod tests {
     }
 
     #[test]
-    fn only_a_check_that_failed_or_is_late_is_a_problem() {
+    fn only_a_check_that_failed_or_takes_too_long_is_a_problem() {
+        let at = |now: i64, deadline: i64| Clock { now, deadline, ready_seconds: 10, copied: None };
         let open = Some("trial pods could still reach the operator 60 s after they started");
         let killed = Some("the check that trial pods are cut off failed (exit code 137, OOMKilled)");
         let blocked = Some("the check that trial pods are cut off could not start (ErrImagePull)");
-        let hanging = Some("the check that trial pods are cut off did not end in time");
+        let hanging = Some("the check that trial pods are cut off did not end within 120 s");
         let cases = [
-            (json!({}), State::Unknown, None, None, None),
-            (json!({"waiting": {"reason": "PodInitializing"}}), State::Unknown, None, None, None),
-            (json!({"waiting": {"reason": "ErrImagePull"}}), State::Blocked("ErrImagePull".into()), None, None, blocked),
-            (json!({"running": {"startedAt": "1970-01-01T00:01:00Z"}}), State::Checking(60), Some(60), None, hanging),
-            (json!({"terminated": {"exitCode": 0, "finishedAt": "1970-01-01T00:01:40Z"}}), State::Sealed(100), Some(100), None, None),
-            (json!({"terminated": {"exitCode": 1, "reason": "Error"}}), State::Open, None, open, open),
-            (json!({"terminated": {"exitCode": 137, "reason": "OOMKilled"}}), State::Ended("exit code 137, OOMKilled".into()), None, killed, killed),
+            (json!({}), State::Unknown, [None, None, None]),
+            (json!({"waiting": {"reason": "PodInitializing"}}), State::Unknown, [None, None, None]),
+            (json!({"waiting": {"reason": "ErrImagePull"}}), State::Blocked("ErrImagePull".into()), [None, blocked, None]),
+            (json!({"running": {"startedAt": "1970-01-01T00:01:00Z"}}), State::Checking(60), [None, None, hanging]),
+            (json!({"terminated": {"exitCode": 0, "finishedAt": "1970-01-01T00:01:40Z"}}), State::Sealed(100), [None, None, None]),
+            (json!({"terminated": {"exitCode": 1, "reason": "Error"}}), State::Open, [open, open, open]),
+            (json!({"terminated": {"exitCode": 137, "reason": "OOMKilled"}}), State::Ended("exit code 137, OOMKilled".into()), [killed, killed, killed]),
         ];
-        for (state, expected, since, early, late) in cases {
+        for (state, expected, problems) in cases {
             let found = State::of(&pod(&state));
-            assert_eq!((found.since(), found.problem(false).as_deref(), found.problem(true).as_deref()), (since, early, late), "{state}");
+            let seen = [at(179, 180), at(179, 179), at(180, i64::MAX)].map(|clock| found.problem(&clock));
+            assert_eq!(seen.each_ref().map(Option::as_deref), problems, "{state}");
             assert_eq!(found, expected, "{state}");
         }
         assert_eq!(State::of(&Pod::default()), State::Unknown);

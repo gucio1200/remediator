@@ -184,7 +184,8 @@ fn epoch(at: Option<&str>) -> Option<i64> {
 
 fn clock(spec: &TrialSpec, started: i64, now: i64, progress: &Progress) -> Clock {
     let begun = progress.ready.map_or(started, |ready| ready.max(started));
-    let deadline = if progress.copying.is_empty() { begun + i64::from(spec.timeout_seconds) } else { i64::MAX };
+    let held = !progress.copying.is_empty() || matches!(progress.seal, seal::State::Checking(_));
+    let deadline = if held { i64::MAX } else { begun + i64::from(spec.timeout_seconds) };
     Clock { now, deadline, ready_seconds: spec.ready_seconds, copied: progress.ready }
 }
 
@@ -211,7 +212,7 @@ async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<Acti
     }
     let [control_clock, candidate_clock] = [&control_data, &candidate_data].map(|data| clock(spec, started, current, data));
     for (seal, clock) in [(&control_data.seal, &control_clock), (&candidate_data.seal, &candidate_clock)] {
-        if let Some(problem) = seal.problem(clock.now >= clock.deadline) {
+        if let Some(problem) = seal.problem(clock) {
             let how = format!("without data: {problem}");
             ctx.refusals.note(if *seal == seal::State::Open { Subject::Network } else { unsealed(trial) }, problem);
             return restart(ctx, trial, Vec::new(), &how).await;
@@ -550,8 +551,12 @@ mod tests {
         (status, serde_json::to_vec(&value).unwrap())
     }
 
+    thread_local! {
+        static BEGUN: DateTime<Utc> = Utc::now();
+    }
+
     fn ago(seconds: i64) -> String {
-        (Utc::now() - TimeDelta::seconds(seconds)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        (BEGUN.with(|begun| *begun) - TimeDelta::seconds(seconds)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     }
 
     struct Case {
@@ -934,7 +939,7 @@ mod tests {
         assert_eq!((case.step().await.status, case.left()), (None, source()));
         assert_eq!((case.step().await.status.unwrap().phase, case.left().0.len()), (TrialPhase::Running, 2));
         pending();
-        case.cluster.objects.lock().unwrap().get_mut(&case.pod(Role::Control)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(599));
+        case.cluster.objects.lock().unwrap().get_mut(&case.pod(Role::Control)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(590));
         assert_eq!((case.step().await.status, case.left().0), (None, vec![trial::pod_name(TRIAL, Role::Control)]));
         case.cluster.objects.lock().unwrap().get_mut(&case.pod(Role::Control)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(600));
         let status = case.step().await.status.unwrap();
@@ -975,7 +980,7 @@ mod tests {
                 case.recorded("phase", json!("Passed"));
             }
             let finalizers = |trial: Trial| trial.metadata.finalizers.unwrap().len();
-            for (since, left) in [(599, 1), (600, usize::from(!deleted))] {
+            for (since, left) in [(590, 1), (600, usize::from(!deleted))] {
                 case.cluster.objects.lock().unwrap().get_mut(&case.pod(Role::Control)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(since));
                 assert_eq!((finalizers(case.step().await), case.left().0.len(), case.cluster.names("networkpolicies").len()), (left, 1, 1), "{deleted} {since}");
             }
@@ -1024,7 +1029,7 @@ mod tests {
         assert_eq!(case.cluster.object(&case.pod(Role::Control))["spec"]["activeDeadlineSeconds"], 4_020);
         for role in [Role::Control, Role::Candidate] {
             case.report(role, false);
-            case.check(role, json!({"running": {"startedAt": ago(299)}}));
+            case.check(role, json!({"running": {"startedAt": ago(60)}}));
         }
         case.expire();
         assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
