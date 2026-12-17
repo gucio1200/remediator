@@ -2664,7 +2664,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_change_that_only_sets_a_seccomp_profile_opens_no_pull_request_once_the_nodes_apply_one() {
-        let queued = TrialResult { candidate: "change".into(), workload: "Deployment media/sonarr".into(), trial: "media-sonarr-0123456789".into(), phase: TrialPhase::Pending, reason: None, untested: None };
+        let queued = TrialResult { candidate: "change".into(), workload: "Deployment media/sonarr".into(), trial: "media-sonarr-0123456789".into(), phase: TrialPhase::Pending, reason: None, untested: None, start_only: None };
         let trialing = ProposalStatus { phase: ProposalPhase::Trialing, trials: vec![queued.clone()], ..ProposalStatus::default() };
         for (before, seccomp_default) in [(ProposalStatus::default(), true), (trialing, true), (ProposalStatus::default(), false)] {
             let case = seccomp_only();
@@ -3405,6 +3405,7 @@ mod tests {
                 phase,
                 reason: Some("the candidate never became ready while the current version became ready after 9 s".into()),
                 untested: None,
+                start_only: None,
             };
             case.propose(false, 2, ProposalStatus { phase: ProposalPhase::Open, pull_request: Some(opened()), candidate: Some("strict".into()), trials: vec![failed], ..ProposalStatus::default() });
             let mut proposal = case.proposal();
@@ -3593,7 +3594,7 @@ mod tests {
     #[tokio::test]
     async fn a_change_closed_in_one_remediation_is_not_proposed_by_another() {
         let allowed = policy(false, |_| {});
-        let passed = TrialResult { candidate: "change".into(), workload: "Deployment media/sonarr".into(), trial: "media-sonarr-0123456789".into(), phase: TrialPhase::Passed, reason: None, untested: None };
+        let passed = TrialResult { candidate: "change".into(), workload: "Deployment media/sonarr".into(), trial: "media-sonarr-0123456789".into(), phase: TrialPhase::Passed, reason: None, untested: None, start_only: None };
         for (recorded, tried) in [(true, false), (false, false), (true, true)] {
             let case = hardening(vec![change("capabilities.drop", "ALL"), change("allowPrivilegeEscalation", "false"), change("seccompProfile.type", "RuntimeDefault")]);
             if tried {

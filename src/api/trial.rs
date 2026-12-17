@@ -64,12 +64,23 @@ pub enum PodOutcome {
     #[default]
     Waiting,
     Healthy,
+    Running,
     Completed,
     Crashed,
     NotReady,
     Unscheduled,
     Blocked,
     Missing,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialPort {
+    pub container: String,
+    pub service: String,
+    pub port: i32,
+    #[serde(default)]
+    pub opened: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -84,6 +95,8 @@ pub struct TrialPod {
     pub ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seconds_to_ready: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<TrialPort>,
     #[serde(default)]
     pub restarts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +154,8 @@ pub struct TrialStatus {
     pub volumes: Vec<TrialVolume>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untested: Option<Vec<UntestedChange>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_only: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

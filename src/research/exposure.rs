@@ -6,7 +6,8 @@ use k8s_openapi::api::networking::v1::Ingress;
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams};
 use serde::Deserialize;
 
-use super::optional;
+use super::{optional, workload};
+use crate::api::WorkloadRef;
 use crate::context::Context;
 
 #[derive(Default)]
@@ -52,6 +53,15 @@ pub async fn neighbourhood(ctx: &Context, namespace: &str) -> Result<Neighbourho
         routes: optional(routes).with_context(|| format!("list HTTPRoutes in {namespace}"))?,
         ingresses: optional(ingresses).with_context(|| format!("list Ingresses in {namespace}"))?,
     })
+}
+
+pub async fn services(ctx: &Context, reference: &WorkloadRef) -> Result<Vec<Service>> {
+    let Some(workload) = workload::fetch(ctx, reference).await? else {
+        return Ok(Vec::new());
+    };
+    let found = Api::<Service>::namespaced(ctx.client.clone(), &reference.namespace).list(&ListParams::default()).await.map(|list| list.items);
+    let services = optional(found).with_context(|| format!("list Services in {}", reference.namespace))?;
+    Ok(services.into_iter().filter(|service| selects(service, &workload.pod_labels)).collect())
 }
 
 pub fn describe(namespace: &str, pod_labels: &BTreeMap<String, String>, around: &Neighbourhood) -> Vec<String> {

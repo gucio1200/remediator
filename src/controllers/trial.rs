@@ -14,11 +14,12 @@ use kube::runtime::watcher;
 use serde_json::json;
 use tracing::warn;
 
-use crate::api::{LABEL_TRIAL, PodOutcome, Trial, TrialPhase, TrialPod, TrialStatus, TrialVolume, VolumeData};
+use crate::api::{LABEL_TRIAL, PodOutcome, Trial, TrialPhase, TrialPod, TrialPort, TrialStatus, TrialVolume, VolumeData};
 use crate::context::{Context, Error, now};
 use crate::flow;
 use crate::metrics::TrialLabels;
 use crate::modules::analysts::prompt;
+use crate::research::exposure;
 use crate::tools::process;
 use crate::tools::trial::volumes::{self, Exposure, Plan};
 use crate::tools::trial::{self, Clock, DEADLINE_MARGIN, Role};
@@ -81,7 +82,7 @@ async fn start(ctx: &Context, trial: &Trial, mut status: TrialStatus) -> Result<
         return conclude(ctx, trial, status, TrialPhase::Failed, format!("the candidate: {problem}"), 0).await;
     }
     let parsed = trial::pod_spec(&spec.control_pod).and_then(|control| Ok((control, trial::pod_spec(&spec.candidate_pod)?)));
-    let (control, candidate) = match parsed {
+    let (mut control, mut candidate) = match parsed {
         Ok(parsed) => parsed,
         Err(error) => return conclude(ctx, trial, status, TrialPhase::Inconclusive, format!("{error:#}"), 0).await,
     };
@@ -101,6 +102,10 @@ async fn start(ctx: &Context, trial: &Trial, mut status: TrialStatus) -> Result<
     let namespace = &spec.workload.namespace;
     let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), namespace);
     let deadline = spec.timeout_seconds.saturating_add(DEADLINE_MARGIN);
+    let services = exposure::services(ctx, &spec.workload).await?;
+    let watched = |role: Role, ports: Vec<TrialPort>| Some(TrialPod { name: trial::pod_name(&name, role), ports, ..TrialPod::default() });
+    let control_pod = watched(Role::Control, trial::ports::add(&mut control, &services));
+    let candidate_pod = watched(Role::Candidate, trial::ports::add(&mut candidate, &services));
     let mut data = Vec::new();
     for (role, pod_spec) in [(Role::Control, control), (Role::Candidate, candidate)] {
         let (real, found) = volumes_for(ctx, trial, &pod_spec).await?;
@@ -117,7 +122,15 @@ async fn start(ctx: &Context, trial: &Trial, mut status: TrialStatus) -> Result<
             Err(error) => return Err(error).with_context(|| format!("create the {} pod of trial {name}", role.label())),
         }
     }
-    status = TrialStatus { observed_generation: trial.metadata.generation, phase: TrialPhase::Running, volumes: data, started_at: Some(now()), ..TrialStatus::default() };
+    status = TrialStatus {
+        observed_generation: trial.metadata.generation,
+        phase: TrialPhase::Running,
+        control: control_pod,
+        candidate: candidate_pod,
+        volumes: data,
+        started_at: Some(now()),
+        ..TrialStatus::default()
+    };
     ctx.apply_status::<Trial, _>(&name, &status).await?;
     let target = super::target_of(ctx, &spec.remediation).await;
     flow::trial_started(&target, trial);
@@ -173,9 +186,10 @@ async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<Acti
     let candidate_name = trial::pod_name(&name, Role::Candidate);
     let control_pod = pods.get_opt(&control_name).await.with_context(|| format!("read pod {control_name}"))?;
     let candidate_pod = pods.get_opt(&candidate_name).await.with_context(|| format!("read pod {candidate_name}"))?;
-    let (control, control_settled) = trial::observe(&control_name, control_pod.as_ref(), &clock);
-    let (candidate, candidate_settled) = trial::observe(&candidate_name, candidate_pod.as_ref(), &clock);
-    let hopeless = control_settled && !matches!(control.outcome, PodOutcome::Healthy | PodOutcome::Completed);
+    let checks = |pod: Option<&TrialPod>| pod.map(|pod| pod.ports.clone()).unwrap_or_default();
+    let (control, control_settled) = trial::observe(&control_name, control_pod.as_ref(), &clock, &checks(status.control.as_ref()));
+    let (candidate, candidate_settled) = trial::observe(&candidate_name, candidate_pod.as_ref(), &clock, &checks(status.candidate.as_ref()));
+    let hopeless = control_settled && !matches!(control.outcome, PodOutcome::Healthy | PodOutcome::Running | PodOutcome::Completed);
     if !(control_settled && candidate_settled) && !hopeless {
         let observed = TrialStatus { control: Some(control), candidate: Some(candidate), ..status.clone() };
         if observed != status {
@@ -196,7 +210,8 @@ async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<Acti
         ((TrialPhase::Passed, _), Some(problem)) => (TrialPhase::Untested, problem),
         (verdict, _) => verdict,
     };
-    let finished = TrialStatus { control: Some(control), candidate: Some(candidate), untested: Some(exposure.untested), ..status };
+    let start_only = Some(trial::start_only(&control));
+    let finished = TrialStatus { control: Some(control), candidate: Some(candidate), untested: Some(exposure.untested), start_only, ..status };
     let seconds = u64::try_from(current - started).unwrap_or(0);
     let action = conclude(ctx, trial, finished, phase, reason, seconds).await?;
     remove_pods(ctx, trial).await?;
@@ -307,13 +322,16 @@ mod tests {
     use axum::extract::State;
     use axum::http::{Method, StatusCode, Uri};
     use chrono::TimeDelta;
+    use k8s_openapi::api::apps::v1::Deployment;
+    use k8s_openapi::api::core::v1::Service;
     use kube::{Client, Resource};
     use serde_json::Value;
 
     use super::*;
     use crate::api::{LABEL_TRIAL_ROLE, RemediationPolicy, TrialSpec, WorkloadRef};
     use crate::context::tests::context;
-    use crate::controllers::proposal::trials::{Outcome, combine, result_of};
+    use crate::controllers::proposal::trials::{Outcome, combine, notes, result_of};
+    use crate::tools::trial::ports::tests::service;
     use crate::tools::trial::volumes::tests::{claim, music_server, without_capabilities};
 
     const TRIAL: &str = "music-0a1b2c3d4e";
@@ -490,6 +508,23 @@ mod tests {
             self.cluster.logs.lock().unwrap().insert(trial::pod_name(TRIAL, role), text);
         }
 
+        fn serve(&self, selector: &str, ports: Value) {
+            let mut found = service("music", ports);
+            found.spec.as_mut().unwrap().selector = Some(BTreeMap::from([("app".to_string(), selector.to_string())]));
+            self.cluster.put(path::<Service>("media", "music"), &found);
+            let template = json!({"metadata": {"labels": {"app": "music", "release": "music"}}, "spec": {"containers": []}});
+            let live = json!({"metadata": {"name": "music", "namespace": "media"}, "spec": {"selector": {"matchLabels": {"app": "music"}}, "template": template}});
+            self.cluster.put(path::<Deployment>("media", "music"), &live);
+        }
+
+        fn change(&self, field: &str, value: Value) {
+            self.cluster.objects.lock().unwrap().get_mut(&path::<Trial>("remediator", TRIAL)).unwrap()["spec"][field] = value;
+        }
+
+        fn probe(&self, role: Role) -> Value {
+            self.cluster.object(&self.pod(role))["spec"]["containers"][0]["readinessProbe"].clone()
+        }
+
         fn expire(&self) {
             let mut objects = self.cluster.objects.lock().unwrap();
             objects.get_mut(&path::<Trial>("remediator", TRIAL)).unwrap()["status"]["startedAt"] = json!(ago(400));
@@ -556,6 +591,64 @@ mod tests {
         case.cluster.objects.lock().unwrap().get_mut(&path::<Trial>("remediator", TRIAL)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(1));
         assert_eq!(case.step().await.metadata.finalizers, Some(Vec::new()));
         assert_eq!(case.left(), source());
+    }
+
+    #[tokio::test]
+    async fn a_port_opened_by_both_by_one_or_by_neither_decides_the_trial() {
+        let web = json!([{"port": 80, "targetPort": 8095}]);
+        let note = "the trial only covered the start of `app`, because the current version did not open its port there";
+        let cases = [(true, true, TrialPhase::Passed, None), (true, false, TrialPhase::Failed, None), (false, false, TrialPhase::Passed, Some(note)), (false, true, TrialPhase::Passed, Some(note))];
+        let mut hardened = music_server();
+        hardened["containers"][0]["securityContext"] = json!({"allowPrivilegeEscalation": false});
+        for (control, candidate, phase, expected) in cases {
+            let case = Case::new(RBD, hardened.clone()).await;
+            case.serve("music", web.clone());
+            let status = case.step().await.status.unwrap();
+            assert_eq!(status.control.unwrap().ports, [TrialPort { container: "app".into(), service: "music".into(), port: 8095, opened: false }]);
+            for (role, ready) in [(Role::Control, control), (Role::Candidate, candidate)] {
+                assert_eq!(case.probe(role)["tcpSocket"]["port"], 8095);
+                case.report(role, ready);
+            }
+            if !(control && candidate) {
+                assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+                case.expire();
+            }
+            let trial = case.step().await;
+            let status = trial.status.clone().unwrap();
+            assert_eq!(status.phase, phase, "{control} {candidate}: {:?}", status.reason);
+            assert_eq!([status.control, status.candidate].map(|pod| pod.unwrap().ports[0].opened), [control, candidate]);
+            assert_eq!(notes(&[result_of(&trial)], "strict"), expected.into_iter().collect::<Vec<_>>());
+            assert_eq!(case.left(), source());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_probe_of_the_workload_itself_stays_inconclusive() {
+        let own = |mut pod: Value| {
+            pod["containers"][0]["readinessProbe"] = json!({"httpGet": {"path": "/health", "port": 8095}});
+            pod
+        };
+        let case = Case::new(RBD, own(strict())).await;
+        case.serve("music", json!([{"port": 80, "targetPort": 8095}]));
+        case.change("controlPod", own(music_server()));
+        assert!(case.step().await.status.unwrap().control.unwrap().ports.is_empty());
+        for role in [Role::Control, Role::Candidate] {
+            assert_eq!(case.probe(role), json!({"httpGet": {"path": "/health", "port": 8095}}));
+            case.report(role, false);
+        }
+        case.expire();
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Inconclusive, Some("the current version never became ready in a trial pod, so the trial proves nothing")));
+    }
+
+    #[tokio::test]
+    async fn only_a_tcp_port_of_a_service_that_selects_the_workload_is_checked() {
+        for (selector, ports) in [("other", json!([{"port": 8095}])), ("music", json!([{"port": 5353, "protocol": "UDP"}]))] {
+            let case = Case::new(RBD, strict()).await;
+            case.serve(selector, ports);
+            assert!(case.step().await.status.unwrap().control.unwrap().ports.is_empty());
+            assert_eq!([Role::Control, Role::Candidate].map(|role| case.probe(role)), [Value::Null, Value::Null]);
+        }
     }
 
     #[tokio::test]
