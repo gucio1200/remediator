@@ -18,7 +18,7 @@ permissions:
 
 env:
   # renovate: depName=sigstore/cosign datasource=github-releases extractVersion=^v(?<version>.*)$
-  COSIGN_VERSION: "3.1.6"
+  COSIGN_VERSION: "3.1.7"
   # renovate: depName=helm/helm datasource=github-releases extractVersion=^v(?<version>.*)$
   HELM_VERSION: "4.3.3"
 
