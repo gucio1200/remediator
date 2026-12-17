@@ -65,7 +65,7 @@ mod tests {
         assert!(selects(&cluster, "default"));
         let everything = json!({"specs": [{"endpointSelector": {"matchLabels": {"app": "other"}}}, {"endpointSelector": {}}]});
         assert!(selects(&everything, "default"));
-        let nodes = json!({"spec": {"nodeSelector": {}}});
+        let nodes = json!({"spec": {"nodeSelector": {}, "endpointSelector": {}}});
         assert!(!selects(&nodes, "default"));
         let nobody = json!({"spec": {"ingress": [{}]}});
         assert!(!selects(&nobody, "default"));

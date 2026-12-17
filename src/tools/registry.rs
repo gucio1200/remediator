@@ -411,6 +411,16 @@ mod tests {
         assert!(address(&forged, "tags/list").is_err());
     }
 
+    #[tokio::test]
+    async fn requests_follow_the_address_rule_of_their_registry() {
+        let registry = Registry::new();
+        let url = Url::parse("https://localhost:1/token").unwrap();
+        for (name, refused) in [("localhost:1", false), ("registry.example", true)] {
+            let error = format!("{:#}", registry.request(name, &Method::GET, &url, None, None).await.unwrap_err());
+            assert_eq!(error.ends_with("localhost has an address that is not public"), refused, "{name}: {error}");
+        }
+    }
+
     #[test]
     fn challenges_name_the_realm_and_service() {
         let docker = r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io""#;

@@ -493,7 +493,7 @@ mod tests {
             json!({"ipAddress": "192.0.2.1", "ports": web}),
             json!({"ipAddress": "10.96.0.10", "ports": [{"name": "UDP-53", "protocol": "UDP", "port": 53}]}),
             json!({"ipAddress": "198.51.100.7", "ports": [{"name": "TCP-16443", "protocol": "TCP", "port": null}]}),
-            json!({"ipAddresses": ["192.0.2.12/30", "198.51.100.0/24", "fd00:1::/64"], "ports": web}),
+            json!({"ipAddresses": ["192.0.2.12/30", "198.51.100.0/24", "fd00:1::/64", "a60:1::/32"], "ports": web}),
             json!({"dnsNames": ["updates.example.com."], "ipAddress": "198.51.100.7", "ports": web}),
             json!({"dnsNames": ["*.example.com.", "kubernetes.example.com.", "default.*", "*.svc.cluster.local."], "ports": web}),
             json!({"serviceRefNamespace": "default", "serviceRefName": "kubernetes-dashboard"}),
