@@ -100,6 +100,7 @@ static PHRASES: LazyLock<Regex> = LazyLock::new(|| {
 static IPV4: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d{1,3}(?:\.\d{1,3}){3}\b").unwrap());
 static HOSTNAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+\b").unwrap());
+static ESCAPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)%(?:25)*[0-9a-f]{2}|\\(?:x[0-9a-f]{2}|u[0-9a-f]{4}|[a-z0])").unwrap());
 static TOKENS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     vec![
         (Regex::new(r"\bgh[pousr]_[A-Za-z0-9]{20,}").unwrap(), "a GitHub token"),
@@ -277,10 +278,12 @@ fn ipv6(text: &str) -> Vec<String> {
 }
 
 fn hostnames(text: &str, hosts: &Hosts) -> Vec<String> {
-    HOSTNAME
-        .find_iter(text)
-        .filter(|item| !continues_as_name(&text[item.end()..]) && hosts.include(item.as_str()))
-        .map(|item| format!("the internal hostname {}", item.as_str()))
+    let parted = ESCAPE.replace_all(text, " ");
+    [text, parted.as_ref()]
+        .into_iter()
+        .flat_map(|text| HOSTNAME.find_iter(text).map(move |item| (item, &text[item.end()..])))
+        .filter(|(item, rest)| !continues_as_name(rest) && hosts.include(item.as_str()))
+        .map(|(item, _)| format!("the internal hostname {}", item.as_str()))
         .collect()
 }
 
@@ -448,6 +451,12 @@ mod tests {
             ("a.b.apps.example.net", "a.b.apps.example.net"),
             ("https://apps.example.net/", "apps.example.net"),
             ("cart.shopnet", "cart.shopnet"),
+            ("next=https%3A%2F%2Fweb.shop%2Fcart", "web.shop"),
+            ("next=https%253A%252F%252Fweb.shop", "web.shop"),
+            (r#""hosts:\nweb.shop""#, "web.shop"),
+            (r"https:\u002F\u002Fweb.shop", "web.shop"),
+            (r"\x2Fdata.shop", "data.shop"),
+            ("5%ab.local", "ab.local"),
         ];
         for (text, host) in cases {
             assert_eq!(super::public_text(text, &hosts), vec![format!("the internal hostname {host}")], "{text}");
@@ -470,6 +479,8 @@ mod tests {
             "myshop.example.org",
             "myapps.example.net and example.net",
             "one.myshopnet",
+            "next=https%3A%2F%2Fmyweb.shop%2Fcart",
+            r"\nmyweb.shop",
         ] {
             assert_eq!(super::public_text(text, &hosts), Vec::<String>::new(), "{text}");
         }
