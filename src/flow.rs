@@ -14,7 +14,8 @@ use crate::api::{
 use crate::context::Context;
 use crate::modules::analysts::{Request, Response, prompt};
 use crate::tools::process;
-use crate::tools::scan::{Report, unavailable};
+use crate::tools::scan::Report;
+use crate::tools::unavailable::unavailable;
 
 pub const TEXT_LIMIT: usize = 4_000;
 pub const PROMPT_LIMIT: usize = 32_000;

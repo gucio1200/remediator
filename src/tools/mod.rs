@@ -15,6 +15,7 @@ pub mod sanitize;
 pub mod scan;
 pub mod schema;
 pub mod trial;
+pub mod unavailable;
 pub mod version;
 pub mod work;
 pub mod workload;

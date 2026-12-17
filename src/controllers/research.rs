@@ -14,11 +14,11 @@ use crate::api::{Research, ResearchStatus, StepPhase};
 use crate::context::{Context, Error, current, now};
 use crate::flow;
 use crate::research;
-use crate::tools::scan::{Unavailable, WAITING, unavailable};
+use crate::tools::unavailable::{Unavailable, WAITING, unavailable};
 
 const STARTED: &str = "Collecting evidence";
 const ATTEMPTS: u32 = 5;
-const DATABASE_WAIT: Duration = Duration::from_secs(60);
+const PAUSE: Duration = Duration::from_secs(60);
 const RETRY_DELAY: Duration = Duration::from_secs(60);
 const RETRY_LIMIT: Duration = Duration::from_secs(15 * 60);
 
@@ -75,7 +75,7 @@ async fn refresh(ctx: &Context, cached: &Research) -> anyhow::Result<Action> {
             0
         }
     };
-    let quiet = previous.is_some_and(waiting_for_database);
+    let quiet = previous.is_some_and(paused);
     if !quiet {
         flow::research_started(&object, attempts + 1);
     }
@@ -94,7 +94,7 @@ async fn refresh(ctx: &Context, cached: &Research) -> anyhow::Result<Action> {
                 if !quiet {
                     flow::research_finished(&object, "waiting", attempts + 1, &status, elapsed);
                 }
-                return Ok(Action::requeue(DATABASE_WAIT));
+                return Ok(Action::requeue(pause(cause)));
             }
             let status = retried(generation, attempts + 1, &error, Utc::now());
             ctx.apply_status::<Research, _>(&name, &status).await?;
@@ -133,8 +133,12 @@ impl Drop for Active<'_> {
     }
 }
 
-fn waiting_for_database(status: &ResearchStatus) -> bool {
+fn paused(status: &ResearchStatus) -> bool {
     status.message.as_deref().is_some_and(|message| message.starts_with(WAITING))
+}
+
+fn pause(cause: &Unavailable) -> Duration {
+    cause.wait.unwrap_or(PAUSE)
 }
 
 fn resumed(research: &Research) -> Option<&ResearchStatus> {
@@ -155,7 +159,7 @@ fn waiting(generation: Option<i64>, attempts: u32, cause: &Unavailable, now: Dat
         phase: StepPhase::Running,
         message: Some(cause.to_string()),
         attempts,
-        retry_at: after(now, DATABASE_WAIT),
+        retry_at: after(now, pause(cause)),
         ..ResearchStatus::default()
     }
 }
@@ -264,18 +268,29 @@ mod tests {
 
     #[test]
     fn a_missing_database_waits_without_using_an_attempt() {
-        let error = anyhow::Error::new(Unavailable("unable to download db: connection reset by peer".into())).context("scanning ghcr.io/example/app:1");
+        let error = anyhow::Error::new(Unavailable::database("unable to download db: connection reset by peer")).context("scanning ghcr.io/example/app:1");
         let cause = unavailable(&error).expect("the database error is found");
         let status = waiting(Some(4), 2, cause, at(0));
         assert_eq!(status.phase, StepPhase::Running);
         assert_eq!(status.attempts, 2);
         assert_eq!(status.message.as_deref(), Some("Waiting for the vulnerability database: unable to download db: connection reset by peer"));
-        assert!(waiting_for_database(&status));
-        assert!(!waiting_for_database(&retried(Some(4), 1, &anyhow::anyhow!("GitHub is unreachable"), at(0))));
+        assert!(paused(&status));
+        assert!(!paused(&retried(Some(4), 1, &anyhow::anyhow!("GitHub is unreachable"), at(0))));
+        assert!(!paused(&started(Some(4))));
         assert!(status.completed_at.is_none());
         assert_eq!(status.retry_at, Some(stamp(at(60))));
         assert_eq!(remaining(&research(Some(4), Some(status.clone())), at(45)), Some(Duration::from_secs(15)));
         assert!(outdated(&research(Some(4), Some(status))));
         assert!(unavailable(&anyhow::anyhow!("GitHub is unreachable")).is_none());
+    }
+
+    #[test]
+    fn a_used_up_request_limit_waits_for_its_reset() {
+        let cause = Unavailable::new("the code host", "the request limit is used up", Some(Duration::from_secs(2700)));
+        let status = waiting(Some(4), 2, &cause, at(0));
+        assert_eq!((status.phase, status.attempts), (StepPhase::Running, 2));
+        assert!(paused(&status));
+        assert_eq!(status.retry_at, Some(stamp(at(2700))));
+        assert_eq!(pause(&cause), Duration::from_secs(2700));
     }
 }

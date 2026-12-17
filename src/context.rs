@@ -27,7 +27,8 @@ use crate::modules::forges::{self, Forge};
 use crate::research::exposure::{self, Unlisted};
 use crate::tools::image::ImageRef;
 use crate::tools::sanitize::Hosts;
-use crate::tools::scan::{self, Database, Report, Scanner, Unavailable};
+use crate::tools::scan::{self, Database, Report, Scanner};
+use crate::tools::unavailable::Unavailable;
 use crate::tools::trial::copies::Refusals;
 use crate::tools::trial::seal::Seal;
 
@@ -265,7 +266,7 @@ impl Context {
             state.downgrade()
         };
         match &state.missing {
-            Some(cause) => Err(Unavailable(cause.clone()).into()),
+            Some(cause) => Err(Unavailable::database(cause).into()),
             None => Ok(state),
         }
     }
@@ -444,7 +445,7 @@ pub mod tests {
     use super::*;
     use crate::modules::sources::kubescape::tests::storage;
     use crate::tools::scan::tests::tool;
-    use crate::tools::scan::unavailable;
+    use crate::tools::unavailable::unavailable;
 
     pub const OFFLINE: &str = r#"[ "$1" = db ] || exit 3
 echo "network down" >&2

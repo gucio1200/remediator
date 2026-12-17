@@ -9,7 +9,8 @@ use crate::tools::image::ImageRef;
 use crate::tools::plan::{self, Decision, Scanned};
 use crate::tools::registry::Registry;
 use crate::tools::repo::{self, Files, Occurrence};
-use crate::tools::scan::{Report, Scanner, unavailable};
+use crate::tools::scan::{Report, Scanner};
+use crate::tools::unavailable::unavailable;
 use crate::tools::version::{self, Jump};
 
 pub const PATCHED_SUFFIX: &str = "-patched";
@@ -248,7 +249,7 @@ mod tests {
         let tried = std::cell::Cell::new(0);
         let error = scan_each(&current, found, |_, _| {
             tried.set(tried.get() + 1);
-            async { Err(anyhow::Error::new(crate::tools::scan::Unavailable("network down".into())).context("scanning")) }
+            async { Err(anyhow::Error::new(crate::tools::unavailable::Unavailable::database("network down")).context("scanning")) }
         })
         .await
         .unwrap_err();

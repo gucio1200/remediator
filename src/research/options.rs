@@ -4,7 +4,7 @@ use anyhow::Result;
 
 use crate::api::{ActionKind, Mode, RemediationOption};
 use crate::modules::actions::{self, Input};
-use crate::tools::scan::unavailable;
+use crate::tools::unavailable::unavailable;
 
 pub async fn collect(input: &Input<'_>, notes: &mut Vec<String>) -> Result<Vec<RemediationOption>> {
     let mut found = Vec::new();

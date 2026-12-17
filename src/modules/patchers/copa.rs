@@ -20,7 +20,8 @@ use crate::tools::copa::{BUILDKIT_ADDRESS, Outcome, Request, clip};
 use crate::tools::engine::Engine;
 use crate::tools::image::ImageRef;
 use crate::tools::plan;
-use crate::tools::scan::{Report, unavailable};
+use crate::tools::scan::Report;
+use crate::tools::unavailable::unavailable;
 
 pub const DEFAULT_NAMESPACE: &str = "remediator-patch";
 const LABEL_PATCH_UID: &str = "remediation.gucio1200.github.io/patch-uid";
@@ -575,7 +576,8 @@ mod tests {
 
     use super::*;
     use crate::api::{PatchSpec, RegistryAuthSpec, SigningSpec};
-    use crate::tools::scan::{Finding, Unavailable};
+    use crate::tools::scan::Finding;
+    use crate::tools::unavailable::Unavailable;
 
     const BASE: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
     const PATCHED: &str = "sha256:7d3ac4c5b2a1e0f9d8c7b6a5948372615f4e3d2c1b0a99887766554433221100";
@@ -644,7 +646,7 @@ mod tests {
     impl Images for FakeImages {
         async fn scan(&self, reference: &str) -> anyhow::Result<Arc<Report>> {
             if self.unavailable {
-                return Err(Unavailable("unable to download db: connection reset by peer".into()).into());
+                return Err(Unavailable::database("unable to download db: connection reset by peer").into());
             }
             self.reports.get(reference).cloned().map(Arc::new).ok_or_else(|| anyhow::anyhow!("{reference} was not scanned"))
         }

@@ -17,7 +17,8 @@ use crate::tools::plan;
 use crate::tools::registry::Registry;
 use crate::tools::render;
 use crate::tools::repo::Files;
-use crate::tools::scan::{Report, unavailable};
+use crate::tools::scan::Report;
+use crate::tools::unavailable::unavailable;
 use crate::tools::version::{self, Jump};
 use crate::tools::work;
 

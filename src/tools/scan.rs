@@ -247,23 +247,6 @@ const DOWNLOAD_PREFIX: &str = "grype-db-download";
 const DATABASE_FILE: &str = "vulnerability.db";
 
 #[derive(Debug)]
-pub struct Unavailable(pub String);
-
-pub const WAITING: &str = "Waiting for the vulnerability database";
-
-impl std::fmt::Display for Unavailable {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{WAITING}: {}", self.0)
-    }
-}
-
-impl std::error::Error for Unavailable {}
-
-pub fn unavailable(error: &anyhow::Error) -> Option<&Unavailable> {
-    error.chain().find_map(|cause| cause.downcast_ref::<Unavailable>())
-}
-
-#[derive(Debug)]
 pub struct Gone(pub String);
 
 impl std::fmt::Display for Gone {
@@ -397,6 +380,7 @@ pub async fn remove(path: &Path) {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::tools::unavailable::unavailable;
 
     pub fn sample(entries: &[(&str, &str, &str, &str, bool)]) -> String {
         let matches: Vec<String> = entries
@@ -549,13 +533,6 @@ echo '{"matches":[]}'"#,
         assert!(!scratch.exists());
         scanner.scan("docker.io/library/alpine:3").await.unwrap();
         assert_ne!(used(root.path()), scratch);
-    }
-
-    #[test]
-    fn the_database_wait_is_found_behind_context() {
-        let error = anyhow::Error::new(Unavailable("network down".into())).context("scanning ghcr.io/example/app:1").context("ImageBump options");
-        assert_eq!(unavailable(&error).map(ToString::to_string).as_deref(), Some("Waiting for the vulnerability database: network down"));
-        assert!(unavailable(&anyhow::anyhow!("grype failed on ghcr.io/example/app:1: manifest unknown")).is_none());
     }
 
     pub const GONE: &str = "[0002] ERROR failed to catalog: errors occurred attempting to resolve 'ghcr.io/nginxinc/nginx-unprivileged:1.27.4-alpine@sha256:c0b9a4ee62daf4e8b59c39215d0d5184859a0e0e169dd73bd1f057e3e70d0f73':
