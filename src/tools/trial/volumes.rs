@@ -478,6 +478,7 @@ pub mod tests {
         };
         assert_eq!(refused(|claim| claim.status.as_mut().unwrap().phase = Some("Pending".into())), "the claim web-data is not bound");
         assert_eq!(refused(|claim| claim.status = None), "the claim web-data is not bound");
+        assert_eq!(refused(|claim| claim.metadata.deletion_timestamp = serde_json::from_value(json!("2030-01-01T00:00:00Z")).unwrap()), "the claim web-data is not bound");
         assert_eq!(refused(|claim| claim.spec.as_mut().unwrap().storage_class_name = Some(String::new())), "the claim web-data names no storage class");
         assert_eq!(refused(|claim| claim.spec = None), "the claim web-data names no storage class");
         assert_eq!(

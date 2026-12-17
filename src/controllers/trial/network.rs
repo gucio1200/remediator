@@ -13,7 +13,7 @@ use crate::context::Context;
 use crate::tools::process;
 use crate::tools::trial::network::{self, Isolation};
 
-const SWEEP_WAIT: Duration = Duration::from_secs(5);
+pub const SWEEP_WAIT: Duration = Duration::from_secs(5);
 const SWEEP_TRIES: usize = 12;
 
 fn policies(ctx: &Context, namespace: &str) -> Api<NetworkPolicy> {
@@ -51,7 +51,7 @@ pub async fn remove(ctx: &Context, namespace: &str, trial: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn sweep(ctx: &Context) -> Result<()> {
+pub async fn sweep(ctx: &Context, wait: Duration) -> Result<()> {
     let every = ListParams::default().labels(LABEL_TRIAL);
     for policy in Api::<NetworkPolicy>::all(ctx.client.clone()).list(&every).await.context("list the network policies of the trials")? {
         let name = policy.labels().get(LABEL_TRIAL).cloned().unwrap_or_default();
@@ -59,7 +59,7 @@ pub async fn sweep(ctx: &Context) -> Result<()> {
         if ctx.api::<Trial>().get_opt(&name).await.with_context(|| format!("read trial {name}"))?.is_some() {
             continue;
         }
-        if vacated(ctx, &namespace, &name).await? {
+        if vacated(ctx, &namespace, &name, wait).await? {
             remove(ctx, &namespace, &name).await?;
         } else {
             warn!(policy = %name, "the network policy of a trial that is gone stays, because its pods are still there");
@@ -68,13 +68,13 @@ pub async fn sweep(ctx: &Context) -> Result<()> {
     Ok(())
 }
 
-async fn vacated(ctx: &Context, namespace: &str, trial: &str) -> Result<bool> {
+async fn vacated(ctx: &Context, namespace: &str, trial: &str, wait: Duration) -> Result<bool> {
     let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), namespace);
     for _ in 0..SWEEP_TRIES {
         if pods.list(&labelled(trial)).await.context("list the trial pods")?.items.is_empty() {
             return Ok(true);
         }
-        tokio::time::sleep(SWEEP_WAIT).await;
+        tokio::time::sleep(wait).await;
     }
     Ok(false)
 }
