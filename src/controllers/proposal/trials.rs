@@ -47,6 +47,9 @@ pub struct Rendering {
 #[async_trait]
 pub trait Templates: Send + Sync {
     async fn renderings(&self, base: &Files, files: &Files, changed: &Files) -> Result<Vec<Rendering>>;
+    async fn unrendered(&self, _base: &Files, _changed: &Files) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -120,7 +123,10 @@ pub enum Outcome {
 }
 
 pub fn combine(results: &[TrialResult]) -> Outcome {
-    let reason = |result: &TrialResult| format!("{}: {}", result.workload, result.reason.as_deref().unwrap_or("no reason given"));
+    let reason = |result: &TrialResult| {
+        let said = result.reason.as_deref().unwrap_or("no reason given");
+        if result.workload.is_empty() { said.to_string() } else { format!("{}: {said}", result.workload) }
+    };
     if results.is_empty() {
         return Outcome::NotNeeded;
     }
@@ -284,6 +290,7 @@ pub struct Cluster {
     pub workdir: PathBuf,
     pub repository: RepositorySpec,
     pub releases: Vec<ObjectRef>,
+    pub located: Vec<(ObjectRef, String)>,
     pub namespace: Option<String>,
 }
 
@@ -301,16 +308,21 @@ impl Cluster {
         let workload = target.as_ref().and_then(|target| target.workload.clone());
         let release = target.as_ref().and_then(|target| target.release.clone());
         let namespace = workload.as_ref().map(|workload| workload.namespace.clone()).or_else(|| release.as_ref().and_then(|release| release.namespace.clone()));
-        let owners = locations.into_iter().filter(charted).filter_map(|location| location.owner);
+        let placed = |owner: ObjectRef| ObjectRef { namespace: owner.namespace.or_else(|| namespace.clone()), ..owner };
+        let located: Vec<(ObjectRef, String)> = locations.into_iter().filter(charted).filter_map(|location| Some((placed(location.owner?), location.path))).collect();
         let mut releases: Vec<ObjectRef> = Vec::new();
-        for owner in release.into_iter().chain(owners) {
-            let owner = ObjectRef { namespace: owner.namespace.or_else(|| namespace.clone()), ..owner };
+        for owner in release.map(placed).into_iter().chain(located.iter().map(|(owner, _)| owner.clone())) {
             if !releases.contains(&owner) {
                 releases.push(owner);
             }
         }
         let repository = ctx.policy().await?.spec.repository;
-        Ok(Cluster { client: ctx.client.clone(), kustomize: ctx.settings.kustomize.clone(), workdir: ctx.settings.workdir.join("trials"), repository, releases, namespace })
+        Ok(Cluster { client: ctx.client.clone(), kustomize: ctx.settings.kustomize.clone(), workdir: ctx.settings.workdir.join("trials"), repository, releases, located, namespace })
+    }
+
+    fn touched(&self, owner: &ObjectRef, changed: &Files) -> bool {
+        let mut paths = self.located.iter().filter(|(located, _)| located == owner).map(|(_, path)| path).peekable();
+        paths.peek().is_none() || paths.any(|path| changed.contains_key(path))
     }
 }
 
@@ -370,6 +382,21 @@ impl Templates for Cluster {
         }
         Ok(renderings)
     }
+
+    async fn unrendered(&self, base: &Files, changed: &Files) -> Result<Vec<String>> {
+        let mut files = base.clone();
+        files.extend(changed.iter().map(|(path, content)| (path.clone(), content.clone())));
+        let mut reasons = Vec::new();
+        for owner in self.releases.iter().filter(|owner| self.touched(owner, changed)) {
+            let reason = match platforms::release(Some(&self.client), &self.repository, base, owner).await {
+                Err(error) => Some(unreadable(&error).map(|reason| reason.0.clone()).ok_or(error)?),
+                Ok(Some(deployed)) => deployed.read(&files).is_none().then(|| format!("{} {} cannot be read after the change", owner.kind, owner.name)),
+                Ok(None) => None,
+            };
+            reasons.extend(reason.filter(|reason| !reasons.contains(reason)));
+        }
+        Ok(reasons)
+    }
 }
 
 #[cfg(test)]
@@ -420,15 +447,16 @@ mod tests {
             let chart = json!({"repoURL": "s3://charts", "chart": "generic", "helm": {"valueFiles": ["$values/values.yaml"], "values": values}});
             json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {"name": "web", "namespace": "shop"}, "spec": {"destination": {"server": "https://kubernetes.default.svc"}, "sources": [chart, {"repoURL": "https://example.com/example/gitops", "ref": "values"}]}})
         };
+        let text_values = "Application web keeps its values as text, so no key of them can be changed";
         let cases = [
-            ("HelmRelease", release.clone(), 1, None),
-            ("HelmRelease", release, 2, Some("the chart of HelmRelease web is not known")),
-            ("Application", application(""), 1, None),
-            ("Application", application(""), 2, Some("chart generic has no oci:// or https:// repository")),
-            ("Application", application("port: 1\n"), 2, None),
-            ("Service", json!({}), 2, None),
+            ("HelmRelease", release.clone(), 1, None, None),
+            ("HelmRelease", release, 2, Some("the chart of HelmRelease web is not known"), None),
+            ("Application", application(""), 1, None, None),
+            ("Application", application(""), 2, Some("chart generic has no oci:// or https:// repository"), None),
+            ("Application", application("port: 1\n"), 2, None, Some(text_values)),
+            ("Service", json!({}), 2, None, None),
         ];
-        for (kind, object, replicas, problem) in cases {
+        for (kind, object, replicas, problem, unrendered) in cases {
             let root = tempfile::tempdir().unwrap();
             let owner = ObjectRef { api_version: object["apiVersion"].as_str().unwrap_or("v1").into(), kind: kind.into(), namespace: Some("shop".into()), name: "web".into() };
             let served = ["/apis/helm.toolkit.fluxcd.io/v2/namespaces/shop/helmreleases/web", "/apis/argoproj.io/v1alpha1/namespaces/shop/applications/web"];
@@ -438,13 +466,21 @@ mod tests {
                 kustomize: root.path().join("kustomize"),
                 workdir: root.path().into(),
                 repository: RepositorySpec { owner: "example".into(), name: "gitops".into(), ..RepositorySpec::default() },
-                releases: vec![owner],
+                releases: vec![owner.clone()],
+                located: Vec::new(),
                 namespace: None,
             };
             let found = cluster.renderings(&files(1), &files(replicas), &Files::new()).await;
             let said = found.as_ref().err().map(|error| format!("{error:#}"));
             assert_eq!(said.as_deref(), problem, "{kind} {object} {replicas}");
             assert!(found.is_err() || found.is_ok_and(|renderings| renderings.is_empty()), "{kind} {object} {replicas}");
+            let changed = Files::from([("release.yaml".to_string(), text(replicas))]);
+            let reasons = cluster.unrendered(&files(1), &changed).await.expect("the releases are read");
+            assert_eq!(reasons, unrendered.into_iter().map(String::from).collect::<Vec<_>>(), "{kind} {object} {replicas}");
+            let elsewhere = Cluster { located: vec![(owner.clone(), "other.yaml".into())], ..cluster };
+            assert!(elsewhere.unrendered(&files(1), &changed).await.expect("the releases are read").is_empty(), "{kind}");
+            let here = Cluster { located: vec![(owner, "release.yaml".into())], ..elsewhere };
+            assert_eq!(here.unrendered(&files(1), &changed).await.expect("the releases are read"), reasons, "{kind}");
         }
     }
 

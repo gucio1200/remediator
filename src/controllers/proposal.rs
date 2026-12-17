@@ -381,7 +381,7 @@ async fn attempt(ctx: &Context, proposal: &Proposal, followed: Option<&Followed>
         let outcome = match repeated(ctx, &policy, forge.as_ref(), &snapshot.files, &gate).await? {
             Some(reason) if ended.is_empty() => return Ok(refuse(status, &gate, reason)),
             Some(reason) => Outcome::Failed(reason),
-            None => trial.run(pairs, &mut status.trials).await?,
+            None => trial.run(&templates, &snapshot.files, &gate.changed, pairs, &mut status.trials).await?,
         };
         match outcome {
             Outcome::NotNeeded | Outcome::Passed => {
@@ -521,11 +521,13 @@ struct Attempt<'a> {
 }
 
 impl Attempt<'_> {
-    async fn run(&self, pairs: Vec<Pair>, records: &mut Vec<TrialResult>) -> Result<Outcome> {
+    async fn run(&self, templates: &dyn Templates, base: &Files, changed: &Files, pairs: Vec<Pair>, records: &mut Vec<TrialResult>) -> Result<Outcome> {
         if !self.settings.enabled {
             return Ok(trials::unproven(&pairs).map_or(Outcome::NotNeeded, Outcome::Untested));
         }
+        let unread = templates.unrendered(base, changed).await?;
         let results = match pairs.len() {
+            _ if !unread.is_empty() => unread.into_iter().map(|reason| self.noted(TrialPhase::Inconclusive, reason)).collect(),
             0 => vec![self.noted(TrialPhase::Passed, "the change does not touch a pod template".into())],
             count if count > MAX_WORKLOADS => vec![self.noted(TrialPhase::Inconclusive, format!("the change touches {count} workloads and at most {MAX_WORKLOADS} are tried"))],
             _ => {
@@ -659,7 +661,7 @@ async fn review(ctx: &Context, proposal: &Proposal, pull: &PullRequestRef, statu
             }
             status.candidate = Some(name.clone());
             let trial = Attempt { ctx, proposal, settings: &policy.spec.trial, candidate: &name };
-            trial.run(pairs, &mut status.trials).await?
+            trial.run(&templates, &snapshot.files, &gate.changed, pairs, &mut status.trials).await?
         }
     };
     let hosts = ctx.hosts().await?;
@@ -2611,5 +2613,35 @@ pub(super) mod tests {
         for phase in [ProposalPhase::DryRun, ProposalPhase::Failed, ProposalPhase::Draft, ProposalPhase::Trialing] {
             assert!(!failed_before(&proposal, &ended(phase)), "{phase:?}");
         }
+    }
+
+    struct Unrendered(Vec<String>);
+
+    #[async_trait::async_trait]
+    impl Templates for Unrendered {
+        async fn renderings(&self, _: &Files, _: &Files, _: &Files) -> Result<Vec<Rendering>> {
+            Ok(Vec::new())
+        }
+
+        async fn unrendered(&self, _: &Files, _: &Files) -> Result<Vec<String>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_to_a_release_that_cannot_be_rendered_is_not_counted_as_tried() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = crate::context::tests::context(root.path(), "exit 0");
+        let proposal = Proposal::new("sonarr-0a1b2c3d4e", bump());
+        let settings = TrialSettings::default();
+        let attempt = Attempt { ctx: &ctx, proposal: &proposal, settings: &settings, candidate: "strict" };
+        let reason = "Application web keeps its values as text, so no key of them can be changed";
+        let mut records = Vec::new();
+        let outcome = attempt.run(&Unrendered(vec![reason.into()]), &Files::new(), &Files::new(), Vec::new(), &mut records).await.unwrap();
+        assert_eq!(outcome, Outcome::Inconclusive(reason.into()));
+        assert_eq!(records.iter().map(|record| (record.phase, record.reason.as_deref())).collect::<Vec<_>>(), [(TrialPhase::Inconclusive, Some(reason))]);
+        let outcome = attempt.run(&Unrendered(Vec::new()), &Files::new(), &Files::new(), Vec::new(), &mut records).await.unwrap();
+        assert_eq!(outcome, Outcome::Passed);
+        assert_eq!(records.iter().map(|record| (record.phase, record.reason.as_deref())).collect::<Vec<_>>(), [(TrialPhase::Passed, Some("the change does not touch a pod template"))]);
     }
 }
