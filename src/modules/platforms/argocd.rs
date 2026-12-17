@@ -108,7 +108,7 @@ impl Platform for ArgoCd {
         deployed(application, parent.map(|parent| Parent::of(&parent, repository)), files, repository).map(Some)
     }
 
-    async fn locate(&self, ctx: &Context, snapshot: &Snapshot, target: &Target, workloads: &[WorkloadRef]) -> Result<Vec<Location>> {
+    async fn locate(&self, ctx: &Context, repository: &RepositorySpec, snapshot: &Snapshot, target: &Target, workloads: &[WorkloadRef]) -> Result<Vec<Location>> {
         let applications = match &target.release {
             Some(owner) if !is_a(owner, APPLICATION_API, APPLICATION) => Vec::new(),
             _ => list_applications(&ctx.client).await?,
@@ -116,10 +116,9 @@ impl Platform for ArgoCd {
         if applications.is_empty() {
             return Ok(Vec::new());
         }
-        let repository = ctx.policy().await?.spec.repository;
         if let Some(owner) = &target.release {
             let found = applications.iter().find(|application| reference(application) == *owner);
-            return Ok(found.map(|application| release_locations(application, parent_of(application, &applications, &repository).as_ref(), &snapshot.files, &repository)).unwrap_or_default());
+            return Ok(found.map(|application| release_locations(application, parent_of(application, &applications, repository).as_ref(), &snapshot.files, repository)).unwrap_or_default());
         }
         let image = flux::target_image(target);
         let mut defaults = Defaults::new();
@@ -136,7 +135,7 @@ impl Platform for ArgoCd {
                     continue;
                 }
             };
-            for deployment in deployments(application, parent_of(application, &applications, &repository).as_ref(), &snapshot.files, &repository) {
+            for deployment in deployments(application, parent_of(application, &applications, repository).as_ref(), &snapshot.files, repository) {
                 if let Some(reason) = deployment.elsewhere() {
                     warn!(application = %name_of(application), reason = %reason, "a change on the base branch would not reach the workload");
                     continue;

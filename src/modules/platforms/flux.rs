@@ -8,7 +8,7 @@ use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind};
 use serde_json::Value;
 use tracing::warn;
 
-use super::release::{Defaults, Deployed, Patching, Place, Release, Source, clip, dotted, extend_unique, find_document, is_a, known_workload, normalize, pointer, text};
+use super::release::{Defaults, Deployed, Patching, Place, Release, Source, Unreadable, clip, dotted, extend_unique, find_document, is_a, known_workload, normalize, pointer, same_repository, text, unreadable};
 use super::{Platform, Rollout};
 use crate::api::{ChartRef, Location, LocationForm, ObjectRef, RepositorySpec, Target, WorkloadRef};
 use crate::context::Context;
@@ -32,6 +32,8 @@ const ORIGIN_REVISION: &str = "/status/artifact/metadata/org.opencontainers.imag
 const KUSTOMIZATION_FILES: [&str; 2] = ["kustomization.yaml", "kustomization.yml"];
 const WAITING_REASONS: [&str; 3] = ["Progressing", "ProgressingWithRetry", "DependencyNotReady"];
 const MESSAGE_LIMIT: usize = 300;
+const DEFAULT_BRANCH: &str = "master";
+const REFERENCES: [(&str, &str); 5] = [("commit", "the commit"), ("name", "the reference"), ("semver", "the tags in the range"), ("tag", "the tag"), ("branch", "the branch")];
 
 pub type Labels = BTreeMap<String, String>;
 
@@ -60,18 +62,18 @@ impl Platform for Flux {
         Ok(listed.iter().filter_map(|release| Some((self.owner(text(release, "/metadata/namespace")?, text(release, "/metadata/name")?), inventory(release)))).collect())
     }
 
-    async fn release(&self, client: Option<&kube::Client>, _repository: &RepositorySpec, files: &Files, owner: &ObjectRef) -> Result<Option<Deployed>> {
+    async fn release(&self, client: Option<&kube::Client>, repository: &RepositorySpec, files: &Files, owner: &ObjectRef) -> Result<Option<Deployed>> {
         if !is_a(owner, HELM_RELEASE_API, HELM_RELEASE) {
             return Ok(None);
         }
         let key = Key::new(owner.namespace.as_deref().unwrap_or_default(), &owner.name);
         match client {
-            Some(client) => resolve(client, files, &key).await,
+            Some(client) => resolve(client, repository, files, &key).await,
             None => Ok(declared(files, HELM_RELEASE, &key).and_then(|document| deployed(files, None, document))),
         }
     }
 
-    async fn locate(&self, ctx: &Context, snapshot: &Snapshot, target: &Target, workloads: &[WorkloadRef]) -> Result<Vec<Location>> {
+    async fn locate(&self, ctx: &Context, repository: &RepositorySpec, snapshot: &Snapshot, target: &Target, workloads: &[WorkloadRef]) -> Result<Vec<Location>> {
         if let Some(owner) = &target.release {
             let found = self.release(Some(&ctx.client), &RepositorySpec::default(), &snapshot.files, owner).await?;
             return Ok(found.map(|found| found.release.source_locations()).unwrap_or_default());
@@ -85,14 +87,23 @@ impl Platform for Flux {
                 continue;
             };
             let (labels, annotations) = (labels_of(&live), annotations_of(&live));
-            let found = if let Some(release) = releases.owner(&ctx.client, &labels, &annotations).await? {
-                helm_locations(ctx, snapshot, &release, image.as_ref(), &mut defaults).await?
-            } else if let Some(kustomization) = owner_key(&labels, KUSTOMIZE_LABELS) {
-                let directory = kustomization_directory(ctx, &kustomization).await?;
-                let owner = kustomization.reference(KUSTOMIZATION_API, "Kustomization");
-                manifest_locations(PLATFORM, &owner, &snapshot.files, directory.as_deref(), workload, &live, image.as_ref())
-            } else {
-                Vec::new()
+            let release = releases.owner(&ctx.client, &labels, &annotations).await?;
+            let kustomization = owner_key(&labels, KUSTOMIZE_LABELS).filter(|_| release.is_none());
+            let found = match (release, kustomization) {
+                (Some(release), _) => helm_locations(ctx, repository, snapshot, &release, image.as_ref(), &mut defaults).await?,
+                (None, Some(kustomization)) => {
+                    let found = fetch(ctx, &kustomizations(), &kustomization).await?;
+                    if let Some(found) = &found
+                        && let Some(reason) = delivered(&ctx.client, found, repository).await?
+                    {
+                        warn!(kustomization = %kustomization.name, namespace = %kustomization.namespace, reason = %reason, "a change on the base branch would not reach the workload");
+                        continue;
+                    }
+                    let directory = found.and_then(|found| normalize(text(&found, "/spec/path").unwrap_or_default()));
+                    let owner = kustomization.reference(KUSTOMIZATION_API, "Kustomization");
+                    manifest_locations(PLATFORM, &owner, &snapshot.files, directory.as_deref(), workload, &live, image.as_ref())
+                }
+                (None, None) => continue,
             };
             extend_unique(&mut locations, found);
         }
@@ -305,8 +316,76 @@ pub async fn fetch_with(client: &kube::Client, resource: &ApiResource, key: &Key
     found.map(|object| serde_json::to_value(object).with_context(|| format!("could not read {} {}/{}", resource.kind, key.namespace, key.name))).transpose()
 }
 
-async fn kustomization_directory(ctx: &Context, key: &Key) -> Result<Option<String>> {
-    Ok(fetch(ctx, &kustomizations(), key).await?.and_then(|kustomization| normalize(text(&kustomization, "/spec/path").unwrap_or_default())))
+fn git_reference(repository: &Value) -> (&'static str, String) {
+    let field = |name: &str| text(repository, &format!("/spec/ref/{name}")).map(str::trim).filter(|value| !value.is_empty()).map(String::from);
+    REFERENCES.iter().find_map(|(name, _)| Some((*name, field(name)?))).unwrap_or(("", DEFAULT_BRANCH.to_string()))
+}
+
+fn follows(repository: &Value, branch: &str) -> bool {
+    match git_reference(repository) {
+        ("branch" | "", followed) => followed == branch,
+        ("name", followed) => followed.strip_prefix("refs/heads/") == Some(branch),
+        _ => false,
+    }
+}
+
+fn following(repository: &Value) -> String {
+    match git_reference(repository) {
+        ("", followed) => format!("the branch {followed}, as it names no reference,"),
+        (field, followed) => format!("{} {followed}", REFERENCES.iter().find(|(name, _)| *name == field).map_or("", |(_, noun)| *noun)),
+    }
+}
+
+async fn git_repository(client: &kube::Client, key: Key) -> Result<Option<(Key, Value)>> {
+    let Some(resource) = source_resource("GitRepository") else {
+        return Ok(None);
+    };
+    Ok(fetch_with(client, &resource, &key).await?.map(|found| (key, found)))
+}
+
+async fn generated_from(client: &kube::Client, artifact: &Key, repository: &RepositorySpec) -> Result<Vec<(Key, Value)>> {
+    let (Some(artifacts), Some(generators)) = (source_resource("ExternalArtifact"), source_resource("ArtifactGenerator")) else {
+        return Ok(Vec::new());
+    };
+    let Some(found) = fetch_with(client, &artifacts, artifact).await? else {
+        return Ok(Vec::new());
+    };
+    let (Some("ArtifactGenerator"), Some(name)) = (text(&found, "/spec/sourceRef/kind"), text(&found, "/spec/sourceRef/name")) else {
+        return Ok(Vec::new());
+    };
+    let key = Key::new(text(&found, "/spec/sourceRef/namespace").unwrap_or(&artifact.namespace), name);
+    let Some(generator) = fetch_with(client, &generators, &key).await? else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    for source in generator.pointer("/spec/sources").and_then(Value::as_array).into_iter().flatten().filter(|source| text(source, "/kind") == Some("GitRepository")) {
+        if let Some(name) = text(source, "/name") {
+            found.extend(git_repository(client, Key::new(text(source, "/namespace").unwrap_or(&key.namespace), name)).await?);
+        }
+    }
+    let ours = |git: &Value| text(git, "/spec/url").is_some_and(|url| same_repository(url, repository));
+    if found.iter().any(|(_, git)| ours(git)) {
+        found.retain(|(_, git)| ours(git));
+    }
+    Ok(found)
+}
+
+async fn delivered(client: &kube::Client, kustomization: &Value, repository: &RepositorySpec) -> Result<Option<String>> {
+    let branch = repository.base_branch.trim();
+    if branch.is_empty() {
+        return Ok(None);
+    }
+    let namespace = text(kustomization, "/metadata/namespace").unwrap_or_default();
+    let key = Key::new(text(kustomization, "/spec/sourceRef/namespace").unwrap_or(namespace), text(kustomization, "/spec/sourceRef/name").unwrap_or_default());
+    let repositories = match text(kustomization, "/spec/sourceRef/kind").unwrap_or("GitRepository") {
+        "GitRepository" => git_repository(client, key).await?.into_iter().collect(),
+        "ExternalArtifact" => generated_from(client, &key, repository).await?,
+        _ => Vec::new(),
+    };
+    if repositories.iter().any(|(_, git)| follows(git, branch)) {
+        return Ok(None);
+    }
+    Ok(repositories.first().map(|(key, git)| format!("is applied from GitRepository {}/{}, which follows {} and not the branch {branch}", key.namespace, key.name, following(git))))
 }
 
 pub fn parent(path: &str) -> &str {
@@ -534,8 +613,15 @@ async fn live_chart_with(client: &kube::Client, source: &ChartSource) -> Option<
     }
 }
 
-async fn helm_locations(ctx: &Context, snapshot: &Snapshot, key: &Key, image: Option<&ImageRef>, defaults: &mut Defaults) -> Result<Vec<Location>> {
-    let Some(found) = resolve(&ctx.client, &snapshot.files, key).await? else {
+async fn helm_locations(ctx: &Context, repository: &RepositorySpec, snapshot: &Snapshot, key: &Key, image: Option<&ImageRef>, defaults: &mut Defaults) -> Result<Vec<Location>> {
+    let found = match resolve(&ctx.client, repository, &snapshot.files, key).await {
+        Err(error) if unreadable(&error).is_some() => {
+            warn!(release = %key.name, namespace = %key.namespace, reason = %format!("{error:#}"), "a change on the base branch would not reach the release");
+            return Ok(Vec::new());
+        }
+        found => found?,
+    };
+    let Some(found) = found else {
         return Ok(Vec::new());
     };
     Ok(found.release.locations(image, defaults).await)
@@ -553,14 +639,20 @@ fn release_namespace(live: &Value) -> String {
         .to_string()
 }
 
-async fn resolve(client: &kube::Client, files: &Files, key: &Key) -> Result<Option<Deployed>> {
+async fn resolve(client: &kube::Client, repository: &RepositorySpec, files: &Files, key: &Key) -> Result<Option<Deployed>> {
     let Some(live) = fetch_with(client, &helm_releases(), key).await? else {
         return Ok(None);
     };
-    let directory = match owner_key(&labels_of(&live), KUSTOMIZE_LABELS) {
-        Some(kustomization) => fetch_with(client, &kustomizations(), &kustomization).await?.and_then(|found| normalize(text(&found, "/spec/path").unwrap_or_default())),
+    let kustomization = match owner_key(&labels_of(&live), KUSTOMIZE_LABELS) {
+        Some(kustomization) => fetch_with(client, &kustomizations(), &kustomization).await?,
         None => None,
     };
+    if let Some(kustomization) = &kustomization
+        && let Some(reason) = delivered(client, kustomization, repository).await?
+    {
+        return Err(Unreadable(format!("{HELM_RELEASE} {} {reason}", key.name)).into());
+    }
+    let directory = kustomization.and_then(|found| normalize(text(&found, "/spec/path").unwrap_or_default()));
     let Some(mut found) = flux_release(files, directory.as_deref(), &live) else {
         return Ok(None);
     };
@@ -1570,5 +1662,84 @@ spec:
         assert_eq!(found, [(Flux.owner("apps", "web"), workloads), (Flux.owner("apps", "api"), Vec::new())]);
         let client = crate::modules::sources::kubescape::tests::storage(Vec::new()).await.0;
         assert!(Flux.releases(&client).await.expect("a cluster without Helm releases is no error").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_source_of_a_kustomization_follows_the_base_branch() {
+        let ours = "https://github.com/example/gitops";
+        let git = |name: &str, url: &str, reference: Option<Value>| {
+            let mut spec = json!({"url": url, "interval": "1h"});
+            if let Some(reference) = reference {
+                spec["ref"] = reference;
+            }
+            (format!("/apis/source.toolkit.fluxcd.io/v1/namespaces/flux-system/gitrepositories/{name}"), json!({"apiVersion": "source.toolkit.fluxcd.io/v1", "kind": "GitRepository", "metadata": {"name": name, "namespace": "flux-system"}, "spec": spec}))
+        };
+        let artifact = |name: &str, generator: &str| (format!("/apis/source.toolkit.fluxcd.io/v1/namespaces/flux-system/externalartifacts/{name}"), json!({"spec": {"sourceRef": {"apiVersion": "source.extensions.fluxcd.io/v1beta1", "kind": "ArtifactGenerator", "name": generator, "namespace": "flux-system"}}}));
+        let generator = |name: &str, sources: Value| (format!("/apis/source.extensions.fluxcd.io/v1beta1/namespaces/flux-system/artifactgenerators/{name}"), json!({"spec": {"sources": sources}}));
+        let objects = vec![
+            git("live", ours, Some(json!({"name": "refs/heads/main"}))),
+            git("branch", &format!("{ours}.git"), Some(json!({"branch": "main"}))),
+            git("mirror", "ssh://git@mirror.example/gitops.git", Some(json!({"branch": "main"}))),
+            git("tag", ours, Some(json!({"tag": "v1", "branch": "main"}))),
+            git("commit", ours, Some(json!({"commit": "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "name": "refs/heads/main"}))),
+            git("range", ours, Some(json!({"semver": ">=1.0.0", "branch": "main"}))),
+            git("other", ours, Some(json!({"name": "refs/heads/production", "branch": "main"}))),
+            git("tags", ours, Some(json!({"name": "refs/tags/v1"}))),
+            git("unset", ours, None),
+            git("empty", ours, Some(json!({"branch": ""}))),
+            git("vendor", "https://git.example/vendor.git", Some(json!({"tag": "v2"}))),
+            artifact("apps-web", "apps"),
+            artifact("pinned-web", "pinned"),
+            artifact("mixed-web", "mixed"),
+            artifact("foreign-web", "foreign"),
+            artifact("vendored-web", "vendored"),
+            generator("apps", json!([{"alias": "repo", "kind": "GitRepository", "name": "live"}])),
+            generator("pinned", json!([{"alias": "repo", "kind": "GitRepository", "name": "tag"}])),
+            generator("mixed", json!([{"alias": "charts", "kind": "GitRepository", "name": "mirror"}, {"alias": "repo", "kind": "GitRepository", "name": "range"}])),
+            generator("foreign", json!([{"alias": "repo", "kind": "GitRepository", "name": "mirror"}, {"alias": "vendor", "kind": "GitRepository", "name": "vendor"}])),
+            generator("vendored", json!([{"alias": "vendor", "kind": "GitRepository", "name": "vendor"}])),
+        ];
+        let client = crate::modules::sources::kubescape::tests::storage(objects.iter().map(|(path, body)| (path.as_str(), axum::http::StatusCode::OK, body.clone())).collect()).await.0;
+        let kustomization = |kind: &str, name: &str| json!({"apiVersion": KUSTOMIZATION_API, "kind": "Kustomization", "metadata": {"name": "web", "namespace": "flux-system"}, "spec": {"path": "./apps/web", "sourceRef": {"kind": kind, "name": name}}});
+        let repository = |branch: &str| RepositorySpec { owner: "example".into(), name: "gitops".into(), base_branch: branch.into(), ..RepositorySpec::default() };
+        let refused = |name: &str, followed: &str| Some(format!("is applied from GitRepository flux-system/{name}, which follows {followed} and not the branch main"));
+        let cases = [
+            ("main", "GitRepository", "live", None),
+            ("main", "GitRepository", "branch", None),
+            ("main", "GitRepository", "mirror", None),
+            ("main", "GitRepository", "tag", refused("tag", "the tag v1")),
+            ("main", "GitRepository", "commit", refused("commit", "the commit 4b825dc642cb6eb9a060e54bf8d69288fbee4904")),
+            ("main", "GitRepository", "range", refused("range", "the tags in the range >=1.0.0")),
+            ("main", "GitRepository", "other", refused("other", "the reference refs/heads/production")),
+            ("main", "GitRepository", "tags", refused("tags", "the reference refs/tags/v1")),
+            ("main", "GitRepository", "unset", refused("unset", "the branch master, as it names no reference,")),
+            ("main", "GitRepository", "empty", refused("empty", "the branch master, as it names no reference,")),
+            ("master", "GitRepository", "unset", None),
+            ("", "GitRepository", "tag", None),
+            ("main", "GitRepository", "missing", None),
+            ("main", "ExternalArtifact", "apps-web", None),
+            ("main", "ExternalArtifact", "pinned-web", refused("tag", "the tag v1")),
+            ("main", "ExternalArtifact", "mixed-web", refused("range", "the tags in the range >=1.0.0")),
+            ("main", "ExternalArtifact", "foreign-web", None),
+            ("main", "ExternalArtifact", "vendored-web", refused("vendor", "the tag v2")),
+            ("main", "ExternalArtifact", "missing", None),
+            ("main", "OCIRepository", "web", None),
+            ("main", "Bucket", "web", None),
+        ];
+        for (branch, kind, name, expected) in cases {
+            let found = delivered(&client, &kustomization(kind, name), &repository(branch)).await.expect("the sources are read");
+            assert_eq!(found, expected, "{branch} {kind} {name}");
+        }
+        let release = live_release("apps", "web");
+        let served = vec![
+            ("/apis/helm.toolkit.fluxcd.io/v2/namespaces/apps/helmreleases/web", axum::http::StatusCode::OK, release),
+            ("/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/flux-system/kustomizations/web", axum::http::StatusCode::OK, kustomization("ExternalArtifact", "pinned-web")),
+        ];
+        let client = crate::modules::sources::kubescape::tests::storage(objects.iter().map(|(path, body)| (path.as_str(), axum::http::StatusCode::OK, body.clone())).chain(served).collect()).await.0;
+        let files = Files::from([("apps/web/helmrelease.yaml".to_string(), "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: web\nspec:\n  values:\n    replicas: 1\n".to_string())]);
+        let error = Flux.release(Some(&client), &repository("main"), &files, &Flux.owner("apps", "web")).await.err().expect("a release that a pinned source delivers is refused");
+        assert_eq!(unreadable(&error).map(|reason| reason.0.as_str()), Some("HelmRelease web is applied from GitRepository flux-system/tag, which follows the tag v1 and not the branch main"));
+        let found = Flux.release(Some(&client), &repository(""), &files, &Flux.owner("apps", "web")).await.expect("without a base branch nothing is compared");
+        assert!(found.is_some());
     }
 }

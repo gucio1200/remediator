@@ -21,7 +21,7 @@ pub async fn collect(
 ) -> Result<Vec<Location>> {
     let mut found = Vec::new();
     for platform in platforms::select(ctx, policy).await {
-        let located = platform.locate(ctx, snapshot, target, workloads).await.with_context(|| format!("{} could not locate the target", platform.name()))?;
+        let located = platform.locate(ctx, &policy.spec.repository, snapshot, target, workloads).await.with_context(|| format!("{} could not locate the target", platform.name()))?;
         found.extend(located);
     }
     found.extend(occurrences.iter().flat_map(|(_, list)| list.iter().map(repository)));
