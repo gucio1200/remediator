@@ -9,7 +9,7 @@ use kube::runtime::watcher;
 use tracing::{info, warn};
 
 use crate::api::{Analysis, AnalysisStatus, AnalystSpec, Decision, RemediationOption, RemediationPolicy, Research, StepPhase};
-use crate::context::{Context, Error, current, now};
+use crate::context::{Context, Error, current, now, unpublishable};
 use crate::flow::{self, Asked};
 use crate::modules::analysts::{self, Answer, Request, prompt};
 
@@ -82,7 +82,12 @@ async fn analyze(ctx: &Context, analysis: &Analysis) -> anyhow::Result<Action> {
         Input::Broken(message) => return finish(ctx, analysis, failure(message)).await,
     };
     let policy = ctx.policy().await?;
-    ctx.ready_to_publish().await?;
+    if let Err(error) = ctx.ready_to_publish().await {
+        if let Some(status) = unpublishable(&error).and_then(|reason| held(analysis, reason)) {
+            ctx.apply_status::<Analysis, _>(&analysis.name_any(), &status).await?;
+        }
+        return Err(error);
+    }
     let options = prompt::options(&research);
     if options.is_empty() {
         return finish(ctx, analysis, failure("The research offers no option to choose from")).await;
@@ -192,6 +197,11 @@ async fn ask(ctx: &Context, asked: &Asked<'_>, request: &Request, research: &Res
     Ok(Answer { decision, model })
 }
 
+fn held(analysis: &Analysis, reason: String) -> Option<AnalysisStatus> {
+    let status = AnalysisStatus { observed_generation: analysis.metadata.generation, phase: StepPhase::Pending, message: Some(reason), ..AnalysisStatus::default() };
+    (analysis.status.as_ref() != Some(&status)).then_some(status)
+}
+
 fn running(spec: &AnalystSpec) -> AnalysisStatus {
     AnalysisStatus { phase: StepPhase::Running, message: Some(format!("Asking {}", spec.name)), analyst: Some(spec.name.clone()), ..AnalysisStatus::default() }
 }
@@ -269,18 +279,34 @@ mod tests {
         research.status = Some(ResearchStatus { observed_generation: Some(1), phase: StepPhase::Completed, ..ResearchStatus::default() });
         let policy = RemediationPolicy::new("default", RemediationPolicySpec::default());
         let api = "/apis/remediation.gucio1200.github.io/v1alpha1/namespaces/remediator";
-        let (client, _) = storage(vec![
+        let mut asked = Analysis::new("web", AnalysisSpec { research: "web".into(), ..AnalysisSpec::default() });
+        asked.metadata.generation = Some(2);
+        let refused = json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure", "reason": "Forbidden", "message": "no", "code": 403});
+        let (client, requests) = storage(vec![
             (&format!("{api}/researches/web"), StatusCode::OK, json!(research)),
             (&format!("{api}/remediationpolicies/default"), StatusCode::OK, json!(policy)),
+            (&format!("{api}/analyses/web/status"), StatusCode::OK, json!(asked)),
+            ("/api/v1/services", StatusCode::FORBIDDEN, refused),
+            ("/apis/networking.k8s.io/v1/ingresses", StatusCode::OK, json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": []})),
         ])
         .await;
         let root = tempfile::tempdir().unwrap();
         let mut ctx = context(root.path(), "exit 0");
         ctx.client = client;
         with_hosts(&ctx, None).await;
-        let asked = Analysis::new("web", AnalysisSpec { research: "web".into(), ..AnalysisSpec::default() });
-        let error = format!("{:#}", analyze(&ctx, &asked).await.unwrap_err());
-        assert!(error.starts_with("nothing can be published before the hostnames of the cluster are known: list Services"), "{error}");
+        let reason = "Nothing can be published before the hostnames of the cluster are known: the operator has no right to list services in all namespaces";
+        let written = || requests.lock().unwrap().iter().filter(|path| path.ends_with("/analyses/web/status")).count();
+        let error = analyze(&ctx, &asked).await.unwrap_err();
+        assert_eq!(unpublishable(&error).as_deref(), Some(reason));
+        assert_eq!(written(), 1);
+
+        asked.status = held(&asked, reason.into());
+        let status = asked.status.clone().unwrap_or_default();
+        assert_eq!((status.phase, status.observed_generation, status.message.as_deref()), (StepPhase::Pending, Some(2), Some(reason)));
+        assert!(outdated(&asked));
+        assert!(analyze(&ctx, &asked).await.is_err());
+        assert_eq!(written(), 1);
+        assert!(held(&asked, "another reason".into()).is_some());
     }
 
     fn option(requires_analyst: bool, note: &str) -> RemediationOption {

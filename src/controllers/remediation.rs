@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::api::*;
-use crate::context::{Context, Error, child_meta, current, now};
+use crate::context::{Context, Error, HOSTS_UNKNOWN, child_meta, current, now, unpublishable};
 use crate::controllers::proposal;
 use crate::controllers::proposal::trials::{self, Outcome};
 use crate::controllers::rejections::{self, Closing};
@@ -75,9 +75,23 @@ fn by_target(finding: Finding) -> Option<ObjectRef<Remediation>> {
 }
 
 async fn reconcile(remediation: Arc<Remediation>, ctx: Arc<Context>) -> Result<Action, Error> {
-    let result = Orchestrator::new(&ctx, &remediation).step().await;
+    let result = advance(&ctx, &remediation).await;
     ctx.metrics.reconciled("remediation", result.is_ok());
     Ok(result?)
+}
+
+async fn advance(ctx: &Context, remediation: &Remediation) -> Result<Action> {
+    let result = Orchestrator::new(ctx, remediation).step().await;
+    if let Some(reason) = result.as_ref().err().and_then(unpublishable) {
+        let mut held = Orchestrator::new(ctx, remediation);
+        held.note(&reason);
+        held.save(None, None).await?;
+    }
+    result
+}
+
+fn plain(message: String) -> Option<String> {
+    if message.starts_with(HOSTS_UNKNOWN) { message.split_once("; ").map(|(_, rest)| rest.to_string()) } else { Some(message) }
 }
 
 pub fn seed(findings: &[Finding], rejected: &[String]) -> String {
@@ -224,8 +238,9 @@ struct Orchestrator<'a> {
 
 impl<'a> Orchestrator<'a> {
     fn new(ctx: &'a Context, remediation: &'a Remediation) -> Orchestrator<'a> {
-        let status = remediation.status.clone().unwrap_or_default();
-        Orchestrator { ctx, remediation, name: remediation.name_any(), before: status.clone(), status, notice: None }
+        let before = remediation.status.clone().unwrap_or_default();
+        let status = RemediationStatus { message: before.message.clone().and_then(plain), ..before.clone() };
+        Orchestrator { ctx, remediation, name: remediation.name_any(), before, status, notice: None }
     }
 
     fn phase(&self) -> Phase {
@@ -734,6 +749,11 @@ impl<'a> Orchestrator<'a> {
                 match fallback {
                     Some(option) => self.decide(policy, &research, findings, option, Choice::Fallback(Some(why))).await?,
                     None => self.settle(policy, Phase::Failed, status.message.unwrap_or_else(|| "Analysis failed".into())),
+                }
+            }
+            (StepPhase::Pending, _) => {
+                if let Some(reason) = status.message {
+                    self.note(&reason);
                 }
             }
             _ => {}
@@ -1314,6 +1334,10 @@ impl<'a> Orchestrator<'a> {
             let decision = status.decision.filter(|decision| decision.option == decided.option && decision.action == decided.action)?;
             Some((research, option, Choice::Analyst(Box::new(decision), status.analyst)))
         }))
+    }
+
+    fn note(&mut self, reason: &str) {
+        self.status.message = Some(self.status.message.take().map_or_else(|| reason.to_string(), |message| format!("{reason}; {message}")));
     }
 
     fn explain(&mut self, note: &str) {
@@ -2805,18 +2829,26 @@ mod tests {
         let (ctx, _root) = case.connect(&allowed, forge.clone()).await;
         with_hosts(&ctx, None).await;
         let before = case.remediation();
-        let error = Orchestrator::new(&ctx, &before).step().await.unwrap_err();
-        assert!(format!("{error:#}").starts_with("nothing can be published before the hostnames of the cluster are known: list Services"), "{error:#}");
-        assert!(case.proposal().spec.dry_run && case.remediation().status == before.status);
+        let reason = unpublishable(&advance(&ctx, &before).await.unwrap_err()).unwrap_or_default();
+        assert!(reason.starts_with(HOSTS_UNKNOWN), "{reason}");
+        assert!(case.proposal().spec.dry_run);
+        let (noted, known) = (case.remediation().status.unwrap_or_default(), before.status.unwrap_or_default());
+        assert_eq!(noted.message, Some(format!("{reason}; Would open: Set the security context of web")));
+        assert_eq!(RemediationStatus { message: known.message.clone(), updated_at: known.updated_at.clone(), ..noted }, known);
+        let writes = case.cluster.writes();
+        assert!(advance(&ctx, &case.remediation()).await.is_err());
+        assert_eq!(case.cluster.writes(), writes);
 
         with_hosts(&ctx, Some(Default::default())).await;
         case.step(&ctx).await;
         assert!(!case.proposal().spec.dry_run);
+        let message = "Policy now allows Hardening pull requests; Checking the change before opening a pull request";
+        assert_eq!(case.remediation().status.unwrap_or_default().message.as_deref(), Some(message));
         with_hosts(&ctx, None).await;
         proposal::step(&ctx, &case.proposal()).await.unwrap();
         let held = case.proposal().status.unwrap_or_default();
         assert_eq!(held.phase, ProposalPhase::Pending);
-        assert!(held.message.as_deref().is_some_and(|message| message.starts_with("Retrying in 5 minutes: nothing can be published before the hostnames of the cluster are known")), "{held:?}");
+        assert!(held.message.as_deref().is_some_and(|message| message.starts_with(&format!("Retrying in 5 minutes: {reason}"))), "{held:?}");
         assert!(forge.proposed.lock().unwrap().is_empty());
 
         with_hosts(&ctx, Some(["web.shop"].into_iter().collect())).await;
@@ -2838,9 +2870,8 @@ mod tests {
         let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
         let (ctx, _root) = case.connect(&policy(false, |_| {}), forge).await;
         with_hosts(&ctx, None).await;
-        let remediation = case.remediation();
-        let error = Orchestrator::new(&ctx, &remediation).step().await.unwrap_err();
-        assert!(format!("{error:#}").starts_with("nothing can be published before the hostnames of the cluster are known: list Services"), "{error:#}");
+        let reason = unpublishable(&advance(&ctx, &case.remediation()).await.unwrap_err()).unwrap_or_default();
+        assert_eq!(case.remediation().status.unwrap_or_default().message, Some(format!("{reason}; PR #7 waits for checks")));
         let kept = case.proposal();
         assert!(kept.metadata.generation == Some(2) && kept.spec.candidate.is_empty() && kept.spec.failed_candidates.is_empty(), "{kept:?}");
 
@@ -2849,6 +2880,38 @@ mod tests {
         let milder = case.proposal().spec;
         assert!(!milder.candidate.is_empty() && !milder.fallbacks.is_empty(), "{milder:?}");
         assert_eq!(milder.failed_candidates, [DEFAULT_CANDIDATE]);
+    }
+
+    #[test]
+    fn a_note_about_unknown_hostnames_is_taken_off_the_message() {
+        let plain = |message: &str| super::plain(message.into());
+        assert_eq!(plain("Weighing 3 options; one is left").as_deref(), Some("Weighing 3 options; one is left"));
+        assert_eq!(plain(&format!("{HOSTS_UNKNOWN}: services could not be listed; Weighing 3 options; one is left")).as_deref(), Some("Weighing 3 options; one is left"));
+        assert_eq!(plain(&format!("{HOSTS_UNKNOWN}: services could not be listed")), None);
+    }
+
+    #[tokio::test]
+    async fn a_right_the_analysis_waits_for_shows_in_the_remediation_until_the_analyst_is_asked() {
+        let case = Case::hardening();
+        case.settle(Phase::Analyzing, "Weighing 1 options");
+        let before = case.remediation().status.unwrap_or_default();
+        let report = |observed_generation: Option<i64>, phase: StepPhase, message: &str| {
+            let mut analysis: Analysis = case.cluster.get(&case.name);
+            analysis.status = Some(AnalysisStatus { observed_generation, phase, message: Some(message.into()), ..AnalysisStatus::default() });
+            case.cluster.put(&analysis);
+        };
+        let reason = format!("{HOSTS_UNKNOWN}: the operator has no right to list services in all namespaces");
+        report(Some(1), StepPhase::Pending, &reason);
+        let (waiting, _) = case.reconcile(&analysed()).await;
+        assert_eq!(waiting.message, Some(format!("{reason}; Weighing 1 options")));
+        assert_eq!(RemediationStatus { message: before.message.clone(), updated_at: before.updated_at.clone(), ..waiting }, before);
+        let writes = case.cluster.writes();
+        case.reconcile(&analysed()).await;
+        assert_eq!(case.cluster.writes(), writes);
+
+        report(None, StepPhase::Running, "Asking litellm");
+        let (asking, _) = case.reconcile(&analysed()).await;
+        assert_eq!(RemediationStatus { updated_at: before.updated_at.clone(), ..asking }, before);
     }
 
     #[tokio::test]

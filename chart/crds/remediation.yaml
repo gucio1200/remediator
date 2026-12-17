@@ -1558,6 +1558,10 @@ spec:
     - jsonPath: .status.analyst
       name: Analyst
       type: string
+    - jsonPath: .status.message
+      name: Message
+      priority: 1
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date

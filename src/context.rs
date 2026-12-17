@@ -24,7 +24,7 @@ use crate::api::{LABEL_REMEDIATION, MANAGER, RemediationPolicy};
 use crate::metrics::Metrics;
 use crate::modules::Snapshot;
 use crate::modules::forges::{self, Forge};
-use crate::research::exposure;
+use crate::research::exposure::{self, Unlisted};
 use crate::tools::image::ImageRef;
 use crate::tools::sanitize::Hosts;
 use crate::tools::scan::{self, Database, Report, Scanner, Unavailable};
@@ -143,6 +143,7 @@ const DATABASE_MISSING_RETRY: Duration = Duration::from_secs(60);
 const DATABASE_TIMEOUT: Duration = Duration::from_secs(1800);
 const HOSTS_REFRESH: Duration = Duration::from_secs(300);
 const HOSTS_RETRY: Duration = Duration::from_secs(60);
+pub const HOSTS_UNKNOWN: &str = "Nothing can be published before the hostnames of the cluster are known";
 
 #[derive(Default)]
 struct Freshness {
@@ -283,10 +284,10 @@ impl Context {
         let (wait, hosts) = match (exposure::hosts(&self.client).await, known.take()) {
             (Ok(hosts), _) => (HOSTS_REFRESH, Arc::new(hosts)),
             (Err(error), Some((_, hosts))) => {
-                warn!(error = %format!("{error:#}"), "the hostnames of the cluster could not be read again, the last ones stay");
+                warn!(error = %format!("{:#}", anyhow::Error::new(error)), "the hostnames of the cluster could not be read again, the last ones stay");
                 (HOSTS_RETRY, hosts)
             }
-            (Err(error), None) => return Err(error.context("nothing can be published before the hostnames of the cluster are known")),
+            (Err(error), None) => return Err(anyhow::Error::new(error).context(HOSTS_UNKNOWN)),
         };
         *known = Some((Instant::now() + wait, hosts.clone()));
         Ok(hosts)
@@ -417,6 +418,11 @@ where
     }
 }
 
+pub fn unpublishable(error: &anyhow::Error) -> Option<String> {
+    let cause = error.chain().find_map(|cause| cause.downcast_ref::<Unlisted>())?;
+    Some(format!("{HOSTS_UNKNOWN}: {cause}"))
+}
+
 pub fn current<K: Resource>(object: &K, observed: Option<i64>) -> bool {
     object.meta().generation.is_some() && object.meta().generation == observed
 }
@@ -492,8 +498,11 @@ exit 1"#;
         let root = tempfile::tempdir().unwrap();
         let mut ctx = context(root.path(), OFFLINE);
         with_hosts(&ctx, None).await;
-        let error = format!("{:#}", ctx.hosts().await.unwrap_err());
-        assert!(error.starts_with("nothing can be published before the hostnames of the cluster are known: list Services: "), "{error}");
+        let reason = "Nothing can be published before the hostnames of the cluster are known: services, ingresses.networking.k8s.io, httproutes.gateway.networking.k8s.io could not be listed";
+        let error = ctx.hosts().await.unwrap_err();
+        assert!(format!("{error:#}").starts_with(&format!("{reason}: ")), "{error:#}");
+        assert_eq!(unpublishable(&error.context("rendering")).as_deref(), Some(reason));
+        assert_eq!(unpublishable(&anyhow!("no route to host")), None);
         assert!(ctx.ready_to_publish().await.is_err());
 
         let listed = |items: serde_json::Value| (StatusCode::OK, json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": items}));
