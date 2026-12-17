@@ -6,9 +6,9 @@ use tracing::warn;
 use crate::api::{ChartRef, Location, LocationForm, ObjectRef, WorkloadRef};
 use crate::tools::chart::ChartDefaults;
 use crate::tools::image::ImageRef;
-use crate::tools::posture::WORKLOAD_KINDS;
 use crate::tools::render::{self, ValuesPath};
 use crate::tools::repo::Files;
+use crate::tools::workload::Builtin;
 use crate::tools::yamledit;
 
 const IMAGE_FIELDS: [&str; 4] = ["/digest", "/tag", "/repository", ""];
@@ -179,7 +179,7 @@ fn group_of(api_version: &str) -> &str {
 
 pub fn known_workload(group: &str, version: &str, kind: &str, namespace: &str, name: &str) -> Option<WorkloadRef> {
     let api_version = if group.is_empty() { version.to_string() } else { format!("{group}/{version}") };
-    let known = WORKLOAD_KINDS.iter().any(|(known, served)| *known == kind && group_of(served) == group);
+    let known = Builtin::named(kind).is_some_and(|known| known.group() == group);
     (known && !namespace.is_empty() && !name.is_empty()).then(|| WorkloadRef { api_version, kind: kind.into(), namespace: namespace.into(), name: name.into(), container: None })
 }
 

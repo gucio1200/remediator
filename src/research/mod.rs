@@ -172,7 +172,7 @@ async fn observe(ctx: &Context, workloads: &[WorkloadRef], notes: &mut Vec<Strin
     let mut unreadable = false;
     let mut neighbourhoods: BTreeMap<String, exposure::Neighbourhood> = BTreeMap::new();
     for (reference, containers) in group(workloads).into_iter().take(MAX_WORKLOADS) {
-        if let Some(found) = workload::fetch(ctx, &reference).await? {
+        if let Some(found) = workload::fetch(ctx, &reference, notes).await? {
             if !neighbourhoods.contains_key(&reference.namespace) {
                 let neighbourhood = exposure::neighbourhood(ctx, &reference.namespace).await?;
                 neighbourhoods.insert(reference.namespace.clone(), neighbourhood);
@@ -490,5 +490,17 @@ mod tests {
         let observed = observe(&ctx, &[workload("sonarr", None), workload("radarr", None)], &mut notes).await.unwrap();
         assert!(observed.runtime.is_none());
         assert_eq!(notes, vec!["Runtime profiles are not readable: the container profile replicaset-sonarr-bbb-app-2222 is larger than 5 MiB"]);
+    }
+
+    #[tokio::test]
+    async fn a_workload_that_cannot_be_read_is_noted_and_has_no_facts() {
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = context(root.path(), "exit 0");
+        (ctx.client, _) = storage(Vec::new()).await;
+        let worker = WorkloadRef { api_version: "example.com/v1".into(), kind: "Worker".into(), ..workload("web", None) };
+        let mut notes = Vec::new();
+        let observed = observe(&ctx, &[worker, workload("web", None)], &mut notes).await.unwrap();
+        assert_eq!(observed.workload, None);
+        assert_eq!(notes, vec!["Worker media/web is not readable: the cluster offers the operator no namespaced Worker in API version \"example.com/v1\""]);
     }
 }

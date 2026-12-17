@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use super::Request;
 use crate::api::{ActionKind, Advisory, AllowedKey, Decision, Evidence, KeyScope, Location, RemediationOption, RemediationPolicy, Research, Risk, RuntimeFacts, ValueChange};
 use crate::tools::sanitize;
+use crate::tools::workload::POD_PATHS;
 
 pub const PROMPT_LIMIT: usize = 24_000;
 pub const MAX_CHANGES: usize = 10;
@@ -171,7 +172,7 @@ enum Context {
 fn context(parts: &[(&str, &str)]) -> Option<Context> {
     let at = parts.iter().rposition(|(name, brackets)| *name == "securityContext" && brackets.is_empty())?;
     let before = &parts[..at];
-    for pod in [["spec", "template", "spec"].as_slice(), ["spec", "jobTemplate", "spec", "template", "spec"].as_slice(), ["spec"].as_slice()] {
+    for pod in POD_PATHS {
         let Some(rest) = after_prefix(before, pod) else {
             continue;
         };

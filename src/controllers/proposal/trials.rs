@@ -17,6 +17,7 @@ use crate::modules::platforms::{self, release::{charted, unreadable}};
 use crate::tools::posture::{self, Workload};
 use crate::tools::repo::Files;
 use crate::tools::trial::{self, volumes};
+use crate::tools::workload::View;
 use crate::tools::{render, sanitize, schema, work};
 
 pub const MAX_WORKLOADS: usize = 10;
@@ -264,20 +265,14 @@ fn templates(documents: &[Value], namespace: Option<&str>) -> BTreeMap<(String, 
     documents
         .iter()
         .filter_map(|document| {
-            let workload = Workload::from_document(document)?;
+            let (workload, view) = (Workload::from_document(document)?, View::of(document)?);
             let namespace = document.pointer("/metadata/namespace").and_then(Value::as_str).or(namespace)?.to_string();
             let reference = WorkloadRef { api_version: workload.api_version, kind: workload.kind.clone(), namespace: namespace.clone(), name: workload.name.clone(), container: None };
-            let entries = |field: &str| metadata(document, &workload.kind, field);
+            let entries = |field: &str| view.metadata(field).and_then(Value::as_object).cloned().unwrap_or_default();
             let template = Template { workload: reference, labels: entries(LABELS), annotations: entries(ANNOTATIONS), pod: workload.pod };
             Some(((workload.kind, namespace, workload.name), template))
         })
         .collect()
-}
-
-fn metadata(document: &Value, kind: &str, field: &str) -> Map<String, Value> {
-    let (_, owner) = posture::pod_path(kind).split_last().unwrap_or((&"", &[]));
-    let template = owner.iter().try_fold(document, |node, step| node.get(step));
-    template.and_then(|template| template.get("metadata")?.get(field)?.as_object().cloned()).unwrap_or_default()
 }
 
 pub struct Cluster {

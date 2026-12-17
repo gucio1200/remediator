@@ -100,16 +100,15 @@ impl Platform for ArgoCd {
         let mut defaults = Defaults::new();
         let mut locations = Vec::new();
         for workload in flux::unique(workloads) {
-            let Some(meta) = flux::workload_meta(ctx, workload).await? else {
+            let Some(live) = flux::live_workload(ctx, workload).await? else {
                 continue;
             };
-            let labels = meta.labels.unwrap_or_default();
-            let annotations = meta.annotations.unwrap_or_default();
+            let (labels, annotations) = (flux::labels_of(&live), flux::annotations_of(&live));
             for application in managing(&applications, &labels, &annotations) {
                 for deployment in deployments(application, &snapshot.files, &repository) {
                     let found = match deployment {
                         Deployment::Manifests { owner, directory } => {
-                            flux::manifest_locations(PLATFORM, &owner, &snapshot.files, Some(&directory), workload, image.as_ref())
+                            flux::manifest_locations(PLATFORM, &owner, &snapshot.files, Some(&directory), workload, &live, image.as_ref())
                         }
                         helm => match helm.located() {
                             Some(release) => release.locations(image.as_ref(), &mut defaults).await,
@@ -128,10 +127,10 @@ impl Platform for ArgoCd {
         let mut managed: Vec<&Value> = Vec::new();
         if !applications.is_empty() {
             for workload in flux::unique(workloads) {
-                let Some(meta) = flux::workload_meta(ctx, workload).await? else {
+                let Some(live) = flux::live_workload(ctx, workload).await? else {
                     continue;
                 };
-                for application in managing(&applications, &meta.labels.unwrap_or_default(), &meta.annotations.unwrap_or_default()) {
+                for application in managing(&applications, &flux::labels_of(&live), &flux::annotations_of(&live)) {
                     if !managed.iter().any(|known| std::ptr::eq(*known, application)) {
                         managed.push(application);
                     }

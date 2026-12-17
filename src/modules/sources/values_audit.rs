@@ -2,9 +2,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use k8s_openapi::api::core::v1::ServiceAccount;
-use kube::api::{Api, ApiResource, DynamicObject};
-use kube::core::GroupVersion;
-use serde_json::Value;
+use kube::api::Api;
 use tracing::warn;
 
 use super::{Observed, Source};
@@ -12,6 +10,7 @@ use crate::api::{FailedControl, FindingSpec, FindingType, FixPath, ObjectRef, Re
 use crate::context::Context;
 use crate::modules::platforms;
 use crate::tools::posture::{self, Check, Gap, Workload};
+use crate::tools::workload;
 
 const SOURCE: &str = "values-audit";
 
@@ -37,15 +36,7 @@ impl Source for ValuesAudit {
         let mut observed = Vec::new();
         for (owner, workloads) in &releases {
             for reference in workloads {
-                let object = match live(&ctx.client, reference).await {
-                    Ok(Some(object)) => object,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        warn!(workload = %reference.name, error = %format!("{error:#}"), "values audit could not read a workload");
-                        continue;
-                    }
-                };
-                let Some(workload) = Workload::from_document(&object) else {
+                let Some(workload) = workload::readable(&ctx.client, reference).await.as_ref().and_then(Workload::from_document) else {
                     continue;
                 };
                 let account = (reference.namespace.clone(), workload.service_account().to_string());
@@ -62,19 +53,6 @@ impl Source for ValuesAudit {
         }
         Ok(observed)
     }
-}
-
-async fn live(client: &kube::Client, reference: &WorkloadRef) -> anyhow::Result<Option<Value>> {
-    let resource = ApiResource::from_gvk(&reference.api_version.parse::<GroupVersion>()?.with_kind(&reference.kind));
-    let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), &reference.namespace, &resource);
-    let Some(object) = api.get_opt(&reference.name).await? else {
-        return Ok(None);
-    };
-    let mut value = serde_json::to_value(object)?;
-    if let Some(map) = value.as_object_mut() {
-        map.entry("kind").or_insert_with(|| Value::String(reference.kind.clone()));
-    }
-    Ok(Some(value))
 }
 
 async fn account_automount(client: &kube::Client, namespace: &str, name: &str) -> Option<bool> {

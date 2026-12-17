@@ -15,6 +15,7 @@ use crate::tools::posture::{self, Check, ContainerEvidence, Gap, Posture, RUNTIM
 use crate::tools::registry::Registry;
 use crate::tools::render::{self, LocalChart};
 use crate::tools::repo::Files;
+use crate::tools::workload::{self, Builtin};
 use crate::tools::{schema, trial, work, yamledit};
 
 pub const CORRECTION: &str = "correction of PR #";
@@ -1704,6 +1705,9 @@ impl Context<'_> {
                     }
                 }
                 Some(name) => {
+                    if Builtin::of(&workload.api_version, &workload.kind).is_none() {
+                        return Err(format!("a post-renderer patch would replace all containers of the custom resource {key}"));
+                    }
                     let found = workload.containers().into_iter().find(|found| &found.name == name).ok_or_else(|| format!("{name} is not in the rendered {key}"))?;
                     let slot = (key.clone(), Some(name.clone()));
                     let posture = posture::posture(&workload.pod, found.spec);
@@ -1769,7 +1773,7 @@ impl Context<'_> {
 
 fn patch_value(workload: &Workload, pod: Map<String, Value>) -> Option<String> {
     let mut spec = Value::Object(pod);
-    for step in posture::pod_path(&workload.kind).iter().rev() {
+    for step in workload.path.iter().rev() {
         let mut wrapper = Map::new();
         wrapper.insert((*step).to_string(), spec);
         spec = Value::Object(wrapper);
@@ -1895,9 +1899,8 @@ pub fn rewrite_patch(value: &str, edit: impl FnOnce(&mut Map<String, Value>) -> 
     let renderer: Value = serde_saphyr::from_str(value).ok()?;
     let patch = renderer.pointer("/kustomize/patches/0")?;
     let target = patch.get("target")?;
-    let kind = target.get("kind")?.as_str()?;
     let mut body: Value = serde_json::from_str(patch.get("patch")?.as_str()?).ok()?;
-    let pod = posture::pod_path(kind).iter().try_fold(&mut body, |node, step| node.get_mut(*step))?.as_object_mut()?;
+    let pod = workload::pod_path(&body)?.iter().try_fold(&mut body, |node, step| node.get_mut(*step))?.as_object_mut()?;
     if !edit(pod) {
         return None;
     }
@@ -1917,7 +1920,7 @@ pub fn describe_patch(value: &str) -> Option<(String, String, Vec<String>)> {
     let kind = patch.pointer("/target/kind")?.as_str()?.to_string();
     let name = patch.pointer("/target/name")?.as_str()?.to_string();
     let body: Value = serde_json::from_str(patch.get("patch")?.as_str()?).ok()?;
-    let pod = posture::pod_path(&kind).iter().try_fold(&body, |node, step| node.get(step))?;
+    let pod = workload::pod_path(&body)?.iter().try_fold(&body, |node, step| node.get(step))?;
     let mut settings = Vec::new();
     if pod.get("automountServiceAccountToken").and_then(Value::as_bool) == Some(false) {
         settings.push("automountServiceAccountToken to false".to_string());
@@ -2936,6 +2939,37 @@ mod tests {
             assert!(without_key.changes.is_empty(), "{content}: {:?}", without_key.changes);
             assert!(without_key.concerns.iter().any(|concern| concern.ends_with("and Argo CD runs no post-renderers")), "{content}: {:?}", without_key.concerns);
         }
+    }
+
+    #[tokio::test]
+    async fn containers_of_custom_kinds_get_no_post_renderer_patch() {
+        let chart = |escalation: Value| {
+            let template = move |_: &Value| -> Result<Vec<Value>> {
+                let sound = json!({
+                    "allowPrivilegeEscalation": escalation,
+                    "runAsNonRoot": true,
+                    "runAsUser": 1000,
+                    "runAsGroup": 1000,
+                    "readOnlyRootFilesystem": true,
+                    "capabilities": {"drop": ["ALL"]},
+                    "seccompProfile": {"type": RUNTIME_DEFAULT}
+                });
+                let pod = json!({"containers": [{"name": "app", "image": "example/app:1", "resources": resources(), "securityContext": sound}]});
+                let mut worker = workload("Worker", "web", pod);
+                worker["apiVersion"] = json!("example.com/v1");
+                Ok(vec![worker])
+            };
+            Fake { defaults: json!({}), template: Box::new(template) }
+        };
+        let runtime = evidence(vec![("Worker/web", "app", profile())]);
+        let files = release_file("web", "    replicas: 1\n");
+        let renderers = Place { file: RELEASE_FILE.into(), object: Some("HelmRelease/web".into()), root: "spec.postRenderers[+]".into() };
+        let found = run(&chart(json!(false)), &files, "web", &runtime, Patching::Allowed(renderers.clone())).await;
+        let described: Vec<_> = found.changes.iter().filter_map(|change| describe_patch(&change.value)).collect();
+        assert_eq!(described, vec![("Worker".to_string(), "web".to_string(), vec!["automountServiceAccountToken to false".to_string()])], "{:?}", found.concerns);
+        let found = run(&chart(Value::Null), &files, "web", &runtime, Patching::Allowed(renderers.clone())).await;
+        assert!(found.changes.is_empty(), "{:?}", found.changes);
+        assert!(found.concerns.iter().any(|concern| concern.ends_with("a post-renderer patch would replace all containers of the custom resource Worker/web")), "{:?}", found.concerns);
     }
 
     #[tokio::test]

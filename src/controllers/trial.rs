@@ -512,7 +512,7 @@ mod tests {
             let mut found = service("music", ports);
             found.spec.as_mut().unwrap().selector = Some(BTreeMap::from([("app".to_string(), selector.to_string())]));
             self.cluster.put(path::<Service>("media", "music"), &found);
-            let template = json!({"metadata": {"labels": {"app": "music", "release": "music"}}, "spec": {"containers": []}});
+            let template = json!({"metadata": {"labels": {"app": "music", "release": "music"}}, "spec": {"containers": [{"name": "app"}]}});
             let live = json!({"metadata": {"name": "music", "namespace": "media"}, "spec": {"selector": {"matchLabels": {"app": "music"}}, "template": template}});
             self.cluster.put(path::<Deployment>("media", "music"), &live);
         }

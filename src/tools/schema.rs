@@ -2,13 +2,15 @@ use k8s_openapi::Resource;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
-use k8s_openapi::api::core::v1::{ConfigMap, PersistentVolumeClaim, Pod, Service, ServiceAccount};
+use k8s_openapi::api::core::v1::{ConfigMap, PersistentVolumeClaim, Pod, PodSpec, Service, ServiceAccount};
 use k8s_openapi::api::networking::v1::{Ingress, NetworkPolicy};
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+
+use crate::tools::workload::{self, View};
 
 const LISTED: usize = 8;
 const NAME_LIMIT: usize = 80;
@@ -45,7 +47,7 @@ pub fn problems(manifests: &str) -> Vec<String> {
 pub fn problems_in(documents: &[Value]) -> Vec<String> {
     let mut found = Vec::new();
     for document in documents {
-        let Some(mut problems) = CHECKS.iter().find_map(|check| check(document)) else {
+        let Some(mut problems) = CHECKS.iter().find_map(|check| check(document)).or_else(|| pod_problems(document)) else {
             continue;
         };
         problems.extend(lone_group(document));
@@ -56,8 +58,14 @@ pub fn problems_in(documents: &[Value]) -> Vec<String> {
     found
 }
 
+fn pod_problems(document: &Value) -> Option<Vec<String>> {
+    let view = View::of(document)?;
+    let problems = strict::<PodSpec>(view.pod).err().unwrap_or_default();
+    Some(problems.into_iter().map(|problem| format!("/{}: {problem}", view.path.join("/"))).collect())
+}
+
 fn lone_group(document: &Value) -> Option<String> {
-    let path = crate::tools::posture::pod_path(document.get("kind")?.as_str()?);
+    let path = workload::pod_path(document)?;
     let context = path.iter().try_fold(document, |node, step| node.get(step))?.get("securityContext")?;
     let sets = |field: &str| context.get(field).is_some_and(|value| !value.is_null());
     (sets("runAsGroup") && !sets("runAsUser")).then(|| format!("/{}/securityContext sets runAsGroup without runAsUser, so the container runtime refuses the pod", path.join("/")))
@@ -140,7 +148,6 @@ fn redacted(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use k8s_openapi::api::core::v1::PodSpec;
     use serde_json::json;
 
     use super::*;
@@ -191,6 +198,26 @@ mod tests {
         assert!(problems(others).is_empty(), "{:?}", problems(others));
         let policy = "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: d\nspec:\n  podSelector: {}\n  ingress:\n    - from:\n        - podSelector: {}\n      port: 80\n";
         assert_eq!(problems(policy), vec!["NetworkPolicy/d: /spec/ingress/0 has unknown fields port".to_string()]);
+    }
+
+    #[test]
+    fn pod_templates_of_custom_kinds_are_checked() {
+        let worker = |pod: Value| json!({"apiVersion": "example.com/v1", "kind": "Worker", "metadata": {"name": "web"}, "spec": {"size": 3, "template": {"spec": pod}}});
+        let container = json!({"name": "app", "image": "example:1"});
+        let sound = json!({"containers": [container], "securityContext": {"runAsUser": 1000, "runAsGroup": 1000}});
+        assert_eq!(problems_in(&[worker(sound)]), Vec::<String>::new());
+        let broken = json!({"containers": [container], "securityContext": {"privileged": false, "runAsGroup": 1000}});
+        assert_eq!(
+            problems_in(&[worker(broken)]),
+            vec![
+                "Worker/web: /spec/template/spec: /securityContext has unknown fields privileged".to_string(),
+                "Worker/web: /spec/template/spec/securityContext sets runAsGroup without runAsUser, so the container runtime refuses the pod".to_string()
+            ]
+        );
+        let overrides = json!({"containers": [{"name": "app", "mode": "fast"}], "securityContext": {"runAsGroup": 1000}});
+        let database = json!({"apiVersion": "example.com/v1", "kind": "Database", "metadata": {"name": "web"}, "spec": overrides});
+        let region = json!({"apiVersion": "example.com/v1", "kind": "Region", "metadata": {"name": "web"}, "spec": {"template": {"spec": {"project": "web"}}}});
+        assert_eq!(problems_in(&[database, region]), Vec::<String>::new());
     }
 
     #[test]

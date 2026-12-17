@@ -4,9 +4,7 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset};
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind};
-use kube::core::GroupVersion;
 use serde_json::Value;
 use tracing::warn;
 
@@ -18,6 +16,7 @@ use crate::modules::Snapshot;
 use crate::modules::forges::Forge;
 use crate::tools::image::ImageRef;
 use crate::tools::repo::Files;
+use crate::tools::workload::{self, Live, View};
 
 const PLATFORM: &str = "flux";
 const KUSTOMIZE_LABELS: (&str, &str) = ("kustomize.toolkit.fluxcd.io/name", "kustomize.toolkit.fluxcd.io/namespace");
@@ -82,17 +81,16 @@ impl Platform for Flux {
         let mut locations = Vec::new();
         let mut releases = Releases::default();
         for workload in unique(workloads) {
-            let Some(meta) = workload_meta(ctx, workload).await? else {
+            let Some(live) = live_workload(ctx, workload).await? else {
                 continue;
             };
-            let labels = meta.labels.unwrap_or_default();
-            let annotations = meta.annotations.unwrap_or_default();
+            let (labels, annotations) = (labels_of(&live), annotations_of(&live));
             let found = if let Some(release) = releases.owner(&ctx.client, &labels, &annotations).await? {
                 helm_locations(ctx, snapshot, &release, image.as_ref(), &mut defaults).await?
             } else if let Some(kustomization) = owner_key(&labels, KUSTOMIZE_LABELS) {
                 let directory = kustomization_directory(ctx, &kustomization).await?;
                 let owner = kustomization.reference(KUSTOMIZATION_API, "Kustomization");
-                manifest_locations(PLATFORM, &owner, &snapshot.files, directory.as_deref(), workload, image.as_ref())
+                manifest_locations(PLATFORM, &owner, &snapshot.files, directory.as_deref(), workload, &live, image.as_ref())
             } else {
                 Vec::new()
             };
@@ -253,11 +251,11 @@ fn scalar(value: &Value, pointer: &str) -> Option<String> {
 }
 
 pub fn labels_of(object: &Value) -> Labels {
-    object
-        .pointer("/metadata/labels")
-        .and_then(Value::as_object)
-        .map(|labels| labels.iter().filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string()))).collect())
-        .unwrap_or_default()
+    workload::strings(object.pointer("/metadata/labels"))
+}
+
+pub fn annotations_of(object: &Value) -> Labels {
+    workload::strings(object.pointer("/metadata/annotations"))
 }
 
 fn resource(group: &str, version: &str, kind: &str, plural: &str) -> ApiResource {
@@ -286,18 +284,15 @@ fn source_resource(kind: &str) -> Option<ApiResource> {
     Some(resource("source.toolkit.fluxcd.io", "v1", kind, plural))
 }
 
-pub async fn workload_meta(ctx: &Context, workload: &WorkloadRef) -> Result<Option<ObjectMeta>> {
-    let Some(version) = workload.api_version.parse::<GroupVersion>().ok() else {
-        warn!(workload = %workload.name, api_version = %workload.api_version, "workload has no valid apiVersion");
-        return Ok(None);
-    };
-    let resource = ApiResource::from_gvk(&version.with_kind(&workload.kind));
-    let api: Api<DynamicObject> = Api::namespaced_with(ctx.client.clone(), &workload.namespace, &resource);
-    let found = api
-        .get_metadata_opt(&workload.name)
-        .await
-        .with_context(|| format!("could not read {} {}/{}", workload.kind, workload.namespace, workload.name))?;
-    Ok(found.map(|partial| partial.metadata))
+pub async fn live_workload(ctx: &Context, workload: &WorkloadRef) -> Result<Option<Value>> {
+    Ok(match workload::live(&ctx.client, workload).await? {
+        Live::Found(object) => Some(object),
+        Live::Missing => None,
+        Live::Unreadable(reason) => {
+            warn!(workload = %workload.name, namespace = %workload.namespace, reason = %reason, "the owner of a workload is not known");
+            None
+        }
+    })
 }
 
 pub async fn fetch(ctx: &Context, resource: &ApiResource, key: &Key) -> Result<Option<Value>> {
@@ -325,28 +320,21 @@ fn join(directory: &str, relative: &str) -> Option<String> {
     normalize(&format!("{directory}/{relative}"))
 }
 
-fn pod_spec(kind: &str) -> &'static [&'static str] {
-    if kind.eq_ignore_ascii_case("CronJob") {
-        &["spec", "jobTemplate", "spec", "template", "spec"]
-    } else if kind.eq_ignore_ascii_case("Pod") {
-        &["spec"]
-    } else {
-        &["spec", "template", "spec"]
-    }
-}
-
 pub fn manifest_locations(
     platform: &'static str,
     owner: &ObjectRef,
     files: &Files,
     directory: Option<&str>,
     workload: &WorkloadRef,
+    live: &Value,
     image: Option<&ImageRef>,
 ) -> Vec<Location> {
+    let Some(View { path: pod, .. }) = View::of(live) else {
+        return Vec::new();
+    };
     let Some((path, document)) = find_document(files, directory, &workload.kind, &workload.name, Some(&workload.namespace)) else {
         return Vec::new();
     };
-    let pod = pod_spec(&workload.kind);
     let location = |values_path: String| Location {
         platform: platform.into(),
         form: LocationForm::Manifest,
@@ -709,11 +697,10 @@ async fn owners(ctx: &Context, workloads: &[WorkloadRef]) -> Result<Owners> {
     let mut owners = Owners::default();
     let mut releases = Releases::default();
     for workload in unique(workloads) {
-        let Some(meta) = workload_meta(ctx, workload).await? else {
+        let Some(live) = live_workload(ctx, workload).await? else {
             continue;
         };
-        let labels = meta.labels.unwrap_or_default();
-        let annotations = meta.annotations.unwrap_or_default();
+        let (labels, annotations) = (labels_of(&live), annotations_of(&live));
         if let Some(release) = releases.owner(&ctx.client, &labels, &annotations).await? {
             if !owners.releases.contains(&release)
                 && let Some(live) = fetch(ctx, &helm_releases(), &release).await?
@@ -1128,7 +1115,10 @@ spec:
         ]);
         let owner = Key::new("flux-system", "web").reference(KUSTOMIZATION_API, "Kustomization");
         let deployment = format!("{directory}/deployment.yaml");
-        let locate = |workload: &WorkloadRef, target: Option<&ImageRef>| manifest_locations(PLATFORM, &owner, &repo, Some(directory), workload, target);
+        let running = json!({"apiVersion": "apps/v1", "kind": "Deployment", "spec": {"template": {"spec": {"containers": [{"name": "app"}]}}}});
+        let scheduled = json!({"apiVersion": "batch/v1", "kind": "CronJob", "spec": {"jobTemplate": {"spec": {"template": {"spec": {"containers": [{"name": "job"}]}}}}}});
+        let locate_in = |live: &Value, workload: &WorkloadRef, target: Option<&ImageRef>| manifest_locations(PLATFORM, &owner, &repo, Some(directory), workload, live, target);
+        let locate = |workload: &WorkloadRef, target: Option<&ImageRef>| locate_in(&running, workload, target);
         let nginx = image("nginx");
         let found = locate(&workload("Deployment", "default", "web", None), Some(&nginx));
         assert_eq!(values_paths(&found), [(deployment.as_str(), "spec.template.spec.containers[name=app]")]);
@@ -1140,9 +1130,32 @@ spec:
         assert!(locate(&workload("Deployment", "default", "web", None), Some(&image("ghcr.io/example/other"))).is_empty());
         let posture = locate(&workload("Deployment", "default", "web", None), None);
         assert_eq!(values_paths(&posture), [(deployment.as_str(), "spec.template.spec")]);
-        let cronjob = locate(&workload("CronJob", "default", "report", None), Some(&image("ghcr.io/example/report")));
+        let cronjob = locate_in(&scheduled, &workload("CronJob", "default", "report", None), Some(&image("ghcr.io/example/report")));
         assert_eq!(values_paths(&cronjob), [(format!("{directory}/cronjob.yaml").as_str(), "spec.jobTemplate.spec.template.spec.containers[name=job]")]);
         assert!(locate(&workload("Deployment", "default", "missing", None), None).is_empty());
+    }
+
+    #[test]
+    fn manifests_of_custom_kinds_are_found_by_their_pod_template() {
+        let repo = files(&[
+            ("k8s/shop/worker.yaml", "apiVersion: example.com/v1\nkind: Worker\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: example/app:1\n"),
+            ("k8s/shop/database.yaml", "apiVersion: example.com/v1\nkind: Database\nmetadata:\n  name: data\nspec:\n  containers:\n    - name: app\n      image: example/app:1\n"),
+        ]);
+        let owner = Key::new("flux-system", "shop").reference(KUSTOMIZATION_API, "Kustomization");
+        let pod = json!({"containers": [{"name": "app", "image": "example/app:1"}]});
+        let worker = json!({"apiVersion": "example.com/v1", "kind": "Worker", "spec": {"template": {"spec": pod}}});
+        let database = json!({"apiVersion": "example.com/v1", "kind": "Database", "spec": pod});
+        let app = image("example/app");
+        for (live, name, target, expected) in [
+            (&worker, "web", None, vec![("k8s/shop/worker.yaml", "spec.template.spec")]),
+            (&worker, "web", Some(&app), vec![("k8s/shop/worker.yaml", "spec.template.spec.containers[name=app]")]),
+            (&database, "data", None, Vec::new()),
+            (&database, "data", Some(&app), Vec::new()),
+        ] {
+            let kind = live["kind"].as_str().unwrap();
+            let found = manifest_locations(PLATFORM, &owner, &repo, Some("k8s/shop"), &workload(kind, "shop", name, None), live, target);
+            assert_eq!(values_paths(&found), expected, "{kind} {target:?}");
+        }
     }
 
     #[test]
@@ -1301,6 +1314,26 @@ spec:
             ctx.client = crate::modules::sources::kubescape::tests::storage(objects).await.0;
             assert_eq!(Flux.in_sync(&ctx, std::slice::from_ref(&workload)).await.unwrap(), expected, "{owned} {applied} {ready:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn unreadable_workloads_have_no_owner_but_a_failing_api_is_an_error() {
+        let refused = |status: axum::http::StatusCode| json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure", "message": "no", "reason": "no", "code": status.as_u16()});
+        let (forbidden, broken) = (axum::http::StatusCode::FORBIDDEN, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let owned = json!({"metadata": {"name": "web", "namespace": "shop", "labels": {KUSTOMIZE_LABELS.0: "web", KUSTOMIZE_LABELS.1: "flux-system"}}});
+        let objects = vec![
+            ("/apis/apps/v1/namespaces/shop/deployments/web", axum::http::StatusCode::OK, owned),
+            ("/apis/apps/v1/namespaces/shop/statefulsets/web", forbidden, refused(forbidden)),
+            ("/apis/apps/v1/namespaces/shop/daemonsets/web", broken, refused(broken)),
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = crate::context::tests::context(root.path(), "exit 0");
+        ctx.client = crate::modules::sources::kubescape::tests::storage(objects).await.0;
+        let custom = WorkloadRef { api_version: "example.com/v1".into(), ..workload("Worker", "shop", "web", None) };
+        let found = owners(&ctx, &[workload("StatefulSet", "shop", "web", None), custom, workload("Deployment", "shop", "api", None), workload("Deployment", "shop", "web", None)]).await.unwrap();
+        assert_eq!((found.kustomizations, found.releases), (BTreeSet::from([Key::new("flux-system", "web")]), BTreeSet::new()));
+        let failed = owners(&ctx, &[workload("DaemonSet", "shop", "web", None)]).await.map_err(|error| format!("{error:#}"));
+        assert!(failed.as_ref().is_err_and(|error| error.starts_with("reading DaemonSet shop/web: ")), "{failed:?}");
     }
 
     #[tokio::test]
