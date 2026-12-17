@@ -68,6 +68,7 @@ const NOT_RENDERED: &str = "not rendered";
 const NO_BASELINE: &str = "no baseline from before the change exists to compare with";
 const UNCHECKED: &str = "so its rollout was not checked";
 const BEGAN_EARLIER: &str = "it began before the change was applied";
+const UNSURVEYED: &str = "custom resources: not checked, because the baseline was recorded by an earlier version of the operator that did not look for them";
 
 pub async fn run(ctx: Arc<Context>) {
     Controller::new(ctx.api::<Verification>(), watcher::Config::default())
@@ -708,7 +709,7 @@ async fn new_errors(ctx: &Context, workloads: &[WorkloadRef], found: &[WorkloadF
 
 async fn survey(ctx: &Context, earlier: Option<&Baseline>, operators: &[Operator], now: DateTime<Utc>) -> Option<Survey> {
     if operators.is_empty() {
-        return None;
+        return Some(Survey::default());
     }
     let known = earlier.and_then(|earlier| earlier.survey.clone()).filter(|survey| survey.accounts == dependents::accounts(operators));
     if known.as_ref().and_then(|survey| parse_time(survey.renew_at.as_deref()?)).is_some_and(|at| now < at) {
@@ -903,6 +904,9 @@ async fn observe(ctx: &Context, policy: &RemediationPolicy, verification: &Verif
         facts.dependents = look.states;
         let notes: BTreeSet<&str> = survey.notes.iter().chain(&baseline.unread).chain(&look.notes).map(String::as_str).collect();
         facts.notes.extend((!notes.is_empty()).then(|| format!("custom resources: {}", notes.into_iter().collect::<Vec<_>>().join("; "))));
+    }
+    if live_since.is_some() && baseline.survey.is_none() {
+        facts.notes.push(UNSURVEYED.into());
     }
     if live_since.is_some() && !baseline.webhooks.is_empty() {
         for hook in hooks(ctx, &consumers).await.into_iter().filter(|hook| baseline.webhooks.contains(&hook.name)) {
@@ -1612,6 +1616,7 @@ mod tests {
             whole_logs: BTreeMap::from([(SEARXNG.to_string(), true)]),
             phrases: trial::phrases(),
             permission_errors: signals::shapes(&signals::permission_lines(old, OLD_POD, 0, &[])).into_iter().collect(),
+            survey: Some(Survey::default()),
             ..Baseline::default()
         }
     }
@@ -2038,6 +2043,16 @@ mod tests {
         }
         let (ctx, _policy, _root) = stage(Vec::new(), None).await;
         assert!(closed(&ctx, &pending().spec).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_baseline_from_an_earlier_version_says_that_custom_resources_were_not_checked() {
+        let cluster = |_| cluster_with(&hardened(), Some(PodState::running(NEW_POD, at(30))), Vec::new(), "started");
+        let earlier = replay(Baseline { survey: None, ..recorded(vec![user(1000)]) }, 20, cluster).await;
+        let current = replay(recorded(vec![user(1000)]), 20, cluster).await;
+        assert_eq!((earlier.phase, current.phase), (VerificationPhase::Passed, VerificationPhase::Passed), "{}", message(&earlier));
+        assert!(earlier.evidence.contains(&UNSURVEYED.to_string()), "{:?}", earlier.evidence);
+        assert!(current.evidence.iter().all(|line| !line.starts_with("custom resources")), "{:?}", current.evidence);
     }
 
     #[tokio::test]
@@ -3144,7 +3159,7 @@ mod tests {
         quiet.state().fixed.extend(cluster_with(&pod, Some(PodState::running(OLD_POD, at(-86400))), Vec::new(), "started"));
         ctx.client = quiet.client().await;
         let without = record(&ctx, &policy, &pending(), None, minutes(0)).await;
-        assert_eq!((without.survey, without.ready.len(), quiet.asked("").len()), (None, 0, 0));
+        assert_eq!((without.survey, without.ready.len(), quiet.asked("").len()), (Some(Survey::default()), 0, 0));
     }
 
     #[tokio::test]
