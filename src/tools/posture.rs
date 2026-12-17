@@ -17,6 +17,22 @@ pub const RUNTIME_DEFAULT: &str = "RuntimeDefault";
 const CONTAINER_LISTS: [&str; 2] = ["initContainers", "containers"];
 const HOST_NAMESPACES: [&str; 3] = ["hostNetwork", "hostPID", "hostIPC"];
 const ALLOWED_ADDITION: &str = "NET_BIND_SERVICE";
+pub const DEFAULT_CAPABILITIES: [&str; 14] = [
+    "AUDIT_WRITE",
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "MKNOD",
+    "NET_BIND_SERVICE",
+    "NET_RAW",
+    "SETFCAP",
+    "SETGID",
+    "SETPCAP",
+    "SETUID",
+    "SYS_CHROOT",
+];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ContainerEvidence {

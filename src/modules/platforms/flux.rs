@@ -115,6 +115,24 @@ impl Platform for Flux {
         }
         Ok(failing)
     }
+
+    async fn in_sync(&self, ctx: &Context, workloads: &[WorkloadRef]) -> Result<bool> {
+        let owners = owners(ctx, workloads).await?;
+        for key in &owners.kustomizations {
+            let Some(kustomization) = fetch(ctx, &kustomizations(), key).await? else {
+                return Ok(false);
+            };
+            if !up_to_date(&kustomization, &kustomization_source(ctx, &kustomization).await?) {
+                return Ok(false);
+            }
+        }
+        for key in &owners.releases {
+            if helm_release_rollout(ctx, key).await? != Rollout::Applied {
+                return Ok(false);
+            }
+        }
+        Ok(!owners.kustomizations.is_empty() || !owners.releases.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1099,11 +1117,15 @@ fn kustomization_state(kustomization: &Value, source: &SourceState, wanted: &Wan
     if let Some(failure) = failure(kustomization) {
         return Rollout::Failed(format!("{name}: {failure}"));
     }
-    let applied = text(kustomization, "/status/lastAppliedRevision") == Some(revision);
-    if applied && condition_status(kustomization, "Ready") == Some("True") {
+    if up_to_date(kustomization, source) {
         return Rollout::Applied;
     }
     Rollout::Pending(format!("{name} is applying {}", short(sha)))
+}
+
+fn up_to_date(kustomization: &Value, source: &SourceState) -> bool {
+    let applied = source.revision.is_some() && text(kustomization, "/status/lastAppliedRevision") == source.revision.as_deref();
+    applied && condition_status(kustomization, "Ready") == Some("True")
 }
 
 async fn kustomization_rollout(ctx: &Context, key: &Key, wanted: &mut Wanted) -> Result<Rollout> {
@@ -1586,6 +1608,38 @@ spec:
         let mut unmerged = Wanted { forge: Some(commits.clone()), ..Wanted::new("", None) };
         unmerged.learn(BETWEEN).await;
         assert_eq!(commits.compared.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn owners_are_in_sync_once_they_applied_the_newest_artifact() {
+        let workload = WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "ai".into(), name: "kodi-mcp".into(), container: None };
+        let deployment = |owned: bool| {
+            let labels = if owned { json!({KUSTOMIZE_LABELS.0: "kodi-mcp", KUSTOMIZE_LABELS.1: "flux-system"}) } else { json!({}) };
+            json!({"apiVersion": "meta.k8s.io/v1", "kind": "PartialObjectMetadata", "metadata": {"name": "kodi-mcp", "namespace": "ai", "labels": labels}})
+        };
+        let ready = ("True", "ReconciliationSucceeded", "Applied revision");
+        let older = ARTIFACT.replace("095ead", "77aa00");
+        for (owned, applied, ready, expected) in [
+            (true, ARTIFACT, ready, true),
+            (true, older.as_str(), ready, false),
+            (true, ARTIFACT, ("Unknown", "Progressing", "Running health checks"), false),
+            (true, ARTIFACT, ("False", "HealthCheckFailed", "timeout waiting for: [Deployment/ai/kodi-mcp status: 'InProgress']"), false),
+            (false, ARTIFACT, ready, false),
+        ] {
+            let mut reconciled = kustomization(ARTIFACT, applied, HEAD, ready);
+            reconciled["apiVersion"] = json!(KUSTOMIZATION_API);
+            let mut source = artifact(HEAD);
+            source["apiVersion"] = json!("source.toolkit.fluxcd.io/v1");
+            let objects = vec![
+                ("/apis/apps/v1/namespaces/ai/deployments/kodi-mcp", axum::http::StatusCode::OK, deployment(owned)),
+                ("/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/flux-system/kustomizations/kodi-mcp", axum::http::StatusCode::OK, reconciled),
+                ("/apis/source.toolkit.fluxcd.io/v1/namespaces/flux-system/externalartifacts/ai-kodi-mcp", axum::http::StatusCode::OK, source),
+            ];
+            let root = tempfile::tempdir().unwrap();
+            let mut ctx = crate::context::tests::context(root.path(), "exit 0");
+            ctx.client = crate::modules::sources::kubescape::tests::storage(objects).await.0;
+            assert_eq!(Flux.in_sync(&ctx, std::slice::from_ref(&workload)).await.unwrap(), expected, "{owned} {applied} {ready:?}");
+        }
     }
 
     #[tokio::test]

@@ -370,11 +370,16 @@ spec:
                 type: object
               trial:
                 default:
+                  cephfsCloneLimitGi: 10
                   enabled: true
                   maxConcurrent: 1
                   readySeconds: 30
                   timeoutSeconds: 300
                 properties:
+                  cephfsCloneLimitGi:
+                    default: 10
+                    minimum: 0.0
+                    type: integer
                   enabled:
                     default: true
                     type: boolean
@@ -2128,6 +2133,7 @@ spec:
                       - Running
                       - Passed
                       - Failed
+                      - Untested
                       - Inconclusive
                       type: string
                     reason:
@@ -2135,6 +2141,26 @@ spec:
                       type: string
                     trial:
                       type: string
+                    untested:
+                      items:
+                        properties:
+                          container:
+                            type: string
+                          settings:
+                            items:
+                              type: string
+                            type: array
+                          volumes:
+                            items:
+                              type: string
+                            type: array
+                        required:
+                        - container
+                        - settings
+                        - volumes
+                        type: object
+                      nullable: true
+                      type: array
                     workload:
                       type: string
                   required:
@@ -2201,9 +2227,16 @@ spec:
               candidatePod:
                 type: object
                 x-kubernetes-preserve-unknown-fields: true
+              cephfsCloneLimitGi:
+                default: 0
+                minimum: 0.0
+                type: integer
               controlPod:
                 type: object
                 x-kubernetes-preserve-unknown-fields: true
+              copyVolumes:
+                default: false
+                type: boolean
               proposal:
                 type: string
               readySeconds:
@@ -2358,6 +2391,7 @@ spec:
                 - Running
                 - Passed
                 - Failed
+                - Untested
                 - Inconclusive
                 type: string
               reason:
@@ -2366,6 +2400,48 @@ spec:
               startedAt:
                 nullable: true
                 type: string
+              untested:
+                items:
+                  properties:
+                    container:
+                      type: string
+                    settings:
+                      items:
+                        type: string
+                      type: array
+                    volumes:
+                      items:
+                        type: string
+                      type: array
+                  required:
+                  - container
+                  - settings
+                  - volumes
+                  type: object
+                nullable: true
+                type: array
+              volumes:
+                items:
+                  properties:
+                    claim:
+                      nullable: true
+                      type: string
+                    data:
+                      default: Empty
+                      enum:
+                      - Copy
+                      - ReadOnly
+                      - Empty
+                      type: string
+                    name:
+                      type: string
+                    reason:
+                      nullable: true
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
             type: object
         required:
         - spec
@@ -2504,18 +2580,34 @@ spec:
                         path:
                           type: string
                         value:
+                          nullable: true
                           type: string
                         workload:
                           type: string
                       required:
                       - path
-                      - value
                       - workload
                       type: object
                     type: array
                   jobs:
                     items:
                       type: string
+                    type: array
+                  leaves:
+                    items:
+                      properties:
+                        leaves:
+                          items:
+                            type: string
+                          type: array
+                        rendered:
+                          default: false
+                          type: boolean
+                        workload:
+                          type: string
+                      required:
+                      - workload
+                      type: object
                     type: array
                   logs:
                     default: false
@@ -2633,6 +2725,11 @@ spec:
               startedAt:
                 nullable: true
                 type: string
+              webhookFailures:
+                additionalProperties:
+                  format: int32
+                  type: integer
+                type: object
             type: object
         required:
         - spec

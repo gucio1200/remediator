@@ -386,6 +386,8 @@ pub struct TrialSettings {
     pub ready_seconds: u32,
     #[serde(default = "single")]
     pub max_concurrent: u32,
+    #[serde(default = "cephfs_clone_limit")]
+    pub cephfs_clone_limit_gi: u32,
 }
 
 fn trial_timeout() -> u32 {
@@ -400,9 +402,13 @@ fn single() -> u32 {
     1
 }
 
+fn cephfs_clone_limit() -> u32 {
+    10
+}
+
 impl Default for TrialSettings {
     fn default() -> Self {
-        TrialSettings { enabled: yes(), timeout_seconds: trial_timeout(), ready_seconds: ready_hold(), max_concurrent: single() }
+        TrialSettings { enabled: yes(), timeout_seconds: trial_timeout(), ready_seconds: ready_hold(), max_concurrent: single(), cephfs_clone_limit_gi: cephfs_clone_limit() }
     }
 }
 
@@ -506,7 +512,7 @@ mod tests {
     #[test]
     fn trials_are_on_by_default_one_at_a_time() {
         let parsed: TrialSettings = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert_eq!(parsed, TrialSettings { enabled: true, timeout_seconds: 300, ready_seconds: 30, max_concurrent: 1 });
+        assert_eq!(parsed, TrialSettings { enabled: true, timeout_seconds: 300, ready_seconds: 30, max_concurrent: 1, cephfs_clone_limit_gi: 10 });
         assert_eq!(parsed, TrialSettings::default());
         let spec: RemediationPolicySpec = serde_json::from_value(serde_json::json!({"repository": {"owner": "example", "name": "gitops"}, "trial": {"enabled": false, "maxConcurrent": 2}})).unwrap();
         assert_eq!((spec.trial.enabled, spec.trial.max_concurrent, spec.trial.timeout_seconds), (false, 2, 300));

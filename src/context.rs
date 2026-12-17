@@ -55,6 +55,7 @@ pub struct Settings {
     pub metrics_port: u16,
     pub controllers: Vec<String>,
     pub build: Option<String>,
+    pub volume_copies: bool,
 }
 
 const MIN_RESYNC_SECONDS: u64 = 60;
@@ -95,6 +96,7 @@ impl Settings {
                 .map(|value| value.split(',').map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect())
                 .unwrap_or_default(),
             build: var("BUILD"),
+            volume_copies: var("TRIAL_VOLUME_COPIES").is_some_and(|value| value == "true"),
         })
     }
 
@@ -409,6 +411,7 @@ exit 1"#;
             metrics_port: 0,
             controllers: Vec::new(),
             build: None,
+            volume_copies: false,
         };
         let client = Client::try_from(kube::Config::new("http://127.0.0.1:9".parse().unwrap())).unwrap();
         Context::new(client, settings, Arc::new(Metrics::new()))
@@ -480,8 +483,9 @@ exit 1"#;
         let defaults = settings(&[]).unwrap();
         assert_eq!(defaults.metrics_port, 8080);
         assert_eq!(defaults.resync, Duration::from_secs(900));
-        assert_eq!(defaults.build, None);
-        let set = settings(&[("METRICS_PORT", " 9090 "), ("RESYNC_SECONDS", "60"), ("BUILD", "ghcr.io/example/remediator:abc1234")]).unwrap();
+        assert_eq!((defaults.build, defaults.volume_copies), (None, false));
+        let set = settings(&[("METRICS_PORT", " 9090 "), ("RESYNC_SECONDS", "60"), ("BUILD", "ghcr.io/example/remediator:abc1234"), ("TRIAL_VOLUME_COPIES", "true")]).unwrap();
+        assert!(set.volume_copies);
         assert_eq!(set.metrics_port, 9090);
         assert_eq!(set.resync, Duration::from_secs(60));
         assert_eq!(set.build.as_deref(), Some("ghcr.io/example/remediator:abc1234"));

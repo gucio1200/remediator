@@ -1,47 +1,26 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
 
 use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::events::v1::Event;
-use regex::Regex;
 use serde_json::Value;
 
 use crate::api::ExpectedField;
+use crate::controllers::proposal::trials::{ANNOTATIONS, LABELS};
 use crate::flow;
-use crate::tools::trial;
+use crate::tools::{quantity, trial};
 
 pub const STARTUP_GRACE: TimeDelta = TimeDelta::seconds(120);
 pub const FIELD_LIMIT: usize = 40;
+pub const PATH_LIMIT: usize = 400;
+const LEAF_LIMIT: usize = 1_000;
+const PRINT_LENGTH: usize = 8;
+const UNTRACKED: [&str; 1] = ["kubectl.kubernetes.io/restartedAt"];
 const UNSCHEDULED: &str = "FailedScheduling";
 const FAILURE_REASONS: [&str; 8] = ["BackOff", "CrashLoopBackOff", "Failed", "FailedMount", "OOMKilling", "Unhealthy", "FailedCreate", UNSCHEDULED];
 const TRANSIENT_NOTES: [&str; 2] = ["waiting for ephemeral volume controller", "unbound immediate persistentvolumeclaims"];
 const UNHEALTHY_REPEATS: i32 = 3;
 const NOTE_LIMIT: usize = 160;
-const QUANTITY_SUFFIXES: [(&str, f64); 13] = [
-    ("Ki", 1024.0),
-    ("Mi", 1_048_576.0),
-    ("Gi", 1_073_741_824.0),
-    ("Ti", 1_099_511_627_776.0),
-    ("Pi", 1_125_899_906_842_624.0),
-    ("Ei", 1_152_921_504_606_846_976.0),
-    ("m", 0.001),
-    ("k", 1e3),
-    ("M", 1e6),
-    ("G", 1e9),
-    ("T", 1e12),
-    ("P", 1e15),
-    ("E", 1e18),
-];
-
-static VOLATILE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    [r"(?i)\b0x[0-9a-f]+\b", r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", r"(?i)\b[0-9a-f]*[0-9][0-9a-f]*[a-f][0-9a-f]*\b"]
-        .into_iter()
-        .filter_map(|pattern| Regex::new(pattern).ok())
-        .collect()
-});
-
-static NUMBER: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?").ok());
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Seen {
@@ -112,21 +91,22 @@ pub fn unscheduled(line: &str) -> bool {
     line.strip_prefix(UNSCHEDULED).is_some_and(|rest| rest.starts_with(" on "))
 }
 
-pub fn webhook_failures(events: &[Seen], webhook: &str, since: DateTime<Utc>) -> Vec<String> {
-    let marker = format!("failed calling webhook \"{webhook}\"");
-    events.iter().filter(|event| event.note.contains(&marker) && event.at.is_some_and(|at| at >= since)).map(describe).take(3).collect()
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FailedCalls {
+    pub count: i32,
+    pub last: Option<DateTime<Utc>>,
+    pub line: String,
 }
 
-fn normalized(line: &str) -> String {
-    let mut text = line.to_string();
-    for pattern in VOLATILE.iter() {
-        text = pattern.replace_all(&text, "#").into_owned();
-    }
-    trial::signature(&text)
+pub fn webhook_failures(events: &[Seen], webhook: &str) -> FailedCalls {
+    let marker = format!("failed calling webhook \"{webhook}\"");
+    let failed: Vec<&Seen> = events.iter().filter(|event| event.note.contains(&marker)).collect();
+    let latest = failed.iter().max_by_key(|event| event.at);
+    FailedCalls { count: failed.iter().fold(0, |total, event| total.saturating_add(event.count)), last: latest.and_then(|event| event.at), line: latest.map(|event| describe(event)).unwrap_or_default() }
 }
 
 pub fn signatures(lines: &[String]) -> Vec<String> {
-    let known: BTreeSet<String> = lines.iter().map(|line| flow::fingerprint(&normalized(line))).collect();
+    let known: BTreeSet<String> = lines.iter().map(|line| flow::fingerprint(&trial::signature(line))).collect();
     known.into_iter().collect()
 }
 
@@ -135,29 +115,113 @@ pub fn fresh<'a>(known: &[String], lines: &'a [String]) -> Vec<&'a String> {
     lines
         .iter()
         .filter(|line| {
-            let id = flow::fingerprint(&normalized(line));
+            let id = flow::fingerprint(&trial::signature(line));
             !known.contains(&id) && seen.insert(id)
         })
         .collect()
 }
 
-pub fn ready_state(object: &Value, kind: &str) -> Option<(String, bool, String)> {
-    let name = object.pointer("/metadata/name")?.as_str()?;
-    let namespace = object.pointer("/metadata/namespace").and_then(Value::as_str).unwrap_or_default();
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dependent {
+    pub label: String,
+    pub group: &'static str,
+    pub namespace: String,
+    pub ready: bool,
+    pub since: Option<DateTime<Utc>>,
+    pub message: String,
+    pub secret: Option<String>,
+    pub source: Option<String>,
+}
+
+pub fn dependent(object: &Value, group: &'static str, kind: &str) -> Option<Dependent> {
+    let text = |pointer: &str| object.pointer(pointer).and_then(Value::as_str);
+    let name = text("/metadata/name")?;
+    let namespace = text("/metadata/namespace").unwrap_or_default();
     let ready = object.pointer("/status/conditions")?.as_array()?.iter().find(|condition| condition.get("type").and_then(Value::as_str) == Some("Ready"))?;
-    let status = ready.get("status").and_then(Value::as_str)?;
     let field = |key: &str| ready.get(key).and_then(Value::as_str).unwrap_or_default();
-    let message = flow::text(&format!("{}: {}", field("reason"), field("message")), NOTE_LIMIT);
-    let label = if namespace.is_empty() { format!("{kind} {name}") } else { format!("{kind} {namespace}/{name}") };
-    match status {
-        "True" => Some((label, true, message)),
-        "False" => Some((label, false, message)),
-        _ => None,
+    let state = match field("status") {
+        "True" => true,
+        "False" => false,
+        _ => return None,
+    };
+    let source = |reference: &str, default: &str| {
+        let kind = text(&format!("{reference}/kind")).unwrap_or(default);
+        text(&format!("{reference}/name")).filter(|_| kind == default).map(|name| format!("{kind} {namespace}/{name}"))
+    };
+    let (secret, source) = match kind {
+        "Certificate" => (text("/spec/secretName"), source("/spec/issuerRef", "Issuer")),
+        "ExternalSecret" => (text("/spec/target/name").or(Some(name)), source("/spec/secretStoreRef", "SecretStore")),
+        _ => (None, None),
+    };
+    Some(Dependent {
+        label: format!("{kind} {namespace}/{name}"),
+        group,
+        namespace: namespace.to_string(),
+        ready: state,
+        since: DateTime::parse_from_rfc3339(field("lastTransitionTime")).ok().map(|at| at.with_timezone(&Utc)),
+        message: flow::text(&format!("{}: {}", field("reason"), field("message")), NOTE_LIMIT),
+        secret: secret.map(String::from),
+        source,
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Consumer {
+    pub namespace: String,
+    pub labels: BTreeMap<String, String>,
+    pub secrets: BTreeSet<String>,
+    pub images: Vec<String>,
+}
+
+impl Consumer {
+    pub fn new(namespace: &str, labels: &BTreeMap<String, String>, pod: &Value) -> Consumer {
+        let images = leaves(pod).iter().filter(|(path, _)| image_path(path)).filter_map(|(_, image)| image.as_str().map(String::from)).collect();
+        Consumer { namespace: namespace.into(), labels: labels.clone(), secrets: secrets(pod), images }
+    }
+
+    pub fn operates(&self, group: &str) -> bool {
+        let product = group.split('.').next().unwrap_or(group);
+        self.images.iter().any(|image| image.contains(product))
     }
 }
 
-pub fn broken(ready_before: &[String], now: &[(String, bool, String)]) -> Vec<String> {
-    now.iter().filter(|(label, ready, _)| !ready && ready_before.contains(label)).map(|(label, _, message)| format!("{label} is no longer ready: {message}")).collect()
+pub fn secrets(pod: &Value) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut pending = vec![pod];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    let names: Vec<Option<&Value>> = match key.as_str() {
+                        "secret" => vec![child.get("secretName").or_else(|| child.get("name"))],
+                        "secretKeyRef" | "secretRef" | "nodePublishSecretRef" => vec![child.get("name")],
+                        "imagePullSecrets" => child.as_array().into_iter().flatten().map(|item| item.get("name")).collect(),
+                        _ => Vec::new(),
+                    };
+                    found.extend(names.into_iter().flatten().filter_map(Value::as_str).map(String::from));
+                    pending.push(child);
+                }
+            }
+            Value::Array(items) => pending.extend(items),
+            _ => {}
+        }
+    }
+    found
+}
+
+pub fn used(dependents: &[Dependent], consumers: &[Consumer]) -> BTreeSet<String> {
+    let mut labels = BTreeSet::new();
+    for item in dependents {
+        let local = || consumers.iter().filter(|consumer| consumer.namespace == item.namespace);
+        let mounted = item.secret.as_ref().is_some_and(|secret| local().any(|consumer| consumer.secrets.contains(secret)));
+        if mounted || local().any(|consumer| consumer.operates(item.group)) {
+            labels.insert(item.label.clone());
+        }
+        if mounted {
+            labels.extend(item.source.clone());
+        }
+    }
+    labels
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,6 +292,54 @@ pub fn leaves(value: &Value) -> BTreeMap<String, Value> {
     found
 }
 
+pub fn image_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    matches!(parts.as_slice(), ["", "containers" | "initContainers", _, "image"])
+}
+
+pub fn metadata_path(field: &str, key: &str) -> String {
+    format!("/metadata/{field}/{}", escape(key))
+}
+
+pub fn prints(pod: &Value, labels: &BTreeMap<String, String>, annotations: &BTreeMap<String, String>) -> Vec<String> {
+    let mut found = leaves(pod);
+    for (field, entries) in [(LABELS, labels), (ANNOTATIONS, annotations)] {
+        let tracked = entries.iter().filter(|(key, _)| !UNTRACKED.contains(&key.as_str()));
+        found.extend(tracked.map(|(key, value)| (metadata_path(field, key), Value::String(value.clone()))));
+    }
+    if found.len() > LEAF_LIMIT {
+        return Vec::new();
+    }
+    found.iter().map(|(path, value)| format!("{path}={}", flow::fingerprint(&value.to_string()).chars().take(PRINT_LENGTH).collect::<String>())).collect()
+}
+
+pub fn others(before: &[String], now: &[String], own: &BTreeSet<&str>) -> Vec<String> {
+    let (before, now) = (printed(before), printed(now));
+    if before.is_empty() || now.is_empty() {
+        return Vec::new();
+    }
+    let changed = before.iter().filter(|(path, print)| now.get(*path).is_some_and(|other| other != *print) && !own.contains(*path)).map(|(path, _)| *path);
+    let moved = |from: &BTreeMap<&str, &str>, to: &BTreeMap<&str, &str>| -> Vec<String> {
+        from.keys().filter(|path| !to.contains_key(*path) && !to.keys().any(|known| inside(path, known)) && !explained(path, to, own)).map(ToString::to_string).collect()
+    };
+    changed.map(String::from).chain(moved(&now, &before)).chain(moved(&before, &now)).collect()
+}
+
+fn printed(entries: &[String]) -> BTreeMap<&str, &str> {
+    entries.iter().filter_map(|entry| entry.rsplit_once('=')).collect()
+}
+
+fn inside(parent: &str, path: &str) -> bool {
+    path.strip_prefix(parent).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn explained(path: &str, other: &BTreeMap<&str, &str>, own: &BTreeSet<&str>) -> bool {
+    let holds = |parent: &str, entry: &str| entry == parent || inside(parent, entry);
+    let parents = path.match_indices('/').skip(1).map(|(at, _)| &path[..at]).chain([path]);
+    let root = parents.into_iter().find(|parent| !other.keys().any(|known| holds(parent, known)));
+    root.is_some_and(|root| own.iter().any(|entry| holds(root, entry)))
+}
+
 fn escape(segment: &str) -> String {
     segment.replace('~', "~0").replace('/', "~1")
 }
@@ -254,7 +366,7 @@ fn walk(value: &Value, path: String, found: &mut BTreeMap<String, Value>) {
 pub fn changed_fields(workload: &str, control: &Value, candidate: &Value) -> Vec<ExpectedField> {
     let before = leaves(control);
     let after = leaves(candidate);
-    let field = |path: &String, value: &Value| ExpectedField { workload: workload.to_string(), path: path.clone(), value: value.to_string() };
+    let field = |path: &String, value: &Value| ExpectedField { workload: workload.to_string(), path: path.clone(), value: Some(value.to_string()) };
     let mut fields: Vec<ExpectedField> = after.iter().filter(|(path, value)| before.get(*path) != Some(*value)).map(|(path, value)| field(path, value)).collect();
     fields.extend(before.keys().filter(|path| !after.contains_key(*path)).map(|path| field(path, &Value::Null)));
     fields
@@ -265,7 +377,7 @@ pub fn missing(spec: &Value, fields: &[&ExpectedField]) -> Vec<String> {
     fields
         .iter()
         .filter_map(|field| {
-            let expected: Value = serde_json::from_str(&field.value).unwrap_or(Value::Null);
+            let expected: Value = serde_json::from_str(field.value.as_deref()?).unwrap_or(Value::Null);
             let actual = found.get(&field.path);
             if same(&expected, actual) {
                 return None;
@@ -295,16 +407,7 @@ fn same(expected: &Value, actual: Option<&Value>) -> bool {
 fn quantity(value: &Value) -> Option<f64> {
     match value {
         Value::Number(number) => number.as_f64(),
-        Value::String(text) => {
-            let text = text.trim();
-            let digits = NUMBER.as_ref()?.find(text)?;
-            let base: f64 = digits.as_str().parse().ok()?;
-            let suffix = &text[digits.end()..];
-            if suffix.is_empty() {
-                return Some(base);
-            }
-            QUANTITY_SUFFIXES.iter().find(|(name, _)| *name == suffix).map(|(_, factor)| base * factor)
-        }
+        Value::String(text) => quantity::parse(text),
         _ => None,
     }
 }
@@ -493,18 +596,23 @@ mod tests {
     }
 
     #[test]
-    fn webhook_failures_name_the_webhook() {
-        let failed = event(json!({
-            "metadata": {"name": "cert.1"},
-            "type": "Warning",
-            "reason": "FailedCreate",
-            "note": "Internal error occurred: failed calling webhook \"webhook.cert-manager.io\": failed to call webhook: no endpoints available for service \"cert-manager-webhook\"",
-            "regarding": {"kind": "CertificateRequest", "name": "web-1"},
-            "eventTime": "2026-12-14T10:05:00.000000Z"
-        }));
-        assert_eq!(webhook_failures(std::slice::from_ref(&failed), "webhook.cert-manager.io", at("2026-12-14T10:00:00Z")).len(), 1);
-        assert!(webhook_failures(std::slice::from_ref(&failed), "webhook.cert-manager.io", at("2026-12-14T10:06:00Z")).is_empty());
-        assert!(webhook_failures(&[failed], "validate.kyverno.svc", at("2026-12-14T10:00:00Z")).is_empty());
+    fn webhook_failures_are_counted_over_their_events() {
+        let failed = |name: &str, count: i32, last: &str| {
+            event(json!({
+                "metadata": {"name": name},
+                "type": "Warning",
+                "reason": "FailedCreate",
+                "note": "Internal error occurred: failed calling webhook \"webhook.cert-manager.io\": failed to call webhook: no endpoints available for service \"cert-manager-webhook\"",
+                "regarding": {"kind": "CertificateRequest", "name": name},
+                "deprecatedCount": count,
+                "deprecatedLastTimestamp": last
+            }))
+        };
+        let events = [failed("web-1", 2, "2026-12-14T10:05:00Z"), failed("web-2", 5, "2026-12-14T10:02:00Z")];
+        let calls = webhook_failures(&events, "webhook.cert-manager.io");
+        assert_eq!((calls.count, calls.last), (7, Some(at("2026-12-14T10:05:00Z"))));
+        assert!(calls.line.starts_with("FailedCreate on CertificateRequest web-1 (x2): Internal error occurred: failed calling webhook"), "{}", calls.line);
+        assert_eq!(webhook_failures(&events, "validate.kyverno.svc"), FailedCalls::default());
     }
 
     #[test]
@@ -525,22 +633,58 @@ mod tests {
         assert!(fresh(&signatures(&later), &later).is_empty());
     }
 
+    fn external(name: &str, target: Option<&str>, ready: &str) -> Value {
+        json!({
+            "metadata": {"name": name, "namespace": "media"},
+            "spec": {"secretStoreRef": {"name": "vault"}, "target": {"name": target}},
+            "status": {"conditions": [{"type": "Ready", "status": ready, "reason": "SecretSyncedError", "message": "could not get secret data from provider", "lastTransitionTime": "2026-12-14T10:00:00Z"}]}
+        })
+    }
+
     #[test]
-    fn dependents_that_were_ready_and_are_not_any_more_break() {
-        let certificate = |ready: &str| {
-            json!({
-                "metadata": {"name": "webhook-tls", "namespace": "cert-manager"},
-                "status": {"conditions": [{"type": "Ready", "status": ready, "reason": "Issuing", "message": "Issuing certificate as Secret does not exist"}]}
-            })
+    fn dependents_name_the_secret_they_write_and_their_source() {
+        let synced = dependent(&external("sonarr", None, "True"), "external-secrets.io", "ExternalSecret").unwrap();
+        assert_eq!((synced.label.as_str(), synced.ready, synced.secret.as_deref(), synced.source.as_deref()), ("ExternalSecret media/sonarr", true, Some("sonarr"), Some("SecretStore media/vault")));
+        let failed = dependent(&external("sonarr", Some("sonarr-env"), "False"), "external-secrets.io", "ExternalSecret").unwrap();
+        assert_eq!((failed.ready, failed.secret.as_deref(), failed.since), (false, Some("sonarr-env"), Some(at("2026-12-14T10:00:00Z"))));
+        assert_eq!(failed.message, "SecretSyncedError: could not get secret data from provider");
+        assert!(dependent(&external("sonarr", None, "Unknown"), "external-secrets.io", "ExternalSecret").is_none());
+        let certificate = json!({
+            "metadata": {"name": "webhook-tls", "namespace": "cert-manager"},
+            "spec": {"secretName": "webhook-tls-keys", "issuerRef": {"name": "internal", "kind": "ClusterIssuer"}},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]}
+        });
+        let issued = dependent(&certificate, "cert-manager.io", "Certificate").unwrap();
+        assert_eq!((issued.secret.as_deref(), issued.source, issued.since), (Some("webhook-tls-keys"), None, None));
+        assert!(dependent(&json!({"metadata": {"name": "x"}}), "cert-manager.io", "Issuer").is_none());
+    }
+
+    #[test]
+    fn only_dependents_the_workloads_use_or_operate_count() {
+        let found = |image: &str| {
+            let pod = json!({
+                "imagePullSecrets": [{"name": "registry"}],
+                "containers": [{
+                    "name": "app",
+                    "image": image,
+                    "env": [{"name": "TOKEN", "valueFrom": {"secretKeyRef": {"name": "sonarr-token", "key": "token"}}}],
+                    "envFrom": [{"secretRef": {"name": "sonarr-env"}}, {"configMapRef": {"name": "sonarr-config"}}]
+                }],
+                "volumes": [{"name": "tls", "secret": {"secretName": "sonarr-tls"}}, {"name": "all", "projected": {"sources": [{"secret": {"name": "sonarr-extra"}}, {"configMap": {"name": "sonarr-other"}}]}}]
+            });
+            Consumer::new("media", &BTreeMap::new(), &pod)
         };
-        let before = ready_state(&certificate("True"), "Certificate").unwrap();
-        assert_eq!(before.0, "Certificate cert-manager/webhook-tls");
-        assert!(before.1);
-        let after = ready_state(&certificate("False"), "Certificate").unwrap();
-        assert_eq!(broken(std::slice::from_ref(&before.0), std::slice::from_ref(&after)), ["Certificate cert-manager/webhook-tls is no longer ready: Issuing: Issuing certificate as Secret does not exist"]);
-        assert!(broken(&[], &[after]).is_empty());
-        assert!(ready_state(&certificate("Unknown"), "Certificate").is_none());
-        assert!(ready_state(&json!({"metadata": {"name": "x"}}), "Issuer").is_none());
+        let consumer = found("ghcr.io/home-operations/sonarr:4.0.0");
+        assert_eq!(consumer.secrets.iter().map(String::as_str).collect::<Vec<_>>(), ["registry", "sonarr-env", "sonarr-extra", "sonarr-tls", "sonarr-token"]);
+        let secret = |name: &str, target: &str| dependent(&external(name, Some(target), "False"), "external-secrets.io", "ExternalSecret").unwrap();
+        let store = dependent(&json!({"metadata": {"name": "vault", "namespace": "media"}, "status": {"conditions": [{"type": "Ready", "status": "False"}]}}), "external-secrets.io", "SecretStore").unwrap();
+        let dependents = [secret("sonarr", "sonarr-env"), secret("radarr", "radarr-env"), store.clone()];
+        assert_eq!(used(&dependents, std::slice::from_ref(&consumer)), BTreeSet::from(["ExternalSecret media/sonarr".to_string(), "SecretStore media/vault".to_string()]));
+        assert!(used(&[secret("radarr", "radarr-env"), store], std::slice::from_ref(&consumer)).is_empty());
+        assert!(used(&dependents, &[Consumer { namespace: "downloads".into(), ..consumer }]).is_empty());
+        let operator = found("oci.external-secrets.io/external-secrets/external-secrets:v2.1.0");
+        assert!(operator.operates("external-secrets.io") && !operator.operates("cert-manager.io"));
+        assert_eq!(used(&dependents, &[operator]).len(), 3);
     }
 
     #[test]
@@ -577,6 +721,68 @@ mod tests {
         assert_eq!(job_state(&job(json!([]))), JobState::Running);
     }
 
+    fn template(image: &str) -> Value {
+        json!({"containers": [{"name": "app", "image": image, "securityContext": {"runAsUser": 977}}], "securityContext": {}, "volumes": [{"name": "tmp", "emptyDir": {}}]})
+    }
+
+    fn changes(before: &Value, now: &Value, own: &[&str]) -> Vec<String> {
+        let none = BTreeMap::new();
+        others(&prints(before, &none, &none), &prints(now, &none, &none), &own.iter().copied().collect())
+    }
+
+    #[test]
+    fn changes_next_to_the_own_fields_are_told_apart() {
+        let before = template("searxng:1");
+        assert!(changes(&before, &before, &[]).is_empty());
+        let mut hardened = before.clone();
+        hardened["containers"][0]["securityContext"]["runAsGroup"] = json!(977);
+        hardened["securityContext"] = json!({"seccompProfile": {"type": "RuntimeDefault"}});
+        let own = ["/containers/app/securityContext/runAsGroup", "/securityContext/seccompProfile/type"];
+        assert!(changes(&before, &hardened, &own).is_empty());
+        assert_eq!(changes(&before, &hardened, &own[..1]), ["/securityContext/seccompProfile/type"]);
+        let mut bumped = hardened.clone();
+        bumped["containers"][0]["image"] = json!("searxng:2");
+        assert_eq!(changes(&before, &bumped, &own), ["/containers/app/image"]);
+        assert!(image_path("/containers/app/image") && image_path("/initContainers/init/image") && !image_path("/containers/app/imagePullPolicy"));
+        let mut sidecar = hardened.clone();
+        sidecar["containers"].as_array_mut().unwrap().push(json!({"name": "exporter", "image": "exporter:1"}));
+        assert_eq!(changes(&before, &sidecar, &own), ["/containers/exporter/image", "/containers/exporter/name"]);
+        assert_eq!(changes(&sidecar, &before, &own), ["/containers/exporter/image", "/containers/exporter/name"]);
+    }
+
+    #[test]
+    fn defaults_the_server_adds_to_an_own_object_belong_to_the_change() {
+        let before = template("searxng:1");
+        let mut probed = before.clone();
+        probed["containers"][0]["livenessProbe"] = json!({"httpGet": {"path": "/healthz", "port": 8080, "scheme": "HTTP"}, "periodSeconds": 10, "timeoutSeconds": 1});
+        let own = ["/containers/app/livenessProbe/httpGet/path", "/containers/app/livenessProbe/httpGet/port"];
+        assert!(changes(&before, &probed, &own).is_empty());
+        assert!(changes(&probed, &before, &own).is_empty());
+        assert_eq!(changes(&before, &probed, &[]).len(), 5);
+    }
+
+    #[test]
+    fn leaves_are_stored_as_prints_without_their_values() {
+        let labels = BTreeMap::from([("app.kubernetes.io/version".to_string(), "1.2.3".to_string())]);
+        let annotations = BTreeMap::from([("checksum/config".to_string(), "abc=def".to_string()), ("kubectl.kubernetes.io/restartedAt".to_string(), "2026-12-14T10:00:00Z".to_string())]);
+        let stored = prints(&json!({"containers": [{"name": "app", "env": [{"name": "PASSWORD", "value": "hunter2"}]}]}), &labels, &annotations);
+        let paths: Vec<&str> = stored.iter().filter_map(|entry| entry.rsplit_once('=')).map(|(path, _)| path).collect();
+        assert_eq!(
+            paths,
+            [
+                "/containers/app/env/PASSWORD/name",
+                "/containers/app/env/PASSWORD/value",
+                "/containers/app/name",
+                "/metadata/annotations/checksum~1config",
+                "/metadata/labels/app.kubernetes.io~1version"
+            ]
+        );
+        assert!(stored.iter().all(|entry| entry.rsplit_once('=').is_some_and(|(_, print)| print.len() == PRINT_LENGTH)), "{stored:?}");
+        assert!(!stored.join(" ").contains("hunter2") && !stored.join(" ").contains("1.2.3"));
+        let long: Vec<Value> = (0..=LEAF_LIMIT).map(|index| json!({"name": format!("V{index}")})).collect();
+        assert!(prints(&json!({"containers": [{"name": "app", "env": long}]}), &labels, &annotations).is_empty());
+    }
+
     #[test]
     fn changed_fields_follow_containers_by_name() {
         let control = json!({"containers": [{"name": "app", "image": "searxng:1", "securityContext": {"runAsUser": 977, "capabilities": {"add": ["CHOWN"]}}}], "volumes": [{"name": "tmp", "emptyDir": {}}]});
@@ -586,7 +792,7 @@ mod tests {
             "volumes": [{"name": "tmp", "emptyDir": {}}]
         });
         let fields = changed_fields("Deployment selfhosted/searxng", &control, &candidate);
-        let paths: Vec<(&str, &str)> = fields.iter().map(|field| (field.path.as_str(), field.value.as_str())).collect();
+        let paths: Vec<(&str, &str)> = fields.iter().map(|field| (field.path.as_str(), field.value.as_deref().unwrap_or_default())).collect();
         assert_eq!(
             paths,
             [

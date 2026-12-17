@@ -27,11 +27,11 @@ use crate::metrics::{CheckLabels, TransitionLabels};
 use crate::modules::actions::hardening::node_defaults;
 use crate::modules::forges::{Checks, Draft, Forge, PullState, Refused};
 use crate::tools::repo::Files;
-use crate::tools::{render, sanitize, yamledit};
+use crate::tools::{render, sanitize, work, yamledit};
 
 pub mod trials;
 
-use trials::{MAX_WORKLOADS, Outcome, Rendering, Templates};
+use trials::{MAX_WORKLOADS, Outcome, Pair, Templates};
 
 const POLL: Duration = Duration::from_secs(300);
 const RETRY: Duration = Duration::from_secs(300);
@@ -99,7 +99,7 @@ fn idle(proposal: &Proposal, now: DateTime<Utc>) -> Option<Action> {
     super::remaining(status.retry_at.as_deref(), now).map(Action::requeue)
 }
 
-fn settled(status: &ProposalStatus) -> bool {
+pub(super) fn settled(status: &ProposalStatus) -> bool {
     match status.phase {
         ProposalPhase::Merged | ProposalPhase::Closed => true,
         ProposalPhase::Blocked
@@ -155,7 +155,7 @@ async fn evaluate(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatu
     };
     let previous = std::mem::take(&mut status.trials);
     *status = ProposalStatus { observed_generation: proposal.metadata.generation, ..ProposalStatus::default() };
-    let wait = match attempt(ctx, proposal, status).await {
+    let wait = match attempt(ctx, proposal, followed.as_ref(), status).await {
         Ok(wait) => {
             abandon(ctx, &previous, &status.trials).await;
             wait
@@ -167,13 +167,6 @@ async fn evaluate(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatu
             retire(ctx, pull, status, wait, WITHDRAWN, "with a candidate that failed its trial was closed").await
         }
         Some(pull) if status.phase == ProposalPhase::Unneeded => {
-            let mut latest = status.clone();
-            if let Ok(None) = track(ctx, &pull, &mut latest).await
-                && latest.phase == ProposalPhase::Merged
-            {
-                *status = latest;
-                return None;
-            }
             let comment = format!("{}.", status.message.as_deref().unwrap_or(DROPPED));
             retire(ctx, pull, status, wait, &comment, "was closed").await
         }
@@ -190,6 +183,17 @@ async fn repoliced(ctx: &Context, proposal: &Proposal, status: &ProposalStatus) 
         return false;
     };
     status.sources.as_deref() != Some(policy.spec.sources.fingerprint().as_str())
+}
+
+pub(super) fn delivered(proposal: &Proposal, policy: &RemediationPolicySpec) -> Option<ProposalSpec> {
+    let status = proposal.status.as_ref().filter(|status| current(proposal, status.observed_generation) && !status.earlier_change)?;
+    if node_defaults::profiled(&proposal.spec) && status.sources.as_deref() != Some(policy.sources.fingerprint().as_str()) {
+        return None;
+    }
+    let spec = policed(&proposal.spec, policy)?;
+    let name = status.candidate.as_deref().unwrap_or_else(|| spec.candidate_name());
+    let candidate = spec.candidates().into_iter().find(|candidate| candidate.name == name)?;
+    Some(spec.with_candidate(&candidate))
 }
 
 fn policed(spec: &ProposalSpec, policy: &RemediationPolicySpec) -> Option<ProposalSpec> {
@@ -214,6 +218,13 @@ fn failed_before(proposal: &Proposal, status: &ProposalStatus) -> bool {
 }
 
 async fn retire(ctx: &Context, pull: PullRequestRef, status: &mut ProposalStatus, wait: Option<Duration>, comment: &str, ended: &str) -> Option<Duration> {
+    let mut latest = ProposalStatus { earlier_change: status.phase != ProposalPhase::Unneeded, ..status.clone() };
+    if let Ok(None) = track(ctx, &pull, &mut latest).await
+        && latest.phase == ProposalPhase::Merged
+    {
+        *status = latest;
+        return None;
+    }
     let reason = status.message.take().unwrap_or_default();
     match close(ctx, pull.number, comment).await {
         Ok(()) => {
@@ -250,7 +261,7 @@ fn setback(status: &mut ProposalStatus, error: &anyhow::Error) -> Option<Duratio
     Some(RETRY)
 }
 
-async fn attempt(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatus) -> Result<Option<Duration>> {
+async fn attempt(ctx: &Context, proposal: &Proposal, followed: Option<&PullRequestRef>, status: &mut ProposalStatus) -> Result<Option<Duration>> {
     let spec = &proposal.spec;
     let policy = ctx.policy().await?;
     let forge = ctx.forge(&policy).await?;
@@ -278,9 +289,17 @@ async fn attempt(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatus
         settle(status, ProposalPhase::Unneeded, APPLIED.into());
         return Ok(None);
     }
+    if let Some(pull) = followed {
+        let delivered = proposal.status.as_ref().is_some_and(|before| current(proposal, before.observed_generation) && !before.earlier_change);
+        let mut latest = ProposalStatus { earlier_change: !delivered, ..status.clone() };
+        if watch(ctx, pull, &mut latest).await?.is_none() {
+            *status = latest;
+            return Ok(None);
+        }
+    }
     let renderer = Kustomize { workdir: ctx.settings.workdir.join("proposals") };
     let templates = trials::Cluster::new(ctx, &spec.remediation).await?;
-    if !tried(spec, &policy) {
+    if spec.dry_run {
         let gate = checked(ctx, spec, &snapshot.files, &policy, &renderer).await?;
         let (gate, _) = validated(ctx, gate, &templates, &snapshot.files).await?;
         if let Some(reason) = repeated(ctx, &policy, forge.as_ref(), &snapshot.files, &gate).await? {
@@ -292,26 +311,29 @@ async fn attempt(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatus
         }
         return Ok(wait);
     }
-    let mut failures = Vec::new();
+    let mut ended = Vec::new();
     for candidate in spec.candidates() {
         let content = spec.with_candidate(&candidate);
         if applied(&content, &snapshot.files) {
             continue;
         }
         let gate = checked(ctx, &content, &snapshot.files, &policy, &renderer).await?;
-        let (gate, renderings) = validated(ctx, gate, &templates, &snapshot.files).await?;
+        let (mut gate, pairs) = validated(ctx, gate, &templates, &snapshot.files).await?;
         if !gate.passed() {
             return opening.submit(&content, &gate, &snapshot.sha, status).await;
         }
         status.candidate = Some(candidate.name.clone());
         let trial = Attempt { ctx, proposal, settings: &policy.spec.trial, candidate: &candidate.name };
         let outcome = match repeated(ctx, &policy, forge.as_ref(), &snapshot.files, &gate).await? {
-            Some(reason) if failures.is_empty() => return Ok(refuse(status, &gate, reason)),
+            Some(reason) if ended.is_empty() => return Ok(refuse(status, &gate, reason)),
             Some(reason) => Outcome::Failed(reason),
-            None => trial.run(&renderings, &mut status.trials).await?,
+            None => trial.run(pairs, &mut status.trials).await?,
         };
         match outcome {
-            Outcome::NotNeeded | Outcome::Passed => return opening.submit(&content, &gate, &snapshot.sha, status).await,
+            Outcome::NotNeeded | Outcome::Passed => {
+                gate.notes.extend(trials::notes(&status.trials, &candidate.name));
+                return opening.submit(&content, &gate, &snapshot.sha, status).await;
+            }
             Outcome::Running => {
                 status.gate = gate.checks.clone();
                 status.diff = gate.diff.clone();
@@ -324,11 +346,25 @@ async fn attempt(ctx: &Context, proposal: &Proposal, status: &mut ProposalStatus
                 settle(status, ProposalPhase::Inconclusive, format!("Candidate {} could not be tried in the cluster: {reason}", candidate.name));
                 return Ok(None);
             }
-            Outcome::Failed(reason) => failures.push(format!("{}: {reason}", candidate.name)),
+            outcome => ended.push((candidate.name, outcome)),
         }
     }
-    settle(status, ProposalPhase::TrialFailed, format!("No candidate passed its trial in the cluster ({})", failures.join("; ")));
+    let (phase, message) = exhausted(&ended);
+    settle(status, phase, message);
     Ok(None)
+}
+
+fn exhausted(ended: &[(String, Outcome)]) -> (ProposalPhase, String) {
+    let (mut phase, mut reasons) = (ProposalPhase::TrialFailed, Vec::new());
+    for (candidate, outcome) in ended {
+        if let Outcome::Untested(_) = outcome {
+            phase = ProposalPhase::Inconclusive;
+        }
+        if let Outcome::Failed(reason) | Outcome::Untested(reason) = outcome {
+            reasons.push(format!("{candidate}: {reason}"));
+        }
+    }
+    (phase, format!("No candidate passed its trial in the cluster ({})", reasons.join("; ")))
 }
 
 struct Opening<'a> {
@@ -397,27 +433,27 @@ fn counted(ctx: &Context, check: &GateCheck) {
     ctx.metrics.gate_checks.get_or_create(&CheckLabels { check: check.name.clone(), result: result.into() }).inc();
 }
 
-async fn validated(ctx: &Context, gate: Gate, templates: &dyn Templates, base: &Files) -> Result<(Gate, Vec<Rendering>)> {
-    let (gate, renderings) = schema_gate(gate, templates, base).await?;
+async fn validated(ctx: &Context, gate: Gate, templates: &dyn Templates, base: &Files) -> Result<(Gate, Vec<Pair>)> {
+    let (gate, pairs) = schema_gate(gate, templates, base).await?;
     if let Some(check) = gate.checks.last().filter(|check| check.name == SCHEMA) {
         counted(ctx, check);
     }
-    Ok((gate, renderings))
+    Ok((gate, pairs))
 }
 
-async fn schema_gate(mut gate: Gate, templates: &dyn Templates, base: &Files) -> Result<(Gate, Vec<Rendering>)> {
+async fn schema_gate(mut gate: Gate, templates: &dyn Templates, base: &Files) -> Result<(Gate, Vec<Pair>)> {
     if !gate.passed() {
         return Ok((gate, Vec::new()));
     }
     let mut files = base.clone();
     files.extend(gate.changed.iter().map(|(path, content)| (path.clone(), content.clone())));
-    let renderings = templates.renderings(base, &files, &gate.changed).await?;
-    let success = match renderings.len() {
+    let compared = trials::compared(templates.renderings(base, &files, &gate.changed).await?).await?;
+    let success = match compared.renders {
         0 => "the change touches no rendered manifests".to_string(),
         rendered => format!("{} with no new schema problems", count(rendered, "render", "renders")),
     };
-    gate.checks.push(verdict(SCHEMA, trials::invalid(&renderings), success));
-    Ok((gate, renderings))
+    gate.checks.push(verdict(SCHEMA, compared.invalid, success));
+    Ok((gate, compared.pairs))
 }
 
 struct Attempt<'a> {
@@ -428,15 +464,17 @@ struct Attempt<'a> {
 }
 
 impl Attempt<'_> {
-    async fn run(&self, renderings: &[Rendering], records: &mut Vec<TrialResult>) -> Result<Outcome> {
-        let pairs = trials::pairs(renderings);
+    async fn run(&self, pairs: Vec<Pair>, records: &mut Vec<TrialResult>) -> Result<Outcome> {
+        if !self.settings.enabled {
+            return Ok(trials::unproven(&pairs).map_or(Outcome::NotNeeded, Outcome::Untested));
+        }
         let results = match pairs.len() {
             0 => vec![self.noted(TrialPhase::Passed, "the change does not touch a pod template".into())],
             count if count > MAX_WORKLOADS => vec![self.noted(TrialPhase::Inconclusive, format!("the change touches {count} workloads and at most {MAX_WORKLOADS} are tried"))],
             _ => {
                 let mut results = Vec::new();
                 for pair in pairs {
-                    let trial = trials::trial_object(self.proposal, self.settings, self.candidate, pair);
+                    let trial = trials::trial_object(self.proposal, self.settings, self.ctx.settings.volume_copies, self.candidate, pair);
                     let found = trials::ensure(self.ctx, &trial).await?;
                     results.push(TrialResult { candidate: self.candidate.to_string(), ..trials::result_of(&found) });
                 }
@@ -449,7 +487,7 @@ impl Attempt<'_> {
     }
 
     fn noted(&self, phase: TrialPhase, reason: String) -> TrialResult {
-        TrialResult { candidate: self.candidate.to_string(), workload: String::new(), trial: String::new(), phase, reason: Some(reason) }
+        TrialResult { candidate: self.candidate.to_string(), workload: String::new(), trial: String::new(), phase, reason: Some(reason), untested: Some(Vec::new()) }
     }
 }
 
@@ -460,6 +498,7 @@ async fn running(ctx: &Context, records: &mut [TrialResult]) -> bool {
                 let found = trials::result_of(&trial);
                 record.phase = found.phase;
                 record.reason = found.reason;
+                record.untested = found.untested;
             }
             Ok(None) => return false,
             Err(_) => return true,
@@ -517,13 +556,19 @@ async fn review(ctx: &Context, proposal: &Proposal, number: u64, status: &mut Pr
     let Some(candidate) = spec.candidates().into_iter().find(|candidate| candidate.name == name) else {
         return Ok(None);
     };
-    let recorded = |status: &ProposalStatus| status.trials.iter().filter(|record| record.candidate == name).cloned().collect::<Vec<_>>();
+    let recorded = |status: &ProposalStatus| status.trials.iter().filter(|record| record.candidate == name && !trials::unmeasured(record)).cloned().collect::<Vec<_>>();
     let outcome = match trials::combine(&recorded(status)) {
         Outcome::Passed | Outcome::Inconclusive(_) => return Ok(None),
         Outcome::Failed(reason) => {
             close(ctx, number, WITHDRAWN).await?;
             status.pull_request = None;
             settle(status, ProposalPhase::TrialFailed, format!("Candidate {name} failed its trial in the cluster ({reason}); PR #{number} was closed"));
+            return Ok(None);
+        }
+        Outcome::Untested(reason) => {
+            close(ctx, number, WITHDRAWN).await?;
+            status.pull_request = None;
+            settle(status, ProposalPhase::Inconclusive, format!("Candidate {name} could not be tested ({reason}); PR #{number} was closed"));
             return Ok(None);
         }
         Outcome::Running if running(ctx, &mut status.trials).await => return Ok(Some(TRIAL_POLL)),
@@ -542,7 +587,7 @@ async fn review(ctx: &Context, proposal: &Proposal, number: u64, status: &mut Pr
                 return Ok(None);
             }
             let templates = trials::Cluster::new(ctx, &spec.remediation).await?;
-            let (gate, renderings) = validated(ctx, gate, &templates, &snapshot.files).await?;
+            let (gate, pairs) = validated(ctx, gate, &templates, &snapshot.files).await?;
             if !gate.passed() {
                 close(ctx, number, INVALID).await?;
                 status.pull_request = None;
@@ -552,7 +597,7 @@ async fn review(ctx: &Context, proposal: &Proposal, number: u64, status: &mut Pr
             }
             status.candidate = Some(name.clone());
             let trial = Attempt { ctx, proposal, settings: &policy.spec.trial, candidate: &name };
-            trial.run(&renderings, &mut status.trials).await?
+            trial.run(pairs, &mut status.trials).await?
         }
     };
     match outcome {
@@ -561,6 +606,11 @@ async fn review(ctx: &Context, proposal: &Proposal, number: u64, status: &mut Pr
             status.message = Some(short(&format!("Candidate {name} in PR #{number} failed its trial in the cluster: {reason}")));
             Ok(Some(POLL))
         }
+        Outcome::Untested(reason) => {
+            status.message = Some(short(&format!("Candidate {name} in PR #{number} could not be tested: {reason}")));
+            Ok(Some(POLL))
+        }
+        Outcome::Passed if !trials::notes(&status.trials, &name).is_empty() => Ok(evaluate(ctx, proposal, status).await),
         _ => Ok(None),
     }
 }
@@ -702,7 +752,7 @@ pub struct Gate {
     pub checks: Vec<GateCheck>,
     pub changed: Files,
     pub diff: Option<String>,
-    pub note: Option<String>,
+    pub notes: Vec<String>,
 }
 
 impl Gate {
@@ -719,7 +769,7 @@ impl Gate {
             branch: spec.branch.clone(),
             base: base.to_string(),
             title: spec.title.clone(),
-            body: noted(&spec.body, self.note.as_deref()),
+            body: self.notes.iter().fold(spec.body.clone(), |body, note| noted(&body, note)),
             files: self.changed.iter().map(|(path, content)| (path.clone(), Some(content.clone()))).collect(),
             labels: spec.labels.clone(),
         }
@@ -760,7 +810,7 @@ pub async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec
         checks.push(render_check(renderer, base, &files, &changed).await?);
     }
     let diff = (!leaks).then(|| diff(base, &changed));
-    Ok(Gate { checks, changed, diff, note: shared_note(&overrides) })
+    Ok(Gate { checks, changed, diff, notes: shared_note(&overrides).into_iter().collect() })
 }
 
 fn applied(spec: &ProposalSpec, base: &Files) -> bool {
@@ -935,10 +985,7 @@ fn shared_note(paths: &[String]) -> Option<String> {
     Some(if paths.len() == 1 { "a value shared through a YAML anchor is now overridden locally" } else { "values shared through a YAML anchor are now overridden locally" }.into())
 }
 
-fn noted(body: &str, note: Option<&str>) -> String {
-    let Some(note) = note else {
-        return body.to_string();
-    };
+fn noted(body: &str, note: &str) -> String {
     let mut characters = note.chars();
     let capitalized: String = characters.next().map(|first| first.to_uppercase().chain(characters).collect()).unwrap_or_default();
     let ending = if body.ends_with('\n') { "\n" } else { "" };
@@ -1052,12 +1099,8 @@ impl Render for Kustomize {
         }
         tokio::fs::create_dir_all(&self.workdir).await.with_context(|| format!("create {}", self.workdir.display()))?;
         let tree = tempfile::Builder::new().prefix("proposal-").tempdir_in(&self.workdir).context("create a directory for rendering")?;
-        let mut copy = files.clone();
-        for path in placeholders(files) {
-            copy.entry(path).or_default();
-        }
-        let root = tree.path().to_path_buf();
-        tokio::task::spawn_blocking(move || write_tree(&root, &copy)).await.context("write the files for rendering")??;
+        let (root, copy) = (tree.path().to_path_buf(), files.clone());
+        work::heavy(move || write_copy(&root, copy)).await.context("write the files for rendering")??;
         let mut broken = Vec::new();
         for directory in directories {
             match render::kustomize_build(tree.path(), directory).await {
@@ -1083,6 +1126,13 @@ fn relative(error: &str, root: &Path) -> String {
 
 fn environmental(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<std::io::Error>() || cause.is::<tokio::time::error::Elapsed>())
+}
+
+fn write_copy(root: &Path, mut files: Files) -> Result<()> {
+    for path in placeholders(&files) {
+        files.entry(path).or_default();
+    }
+    write_tree(root, &files)
 }
 
 fn write_tree(root: &Path, files: &Files) -> Result<()> {
@@ -1281,8 +1331,9 @@ fn tail(text: &str, limit: usize) -> String {
 pub(super) mod tests {
     use std::sync::Mutex;
 
+    use super::trials::Rendering;
     use super::*;
-    use crate::api::{ActionKind, ActionsSpec};
+    use crate::api::{ActionKind, ActionsSpec, Candidate};
     use crate::modules::forges::PullRequestState;
 
     pub async fn submit(spec: &ProposalSpec, gate: &Gate, base: &str, limit: u32, forge: &dyn Forge, status: &mut ProposalStatus) -> Result<Option<Duration>> {
@@ -1461,6 +1512,25 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_change_that_could_not_be_tested_is_held_and_one_that_failed_is_rejected() {
+        let ended = |outcomes: &[(&str, Outcome)]| exhausted(&outcomes.iter().map(|(name, outcome)| (name.to_string(), outcome.clone())).collect::<Vec<_>>());
+        let failed = Outcome::Failed("it crashed".into());
+        let untested = Outcome::Untested("no trial copied its data".into());
+        assert_eq!(ended(&[("strict", failed.clone())]), (ProposalPhase::TrialFailed, "No candidate passed its trial in the cluster (strict: it crashed)".into()));
+        let held = (ProposalPhase::Inconclusive, "No candidate passed its trial in the cluster (strict: no trial copied its data; minimal: it crashed)".to_string());
+        assert_eq!(ended(&[("strict", untested.clone()), ("minimal", failed.clone())]), held);
+        assert_eq!(ended(&[("strict", failed), ("minimal", untested)]).0, ProposalPhase::Inconclusive);
+    }
+
+    #[tokio::test]
+    async fn the_pull_request_body_says_what_was_not_tested() {
+        let mut gate = run_gate(&bump()).await;
+        assert_eq!(gate.draft(&bump(), "base").body, bump().body);
+        gate.notes = vec!["not tested: whether `app` can still use its volume `media` with the new `capabilities`".into(), "a second note".into()];
+        assert_eq!(gate.draft(&bump(), "base").body, format!("{}- Not tested: whether `app` can still use its volume `media` with the new `capabilities`\n- A second note\n", bump().body));
+    }
+
+    #[test]
     fn a_change_counts_as_applied_only_when_every_part_is_in_the_files() {
         let release = format!("{APP}/helmrelease.yaml");
         let bumped: Files = [(release.clone(), HELMRELEASE.replace("tag: 4.0.11", "tag: 4.0.12"))].into();
@@ -1481,13 +1551,49 @@ pub(super) mod tests {
         assert!(!applied(&ProposalSpec { replacements: Vec::new(), ..bump() }, &bumped));
     }
 
+    #[test]
+    fn the_delivered_change_is_the_one_the_pull_request_carries() {
+        let change = |key: &str, value: &str| ValueChange {
+            file: format!("{APP}/helmrelease.yaml"),
+            document: Some("HelmRelease/sonarr".into()),
+            key: format!("spec.values.controllers.sonarr.containers.app.securityContext.{key}"),
+            value: value.into(),
+            reason: String::new(),
+        };
+        let strict = vec![change("readOnlyRootFilesystem", "true"), change("seccompProfile.type", "RuntimeDefault")];
+        let minimal = Candidate { name: "minimal".into(), body: "Minimal".into(), changes: vec![change("allowPrivilegeEscalation", "false")], ..Candidate::default() };
+        let spec = ProposalSpec { candidate: "strict".into(), replacements: Vec::new(), changes: strict.clone(), fallbacks: vec![minimal.clone()], ..bump() };
+        let mut policy = RemediationPolicySpec::default();
+        let sources = policy.sources.fingerprint();
+        let carried = |spec: &ProposalSpec, policy: &RemediationPolicySpec, status: ProposalStatus| {
+            let mut proposal = Proposal::new("sonarr", spec.clone());
+            proposal.metadata.generation = Some(2);
+            proposal.status = Some(ProposalStatus { observed_generation: status.observed_generation.or(Some(2)), ..status });
+            delivered(&proposal, policy).map(|spec| spec.changes)
+        };
+        let opened = |candidate: &str| ProposalStatus { candidate: Some(candidate.into()), sources: Some(sources.clone()), ..ProposalStatus::default() };
+        assert_eq!(carried(&spec, &policy, opened("strict")), Some(strict.clone()));
+        assert_eq!(carried(&spec, &policy, opened("minimal")), Some(minimal.changes.clone()));
+        assert_eq!(carried(&spec, &policy, ProposalStatus { candidate: None, ..opened("") }), Some(strict));
+        assert_eq!(carried(&spec, &policy, opened("gone")), None);
+        assert_eq!(carried(&spec, &policy, ProposalStatus { earlier_change: true, ..opened("strict") }), None);
+        assert_eq!(carried(&spec, &policy, ProposalStatus { observed_generation: Some(1), ..opened("strict") }), None);
+
+        policy.sources.seccomp_default = true;
+        assert_eq!(carried(&spec, &policy, opened("strict")), None);
+        let current = ProposalStatus { sources: Some(policy.sources.fingerprint()), ..opened("strict") };
+        assert_eq!(carried(&spec, &policy, current), Some(vec![change("readOnlyRootFilesystem", "true")]));
+        let plain = ProposalSpec { changes: minimal.changes.clone(), fallbacks: Vec::new(), ..spec };
+        assert_eq!(carried(&plain, &policy, opened("strict")), Some(minimal.changes));
+    }
+
     #[tokio::test]
     async fn changes_that_render_fields_kubernetes_rejects_are_blocked() {
         let misplaced = RENDERED.replace("        runAsNonRoot: true\n", "        runAsNonRoot: true\n        allowPrivilegeEscalation: false\n");
         let templates = FakeTemplates { renderings: vec![rendering(RENDERED, &misplaced)], calls: Mutex::new(0) };
-        let (blocked, renderings) = schema_gate(run_gate(&bump()).await, &templates, &base()).await.unwrap();
+        let (blocked, pairs) = schema_gate(run_gate(&bump()).await, &templates, &base()).await.unwrap();
         assert!(!blocked.passed());
-        assert_eq!(renderings.len(), 1);
+        assert_eq!(pairs.len(), 1);
         assert_eq!(blocked.problems(), "schema: HelmRelease media/sonarr: Deployment/sonarr: /spec/template/spec/securityContext has unknown fields allowPrivilegeEscalation");
         let mut status = ProposalStatus::default();
         let forge = FakeForge::default();
@@ -1502,8 +1608,8 @@ pub(super) mod tests {
 
         let mut spec = bump();
         spec.replacements[0].find = "tag: 9.9.9".into();
-        let (failed, renderings) = schema_gate(run_gate(&spec).await, &templates, &base()).await.unwrap();
-        assert!(renderings.is_empty());
+        let (failed, pairs) = schema_gate(run_gate(&spec).await, &templates, &base()).await.unwrap();
+        assert!(pairs.is_empty());
         assert!(failed.checks.iter().all(|check| check.name != "schema"));
         assert_eq!(*templates.calls.lock().unwrap(), 1);
     }
@@ -1669,8 +1775,8 @@ pub(super) mod tests {
         );
         assert_eq!(shared_note(&paths(&["spec.values.app.internal"])).as_deref(), Some("a value shared through a YAML anchor is now overridden locally"));
         assert_eq!(shared_note(&paths(&["a", "\"b.c/d\""])).as_deref(), Some("values shared through a YAML anchor are now overridden locally"));
-        assert_eq!(noted("Solution:\n- Set it", Some("a value shared through a YAML anchor is now overridden locally")), "Solution:\n- Set it\n- A value shared through a YAML anchor is now overridden locally");
-        assert_eq!(noted("Solution:\n- Set it\n", None), "Solution:\n- Set it\n");
+        assert_eq!(noted("Solution:\n- Set it", "a value shared through a YAML anchor is now overridden locally"), "Solution:\n- Set it\n- A value shared through a YAML anchor is now overridden locally");
+        assert_eq!(noted("Solution:\n- Set it\n", "a second line"), "Solution:\n- Set it\n- A second line\n");
     }
 
     #[tokio::test]

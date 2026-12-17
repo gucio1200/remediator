@@ -96,3 +96,11 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- $policy := dig "trial" "enabled" true (.Values.policy | default (dict)) }}
 {{- if and .Values.trials.enabled (ne (toString $policy) "false") }}true{{ end }}
 {{- end }}
+
+{{- define "remediator.trialsIsolated" -}}
+{{- if and (include "remediator.trials" .) .Values.trials.networkPolicy.enabled (.Capabilities.APIVersions.Has "cilium.io/v2/CiliumClusterwideNetworkPolicy") }}true{{ end }}
+{{- end }}
+
+{{- define "remediator.trialCopies" -}}
+{{- if and (include "remediator.trialsIsolated" .) .Values.trials.volumeCopies.enabled }}true{{ end }}
+{{- end }}

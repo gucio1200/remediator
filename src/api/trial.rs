@@ -32,6 +32,10 @@ pub struct TrialSpec {
     pub candidate_pod: Value,
     pub timeout_seconds: u32,
     pub ready_seconds: u32,
+    #[serde(default)]
+    pub copy_volumes: bool,
+    #[serde(default)]
+    pub cephfs_clone_limit_gi: u32,
 }
 
 fn pod_spec(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
@@ -45,12 +49,13 @@ pub enum TrialPhase {
     Running,
     Passed,
     Failed,
+    Untested,
     Inconclusive,
 }
 
 impl TrialPhase {
     pub fn settled(self) -> bool {
-        matches!(self, TrialPhase::Passed | TrialPhase::Failed | TrialPhase::Inconclusive)
+        matches!(self, TrialPhase::Passed | TrialPhase::Failed | TrialPhase::Untested | TrialPhase::Inconclusive)
     }
 }
 
@@ -91,6 +96,34 @@ pub struct TrialPod {
     pub excerpts: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+pub enum VolumeData {
+    Copy,
+    ReadOnly,
+    #[default]
+    Empty,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialVolume {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
+    #[serde(default)]
+    pub data: VolumeData,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UntestedChange {
+    pub container: String,
+    pub settings: Vec<String>,
+    pub volumes: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TrialStatus {
@@ -104,6 +137,10 @@ pub struct TrialStatus {
     pub control: Option<TrialPod>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<TrialPod>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<TrialVolume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untested: Option<Vec<UntestedChange>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

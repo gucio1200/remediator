@@ -17,6 +17,7 @@ use crate::research::runtime::capped;
 use crate::tools::engine::PATCHED_SUFFIX;
 use crate::tools::image::ImageRef;
 use crate::tools::scan::Report;
+use crate::tools::work;
 
 const SOURCE: &str = "kubescape";
 const GROUP: &str = "spdx.softwarecomposition.kubescape.io";
@@ -150,7 +151,7 @@ async fn manifest(ctx: &Context, namespace: &str, name: &str) -> anyhow::Result<
     };
     let body = capped(body, MAX_MANIFEST_BYTES).await.with_context(what)?;
     let body = body.with_context(|| format!("the Kubescape vulnerability manifest {name} is larger than {} MiB", MAX_MANIFEST_BYTES >> 20))?;
-    serde_json::from_slice(&body).map(Some).with_context(|| format!("the Kubescape vulnerability manifest {name} is unreadable"))
+    work::heavy(move || serde_json::from_slice(&body)).await?.map(Some).with_context(|| format!("the Kubescape vulnerability manifest {name} is unreadable"))
 }
 
 #[derive(Deserialize)]

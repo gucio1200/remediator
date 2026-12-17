@@ -25,6 +25,8 @@ trials:
     enabled: true
   networkPolicy:
     enabled: true
+  volumeCopies:
+    enabled: true
 
 patchJobs:
   enabled: false

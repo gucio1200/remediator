@@ -5137,7 +5137,7 @@
       },
       "interval": "1h",
       "maxDataPoints": 2200,
-      "description": "Finished in-cluster trials by verdict and candidate. Failed means the current version ran and the candidate did not; Inconclusive means the current version could not run in a trial pod either."
+      "description": "Finished in-cluster trials by verdict and candidate. Failed means the current version ran and the candidate did not; Untested means the candidate ran, but a root container would lose rights it may need for data the trial did not copy; Inconclusive means the current version could not run in a trial pod either."
     },
     {
       "id": 45,

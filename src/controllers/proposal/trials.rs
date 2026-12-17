@@ -1,26 +1,30 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use kube::ResourceExt;
 use kube::api::PostParams;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{has_kustomization, nearest_kustomization, placeholders, write_tree};
-use crate::api::{ChartRef, Proposal, Remediation, Research, Trial, TrialPhase, TrialResult, TrialSettings, TrialSpec, WorkloadRef};
+use super::{has_kustomization, nearest_kustomization, write_copy};
+use crate::api::{ChartRef, Proposal, Remediation, Research, Trial, TrialPhase, TrialResult, TrialSettings, TrialSpec, UntestedChange, WorkloadRef};
 use crate::context::{Context, child_meta};
 use crate::controllers::trial::FINALIZER;
 use crate::modules::actions::hardening::audit::{Chart, HelmChart};
 use crate::modules::platforms::flux;
 use crate::tools::posture::{self, Workload};
 use crate::tools::repo::Files;
-use crate::tools::{render, schema};
+use crate::tools::trial::{self, volumes};
+use crate::tools::{render, sanitize, schema, work};
 
 pub const MAX_WORKLOADS: usize = 10;
+pub const LABELS: &str = "labels";
+pub const ANNOTATIONS: &str = "annotations";
 const NAME_LIMIT: usize = 63;
 const HASH_LENGTH: usize = 10;
+const NOTED_CHANGES: usize = 3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pair {
@@ -42,28 +46,64 @@ pub trait Templates: Send + Sync {
     async fn renderings(&self, base: &Files, files: &Files, changed: &Files) -> Result<Vec<Rendering>>;
 }
 
-pub fn pairs(renderings: &[Rendering]) -> Vec<Pair> {
-    let mut unique: Vec<Pair> = Vec::new();
-    for pair in renderings.iter().flat_map(|rendering| pair_workloads(&rendering.control, &rendering.candidate, rendering.namespace.as_deref())) {
-        if !unique.iter().any(|known| known.workload == pair.workload) {
-            unique.push(pair);
-        }
-    }
-    unique
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetadataChange {
+    pub workload: WorkloadRef,
+    pub field: &'static str,
+    pub key: String,
 }
 
-pub fn invalid(renderings: &[Rendering]) -> Vec<String> {
-    let mut found = Vec::new();
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Comparison {
+    pub renders: usize,
+    pub workloads: Vec<WorkloadRef>,
+    pub pairs: Vec<Pair>,
+    pub metadata: Vec<MetadataChange>,
+    pub invalid: Vec<String>,
+}
+
+pub fn compare(renderings: &[Rendering]) -> Comparison {
+    let mut found = Comparison { renders: renderings.len(), ..Comparison::default() };
     for rendering in renderings {
-        let known = schema::problems(&rendering.control);
-        for problem in schema::problems(&rendering.candidate).into_iter().filter(|problem| !known.contains(problem)) {
+        let (control, candidate) = (posture::documents(&rendering.control), posture::documents(&rendering.candidate));
+        let known = schema::problems_in(&control);
+        for problem in schema::problems_in(&candidate).into_iter().filter(|problem| !known.contains(problem)) {
             let problem = format!("{}: {problem}", rendering.source);
-            if !found.contains(&problem) {
-                found.push(problem);
+            if !found.invalid.contains(&problem) {
+                found.invalid.push(problem);
+            }
+        }
+        let mut before = templates(&control, rendering.namespace.as_deref());
+        for (key, after) in templates(&candidate, rendering.namespace.as_deref()) {
+            let Some(old) = before.remove(&key) else {
+                continue;
+            };
+            for (field, control, candidate) in [(LABELS, &old.labels, &after.labels), (ANNOTATIONS, &old.annotations, &after.annotations)] {
+                for key in differing(control, candidate) {
+                    let change = MetadataChange { workload: after.workload.clone(), field, key };
+                    if !found.metadata.contains(&change) {
+                        found.metadata.push(change);
+                    }
+                }
+            }
+            if !found.workloads.contains(&after.workload) {
+                found.workloads.push(after.workload.clone());
+            }
+            if old.pod != after.pod && !found.pairs.iter().any(|known| known.workload == after.workload) {
+                found.pairs.push(Pair { workload: after.workload, control: old.pod, candidate: after.pod });
             }
         }
     }
     found
+}
+
+pub async fn compared(renderings: Vec<Rendering>) -> Result<Comparison> {
+    work::heavy(move || compare(&renderings)).await.context("compare the rendered manifests")
+}
+
+fn differing(before: &Map<String, Value>, after: &Map<String, Value>) -> Vec<String> {
+    let keys: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    keys.into_iter().filter(|key| before.get(*key) != after.get(*key)).cloned().collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +112,7 @@ pub enum Outcome {
     Running,
     Passed,
     Failed(String),
+    Untested(String),
     Inconclusive(String),
 }
 
@@ -86,10 +127,48 @@ pub fn combine(results: &[TrialResult]) -> Outcome {
     if results.iter().any(|result| !result.phase.settled()) {
         return Outcome::Running;
     }
-    match results.iter().find(|result| result.phase == TrialPhase::Inconclusive) {
-        Some(inconclusive) => Outcome::Inconclusive(reason(inconclusive)),
-        None => Outcome::Passed,
+    let ended = |phase: TrialPhase| results.iter().find(|result| result.phase == phase);
+    match (ended(TrialPhase::Inconclusive), ended(TrialPhase::Untested)) {
+        (Some(inconclusive), _) => Outcome::Inconclusive(reason(inconclusive)),
+        (None, Some(untested)) => Outcome::Untested(reason(untested)),
+        (None, None) => Outcome::Passed,
     }
+}
+
+pub fn unmeasured(result: &TrialResult) -> bool {
+    result.phase == TrialPhase::Passed && result.untested.is_none()
+}
+
+pub fn unproven(pairs: &[Pair]) -> Option<String> {
+    pairs.iter().find_map(|pair| {
+        let (control, candidate) = (trial::pod_spec(&pair.control).ok()?, trial::pod_spec(&pair.candidate).ok()?);
+        let problem = volumes::exposure(&control, &candidate, &pair.workload, &[], &BTreeMap::new()).problem?;
+        Some(format!("{}: {problem}", describe(&pair.workload)))
+    })
+}
+
+pub fn notes(results: &[TrialResult], candidate: &str) -> Vec<String> {
+    let mut notes: Vec<String> = Vec::new();
+    for change in results.iter().filter(|result| result.candidate == candidate).flat_map(|result| result.untested.iter().flatten()) {
+        let note = note(change);
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+    let more = notes.len().saturating_sub(NOTED_CHANGES);
+    if more > 0 {
+        notes.truncate(NOTED_CHANGES);
+        notes.push(format!("not tested: {more} more {} with data that the trial could not copy", if more == 1 { "container" } else { "containers" }));
+    }
+    notes
+}
+
+fn note(change: &UntestedChange) -> String {
+    let code = |names: &[String]| volumes::listed(&names.iter().map(|name| sanitize::code(name)).collect::<Vec<_>>());
+    let plural = if change.volumes.len() == 1 { "volume" } else { "volumes" };
+    let named = format!("not tested: whether {} can still use its {plural} {} with the new {}", sanitize::code(&change.container), code(&change.volumes), code(&change.settings));
+    let safe = std::iter::once(&change.container).chain(&change.volumes).all(|name| sanitize::name(name)) && sanitize::public_text(&named).is_empty();
+    if safe { named } else { format!("not tested: whether a container can still use its {plural} with the new {}", code(&change.settings)) }
 }
 
 pub fn describe(workload: &WorkloadRef) -> String {
@@ -97,14 +176,23 @@ pub fn describe(workload: &WorkloadRef) -> String {
 }
 
 pub fn trial_name(proposal: &Proposal, spec: &TrialSpec) -> String {
-    let content = json!([proposal.uid(), spec.workload, spec.control_pod, spec.candidate_pod, spec.timeout_seconds, spec.ready_seconds]);
+    let content = json!([
+        proposal.uid(),
+        spec.workload,
+        spec.control_pod,
+        spec.candidate_pod,
+        spec.timeout_seconds,
+        spec.ready_seconds,
+        spec.copy_volumes,
+        spec.cephfs_clone_limit_gi
+    ]);
     let digest = Sha256::digest(serde_json::to_vec(&content).unwrap_or_default());
     let hash = &hex::encode(digest)[..HASH_LENGTH];
     let prefix: String = proposal.name_any().chars().take(NAME_LIMIT - HASH_LENGTH - 1).collect();
     format!("{}-{hash}", prefix.trim_end_matches(['-', '.']))
 }
 
-pub fn trial_object(proposal: &Proposal, settings: &TrialSettings, candidate: &str, pair: Pair) -> Trial {
+pub fn trial_object(proposal: &Proposal, settings: &TrialSettings, copies: bool, candidate: &str, pair: Pair) -> Trial {
     let spec = TrialSpec {
         remediation: proposal.spec.remediation.clone(),
         proposal: proposal.name_any(),
@@ -114,6 +202,8 @@ pub fn trial_object(proposal: &Proposal, settings: &TrialSettings, candidate: &s
         candidate_pod: pair.candidate,
         timeout_seconds: settings.timeout_seconds,
         ready_seconds: settings.ready_seconds,
+        copy_volumes: copies,
+        cephfs_clone_limit_gi: settings.cephfs_clone_limit_gi,
     };
     let mut metadata = child_meta(proposal, &trial_name(proposal, &spec));
     metadata.finalizers = Some(vec![FINALIZER.to_string()]);
@@ -122,7 +212,14 @@ pub fn trial_object(proposal: &Proposal, settings: &TrialSettings, candidate: &s
 
 pub fn result_of(trial: &Trial) -> TrialResult {
     let status = trial.status.clone().unwrap_or_default();
-    TrialResult { candidate: trial.spec.candidate.clone(), workload: describe(&trial.spec.workload), trial: trial.name_any(), phase: status.phase, reason: status.reason }
+    TrialResult {
+        candidate: trial.spec.candidate.clone(),
+        workload: describe(&trial.spec.workload),
+        trial: trial.name_any(),
+        phase: status.phase,
+        reason: status.reason,
+        untested: status.untested,
+    }
 }
 
 pub async fn ensure(ctx: &Context, trial: &Trial) -> Result<Trial> {
@@ -138,27 +235,31 @@ pub async fn ensure(ctx: &Context, trial: &Trial) -> Result<Trial> {
     }
 }
 
-fn workloads(manifests: &str, namespace: Option<&str>) -> BTreeMap<(String, String, String), (WorkloadRef, Value)> {
-    posture::documents(manifests)
+struct Template {
+    workload: WorkloadRef,
+    pod: Value,
+    labels: Map<String, Value>,
+    annotations: Map<String, Value>,
+}
+
+fn templates(documents: &[Value], namespace: Option<&str>) -> BTreeMap<(String, String, String), Template> {
+    documents
         .iter()
         .filter_map(|document| {
             let workload = Workload::from_document(document)?;
             let namespace = document.pointer("/metadata/namespace").and_then(Value::as_str).or(namespace)?.to_string();
             let reference = WorkloadRef { api_version: workload.api_version, kind: workload.kind.clone(), namespace: namespace.clone(), name: workload.name.clone(), container: None };
-            Some(((workload.kind, namespace, workload.name), (reference, workload.pod)))
+            let entries = |field: &str| metadata(document, &workload.kind, field);
+            let template = Template { workload: reference, labels: entries(LABELS), annotations: entries(ANNOTATIONS), pod: workload.pod };
+            Some(((workload.kind, namespace, workload.name), template))
         })
         .collect()
 }
 
-pub fn pair_workloads(control: &str, candidate: &str, namespace: Option<&str>) -> Vec<Pair> {
-    let before = workloads(control, namespace);
-    workloads(candidate, namespace)
-        .into_iter()
-        .filter_map(|(key, (workload, pod))| {
-            let (_, old) = before.get(&key)?;
-            (*old != pod).then(|| Pair { workload, control: old.clone(), candidate: pod })
-        })
-        .collect()
+fn metadata(document: &Value, kind: &str, field: &str) -> Map<String, Value> {
+    let (_, owner) = posture::pod_path(kind).split_last().unwrap_or((&"", &[]));
+    let template = owner.iter().try_fold(document, |node, step| node.get(step));
+    template.and_then(|template| template.get("metadata")?.get(field)?.as_object().cloned()).unwrap_or_default()
 }
 
 pub struct Cluster {
@@ -207,12 +308,8 @@ fn git_renderers(files: &Files, release: &flux::Release) -> Vec<Value> {
 async fn materialize(workdir: &Path, files: &Files) -> Result<tempfile::TempDir> {
     tokio::fs::create_dir_all(workdir).await.with_context(|| format!("create {}", workdir.display()))?;
     let tree = tempfile::Builder::new().prefix("trial-").tempdir_in(workdir).context("create a directory for rendering")?;
-    let mut copy = files.clone();
-    for path in placeholders(files) {
-        copy.entry(path).or_default();
-    }
-    let root = tree.path().to_path_buf();
-    tokio::task::spawn_blocking(move || write_tree(&root, &copy)).await.context("write the files for rendering")??;
+    let (root, copy) = (tree.path().to_path_buf(), files.clone());
+    work::heavy(move || write_copy(&root, copy)).await.context("write the files for rendering")??;
     Ok(tree)
 }
 
@@ -269,36 +366,58 @@ mod tests {
     const CONTROL: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: nginx:1\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: web\nspec:\n  ports:\n    - port: 80\n---\napiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: db\n  namespace: data\nspec:\n  template:\n    spec:\n      containers:\n        - name: db\n          image: postgres:17\n";
 
     fn result(workload: &str, phase: TrialPhase, reason: &str) -> TrialResult {
-        TrialResult { candidate: "strict".into(), workload: workload.into(), trial: "t".into(), phase, reason: Some(reason.into()) }
+        TrialResult { candidate: "strict".into(), workload: workload.into(), trial: "t".into(), phase, reason: Some(reason.into()), untested: Some(Vec::new()) }
+    }
+
+    fn rendered(control: &str, candidate: &str, namespace: Option<&str>) -> Rendering {
+        Rendering { source: "HelmRelease web/web".into(), namespace: namespace.map(Into::into), control: control.into(), candidate: candidate.into() }
+    }
+
+    fn paired(renderings: &[Rendering]) -> Vec<String> {
+        compare(renderings).pairs.iter().map(|pair| describe(&pair.workload)).collect()
     }
 
     #[test]
     fn only_workloads_whose_pod_template_changed_are_paired() {
         let candidate = CONTROL.replace("nginx:1", "nginx:2");
-        let pairs = pair_workloads(CONTROL, &candidate, Some("web"));
+        let found = compare(&[rendered(CONTROL, &candidate, Some("web"))]);
+        assert_eq!(found.renders, 1);
+        assert_eq!(found.workloads.iter().map(describe).collect::<Vec<_>>(), ["Deployment web/web", "StatefulSet data/db"]);
+        let pairs = found.pairs;
         assert_eq!(pairs.len(), 1);
         assert_eq!(describe(&pairs[0].workload), "Deployment web/web");
         assert_eq!(pairs[0].control.pointer("/containers/0/image"), Some(&json!("nginx:1")));
         assert_eq!(pairs[0].candidate.pointer("/containers/0/image"), Some(&json!("nginx:2")));
-        assert!(pair_workloads(CONTROL, CONTROL, Some("web")).is_empty());
+        assert!(paired(&[rendered(CONTROL, CONTROL, Some("web"))]).is_empty());
         let moved = CONTROL.replace("postgres:17", "postgres:18");
-        assert_eq!(pair_workloads(CONTROL, &moved, None).iter().map(|pair| describe(&pair.workload)).collect::<Vec<_>>(), vec!["StatefulSet data/db"]);
+        assert_eq!(paired(&[rendered(CONTROL, &moved, None)]), ["StatefulSet data/db"]);
+    }
+
+    #[test]
+    fn changed_labels_and_annotations_of_the_pod_template_are_named() {
+        let annotated = |checksum: &str, version: &str| {
+            let metadata = format!("    metadata:\n      labels:\n        app: web\n        version: \"{version}\"\n      annotations:\n        checksum/config: {checksum}\n    spec:\n      containers:\n        - name: app");
+            CONTROL.replacen("    spec:\n      containers:\n        - name: app", &metadata, 1)
+        };
+        let found = compare(&[rendered(&annotated("aaa", "1"), &annotated("bbb", "2"), Some("web")), rendered(&annotated("aaa", "1"), &annotated("ccc", "1"), Some("web"))]);
+        assert!(found.pairs.is_empty() && found.invalid.is_empty(), "{found:?}");
+        let changed: Vec<(String, &str, &str)> = found.metadata.iter().map(|change| (describe(&change.workload), change.field, change.key.as_str())).collect();
+        assert_eq!(changed, [("Deployment web/web".to_string(), LABELS, "version"), ("Deployment web/web".to_string(), ANNOTATIONS, "checksum/config")]);
     }
 
     #[test]
     fn renders_pair_each_workload_once_and_report_only_new_schema_problems() {
         let bumped = CONTROL.replace("nginx:1", "nginx:2");
-        let helm = Rendering { source: "HelmRelease web/web".into(), namespace: Some("web".into()), control: CONTROL.into(), candidate: bumped.clone() };
+        let helm = rendered(CONTROL, &bumped, Some("web"));
         let kustomize = Rendering { source: "kustomize build k8s/apps/web".into(), ..helm.clone() };
-        let paired = pairs(&[helm.clone(), kustomize]);
-        assert_eq!(paired.iter().map(|pair| describe(&pair.workload)).collect::<Vec<_>>(), vec!["Deployment web/web"]);
-        assert!(invalid(std::slice::from_ref(&helm)).is_empty());
+        assert_eq!(paired(&[helm.clone(), kustomize]), ["Deployment web/web"]);
+        assert!(compare(std::slice::from_ref(&helm)).invalid.is_empty());
         let misplaced = bumped.replacen("    spec:\n      containers:", "    spec:\n      securityContext:\n        privileged: false\n      containers:", 1);
         let broken = Rendering { candidate: misplaced.clone(), ..helm.clone() };
         let problem = "HelmRelease web/web: Deployment/web: /spec/template/spec/securityContext has unknown fields privileged".to_string();
-        assert_eq!(invalid(&[broken.clone(), broken]), vec![problem]);
+        assert_eq!(compare(&[broken.clone(), broken]).invalid, vec![problem]);
         let inherited = Rendering { control: misplaced.clone(), candidate: misplaced.replace("postgres:17", "postgres:18"), ..helm };
-        assert!(invalid(&[inherited]).is_empty());
+        assert!(compare(&[inherited]).invalid.is_empty());
     }
 
     #[test]
@@ -309,6 +428,46 @@ mod tests {
         assert_eq!(combine(&[result("a", TrialPhase::Inconclusive, "control crashed"), result("b", TrialPhase::Pending, "")]), Outcome::Running);
         assert_eq!(combine(&[result("a", TrialPhase::Inconclusive, "control crashed"), result("b", TrialPhase::Passed, "")]), Outcome::Inconclusive("a: control crashed".into()));
         assert_eq!(combine(&[result("a", TrialPhase::Passed, ""), result("b", TrialPhase::Passed, "")]), Outcome::Passed);
+        assert_eq!(combine(&[result("a", TrialPhase::Untested, "no copy"), result("b", TrialPhase::Passed, "")]), Outcome::Untested("a: no copy".into()));
+        assert_eq!(combine(&[result("a", TrialPhase::Untested, "no copy"), result("b", TrialPhase::Running, "")]), Outcome::Running);
+        assert_eq!(combine(&[result("a", TrialPhase::Untested, "no copy"), result("b", TrialPhase::Inconclusive, "control crashed")]), Outcome::Inconclusive("b: control crashed".into()));
+        assert_eq!(combine(&[result("a", TrialPhase::Untested, "no copy"), result("b", TrialPhase::Failed, "crashed")]), Outcome::Failed("b: crashed".into()));
+        let older = TrialResult { untested: None, ..result("a", TrialPhase::Passed, "") };
+        assert!(unmeasured(&older) && !unmeasured(&result("a", TrialPhase::Passed, "")) && !unmeasured(&TrialResult { phase: TrialPhase::Failed, ..older }));
+    }
+
+    fn untested(container: &str, settings: &[&str], volumes: &[&str]) -> TrialResult {
+        let owned = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        TrialResult { untested: Some(vec![UntestedChange { container: container.into(), settings: owned(settings), volumes: owned(volumes) }]), ..result("a", TrialPhase::Passed, "") }
+    }
+
+    #[test]
+    fn notes_say_what_the_trial_could_not_cover() {
+        let one = untested("app", &["capabilities"], &["media"]);
+        assert_eq!(notes(std::slice::from_ref(&one), "strict"), ["not tested: whether `app` can still use its volume `media` with the new `capabilities`"]);
+        assert!(notes(std::slice::from_ref(&one), "minimal").is_empty());
+        assert!(notes(&[result("a", TrialPhase::Passed, ""), TrialResult { untested: None, ..one.clone() }], "strict").is_empty());
+        let two = untested("app", &["runAsUser", "runAsGroup", "capabilities"], &["config", "media"]);
+        assert_eq!(notes(&[two.clone(), two], "strict"), ["not tested: whether `app` can still use its volumes `config` and `media` with the new `runAsUser`, `runAsGroup` and `capabilities`"]);
+        let hidden = untested("app", &["fsGroup"], &["nas.internal"]);
+        assert_eq!(notes(&[hidden], "strict"), ["not tested: whether a container can still use its volume with the new `fsGroup`"]);
+        let many: Vec<TrialResult> = ["a", "b", "c", "d", "e"].iter().map(|name| untested(name, &["capabilities"], &["media"])).collect();
+        let shown = notes(&many, "strict");
+        assert_eq!((shown.len(), shown[3].as_str()), (4, "not tested: 2 more containers with data that the trial could not copy"));
+        for note in shown {
+            assert!(sanitize::public_text(&note).is_empty(), "{note}");
+        }
+    }
+
+    #[test]
+    fn without_trials_a_root_container_keeps_its_data_capabilities() {
+        use crate::tools::trial::volumes::tests::{music_server, without_capabilities};
+        let workload = WorkloadRef { kind: "Deployment".into(), namespace: "media".into(), name: "music".into(), ..WorkloadRef::default() };
+        let pair = |candidate: Value| Pair { workload: workload.clone(), control: music_server(), candidate };
+        let reason = unproven(&[pair(without_capabilities(music_server(), &["NET_BIND_SERVICE"]))]).unwrap();
+        assert!(reason.starts_with("Deployment media/music: app runs as root, writes to data and media and would lose CHOWN, DAC_OVERRIDE and FOWNER"), "{reason}");
+        assert_eq!(unproven(&[pair(without_capabilities(music_server(), &trial::STARTUP_CAPABILITIES))]), None);
+        assert_eq!(unproven(&[]), None);
     }
 
     #[test]
@@ -317,17 +476,21 @@ mod tests {
         proposal.metadata.uid = Some("uid-1".into());
         let pair = Pair { workload: WorkloadRef { kind: "Deployment".into(), namespace: "web".into(), name: "web".into(), ..WorkloadRef::default() }, control: json!({}), candidate: json!({"a": 1}) };
         let settings = TrialSettings::default();
-        let trial = trial_object(&proposal, &settings, "keep-startup-caps", pair.clone());
+        let trial = trial_object(&proposal, &settings, true, "keep-startup-caps", pair.clone());
         let name = trial.name_any();
         assert!(name.len() <= NAME_LIMIT, "{name}");
         assert!(name.starts_with("a-very-long-remediation-name-for-some-workload-0a1b2-"), "{name}");
-        assert_eq!(trial_object(&proposal, &settings, "minimal", pair.clone()).name_any(), name);
+        assert_eq!(trial_object(&proposal, &settings, true, "minimal", pair.clone()).name_any(), name);
         let slower = TrialSettings { timeout_seconds: 600, ..TrialSettings::default() };
-        assert_ne!(trial_object(&proposal, &slower, "keep-startup-caps", pair.clone()).name_any(), name);
+        assert_ne!(trial_object(&proposal, &slower, true, "keep-startup-caps", pair.clone()).name_any(), name);
         let other = Pair { candidate: json!({"a": 2}), ..pair.clone() };
-        assert_ne!(trial_object(&proposal, &settings, "keep-startup-caps", other).name_any(), name);
+        assert_ne!(trial_object(&proposal, &settings, true, "keep-startup-caps", other).name_any(), name);
+        assert_ne!(trial_object(&proposal, &settings, false, "keep-startup-caps", pair.clone()).name_any(), name);
+        let smaller = TrialSettings { cephfs_clone_limit_gi: 1, ..TrialSettings::default() };
+        assert_ne!(trial_object(&proposal, &smaller, true, "keep-startup-caps", pair.clone()).name_any(), name);
+        assert_eq!((trial.spec.copy_volumes, trial.spec.cephfs_clone_limit_gi), (true, 10));
         proposal.metadata.uid = Some("uid-2".into());
-        assert_ne!(trial_object(&proposal, &settings, "keep-startup-caps", pair).name_any(), name);
+        assert_ne!(trial_object(&proposal, &settings, true, "keep-startup-caps", pair).name_any(), name);
         assert_eq!(trial.metadata.finalizers, Some(vec![FINALIZER.to_string()]));
     }
 }
