@@ -554,7 +554,7 @@ pub(crate) mod tests {
     }
 
     fn now() -> DateTime<Utc> {
-        DateTime::from_timestamp(1_765_666_200, 0).unwrap()
+        DateTime::from_timestamp(1_797_202_200, 0).unwrap()
     }
 
     async fn looked(cluster: &Cluster) -> (Survey, Look) {
@@ -807,9 +807,10 @@ pub(crate) mod tests {
             pod("shop-operator-webhook", Some("54b9c"), "shop-operator-webhook-54b9c"),
             pod("shop", None, "shop"),
             pod("api", None, "api"),
+            pod("agent", None, "agent"),
         ];
         cluster.state().fixed.insert("/api/v1/namespaces/shop/pods".into(), json!({"kind": "PodList", "apiVersion": "v1", "metadata": {}, "items": pods}));
-        for name in ["shop-operator", "worker-controller", "shop-operator-webhook", "shop"] {
+        for name in ["shop-operator", "worker-controller", "shop-operator-webhook", "shop", "agent"] {
             cluster.grant(&account("shop", name), None, SHOP, "workers/status", "patch");
         }
         let operator = Operator { name: "shop-operator".into(), account: "shop-operator".into(), ..operator() };
@@ -823,10 +824,10 @@ pub(crate) mod tests {
             cluster.put("Worker", vec![written(object("web", "web", "True"), &fields)]);
             seen().await == "Worker web/web"
         };
-        for writer in ["shop-operator", "the-shop-operator", "manager", "api", "shop-operator-api", "shop", "shop-manager"] {
+        for writer in ["shop-operator", "the-shop-operator", "manager", "api", "shop-operator-agent", "shop", "shop-manager"] {
             assert!(owned(&[writer]).await, "{writer}");
         }
-        for writer in ["worker-controller", "shop-worker-controller", "WorkerController", "shop-operator-webhook"] {
+        for writer in ["worker-controller", "shop-worker-controller", "WorkerController", "shop-operator-webhook", "agent"] {
             assert!(!owned(&[writer]).await, "{writer}");
         }
         assert!(owned(&[]).await && owned(&["worker-controller", "shop-operator"]).await);
