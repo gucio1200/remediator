@@ -264,6 +264,7 @@ fn metadata(document: &Value, kind: &str, field: &str) -> Map<String, Value> {
 
 pub struct Cluster {
     pub client: kube::Client,
+    pub kustomize: PathBuf,
     pub workdir: PathBuf,
     pub releases: Vec<flux::Key>,
     pub namespace: Option<String>,
@@ -291,7 +292,7 @@ impl Cluster {
                 releases.push(key);
             }
         }
-        Ok(Cluster { client: ctx.client.clone(), workdir: ctx.settings.workdir.join("trials"), releases, namespace })
+        Ok(Cluster { client: ctx.client.clone(), kustomize: ctx.settings.kustomize.clone(), workdir: ctx.settings.workdir.join("trials"), releases, namespace })
     }
 }
 
@@ -349,8 +350,8 @@ impl Templates for Cluster {
             if seen.contains(&directory) {
                 continue;
             }
-            let control = render::kustomize_build(control_tree.path(), &directory).await?;
-            let candidate = render::kustomize_build(candidate_tree.path(), &directory).await?;
+            let control = render::kustomize_build(&self.kustomize, control_tree.path(), &directory).await?;
+            let candidate = render::kustomize_build(&self.kustomize, candidate_tree.path(), &directory).await?;
             renderings.push(Rendering { source: format!("kustomize build {directory}"), namespace: self.namespace.clone(), control, candidate });
             seen.push(directory);
         }

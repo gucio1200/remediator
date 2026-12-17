@@ -142,6 +142,8 @@ pub struct RemediationStatus {
     pub sources: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refreshing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_decision: Option<DecisionSummary>,
     #[serde(default)]
     pub rejected: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

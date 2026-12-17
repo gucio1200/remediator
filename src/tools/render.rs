@@ -105,11 +105,11 @@ fn post_render_kustomization(kustomize: &Value) -> Result<String> {
     serde_json::to_string(&Value::Object(kustomization)).context("writing the post-render kustomization")
 }
 
-pub async fn kustomize_build(root: &Path, path: &str) -> Result<String> {
+pub async fn kustomize_build(binary: &Path, root: &Path, path: &str) -> Result<String> {
     let directory = root.join(inside_repository(path)?);
     let home = tempfile::tempdir().context("creating a temporary directory for kustomize")?;
     let env = vec![("HOME", home.path().to_path_buf()), ("XDG_CONFIG_HOME", home.path().to_path_buf())];
-    run(&binary("KUSTOMIZE_PATH", "kustomize"), &kustomize_args(&directory), &env, KUSTOMIZE_TIMEOUT, "kustomize build").await
+    run(binary, &kustomize_args(&directory), &env, KUSTOMIZE_TIMEOUT, "kustomize build").await
 }
 
 pub fn images(manifests: &str) -> Vec<String> {

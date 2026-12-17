@@ -856,6 +856,40 @@ spec:
               proposal:
                 nullable: true
                 type: string
+              proposedDecision:
+                nullable: true
+                properties:
+                  action:
+                    enum:
+                    - ImageBump
+                    - ImagePatch
+                    - ChartBump
+                    - ValuesImageOverride
+                    - Hardening
+                    - NetworkPolicy
+                    - Exception
+                    - Wait
+                    - NoAction
+                    type: string
+                  analyst:
+                    nullable: true
+                    type: string
+                  option:
+                    type: string
+                  risk:
+                    enum:
+                    - Low
+                    - Medium
+                    - High
+                    type: string
+                  target:
+                    nullable: true
+                    type: string
+                required:
+                - action
+                - option
+                - risk
+                type: object
               pullRequest:
                 minimum: 0.0
                 nullable: true
