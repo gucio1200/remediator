@@ -24,8 +24,6 @@ const MAX_VISITS: usize = 20_000;
 const PATCH_LIMIT: usize = 500;
 const TMP: &str = "/tmp";
 const TMP_VOLUME: &str = "tmp";
-const PERSISTENCE: &str = "persistence";
-const PROBE_VOLUME: &str = "remediator-probe";
 const EMPTY_DIR: &str = "emptyDir";
 const KUBELET_FILES: [&str; 4] = ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf", "/dev/termination-log"];
 const POD_FIELDS: [&str; 5] = ["automountServiceAccountToken", "automount", "hostNetwork", "hostPID", "hostIPC"];
@@ -531,7 +529,6 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
     let corrected = corrections(&renderer, subject, &mut audit).await;
     let mut merged = chart.defaults().clone();
     merge(&mut merged, &values);
-    let persistence = persistence_probe(&mut renderer, &values, &baseline, chart.defaults()).await;
     let candidates = discover(chart.defaults(), &values, chart.schema());
     let mut probes = Vec::new();
     let mut unprobed = 0;
@@ -559,8 +556,8 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
         audit.concern(concern);
     }
     audit.waiting = plan.waiting.iter().any(|slot| in_scope(&slot.0));
-    audit.allowed = allowed_keys(subject, &probes, persistence.then(|| spot(subject, &[PERSISTENCE.to_string()])), &baseline, &ids);
-    let context = Context { subject, plan: &plan, probes: &probes, baseline: &baseline, merged: &merged, persistence, corrected: &corrected.leaves };
+    audit.allowed = allowed_keys(subject, &probes, &baseline, &ids);
+    let context = Context { subject, plan: &plan, probes: &probes, baseline: &baseline, merged: &merged, corrected: &corrected.leaves };
     let mut accepted = Bundle::default();
     let mut current: Option<Rendered> = None;
     let mut leftovers = Leftovers::new();
@@ -1313,22 +1310,6 @@ async fn probe(renderer: &mut Renderer<'_>, values: &Value, baseline: &Rendered,
     }
 }
 
-async fn persistence_probe(renderer: &mut Renderer<'_>, values: &Value, baseline: &Rendered, defaults: &Value) -> bool {
-    if !defaults.get(PERSISTENCE).is_some_and(Value::is_object) {
-        return false;
-    }
-    let path = [PERSISTENCE.to_string(), PROBE_VOLUME.to_string(), "type".to_string()];
-    let mut probed = values.clone();
-    set_at(&mut probed, &path, json!(EMPTY_DIR));
-    let Some(Ok(rendered)) = renderer.probe(&probed).await else {
-        return false;
-    };
-    let mount = format!("/{PROBE_VOLUME}");
-    rendered.workloads.iter().any(|workload| {
-        baseline.workload(&workload.key()).is_some() && workload.containers().iter().any(|container| posture::posture(&workload.pod, container.spec).mounts.contains(&mount))
-    })
-}
-
 fn check_value(check: Check, posture: &Posture) -> String {
     match check {
         Check::Seccomp => format!("{:?}", posture.seccomp),
@@ -1532,7 +1513,7 @@ fn shared(files: &Files, place: &Place, key: &str) -> bool {
     document.is_some_and(|document| document.shared_along(key))
 }
 
-fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], persistence: Option<Spot>, baseline: &Rendered, ids: &BTreeMap<Slot, Ids>) -> Vec<AllowedKey> {
+fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], baseline: &Rendered, ids: &BTreeMap<Slot, Ids>) -> Vec<AllowedKey> {
     let touches = |effect: &Effect| subject.scope.is_none_or(|scope| effect.workloads.contains(scope));
     let mut scoped = Vec::new();
     for probed in probes {
@@ -1570,9 +1551,6 @@ fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], persistence: Option<Sp
             allowed.insert(AllowedKey { file: probed.spot.file.clone(), document: probed.spot.document.clone(), key: probed.spot.key.clone(), scope: *scope, run_as_id });
         }
     }
-    if let Some(spot) = persistence {
-        allowed.insert(AllowedKey { file: spot.file, document: spot.document, key: spot.key, scope: KeyScope::Persistence, run_as_id: None });
-    }
     allowed.into_iter().collect()
 }
 
@@ -1582,17 +1560,12 @@ struct Context<'a> {
     probes: &'a [Probed],
     baseline: &'a Rendered,
     merged: &'a Value,
-    persistence: bool,
     corrected: &'a BTreeMap<(String, String), String>,
 }
 
 impl Context<'_> {
     fn in_scope(&self, slot: &Slot) -> bool {
         self.subject.scope.is_none_or(|scope| scope == slot.0)
-    }
-
-    fn tmp_by_values(&self) -> bool {
-        self.persistence && self.merged.pointer(&pointer(&[PERSISTENCE, TMP_VOLUME])).is_none()
     }
 
     fn usable(&self, probed: &Probed, check: Check, uncovered: &BTreeSet<Slot>) -> Option<BTreeSet<Slot>> {
@@ -1609,7 +1582,7 @@ impl Context<'_> {
             return None;
         }
         let needs_tmp = changed.iter().any(|slot| self.plan.tmp.contains(slot) && !effect.tmp_mounts.contains(slot));
-        if check == Check::ReadOnlyRoot && needs_tmp && !self.tmp_by_values() {
+        if check == Check::ReadOnlyRoot && needs_tmp {
             return None;
         }
         changed.iter().any(|slot| uncovered.contains(slot)).then_some(changed)
@@ -1652,15 +1625,7 @@ impl Context<'_> {
             Check::Seccomp => step.push(self.change(at(&["seccompProfile", "type"]), RUNTIME_DEFAULT.into(), check)),
             Check::RunAsNonRoot => step.push(self.change(at(&["runAsNonRoot"]), "true".into(), check)),
             Check::PrivilegeEscalation => step.push(self.change(at(&["allowPrivilegeEscalation"]), "false".into(), check)),
-            Check::ReadOnlyRoot => {
-                step.push(self.change(at(&["readOnlyRootFilesystem"]), "true".into(), check));
-                let tmp_mounts = probed.effect.as_ref().map(|effect| &effect.tmp_mounts);
-                let needs_tmp = changed.iter().any(|slot| self.plan.tmp.contains(slot) && !tmp_mounts.is_some_and(|mounts| mounts.contains(slot)));
-                if needs_tmp {
-                    let tmp = spot(self.subject, &[PERSISTENCE.to_string(), TMP_VOLUME.to_string(), "type".to_string()]);
-                    step.push(self.change(tmp, EMPTY_DIR.into(), check));
-                }
-            }
+            Check::ReadOnlyRoot => step.push(self.change(at(&["readOnlyRootFilesystem"]), "true".into(), check)),
             Check::Capabilities => {
                 step.push(self.change(at(&["capabilities", "drop"]), "[ALL]".into(), check));
                 let needed: BTreeSet<String> = changed.iter().filter_map(|slot| self.plan.add_back.get(slot)).flatten().cloned().collect();
@@ -2255,9 +2220,8 @@ mod tests {
     }
 
     fn app_template() -> Fake {
-        let defaults = json!({"defaultPodOptions": {"securityContext": {}}, "controllers": {}, "persistence": {}});
+        let defaults = json!({"defaultPodOptions": {"securityContext": {}}, "controllers": {}});
         let template = |values: &Value| -> Result<Vec<Value>> {
-            let volumes: Vec<&String> = values["persistence"].as_object().into_iter().flatten().filter(|(_, volume)| volume["type"] == "emptyDir").map(|(name, _)| name).collect();
             let mut documents = Vec::new();
             for (controller, spec) in values["controllers"].as_object().into_iter().flatten() {
                 let mut context = values["defaultPodOptions"]["securityContext"].clone();
@@ -2273,12 +2237,10 @@ mod tests {
                     .flatten()
                     .map(|(name, container)| {
                         let image = format!("{}:{}", container["image"]["repository"].as_str().unwrap_or_default(), container["image"]["tag"].as_str().unwrap_or_default());
-                        let mounts: Vec<Value> = volumes.iter().map(|volume| json!({"name": volume, "mountPath": format!("/{volume}")})).collect();
-                        json!({"name": name, "image": image, "securityContext": container["securityContext"], "volumeMounts": mounts, "resources": resources()})
+                        json!({"name": name, "image": image, "securityContext": container["securityContext"], "resources": resources()})
                     })
                     .collect();
-                let sources: Vec<Value> = volumes.iter().map(|volume| json!({"name": volume, "emptyDir": {}})).collect();
-                documents.push(workload("Deployment", &format!("tqm-{controller}"), json!({"securityContext": context, "containers": containers, "volumes": sources})));
+                documents.push(workload("Deployment", &format!("tqm-{controller}"), json!({"securityContext": context, "containers": containers})));
             }
             Ok(documents)
         };
@@ -2408,7 +2370,7 @@ mod tests {
             let only = CONTAINER_ONLY.iter().any(|only| field.starts_with(only));
             if only {
                 let error = prompt::check_change(&pod, &option).expect_err(field);
-                assert!(error.to_string().contains("is not a security context or persistence setting"), "{field}: {error}");
+                assert!(error.to_string().contains("is not a security context setting"), "{field}: {error}");
             }
             if !field.starts_with("runAs") || field == "runAsNonRoot" {
                 prompt::check_change(&container, &option).unwrap_or_else(|error| panic!("{field}: {error:#}"));
@@ -2486,7 +2448,7 @@ mod tests {
     }
 
     fn ids_of(found: &Audit) -> Vec<(String, Option<u32>)> {
-        found.allowed.iter().filter(|allowed| allowed.scope != KeyScope::Persistence).map(|allowed| (allowed.key.clone(), allowed.run_as_id)).collect()
+        found.allowed.iter().map(|allowed| (allowed.key.clone(), allowed.run_as_id)).collect()
     }
 
     #[tokio::test]
@@ -2851,7 +2813,6 @@ mod tests {
         }
         assert!(content.contains("<<: *controller"), "{content}");
         assert!(allowed(&found).contains(&("spec.values.defaultPodOptions.securityContext".into(), KeyScope::PodSecurityContext)), "{:?}", found.allowed);
-        assert!(allowed(&found).contains(&("spec.values.persistence".into(), KeyScope::Persistence)), "{:?}", found.allowed);
     }
 
     #[tokio::test]
@@ -2931,6 +2892,23 @@ mod tests {
         assert_eq!(title, "Harden the Helm values of plain");
         assert!(body.contains("- Patch Deployment `plain` with a post-renderer that sets"), "{body}");
         assert!(!body.contains("postRenderers"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_container_that_writes_to_tmp_gets_its_volume_with_the_read_only_root() {
+        let writing = ContainerEvidence { writes: ["/tmp/upload".to_string()].into(), ..profile() };
+        let runtime = evidence(vec![("Deployment/single", "app", writing)]);
+        let files = release_file("single", "    replicas: 1\n");
+        let renderers = Place { file: RELEASE_FILE.into(), object: Some("HelmRelease/single".into()), root: "spec.postRenderers[+]".into() };
+        let expected = vec!["readOnlyRootFilesystem to true for app".to_string(), "an emptyDir on /tmp for app".to_string()];
+        for (patching, settings, reason) in [(Patching::Allowed(renderers), expected, None), (Patching::Refused("patches are off".into()), Vec::new(), Some("and patches are off"))] {
+            let found = run(&single(json!({})), &files, "single", &runtime, patching).await;
+            assert!(changes(&found).contains(&("spec.values.securityContext.allowPrivilegeEscalation".into(), "false".into())), "{:?}", found.changes);
+            assert!(found.changes.iter().all(|change| !change.key.ends_with("readOnlyRootFilesystem")), "{:?}", found.changes);
+            assert_eq!(found.changes.iter().filter_map(|change| describe_patch(&change.value)).flat_map(|(_, _, settings)| settings).collect::<Vec<_>>(), settings, "{:?}", found.changes);
+            assert_eq!(found.concerns.iter().any(|concern| reason.is_some_and(|reason| concern.ends_with(reason))), reason.is_some(), "{:?}", found.concerns);
+            assert!(found.concerns.iter().all(|concern| !concern.contains("did not set")), "{:?}", found.concerns);
+        }
     }
 
     #[tokio::test]

@@ -45,7 +45,7 @@ const MAX_BULLETS: usize = 3;
 const NOTE_LIMIT: usize = 12;
 const ERROR_LIMIT: usize = 200;
 const CORRECTED: &str = "corrected-ids";
-const RELEASE_GUIDANCE: &str = "allowedKeys lists the values keys that a render of the chart showed to change the pod or container securityContext, the service account token, the persistence or the network policy of this release; change only fields under those keys";
+const RELEASE_GUIDANCE: &str = "allowedKeys lists the values keys that a render of the chart showed to change the pod or container securityContext, the service account token or the network policy of this release; change only fields under those keys";
 
 pub struct Hardening;
 

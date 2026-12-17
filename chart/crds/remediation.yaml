@@ -1393,7 +1393,6 @@ spec:
                             - PodSecurityContext
                             - CommonSecurityContext
                             - PodField
-                            - Persistence
                             - NetworkPolicy
                             type: string
                         required:
