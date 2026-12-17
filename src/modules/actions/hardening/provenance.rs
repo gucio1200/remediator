@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::modules::forges::Merged;
-use crate::modules::platforms::flux::{self, Release};
+use crate::modules::platforms::{Place, Release};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Owned {
@@ -17,12 +17,14 @@ pub struct Owned {
 pub fn owned(release: &Release, merged: &[Merged]) -> Vec<Owned> {
     let mut pulls: Vec<&Merged> = merged.iter().collect();
     pulls.sort_by(|left, right| (left.merged_at.as_str(), left.number).cmp(&(right.merged_at.as_str(), right.number)));
-    let sources: Vec<&str> = release.sources.iter().map(|source| source.path.as_str()).collect();
+    let values = |place: &Place, text: &Option<String>| leaves(&text.as_deref().and_then(|text| place.read(text)).unwrap_or(Value::Null));
     let mut found: BTreeMap<(String, Vec<String>), Owned> = BTreeMap::new();
     for pull in pulls {
-        for file in pull.files.iter().filter(|file| sources.contains(&file.path.as_str())) {
-            let old = leaves(&file.before.as_deref().map(|text| values(release, &file.path, text)).unwrap_or(Value::Null));
-            let new = leaves(&file.after.as_deref().map(|text| values(release, &file.path, text)).unwrap_or(Value::Null));
+        for file in &pull.files {
+            let Some(source) = release.sources.iter().find(|source| source.place.file == file.path) else {
+                continue;
+            };
+            let (old, new) = (values(&source.place, &file.before), values(&source.place, &file.after));
             for path in old.keys().filter(|path| !new.contains_key(*path)) {
                 found.remove(&(file.path.clone(), path.clone()));
             }
@@ -41,16 +43,6 @@ pub fn owned(release: &Release, merged: &[Merged]) -> Vec<Owned> {
         }
     }
     found.into_values().collect()
-}
-
-fn values(release: &Release, path: &str, text: &str) -> Value {
-    if path != release.overrides {
-        return serde_saphyr::from_str::<Value>(text).unwrap_or(Value::Null);
-    }
-    let named = |document: &&Value| {
-        flux::text(document, "/kind").is_some_and(|kind| kind.eq_ignore_ascii_case("HelmRelease")) && flux::text(document, "/metadata/name") == Some(release.owner.name.as_str())
-    };
-    flux::documents(text).iter().find(named).and_then(|document| document.pointer("/spec/values")).cloned().unwrap_or(Value::Null)
 }
 
 fn leaves(value: &Value) -> BTreeMap<Vec<String>, Value> {
@@ -82,7 +74,7 @@ mod tests {
 
     use super::*;
     use crate::modules::forges::MergedFile;
-    use crate::modules::platforms::flux::flux_release;
+    use crate::modules::platforms::flux;
     use crate::tools::repo::Files;
 
     const RELEASE: &str = "k8s/apps/cert-manager/app/helmrelease.yaml";
@@ -101,8 +93,8 @@ mod tests {
             ("k8s/apps/cert-manager/app/kustomization.yaml".to_string(), kustomization.to_string()),
         ]);
         let live = json!({"metadata": {"name": "cert-manager", "namespace": "cert-manager"}});
-        let found = flux_release(&files, None, &live).expect("the release resolves").release;
-        assert_eq!(found.sources.iter().map(|source| source.path.as_str()).collect::<Vec<_>>(), [VALUES, RELEASE]);
+        let found = flux::deployed(&files, None, live).expect("the release resolves").release;
+        assert_eq!(found.sources.iter().map(|source| source.place.file.as_str()).collect::<Vec<_>>(), [VALUES, RELEASE]);
         found
     }
 

@@ -17,19 +17,18 @@ use crate::api::{
 use crate::context::Context;
 use crate::modules::analysts::prompt;
 use crate::modules::forges::Merged;
-use crate::modules::platforms::flux;
+use crate::modules::platforms::{self, Deployed, Release, release::charted};
 use crate::research::runtime;
 use crate::tools::posture::{self, Check, DEFAULT_CAPABILITIES};
 use crate::tools::repo::Files;
 use crate::tools::trial::volumes::listed;
-use crate::tools::{sanitize, trial, yamledit};
+use crate::tools::{sanitize, trial};
 
 pub mod audit;
 pub mod ladder;
 pub mod node_defaults;
 pub mod provenance;
 
-const APP_TEMPLATE: &str = "app-template";
 const WORKLOAD_TITLE: &str = "Set the security context of ";
 const RELEASE_TITLE: &str = "Harden the Helm values of ";
 const CORRECTION_TITLE: &str = "Correct the run-as ids of ";
@@ -46,8 +45,7 @@ const MAX_BULLETS: usize = 3;
 const NOTE_LIMIT: usize = 12;
 const ERROR_LIMIT: usize = 200;
 const CORRECTED: &str = "corrected-ids";
-const RELEASE_GUIDANCE: &str = "allowedKeys lists the values keys that a render of the chart showed to change the pod or container securityContext, the service account token, the persistence or the network policy of this release; change only fields under those keys";
-const REFUSED_PATCHES: &str = "the live HelmRelease has post-renderers that its Git file does not have, so a new post-renderer could replace them";
+const RELEASE_GUIDANCE: &str = "allowedKeys lists the values keys that a render of the chart showed to change the pod or container securityContext, the service account token or the network policy of this release; change only fields under those keys";
 
 pub struct Hardening;
 
@@ -58,8 +56,9 @@ impl ActionModule for Hardening {
     }
 
     async fn options(&self, input: &Input<'_>) -> anyhow::Result<Vec<RemediationOption>> {
-        if input.target.kind == TargetType::Release {
-            return release_options(input).await;
+        if let Some(owner) = input.target.release.as_ref().filter(|_| input.target.kind == TargetType::Release) {
+            let open = input.findings.iter().any(|finding| !finding.spec.controls.is_empty());
+            return if open { release_options(input, owner, None).await } else { Ok(Vec::new()) };
         }
         let Some(workload) = input.target.workload.as_ref() else {
             return Ok(Vec::new());
@@ -69,14 +68,7 @@ impl ActionModule for Hardening {
             return Ok(Vec::new());
         }
         if let Some(owner) = helm_owner(input.locations) {
-            if input.policy.spec.sources.values_audit.enabled {
-                return Ok(Vec::new());
-            }
-            if let Ok(options) = scoped_options(input, owner, workload).await
-                && !options.is_empty()
-            {
-                return Ok(options);
-            }
+            return if input.policy.spec.sources.values_audit.enabled { Ok(Vec::new()) } else { release_options(input, owner, Some(workload)).await };
         }
         if input.policy.spec.trial.enabled
             && let Some(reason) = untrialable(input.ctx, workload).await
@@ -106,7 +98,7 @@ impl ActionModule for Hardening {
     async fn render(&self, input: &Input<'_>, option: &RemediationOption, decision: Option<&Decision>) -> anyhow::Result<Rendered> {
         let (name, release) = match (input.target.release.as_ref(), input.target.workload.as_ref()) {
             (Some(release), _) => (release.name.as_str(), true),
-            (None, Some(workload)) => (workload.name.as_str(), !option.allowed_keys.is_empty() || option.changes.iter().any(|change| change.key == audit::POST_RENDERERS)),
+            (None, Some(workload)) => (workload.name.as_str(), helm_owner(input.locations).is_some()),
             (None, None) => return Err(anyhow!("the remediation has no workload target")),
         };
         let strict = if release { release_rendered(name, option, decision)? } else { rendered(name, option, decision)? };
@@ -131,36 +123,46 @@ async fn untrialable(ctx: &Context, workload: &WorkloadRef) -> Option<String> {
 }
 
 fn helm_owner(locations: &[Location]) -> Option<&ObjectRef> {
-    locations.iter().filter(|location| location.platform == "flux").find_map(|location| location.owner.as_ref().filter(|owner| owner.kind == "HelmRelease"))
+    if locations.iter().any(|location| location.form == LocationForm::Manifest) {
+        return None;
+    }
+    locations.iter().filter(|location| charted(location)).find_map(|location| location.owner.as_ref())
 }
 
-async fn release_options(input: &Input<'_>) -> anyhow::Result<Vec<RemediationOption>> {
-    let Some(reference) = input.target.release.as_ref().filter(|release| release.kind == "HelmRelease") else {
-        return Ok(Vec::new());
+async fn release_options(input: &Input<'_>, owner: &ObjectRef, workload: Option<&WorkloadRef>) -> anyhow::Result<Vec<RemediationOption>> {
+    let found = audited(input, owner, workload).await.inspect_err(|error| {
+        info!(release = %owner.name, namespace = %owner.namespace.as_deref().unwrap_or_default(), "no hardening option: {error:#}");
+    })?;
+    Ok(audit_options(workload.map_or(&owner.name, |workload| &workload.name), &found))
+}
+
+async fn audited(input: &Input<'_>, owner: &ObjectRef, workload: Option<&WorkloadRef>) -> anyhow::Result<audit::Audit> {
+    let (client, files) = (&input.ctx.client, &input.snapshot.files);
+    let deployed = platforms::release(Some(client), &input.policy.spec.repository, files, owner).await?;
+    let deployed = deployed.with_context(|| format!("{} {} is not in the repository", owner.kind, owner.name))?;
+    let workloads: BTreeSet<WorkloadRef> = match workload {
+        Some(workload) => BTreeSet::from([workload.clone()]),
+        None => input.findings.iter().flat_map(|finding| finding.spec.workloads.iter().cloned()).collect(),
     };
-    if input.findings.iter().all(|finding| finding.spec.controls.is_empty()) {
-        return Ok(Vec::new());
+    let evidence = collect_evidence(client, workloads.iter()).await;
+    let addresses = api_server_addresses(client).await.ok();
+    let scope = workload.map(|workload| format!("{}/{}", workload.kind, workload.name));
+    let (merged, unread) = merged_pulls(input, &deployed.release).await;
+    let mut found = audit_release(&deployed, files, &evidence, addresses.as_deref(), scope.as_deref(), mode(input), &merged).await?;
+    if let Some(scope) = scope {
+        ensure!(!found.workloads.is_empty(), "the chart renders no {scope}");
     }
-    let key = flux::Key::new(reference.namespace.as_deref().unwrap_or_default(), &reference.name);
-    let Some(resolved) = flux::resolve(&input.ctx.client, &input.snapshot.files, &key).await? else {
-        return Ok(Vec::new());
-    };
-    let workloads: BTreeSet<WorkloadRef> = input.findings.iter().flat_map(|finding| finding.spec.workloads.iter().cloned()).collect();
-    let evidence = collect_evidence(&input.ctx.client, workloads.iter()).await;
-    let addresses = api_server_addresses(&input.ctx.client).await.ok();
-    let (merged, unread) = merged_pulls(input, &resolved.found.release).await;
-    let mut found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), None, mode(input), &merged).await?;
     found.notes.extend(unread);
-    Ok(audit_options(&reference.name, &found))
+    Ok(found)
 }
 
 fn mode(input: &Input<'_>) -> Mode {
     Mode { seccomp_default: input.policy.spec.sources.seccomp_default, trial: input.policy.spec.trial.enabled }
 }
 
-async fn merged_pulls(input: &Input<'_>, release: &flux::Release) -> (Vec<Merged>, Option<String>) {
+async fn merged_pulls(input: &Input<'_>, release: &Release) -> (Vec<Merged>, Option<String>) {
     let prefix = &input.policy.spec.repository.branch_prefix;
-    let paths: Vec<String> = release.sources.iter().map(|source| source.path.clone()).collect();
+    let paths: Vec<String> = release.sources.iter().map(|source| source.place.file.clone()).collect();
     if prefix.is_empty() || paths.is_empty() {
         return (Vec::new(), None);
     }
@@ -173,19 +175,6 @@ async fn merged_pulls(input: &Input<'_>, release: &flux::Release) -> (Vec<Merged
             (Vec::new(), Some(format!("The pull requests merged from {branch} could not be read, so no run-as id they set is corrected: {reason}")))
         }
     }
-}
-
-async fn scoped_options(input: &Input<'_>, owner: &ObjectRef, workload: &WorkloadRef) -> anyhow::Result<Vec<RemediationOption>> {
-    let key = flux::Key::new(owner.namespace.as_deref().unwrap_or(&workload.namespace), &owner.name);
-    let resolved = flux::resolve(&input.ctx.client, &input.snapshot.files, &key).await?.with_context(|| format!("HelmRelease {} is not in the repository", owner.name))?;
-    let evidence = collect_evidence(&input.ctx.client, std::iter::once(workload)).await;
-    let addresses = api_server_addresses(&input.ctx.client).await.ok();
-    let scope = format!("{}/{}", workload.kind, workload.name);
-    let (merged, unread) = merged_pulls(input, &resolved.found.release).await;
-    let mut found = audit_release(&resolved, &input.snapshot.files, &evidence, addresses.as_deref(), Some(&scope), mode(input), &merged).await?;
-    ensure!(!found.workloads.is_empty(), "the chart renders no {scope}");
-    found.notes.extend(unread);
-    Ok(audit_options(&workload.name, &found))
 }
 
 pub async fn collect_evidence<'w>(client: &kube::Client, workloads: impl Iterator<Item = &'w WorkloadRef>) -> audit::RuntimeEvidence {
@@ -206,7 +195,7 @@ pub struct Mode {
 }
 
 pub async fn audit_release(
-    resolved: &flux::Resolved,
+    deployed: &Deployed,
     files: &Files,
     evidence: &audit::RuntimeEvidence,
     addresses: Option<&[String]>,
@@ -214,27 +203,14 @@ pub async fn audit_release(
     mode: Mode,
     merged: &[Merged],
 ) -> anyhow::Result<audit::Audit> {
-    let release = &resolved.found.release;
-    let chart = release.chart.as_ref().with_context(|| format!("the chart of HelmRelease {} is not known", release.owner.name))?;
-    let helm = audit::HelmChart::pull(chart, &release.name, &resolved.namespace).await?;
-    let git = flux::git_document(files, release).map(|document| flux::renderers(&document)).unwrap_or_default();
-    let live = resolved.live_renderers();
-    let patching = if live == git { audit::Patching::Allowed } else { audit::Patching::Refused(REFUSED_PATCHES.into()) };
-    let reload = |files: &Files| {
-        resolved.reload(files).map(|found| {
-            let renderers = flux::git_document(files, &found.release).map(|document| flux::renderers(&document)).unwrap_or_default();
-            audit::Loaded { values: found.release.merged(), renderers }
-        })
-    };
+    let release = &deployed.release;
+    let chart = release.chart.as_ref().with_context(|| format!("the chart of {} {} is not known", release.owner.kind, release.owner.name))?;
+    let helm = audit::HelmChart::pull(chart, &release.name, &release.namespace).await?;
     let images = audit::RegistryImages::new();
     let owned = provenance::owned(release, merged);
     let subject = audit::Subject {
         files,
-        release,
-        document: document_selector(files, release),
-        reload: &reload,
-        live_renderers: Some(&live),
-        patching,
+        deployed,
         evidence,
         api_addresses: addresses,
         scope,
@@ -244,11 +220,6 @@ pub async fn audit_release(
         owned: &owned,
     };
     audit::audit(&helm, &subject).await
-}
-
-fn document_selector(files: &Files, release: &flux::Release) -> Option<String> {
-    let content = files.get(&release.overrides)?;
-    (yamledit::documents(content).len() > 1).then(|| format!("HelmRelease/{}", release.owner.name))
 }
 
 fn check_ids(checks: impl IntoIterator<Item = Check>) -> String {
@@ -266,7 +237,7 @@ fn option_ids(checks: impl IntoIterator<Item = Check>, corrected: bool) -> Strin
 }
 
 fn describe_correction(correction: &audit::Correction) -> String {
-    let key = correction.key.strip_prefix("spec.values.").unwrap_or(&correction.key);
+    let key = platforms::values_key(&correction.key);
     format!("Sets {key} from {} to {}, the id its evidence gives, as a correction of PR #{}", correction.from, correction.to, correction.pull)
 }
 
@@ -366,7 +337,7 @@ fn release_body(name: &str, changes: &[ValueChange], offered: &[ValueChange]) ->
     let mut corrected: Vec<(u64, String, Vec<String>)> = Vec::new();
     for change in changes {
         if let Some(pull) = correction(change, offered) {
-            let key = change.key.strip_prefix("spec.values.").unwrap_or(&change.key);
+            let key = platforms::values_key(&change.key);
             let value = change.value.trim();
             ensure!(sanitize::key(key) && sanitize::value(value), "the change of {key} cannot be published");
             let key = sanitize::code(key);
@@ -377,8 +348,7 @@ fn release_body(name: &str, changes: &[ValueChange], offered: &[ValueChange]) ->
             }
             continue;
         }
-        let item = if change.key == audit::POST_RENDERERS {
-            let (kind, workload, settings) = audit::describe_patch(&change.value).with_context(|| format!("the post-renderer for {} cannot be described", change.file))?;
+        let item = if let Some((kind, workload, settings)) = audit::describe_patch(&change.value) {
             ensure!(sanitize::name(&workload) && sanitize::name(&kind.to_ascii_lowercase()), "the post-renderer target cannot be published");
             ensure!(!settings.is_empty(), "the post-renderer for {workload} sets nothing");
             for setting in &settings {
@@ -387,7 +357,7 @@ fn release_body(name: &str, changes: &[ValueChange], offered: &[ValueChange]) ->
             }
             format!("patch {kind} {} with a post-renderer that sets {}", sanitize::code(&workload), listed(&settings))
         } else {
-            let key = change.key.strip_prefix("spec.values.").unwrap_or(&change.key);
+            let key = platforms::values_key(&change.key);
             let value = change.value.trim();
             ensure!(sanitize::key(key) && sanitize::value(value), "the change of {key} cannot be published");
             match key.strip_suffix("[+]") {
@@ -477,13 +447,10 @@ fn capitalized(text: &str) -> String {
 }
 
 fn short_key(key: &str) -> &str {
-    if let Some((_, rest)) = key.rsplit_once("securityContext.") {
-        return rest;
+    match key.rsplit_once("securityContext.") {
+        Some((_, rest)) => rest,
+        None => key.rsplit('.').next().unwrap_or(key),
     }
-    if let Some(at) = key.find("persistence.") {
-        return &key[at..];
-    }
-    key.rsplit('.').next().unwrap_or(key)
 }
 
 struct Facts<'a> {
@@ -652,16 +619,12 @@ fn plan(controls: &[Control], facts: &Facts) -> Vec<RemediationOption> {
     if controls.is_empty() {
         return Vec::new();
     }
-    let Some(location) = choose_location(facts.locations) else {
+    let Some(location) = facts.locations.iter().find(|location| location.form == LocationForm::Manifest) else {
         return Vec::new();
     };
     let Some(text) = facts.files.get(&location.path) else {
         return Vec::new();
     };
-    if let Some(chart) = foreign_chart(location) {
-        let note = format!("{chart} is not app-template, so an analyst must map the Kubescape paths to its values in {}", location.path);
-        return vec![analyst_only(controls, note)];
-    }
     let documents = match parse_documents(text) {
         Ok(documents) => documents,
         Err(error) => return vec![analyst_only(controls, format!("{} could not be read: {error:#}", location.path))],
@@ -678,32 +641,6 @@ fn plan(controls: &[Control], facts: &Facts) -> Vec<RemediationOption> {
     };
     let reviews: Vec<Review> = controls.iter().map(|entry| reviewer.review(entry)).collect();
     options(&facts.workload.name, &reviews, reviewer.site.guidance())
-}
-
-fn choose_location(locations: &[Location]) -> Option<&Location> {
-    locations
-        .iter()
-        .find(|location| app_template(location))
-        .or_else(|| locations.iter().find(|location| location.chart.is_none() && location.form != LocationForm::ChartDefault))
-        .or_else(|| locations.first())
-}
-
-fn app_template(location: &Location) -> bool {
-    match &location.chart {
-        Some(chart) => chart.name == APP_TEMPLATE,
-        None => location.values_path.as_deref().is_some_and(|path| controller_of(path).is_some()),
-    }
-}
-
-fn foreign_chart(location: &Location) -> Option<String> {
-    if app_template(location) {
-        return None;
-    }
-    match (&location.chart, location.form) {
-        (Some(chart), _) => Some(format!("The {} chart", chart.name)),
-        (None, LocationForm::ChartDefault | LocationForm::HelmValues) => Some("The chart".into()),
-        (None, _) => None,
-    }
 }
 
 fn analyst_only(controls: &[Control], note: String) -> RemediationOption {
@@ -781,50 +718,15 @@ fn fix_note(id: &str, fixes: &[FixPath]) -> String {
     format!("{id} Kubescape paths: {}", paths.join(", "))
 }
 
-enum Shape {
-    AppTemplate { values: String, controller: String },
-    Manifest { pod: String },
-}
-
 struct Site<'a> {
     file: &'a str,
-    document: Option<String>,
+    document: String,
     root: &'a Node,
-    shape: Shape,
+    pod: String,
 }
 
 impl<'a> Site<'a> {
     fn new(location: &'a Location, documents: &'a [Node], workload: &WorkloadRef) -> Option<Site<'a>> {
-        if app_template(location) { Site::app_template(location, documents) } else { Site::manifest(location, documents, workload) }
-    }
-
-    fn app_template(location: &'a Location, documents: &'a [Node]) -> Option<Site<'a>> {
-        let owner = location.owner.as_ref().filter(|owner| owner.kind == "HelmRelease").map(|owner| owner.name.as_str());
-        let release = documents.iter().find(|document| {
-            document.at("kind").and_then(Node::text) == Some("HelmRelease")
-                && owner.is_none_or(|owner| document.at("metadata.name").and_then(Node::text) == Some(owner))
-        });
-        let (root, document, values) = match release {
-            Some(release) => {
-                let name = release.at("metadata.name").and_then(Node::text)?;
-                (release, Some(format!("HelmRelease/{name}")), "spec.values".to_string())
-            }
-            None if documents.len() == 1 => (&documents[0], None, String::new()),
-            None => return None,
-        };
-        let values_node = if values.is_empty() { Some(root) } else { root.at(&values) };
-        let controllers = values_node?.get("controllers")?.entries();
-        let controller = match location.values_path.as_deref().and_then(controller_of) {
-            Some(controller) => controllers.iter().find(|(name, _)| name == controller)?.0.clone(),
-            None => match controllers {
-                [(only, _)] => only.clone(),
-                _ => return None,
-            },
-        };
-        Some(Site { file: &location.path, document, root, shape: Shape::AppTemplate { values, controller } })
-    }
-
-    fn manifest(location: &'a Location, documents: &'a [Node], workload: &WorkloadRef) -> Option<Site<'a>> {
         let root = documents.iter().find(|document| {
             document.at("kind").and_then(Node::text) == Some(workload.kind.as_str())
                 && document.at("metadata.name").and_then(Node::text) == Some(workload.name.as_str())
@@ -834,30 +736,11 @@ impl<'a> Site<'a> {
             "Pod" => "spec",
             _ => "spec.template.spec",
         };
-        Some(Site {
-            file: &location.path,
-            document: Some(format!("{}/{}", workload.kind, workload.name)),
-            root,
-            shape: Shape::Manifest { pod: pod.to_string() },
-        })
+        Some(Site { file: &location.path, document: format!("{}/{}", workload.kind, workload.name), root, pod: pod.to_string() })
     }
 
     fn guidance(&self) -> String {
-        let document = self.document.as_deref().map_or(String::new(), |document| format!(" in document {document}"));
-        match &self.shape {
-            Shape::AppTemplate { values, controller } => {
-                format!("Edit {}{document}; the app-template controller is {}", self.file, join(values, &format!("controllers.{controller}")))
-            }
-            Shape::Manifest { pod } => format!("Edit {}{document}; the pod spec is {pod}", self.file),
-        }
-    }
-
-    fn values_node(&self) -> Option<&'a Node> {
-        match &self.shape {
-            Shape::AppTemplate { values, .. } if values.is_empty() => Some(self.root),
-            Shape::AppTemplate { values, .. } => self.root.at(values),
-            Shape::Manifest { .. } => None,
-        }
+        format!("Edit {} in document {}; the pod spec is {}", self.file, self.document, self.pod)
     }
 
     fn get(&self, key: &str) -> Option<&'a Node> {
@@ -865,151 +748,33 @@ impl<'a> Site<'a> {
     }
 
     fn change(&self, key: String, value: &str, reason: &str) -> ValueChange {
-        ValueChange { file: self.file.to_string(), document: self.document.clone(), key, value: value.to_string(), reason: reason.to_string() }
+        ValueChange { file: self.file.to_string(), document: Some(self.document.clone()), key, value: value.to_string(), reason: reason.to_string() }
     }
 
     fn container(&self, name: &str) -> Option<String> {
-        match &self.shape {
-            Shape::AppTemplate { values, controller } => ["containers", "initContainers"].into_iter().find_map(|list| {
-                let key = join(values, &format!("controllers.{controller}.{list}"));
-                let entries = self.root.at(&key)?.entries();
-                entries.iter().find(|(id, node)| container_name(id, node) == name).map(|(id, _)| format!("{key}.{id}"))
-            }),
-            Shape::Manifest { pod } => ["containers", "initContainers"].into_iter().find_map(|list| {
-                let key = format!("{pod}.{list}");
-                let found = self.root.at(&key)?.items().iter().any(|item| item.get("name").and_then(Node::text) == Some(name));
-                found.then(|| format!("{key}[name={name}]"))
-            }),
-        }
+        ["containers", "initContainers"].into_iter().find_map(|list| {
+            let key = format!("{}.{list}", self.pod);
+            let found = self.get(&key)?.items().iter().any(|item| item.get("name").and_then(Node::text) == Some(name));
+            found.then(|| format!("{key}[name={name}]"))
+        })
     }
 
     fn only_container(&self, list: &str) -> Option<String> {
-        let names: Vec<String> = match &self.shape {
-            Shape::AppTemplate { values, controller } => {
-                let entries = self.root.at(&join(values, &format!("controllers.{controller}.{list}")))?.entries();
-                entries.iter().map(|(id, node)| container_name(id, node).to_string()).collect()
-            }
-            Shape::Manifest { pod } => {
-                let items = self.root.at(&format!("{pod}.{list}"))?.items();
-                items.iter().filter_map(|item| item.get("name").and_then(Node::text)).map(str::to_string).collect()
-            }
-        };
+        let names: Vec<&str> = self.get(&format!("{}.{list}", self.pod))?.items().iter().filter_map(|item| item.get("name").and_then(Node::text)).collect();
         match names.as_slice() {
-            [name] => Some(name.clone()),
+            [name] => Some(name.to_string()),
             _ => None,
         }
     }
 
     fn mounts(&self, container_key: &str) -> Vec<String> {
-        match &self.shape {
-            Shape::AppTemplate { controller, .. } => {
-                let container = container_key.rsplit('.').next().unwrap_or_default();
-                self.values_node().map(|values| app_template_mounts(values, Some((controller.as_str(), container)))).unwrap_or_default()
-            }
-            Shape::Manifest { .. } => self
-                .get(&format!("{container_key}.volumeMounts"))
-                .map(|mounts| mounts.items().iter().filter_map(|mount| mount.get("mountPath").and_then(Node::text)).map(str::to_string).collect())
-                .unwrap_or_default(),
-        }
-    }
-
-    fn tmp_volume(&self, container: &str, reason: &str) -> Result<ValueChange, String> {
-        let Shape::AppTemplate { values, .. } = &self.shape else {
-            return Err(format!("{container} writes to /tmp, which needs an emptyDir volume in the manifest"));
-        };
-        let Some(node) = self.values_node() else {
-            return Err(format!("{container} writes to /tmp and the values have no persistence section to extend"));
-        };
-        if node.at("persistence.tmp").is_some() || app_template_mounts(node, None).iter().any(|path| path.trim_end_matches('/') == "/tmp") {
-            return Err(format!("{container} writes to /tmp, but a volume named tmp or mounted at /tmp exists without reaching it"));
-        }
-        Ok(self.change(join(values, "persistence.tmp"), "{type: emptyDir}", reason))
-    }
-
-    fn seccomp_key(&self, container_key: Option<&str>) -> String {
-        match &self.shape {
-            Shape::AppTemplate { values, controller } => {
-                let pod = join(values, &format!("controllers.{controller}.pod.securityContext"));
-                if self.get(&pod).is_some() { format!("{pod}.seccompProfile.type") } else { join(values, "defaultPodOptions.securityContext.seccompProfile.type") }
-            }
-            Shape::Manifest { pod } => match container_key {
-                Some(key) => format!("{key}.securityContext.seccompProfile.type"),
-                None => format!("{pod}.securityContext.seccompProfile.type"),
-            },
-        }
+        let mounts = self.get(&format!("{container_key}.volumeMounts")).map(Node::items).unwrap_or_default();
+        mounts.iter().filter_map(|mount| mount.get("mountPath").and_then(Node::text)).map(str::to_string).collect()
     }
 
     fn pod_seccomp(&self) -> Option<&'a str> {
-        let key = match &self.shape {
-            Shape::AppTemplate { values, controller } => {
-                let pod = join(values, &format!("controllers.{controller}.pod.securityContext"));
-                if self.get(&pod).is_some() { pod } else { join(values, "defaultPodOptions.securityContext") }
-            }
-            Shape::Manifest { pod } => format!("{pod}.securityContext"),
-        };
-        self.get(&format!("{key}.seccompProfile.type")).and_then(Node::text).filter(|text| !text.is_empty())
+        self.get(&format!("{}.securityContext.seccompProfile.type", self.pod)).and_then(Node::text).filter(|text| !text.is_empty())
     }
-
-    fn automount(&self) -> (String, Option<bool>) {
-        match &self.shape {
-            Shape::AppTemplate { values, controller } => {
-                let key = join(values, &format!("controllers.{controller}.pod.automountServiceAccountToken"));
-                let current = flag(self.get(&key)).or_else(|| flag(self.get(&join(values, "defaultPodOptions.automountServiceAccountToken"))));
-                (key, current)
-            }
-            Shape::Manifest { pod } => {
-                let key = format!("{pod}.automountServiceAccountToken");
-                let current = flag(self.get(&key));
-                (key, current)
-            }
-        }
-    }
-}
-
-fn controller_of(values_path: &str) -> Option<&str> {
-    let mut parts = values_path.split('.');
-    match (parts.next(), parts.next()) {
-        (Some("controllers"), Some(controller)) if !controller.is_empty() => Some(controller),
-        _ => None,
-    }
-}
-
-fn container_name<'n>(id: &'n str, node: &'n Node) -> &'n str {
-    node.get("nameOverride").and_then(Node::text).filter(|name| !name.is_empty()).unwrap_or(id)
-}
-
-fn join(prefix: &str, path: &str) -> String {
-    if prefix.is_empty() { path.to_string() } else { format!("{prefix}.{path}") }
-}
-
-fn app_template_mounts(values: &Node, only: Option<(&str, &str)>) -> Vec<String> {
-    let mut mounts = Vec::new();
-    for (identifier, item) in values.get("persistence").map(Node::entries).unwrap_or_default() {
-        if flag(item.get("enabled")) == Some(false) {
-            continue;
-        }
-        let default = match item.get("type").and_then(Node::text) {
-            Some("hostPath") => item.get("hostPath").and_then(Node::text).unwrap_or_default().to_string(),
-            _ => format!("/{identifier}"),
-        };
-        let global = item.get("globalMounts").map(Node::items).unwrap_or_default();
-        let advanced = item.get("advancedMounts").map(Node::entries).unwrap_or_default();
-        if global.is_empty() && advanced.is_empty() {
-            mounts.push(default);
-            continue;
-        }
-        let selected: Vec<&Node> = advanced
-            .iter()
-            .filter(|(controller, _)| only.is_none_or(|(wanted, _)| wanted == controller))
-            .flat_map(|(_, containers)| containers.entries())
-            .filter(|(container, _)| only.is_none_or(|(_, wanted)| wanted == container))
-            .flat_map(|(_, list)| list.items())
-            .collect();
-        for mount in global.iter().chain(selected) {
-            mounts.push(mount.get("path").and_then(Node::text).map_or_else(|| default.clone(), str::to_string));
-        }
-    }
-    mounts
 }
 
 struct ContainerSite {
@@ -1135,14 +900,10 @@ impl Reviewer<'_> {
         if let Some(path) = unmounted.iter().find(|path| !under(path, "/tmp")) {
             return Outcome::Analyst(format!("{} writes to {path}, which is not on a volume", container.name));
         }
-        let mut changes = vec![self.site.change(key, "true", reason)];
         if !unmounted.is_empty() {
-            match self.site.tmp_volume(&container.name, reason) {
-                Ok(change) => changes.push(change),
-                Err(concern) => return Outcome::Analyst(concern),
-            }
+            return Outcome::Analyst(format!("{} writes to /tmp, which needs an emptyDir volume in the manifest", container.name));
         }
-        Outcome::Changes(changes)
+        Outcome::Changes(vec![self.site.change(key, "true", reason)])
     }
 
     fn drop_capabilities(&self, container: &ContainerSite, suggested: &[String], reason: &str) -> Outcome {
@@ -1180,13 +941,13 @@ impl Reviewer<'_> {
         if own.is_some() || pod.is_some() {
             return Outcome::Done;
         }
-        let key = self.site.seccomp_key(container.map(|container| container.key.as_str()));
-        Outcome::Changes(vec![self.site.change(key, RUNTIME_DEFAULT, reason)])
+        let owner = container.map_or(&self.site.pod, |container| &container.key);
+        Outcome::Changes(vec![self.site.change(format!("{owner}.securityContext.seccompProfile.type"), RUNTIME_DEFAULT, reason)])
     }
 
     fn service_account_token(&self, reason: &str) -> Outcome {
-        let (key, current) = self.site.automount();
-        match current {
+        let key = format!("{}.automountServiceAccountToken", self.site.pod);
+        match flag(self.site.get(&key)) {
             Some(false) => return Outcome::Done,
             Some(true) => return Outcome::Analyst("automountServiceAccountToken is set to true".into()),
             None => {}
@@ -1454,65 +1215,49 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::api::{ChartRef, FindingSpec, ObjectRef, WorkloadFacts};
+    use crate::api::{FindingSpec, ObjectRef, WorkloadFacts};
+    use crate::tools::yamledit;
 
     const RELEASE_PATH: &str = "k8s/apps/default/web/app/helmrelease.yaml";
     const MANIFEST_PATH: &str = "k8s/apps/default/web/app/deployment.yaml";
-    const PREFIX: &str = "spec.values.controllers.web";
-    const RELEASE: &str = r#"---
-apiVersion: helm.toolkit.fluxcd.io/v2
-kind: HelmRelease
-metadata:
-  name: &app web
-spec:
-  chartRef:
-    kind: OCIRepository
-    name: *app
-  values:
-    controllers:
-      web:
-        pod:
-          securityContext:
-            runAsUser: 568
-        containers:
-          app:
-            image:
-              repository: ghcr.io/example/web
-              tag: 1.0.0
-          sidecar:
-            nameOverride: helper
-            image:
-              repository: ghcr.io/example/helper
-              tag: 1.0.0
-            securityContext:
-              allowPrivilegeEscalation: true
-    persistence:
-      config:
-        existingClaim: web
-      cache:
-        type: emptyDir
-        advancedMounts:
-          web:
-            app:
-              - path: /cache
-"#;
-    const SHARED: &str = r#"---
-apiVersion: helm.toolkit.fluxcd.io/v2
-kind: HelmRelease
+    const WEB: &str = r#"---
+apiVersion: apps/v1
+kind: Deployment
 metadata:
   name: web
 spec:
-  values:
-    controllers:
-      web:
-        containers:
-          app: &container
-            image:
-              repository: ghcr.io/example/web
-          worker: *container
-          merged:
-            <<: *container
-            args: [run]
+  template:
+    spec:
+      securityContext:
+        runAsUser: 568
+      containers:
+        - name: app
+          image: registry.example/web:1.0.0
+          volumeMounts:
+            - name: config
+              mountPath: /config
+            - name: cache
+              mountPath: /cache
+        - name: helper
+          image: registry.example/helper:1.0.0
+          securityContext:
+            allowPrivilegeEscalation: true
+"#;
+    const SHARED: &str = r#"---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  template:
+    spec:
+      containers:
+        - &container
+          name: app
+          image: registry.example/web:1.0.0
+        - <<: *container
+          name: worker
+          args: [run]
 "#;
     const MANIFEST: &str = r#"---
 apiVersion: apps/v1
@@ -1536,15 +1281,8 @@ spec:
         WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "default".into(), name: "web".into(), container: None }
     }
 
-    fn release_location() -> Location {
-        Location {
-            platform: "flux".into(),
-            form: LocationForm::HelmValues,
-            path: RELEASE_PATH.into(),
-            owner: Some(ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: "HelmRelease".into(), namespace: Some("default".into()), name: "web".into() }),
-            values_path: Some("controllers.web.containers.app".into()),
-            chart: Some(ChartRef { name: APP_TEMPLATE.into(), version: "5.3.0".into(), repository: "oci://ghcr.io/bjw-s-labs/helm".into(), source_path: None }),
-        }
+    fn release_location(platform: &str, form: LocationForm) -> Location {
+        Location { platform: platform.into(), form, path: RELEASE_PATH.into(), owner: Some(ObjectRef { name: "web".into(), ..ObjectRef::default() }), ..Location::default() }
     }
 
     fn manifest_location() -> Location {
@@ -1618,10 +1356,6 @@ spec:
     }
 
     impl Case {
-        fn release(text: &str, evidence: Evidence) -> Case {
-            Case { files: Files::from([(RELEASE_PATH.to_string(), text.to_string())]), locations: vec![release_location()], evidence, live: None, addresses: None }
-        }
-
         fn manifest(text: &str, evidence: Evidence) -> Case {
             Case { files: Files::from([(MANIFEST_PATH.to_string(), text.to_string())]), locations: vec![manifest_location()], evidence, live: None, addresses: None }
         }
@@ -1646,11 +1380,7 @@ spec:
     }
 
     fn container_key(container: &str, field: &str) -> String {
-        format!("{PREFIX}.containers.{container}.securityContext.{field}")
-    }
-
-    fn pod_seccomp_key() -> String {
-        format!("{PREFIX}.pod.securityContext.seccompProfile.type")
+        format!("spec.template.spec.containers[name={container}].securityContext.{field}")
     }
 
     #[test]
@@ -1682,20 +1412,19 @@ spec:
     }
 
     #[test]
-    fn maps_controls_to_app_template_values() {
-        let evidence = runtime(&["/config/web.db", "/cache/x", "/tmp/upload", "/proc/self/oom_score_adj"], &["CHOWN", "NET_ADMIN", "CAP_SETUID"], &[]);
-        let options = Case::release(RELEASE, evidence).options(vec![escalation("app", 0), immutable("app", 0), seccomp_control(), net_raw("NET_RAW")]);
+    fn maps_controls_to_the_manifest_of_the_workload() {
+        let evidence = runtime(&["/config/web.db", "/cache/x", "/proc/self/oom_score_adj"], &["CHOWN", "NET_ADMIN", "CAP_SETUID"], &[]);
+        let options = Case::manifest(WEB, evidence).options(vec![escalation("app", 0), immutable("app", 0), seccomp_control(), net_raw("NET_RAW")]);
         assert_eq!(options.len(), 1);
         let option = &options[0];
         assert_eq!(option.id, "harden:C-0016+C-0017+C-0210+C-0211");
         assert_eq!(option.action, ActionKind::Hardening);
         assert!(!option.requires_analyst);
-        assert!(option.changes.iter().all(|change| change.file == RELEASE_PATH && change.document.as_deref() == Some("HelmRelease/web")));
+        assert!(option.changes.iter().all(|change| change.file == MANIFEST_PATH && change.document.as_deref() == Some("Deployment/web")));
         let expected = BTreeMap::from([
             (container_key("app", "allowPrivilegeEscalation"), "false".to_string()),
             (container_key("app", "readOnlyRootFilesystem"), "true".to_string()),
-            ("spec.values.persistence.tmp".to_string(), "{type: emptyDir}".to_string()),
-            (pod_seccomp_key(), RUNTIME_DEFAULT.to_string()),
+            (container_key("app", "seccompProfile.type"), RUNTIME_DEFAULT.to_string()),
             (container_key("app", "capabilities.drop"), "[ALL]".to_string()),
             (container_key("app", "capabilities.add"), "[CHOWN, SETUID]".to_string()),
         ]);
@@ -1703,37 +1432,95 @@ spec:
     }
 
     #[test]
+    fn workloads_of_a_chart_are_left_to_its_render() {
+        for platform in ["flux", "argocd"] {
+            for form in [LocationForm::HelmValues, LocationForm::ChartDefault] {
+                let rendered = release_location(platform, form);
+                assert_eq!(helm_owner(&[Location::default(), rendered.clone()]).map(|owner| owner.name.as_str()), Some("web"), "{platform} {form:?}");
+                assert_eq!(helm_owner(&[rendered.clone(), manifest_location()]), None, "{platform} {form:?}");
+                let case = Case { locations: vec![rendered], ..Case::manifest(WEB, Evidence::default()) };
+                assert!(case.options(vec![escalation("app", 0)]).is_empty(), "{platform} {form:?}");
+            }
+        }
+        assert_eq!(helm_owner(&[Location { form: LocationForm::ImageSplit, ..release_location("repository", LocationForm::ImageSplit) }]), None);
+        assert_eq!(helm_owner(&[]), None);
+    }
+
+    #[tokio::test]
+    async fn a_release_without_a_render_gets_the_reason_instead_of_an_option() {
+        let root = tempfile::tempdir().unwrap();
+        let application = |name: &str, values: &str| json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {"name": name, "namespace": "shop"}, "spec": {"source": {"repoURL": "s3://charts", "chart": "generic", "helm": {"values": values}}}});
+        let release = |name: &str| json!({"apiVersion": "helm.toolkit.fluxcd.io/v2", "kind": "HelmRelease", "metadata": {"name": name, "namespace": "shop"}});
+        let files = Files::from([
+            ("web.yaml".to_string(), "kind: HelmRelease\nmetadata:\n  name: web\n".to_string()),
+            ("api.yaml".to_string(), application("api", "").to_string()),
+            ("data.yaml".to_string(), application("data", "port: 1\n").to_string()),
+        ]);
+        let served = vec![
+            ("/apis/argoproj.io/v1alpha1/namespaces/shop/applications/api", axum::http::StatusCode::OK, application("api", "")),
+            ("/apis/argoproj.io/v1alpha1/namespaces/shop/applications/data", axum::http::StatusCode::OK, application("data", "port: 1\n")),
+            ("/apis/helm.toolkit.fluxcd.io/v2/namespaces/shop/helmreleases/web", axum::http::StatusCode::OK, release("web")),
+            ("/apis/helm.toolkit.fluxcd.io/v2/namespaces/shop/helmreleases/worker", axum::http::StatusCode::OK, release("worker")),
+        ];
+        let mut ctx = crate::context::tests::context(root.path(), "exit 0");
+        ctx.client = crate::modules::sources::kubescape::tests::storage(served).await.0;
+        let snapshot = crate::modules::Snapshot { sha: "abc".into(), files };
+        let (evidence, open, clean) = (Evidence::default(), findings(vec![seccomp_control()]), findings(Vec::new()));
+        let cases = [
+            ("HelmRelease", "web", "the chart of HelmRelease web is not known"),
+            ("HelmRelease", "worker", "HelmRelease worker is not in the repository"),
+            ("HelmRelease", "gone", "HelmRelease gone is not in the repository"),
+            ("Application", "api", "chart generic has no oci:// or https:// repository"),
+            ("Application", "data", "Application data keeps its values as text, so no key of them can be changed"),
+        ];
+        for (kind, name, reason) in cases {
+            let api_version = if kind == "Application" { "argoproj.io/v1alpha1" } else { "helm.toolkit.fluxcd.io/v2" };
+            let owner = ObjectRef { api_version: api_version.into(), kind: kind.into(), namespace: Some("shop".into()), name: name.into() };
+            let locations = [Location { owner: Some(owner.clone()), ..release_location("gitops", LocationForm::HelmValues) }];
+            let (whole, one) = (crate::api::Target::release(owner), crate::api::Target::workload(workload()));
+            for (target, audited, controls, expected) in [(&whole, true, &open, Some(reason)), (&one, false, &open, Some(reason)), (&one, true, &open, None), (&whole, true, &clean, None)] {
+                let mut policy = crate::api::RemediationPolicy::new("default", Default::default());
+                policy.spec.sources.values_audit.enabled = audited;
+                let input = Input { ctx: &ctx, policy: &policy, name, target, findings: controls, snapshot: &snapshot, locations: &locations, evidence: &evidence, rejected: &[] };
+                let (found, logs) = crate::flow::tests::captured(Hardening.options(&input)).await;
+                let said = found.as_ref().err().map(|error| format!("{error:#}"));
+                let lines: Vec<&str> = logs.iter().filter_map(|line| line["fields"]["message"].as_str()?.strip_prefix("no hardening option: ")).collect();
+                assert_eq!(said.as_deref(), expected, "{kind} {name}, values audit {audited}");
+                assert_eq!(lines, Vec::from_iter(expected), "{kind} {name}, values audit {audited}");
+                assert!(found.is_err() || found.is_ok_and(|options| options.is_empty()), "{kind} {name}, values audit {audited}");
+            }
+        }
+    }
+
+    #[test]
     fn placeholder_values_need_an_analyst() {
-        let options = Case::release(RELEASE, Evidence::default()).options(vec![linux_hardening()]);
+        let options = Case::manifest(WEB, Evidence::default()).options(vec![linux_hardening()]);
         assert_eq!(options.len(), 1);
         assert_eq!(options[0].id, "harden:C-0055");
         assert!(options[0].requires_analyst);
-        assert_eq!(values(&options[0]), BTreeMap::from([(pod_seccomp_key(), RUNTIME_DEFAULT.to_string())]));
+        assert_eq!(values(&options[0]), BTreeMap::from([(container_key("app", "seccompProfile.type"), RUNTIME_DEFAULT.to_string())]));
         assert!(options[0].notes.iter().any(|note| note.contains("Kubescape gives no value")));
         assert!(options[0].notes.iter().any(|note| note.contains("needs a value")));
         let complete = runtime(&[], &["CHOWN"], &[]);
-        let drops = Case::release(RELEASE, complete).options(vec![net_raw(PLACEHOLDER)]);
+        let drops = Case::manifest(WEB, complete).options(vec![net_raw(PLACEHOLDER)]);
         assert!(drops.iter().all(|option| option.requires_analyst));
         assert_eq!(values(&drops[0]).get(&container_key("app", "capabilities.drop")).map(String::as_str), Some("[ALL]"));
     }
 
     #[test]
-    fn seccomp_goes_to_the_default_pod_options_without_a_controller_override() {
-        let release = RELEASE.replace("        pod:\n          securityContext:\n            runAsUser: 568\n", "");
-        let options = Case::release(&release, Evidence::default()).options(vec![seccomp_control()]);
-        assert_eq!(values(&options[0]), BTreeMap::from([("spec.values.defaultPodOptions.securityContext.seccompProfile.type".to_string(), RUNTIME_DEFAULT.to_string())]));
-        let unconfined = RELEASE.replace("runAsUser: 568", "seccompProfile:\n              type: Unconfined");
-        let options = Case::release(&unconfined, Evidence::default()).options(vec![seccomp_control()]);
+    fn a_seccomp_profile_of_the_pod_covers_its_containers() {
+        let unconfined = WEB.replace("runAsUser: 568", "seccompProfile:\n          type: Unconfined");
+        let options = Case::manifest(&unconfined, Evidence::default()).options(vec![seccomp_control()]);
         assert_eq!(options.len(), 1);
         assert!(options[0].requires_analyst);
         assert!(options[0].notes.iter().any(|note| note.contains("Unconfined")));
-        let already = RELEASE.replace("runAsUser: 568", "seccompProfile:\n              type: RuntimeDefault");
-        assert!(Case::release(&already, Evidence::default()).options(vec![seccomp_control()]).is_empty());
+        let already = WEB.replace("runAsUser: 568", "seccompProfile:\n          type: RuntimeDefault");
+        assert!(Case::manifest(&already, Evidence::default()).options(vec![seccomp_control()]).is_empty());
     }
 
     #[test]
     fn analyst_controls_get_their_own_option() {
-        let options = Case::release(RELEASE, Evidence::default()).options(vec![escalation("app", 0), non_root_control()]);
+        let options = Case::manifest(WEB, Evidence::default()).options(vec![escalation("app", 0), non_root_control()]);
         assert_eq!(options.len(), 2);
         assert_eq!(options[0].id, "harden:C-0016");
         assert!(!options[0].requires_analyst);
@@ -1742,33 +1529,33 @@ spec:
         assert_eq!(options[1].changes, options[0].changes);
         assert!(options[1].notes.iter().any(|note| note.contains("non-root")));
         assert!(options[1].notes.iter().any(|note| note.contains("runAsNonRoot = true")));
-        assert!(options[1].notes[0].contains("HelmRelease/web"));
+        assert!(options[1].notes[0].contains("Deployment/web"));
     }
 
     #[test]
     fn read_only_root_filesystem_needs_writes_on_volumes() {
-        let outside = Case::release(RELEASE, runtime(&["/config/web.db", "/app/data/state"], &[], &[])).options(vec![immutable("app", 0)]);
+        let outside = Case::manifest(WEB, runtime(&["/config/web.db", "/app/data/state"], &[], &[])).options(vec![immutable("app", 0)]);
         assert!(outside[0].requires_analyst);
         assert!(outside[0].notes.iter().any(|note| note.contains("/app/data/state")));
-        assert!(Case::release(RELEASE, Evidence::default()).options(vec![immutable("app", 0)])[0].requires_analyst);
-        let tmp = "    persistence:\n      tmp:\n        type: emptyDir\n        advancedMounts:\n          other:\n            app:\n              - path: /tmp\n";
-        let elsewhere = RELEASE.replace("    persistence:\n", tmp);
-        assert!(Case::release(&elsewhere, runtime(&["/tmp/upload"], &[], &[])).options(vec![immutable("app", 0)])[0].requires_analyst);
-        let covered = elsewhere.replace("          other:", "          web:");
-        let options = Case::release(&covered, runtime(&["/tmp/upload"], &[], &[])).options(vec![immutable("app", 0)]);
+        assert!(Case::manifest(WEB, Evidence::default()).options(vec![immutable("app", 0)])[0].requires_analyst);
+        let scratch = Case::manifest(WEB, runtime(&["/tmp/upload"], &[], &[])).options(vec![immutable("app", 0)]);
+        assert!(scratch[0].requires_analyst && scratch[0].changes.is_empty());
+        assert!(scratch[0].notes.iter().any(|note| note.contains("writes to /tmp, which needs an emptyDir volume")), "{:?}", scratch[0].notes);
+        let covered = WEB.replace("mountPath: /cache", "mountPath: /tmp");
+        let options = Case::manifest(&covered, runtime(&["/tmp/upload"], &[], &[])).options(vec![immutable("app", 0)]);
         assert_eq!(values(&options[0]), BTreeMap::from([(container_key("app", "readOnlyRootFilesystem"), "true".to_string())]));
         let many: Vec<String> = (0..EVIDENCE_LIMIT).map(|index| format!("/config/{index}")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
-        assert!(Case::release(RELEASE, runtime(&many, &[], &[])).options(vec![immutable("app", 0)])[0].requires_analyst);
+        assert!(Case::manifest(WEB, runtime(&many, &[], &[])).options(vec![immutable("app", 0)])[0].requires_analyst);
     }
 
     #[test]
     fn capability_drops_keep_existing_entries() {
-        let existing = "            securityContext:\n              capabilities:\n                drop: [MKNOD]\n            image:\n              repository: ghcr.io/example/web\n";
-        let dropped = RELEASE.replace("            image:\n              repository: ghcr.io/example/web\n", existing);
-        let union = Case::release(&dropped, Evidence::default()).options(vec![net_raw("NET_RAW")]);
+        let image = "          image: registry.example/web:1.0.0\n";
+        let dropped = WEB.replace(image, &format!("{image}          securityContext:\n            capabilities:\n              drop: [MKNOD]\n"));
+        let union = Case::manifest(&dropped, Evidence::default()).options(vec![net_raw("NET_RAW")]);
         assert_eq!(values(&union[0]), BTreeMap::from([(container_key("app", "capabilities.drop"), "[MKNOD, NET_RAW]".to_string())]));
-        let all = Case::release(&dropped, runtime(&[], &["NET_BIND_SERVICE", "MKNOD"], &[])).options(vec![net_raw("NET_RAW")]);
+        let all = Case::manifest(&dropped, runtime(&[], &["NET_BIND_SERVICE", "MKNOD"], &[])).options(vec![net_raw("NET_RAW")]);
         assert_eq!(
             values(&all[0]),
             BTreeMap::from([
@@ -1776,18 +1563,17 @@ spec:
                 (container_key("app", "capabilities.add"), "[NET_BIND_SERVICE]".to_string()),
             ])
         );
-        let suggested_all = Case::release(&dropped, Evidence::default()).options(vec![net_raw("ALL")]);
+        let suggested_all = Case::manifest(&dropped, Evidence::default()).options(vec![net_raw("ALL")]);
         assert_eq!(values(&suggested_all[0]), BTreeMap::from([(container_key("app", "capabilities.drop"), "[ALL]".to_string())]));
-        assert!(Case::release(&dropped.replace("[MKNOD]", "[ALL]"), Evidence::default()).options(vec![net_raw("NET_RAW")]).is_empty());
-        assert!(Case::release(&dropped.replace("[MKNOD]", "[NET_RAW]"), Evidence::default()).options(vec![net_raw("NET_RAW")]).is_empty());
+        assert!(Case::manifest(&dropped.replace("[MKNOD]", "[ALL]"), Evidence::default()).options(vec![net_raw("NET_RAW")]).is_empty());
+        assert!(Case::manifest(&dropped.replace("[MKNOD]", "[NET_RAW]"), Evidence::default()).options(vec![net_raw("NET_RAW")]).is_empty());
     }
 
     #[test]
     fn shared_yaml_values_get_local_overrides() {
-        for container in ["app", "worker", "merged"] {
-            let options = Case::release(SHARED, Evidence::default()).options(vec![escalation(container, 0)]);
+        for (index, container) in ["app", "worker"].into_iter().enumerate() {
+            let options = Case::manifest(SHARED, Evidence::default()).options(vec![escalation(container, index)]);
             let option = options.iter().find(|option| !option.requires_analyst).unwrap_or_else(|| panic!("{container}: {options:?}"));
-            assert!(option.notes.iter().all(|note| !note.contains("YAML anchor")), "{container}: {:?}", option.notes);
             let mut content = SHARED.to_string();
             for change in &option.changes {
                 content = yamledit::set(&content, change.document.as_deref(), &change.key, &change.value).unwrap_or_else(|error| panic!("{container}: {error:#}"));
@@ -1795,30 +1581,24 @@ spec:
             }
             let before: Value = serde_saphyr::from_str(SHARED).unwrap();
             let after: Value = serde_saphyr::from_str(&content).unwrap_or_else(|error| panic!("{container}: {error}\n{content}"));
-            let path = |name: &str| format!("/spec/values/controllers/web/containers/{name}");
-            assert_eq!(after.pointer(&format!("{}/securityContext/allowPrivilegeEscalation", path(container))), Some(&Value::Bool(false)), "{container}: {content}");
-            for other in ["app", "worker", "merged"].into_iter().filter(|other| *other != container) {
-                assert_eq!(after.pointer(&path(other)), before.pointer(&path(other)), "{container} changed {other}: {content}");
-            }
+            let path = |index: usize| format!("/spec/template/spec/containers/{index}");
+            assert_eq!(after.pointer(&format!("{}/securityContext/allowPrivilegeEscalation", path(index))), Some(&Value::Bool(false)), "{container}: {content}");
+            assert_eq!(after.pointer(&path(1 - index)), before.pointer(&path(1 - index)), "{container} changed the other container: {content}");
         }
-        let volumes = RELEASE.replace("    persistence:\n      config:", "    persistence: &volumes\n      config:");
-        let options = Case::release(&volumes, runtime(&["/tmp/upload"], &[], &[])).options(vec![immutable("app", 0)]);
-        let option = options.iter().find(|option| !option.requires_analyst).unwrap_or_else(|| panic!("{options:?}"));
-        assert!(option.changes.iter().any(|change| change.key == "spec.values.persistence.tmp"), "{:?}", option.changes);
     }
 
     #[test]
     fn explicit_and_privileged_settings_need_an_analyst() {
-        let explicit = Case::release(RELEASE, Evidence::default()).options(vec![escalation("helper", 1)]);
+        let explicit = Case::manifest(WEB, Evidence::default()).options(vec![escalation("helper", 1)]);
         assert!(explicit[0].requires_analyst);
         assert!(explicit[0].notes.iter().any(|note| note.contains("helper sets allowPrivilegeEscalation to true")));
         let mut privileged = runtime(&[], &[], &[]);
         privileged.workload = Some(WorkloadFacts { kind: "Deployment".into(), privileged: true, ..WorkloadFacts::default() });
-        assert!(Case::release(RELEASE, privileged).options(vec![escalation("app", 0)])[0].requires_analyst);
+        assert!(Case::manifest(WEB, privileged).options(vec![escalation("app", 0)])[0].requires_analyst);
         let setuid = Evidence { runtime: Some(RuntimeFacts { profile_complete: true, execs: vec!["/usr/bin/sudo".into()], ..RuntimeFacts::default() }), ..Evidence::default() };
-        assert!(Case::release(RELEASE, setuid).options(vec![escalation("app", 0)])[0].requires_analyst);
+        assert!(Case::manifest(WEB, setuid).options(vec![escalation("app", 0)])[0].requires_analyst);
         let privileged_mode = control("C-0057", Some("helper"), vec![fix("containers[1].securityContext.privileged", "")]);
-        assert!(Case::release(RELEASE, Evidence::default()).options(vec![privileged_mode])[0].requires_analyst);
+        assert!(Case::manifest(WEB, Evidence::default()).options(vec![privileged_mode])[0].requires_analyst);
     }
 
     #[test]
@@ -1836,13 +1616,10 @@ spec:
             case.addresses = Some(vec!["api-address".into()]);
             assert!(case.options(vec![token()])[0].requires_analyst, "{egress}");
         }
-        let explicit = RELEASE.replace("    controllers:", "    defaultPodOptions:\n      automountServiceAccountToken: true\n    controllers:");
-        let mut case = Case::release(&explicit, runtime(&[], &[], &[]));
+        let explicit = MANIFEST.replacen("    spec:\n", "    spec:\n      automountServiceAccountToken: true\n", 1);
+        let mut case = Case::manifest(&explicit, runtime(&[], &[], &[]));
         case.addresses = Some(Vec::new());
         assert!(case.options(vec![token()])[0].requires_analyst);
-        let mut quiet = Case::release(RELEASE, runtime(&[], &[], &[]));
-        quiet.addresses = Some(Vec::new());
-        assert_eq!(values(&quiet.options(vec![token()])[0]), BTreeMap::from([(format!("{PREFIX}.pod.automountServiceAccountToken"), "false".to_string())]));
     }
 
     #[test]
@@ -1862,35 +1639,22 @@ spec:
     }
 
     #[test]
-    fn other_charts_get_one_analyst_option() {
-        let mut case = Case::release(RELEASE, Evidence::default());
-        case.locations[0].chart = Some(ChartRef { name: "grafana".into(), version: "10.0.0".into(), repository: "oci://ghcr.io/grafana/helm-charts".into(), source_path: None });
-        let options = case.options(vec![escalation("app", 0), immutable("app", 0)]);
-        assert_eq!(options.len(), 1);
-        assert_eq!(options[0].id, "harden:C-0016+C-0017");
-        assert!(options[0].requires_analyst);
-        assert!(options[0].changes.is_empty());
-        assert!(options[0].notes[0].contains("grafana"));
-        assert!(options[0].notes.iter().any(|note| note.contains("readOnlyRootFilesystem = true")));
-    }
-
-    #[test]
     fn nothing_to_fix_gives_no_option() {
-        let case = Case::release(RELEASE, Evidence::default());
+        let case = Case::manifest(WEB, Evidence::default());
         assert!(case.options(Vec::new()).is_empty());
         assert!(case.options(vec![control("C-0270", Some("app"), vec![fix("containers[0].resources.limits.cpu", PLACEHOLDER)])]).is_empty());
-        let mut missing = Case::release(RELEASE, Evidence::default());
-        missing.locations[0].values_path = Some("controllers.other.containers.app".into());
-        let options = missing.options(vec![immutable("app", 0)]);
+        let renamed = Case::manifest(&WEB.replace("  name: web\n", "  name: other\n"), Evidence::default());
+        let options = renamed.options(vec![immutable("app", 0)]);
         assert!(options[0].requires_analyst && options[0].changes.is_empty());
-        let mut absent = Case::release(RELEASE, Evidence::default());
+        assert_eq!(options[0].notes[0], format!("The settings of web were not found in {MANIFEST_PATH}"));
+        let mut absent = Case::manifest(WEB, Evidence::default());
         absent.files.clear();
         assert!(absent.options(vec![immutable("app", 0)]).is_empty());
     }
 
     #[test]
     fn renders_options_and_decisions() {
-        let options = Case::release(RELEASE, Evidence::default()).options(vec![escalation("app", 0), non_root_control()]);
+        let options = Case::manifest(WEB, Evidence::default()).options(vec![escalation("app", 0), non_root_control()]);
         let output = rendered("web", &options[0], None).unwrap();
         assert_eq!(output.title, "Set the security context of web");
         assert_eq!(output.body, "Issue:\n- web has security context settings to update\n\nSolution:\n- Set `allowPrivilegeEscalation` to `false`");
@@ -1926,13 +1690,13 @@ spec:
             change(&container_key("app", "readOnlyRootFilesystem"), "true"),
             change(&container_key("app", "capabilities.drop[+]"), "NET_RAW"),
             change(&container_key("app", "runAsUser"), "568"),
-            change("spec.values.persistence.tmp.type", "emptyDir"),
+            change("spec.template.spec.automountServiceAccountToken", "false"),
             change(&container_key("init", "allowPrivilegeEscalation"), "false"),
         ];
         let text = body("web", &changes).unwrap();
         assert_eq!(
             text,
-            "Issue:\n- web has security context settings to update\n\nSolution:\n- Set `allowPrivilegeEscalation` to `false` and set `readOnlyRootFilesystem` to `true`\n- Add `NET_RAW` to `capabilities.drop` and set `runAsUser` to `568`\n- Set `persistence.tmp.type` to `emptyDir`"
+            "Issue:\n- web has security context settings to update\n\nSolution:\n- Set `allowPrivilegeEscalation` to `false` and set `readOnlyRootFilesystem` to `true`\n- Add `NET_RAW` to `capabilities.drop` and set `runAsUser` to `568`\n- Set `automountServiceAccountToken` to `false`"
         );
         assert!(sanitize::public_text(&text).is_empty(), "{:?}", sanitize::public_text(&text));
         assert!(body("web", &[change(&container_key("app", "runAsUser"), "1`2")]).is_err());
@@ -1976,7 +1740,6 @@ spec:
     #[test]
     fn short_keys_name_the_setting() {
         assert_eq!(short_key(&container_key("app", "capabilities.drop")), "capabilities.drop");
-        assert_eq!(short_key("spec.values.persistence.tmp"), "persistence.tmp");
         assert_eq!(short_key("spec.template.spec.automountServiceAccountToken"), "automountServiceAccountToken");
     }
 

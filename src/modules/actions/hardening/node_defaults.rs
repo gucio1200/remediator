@@ -1,6 +1,6 @@
 use serde_json::{Map, Value};
 
-use super::audit::{self, POST_RENDERERS};
+use super::audit;
 use super::{CONTAINER_LISTS, CORRECTION_TITLE, RELEASE_TITLE, WORKLOAD_TITLE, body, release_body};
 use crate::api::{Candidate, ProposalSpec, ValueChange};
 
@@ -44,9 +44,6 @@ fn unprofiled(change: &ValueChange) -> Option<ValueChange> {
     }
     if !change.value.contains(SECCOMP) {
         return Some(change.clone());
-    }
-    if change.key != POST_RENDERERS {
-        return None;
     }
     audit::rewrite_patch(&change.value, unprofile).map(|value| ValueChange { value, ..change.clone() })
 }
@@ -103,7 +100,7 @@ mod tests {
 
     fn renderer(pod: &str) -> ValueChange {
         let patch = format!(r#"{{"apiVersion":"apps/v1","kind":"StatefulSet","metadata":{{"name":"loki-backend"}},"spec":{{"template":{{"spec":{pod}}}}}}}"#);
-        set(POST_RENDERERS, &format!(r#"{{kustomize: {{patches: [{{target: {{"kind":"StatefulSet","name":"loki-backend"}}, patch: '{patch}'}}]}}}}"#))
+        set("spec.postRenderers[+]", &format!(r#"{{kustomize: {{patches: [{{target: {{"kind":"StatefulSet","name":"loki-backend"}}, patch: '{patch}'}}]}}}}"#))
     }
 
     fn candidate(name: &str, changes: Vec<ValueChange>) -> Candidate {

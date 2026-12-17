@@ -11,7 +11,7 @@ use super::{proposal, remediation};
 use crate::api::{RejectedChange, Rejection, Remediation, RemediationStatus, Transition};
 use crate::context::Context;
 use crate::modules::forges::{Forge, MergedFile, Refused};
-use crate::modules::platforms::flux;
+use crate::modules::platforms::release;
 use crate::tools::repo::Files;
 
 const VALUE_LIMIT: usize = 200;
@@ -174,11 +174,11 @@ fn blank(value: &str) -> bool {
 }
 
 fn settings(text: &str) -> Settings {
-    let documents = flux::documents(text);
+    let documents = release::documents(text);
     let alone = documents.len() == 1;
     let mut found = Settings::new();
     for (index, document) in documents.iter().enumerate() {
-        let name = match (flux::text(document, "/kind"), flux::text(document, "/metadata/name")) {
+        let name = match (release::text(document, "/kind"), release::text(document, "/metadata/name")) {
             (Some(kind), Some(name)) => Some(format!("{kind}/{name}")),
             _ => (!alone).then(|| format!("#{}", index + 1)),
         };
@@ -193,7 +193,7 @@ fn collect(value: &Value, key: &str, found: &mut BTreeMap<String, BTreeSet<Strin
     match value {
         Value::Object(map) if !map.is_empty() => {
             for (name, child) in map {
-                let step = flux::dotted(&[name]);
+                let step = release::dotted(&[name]);
                 let path = if key.is_empty() { step } else { format!("{key}.{step}") };
                 collect(child, &path, found);
             }
@@ -228,7 +228,7 @@ fn note(key: &str, text: String, found: &mut BTreeMap<String, BTreeSet<String>>)
 }
 
 fn identity(item: &Value) -> Option<String> {
-    match (flux::text(item, "/name"), flux::text(item, "/target/kind"), flux::text(item, "/target/name")) {
+    match (release::text(item, "/name"), release::text(item, "/target/kind"), release::text(item, "/target/name")) {
         (Some(name), _, _) => Some(format!("name={name}")),
         (None, Some(kind), Some(name)) => Some(format!("target={kind}/{name}")),
         _ => None,

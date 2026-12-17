@@ -1518,6 +1518,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::api::AllowedKey;
     use crate::context::Settings;
     use crate::context::tests::{context, with_forge};
     use crate::controllers::proposal::{self, Gate, tests::submit};
@@ -1911,7 +1912,13 @@ mod tests {
 
         fn hardening() -> Case {
             let target = Target::workload(WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "media".into(), name: "sonarr".into(), container: None });
-            let option = RemediationOption { id: HARDENING.into(), action: ActionKind::Hardening, requires_analyst: true, rank: 40, ..RemediationOption::default() };
+            let allowed = AllowedKey {
+                file: SONARR.into(),
+                document: Some("HelmRelease/sonarr".into()),
+                key: "spec.values.controllers.sonarr.containers.app.securityContext".into(),
+                ..AllowedKey::default()
+            };
+            let option = RemediationOption { id: HARDENING.into(), action: ActionKind::Hardening, requires_analyst: true, rank: 40, allowed_keys: vec![allowed], ..RemediationOption::default() };
             let decision = Decision {
                 option: HARDENING.into(),
                 action: ActionKind::Hardening,

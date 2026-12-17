@@ -9,11 +9,11 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{has_kustomization, nearest_kustomization, write_copy};
-use crate::api::{ChartRef, Proposal, Remediation, Research, Trial, TrialPhase, TrialResult, TrialSettings, TrialSpec, UntestedChange, WorkloadRef};
+use crate::api::{ChartRef, ObjectRef, Proposal, Remediation, RepositorySpec, Research, Trial, TrialPhase, TrialResult, TrialSettings, TrialSpec, UntestedChange, WorkloadRef};
 use crate::context::{Context, child_meta};
 use crate::controllers::trial::FINALIZER;
 use crate::modules::actions::hardening::audit::{Chart, HelmChart};
-use crate::modules::platforms::flux;
+use crate::modules::platforms::{self, release::{charted, unreadable}};
 use crate::tools::posture::{self, Workload};
 use crate::tools::repo::Files;
 use crate::tools::trial::{self, volumes};
@@ -284,7 +284,8 @@ pub struct Cluster {
     pub client: kube::Client,
     pub kustomize: PathBuf,
     pub workdir: PathBuf,
-    pub releases: Vec<flux::Key>,
+    pub repository: RepositorySpec,
+    pub releases: Vec<ObjectRef>,
     pub namespace: Option<String>,
 }
 
@@ -300,17 +301,18 @@ impl Cluster {
             .map(|status| status.locations)
             .unwrap_or_default();
         let workload = target.as_ref().and_then(|target| target.workload.clone());
-        let release = target.as_ref().and_then(|target| target.release.clone()).filter(|release| release.kind == "HelmRelease");
+        let release = target.as_ref().and_then(|target| target.release.clone());
         let namespace = workload.as_ref().map(|workload| workload.namespace.clone()).or_else(|| release.as_ref().and_then(|release| release.namespace.clone()));
-        let owners = locations.into_iter().filter(|location| location.platform == "flux").filter_map(|location| location.owner).filter(|owner| owner.kind == "HelmRelease");
-        let mut releases: Vec<flux::Key> = Vec::new();
+        let owners = locations.into_iter().filter(charted).filter_map(|location| location.owner);
+        let mut releases: Vec<ObjectRef> = Vec::new();
         for owner in release.into_iter().chain(owners) {
-            let key = flux::Key::new(owner.namespace.as_deref().or(namespace.as_deref()).unwrap_or_default(), &owner.name);
-            if !releases.iter().any(|known| known.namespace == key.namespace && known.name == key.name) {
-                releases.push(key);
+            let owner = ObjectRef { namespace: owner.namespace.or_else(|| namespace.clone()), ..owner };
+            if !releases.contains(&owner) {
+                releases.push(owner);
             }
         }
-        Ok(Cluster { client: ctx.client.clone(), kustomize: ctx.settings.kustomize.clone(), workdir: ctx.settings.workdir.join("trials"), releases, namespace })
+        let repository = ctx.policy().await?.spec.repository;
+        Ok(Cluster { client: ctx.client.clone(), kustomize: ctx.settings.kustomize.clone(), workdir: ctx.settings.workdir.join("trials"), repository, releases, namespace })
     }
 }
 
@@ -318,10 +320,6 @@ async fn helm(chart: &ChartRef, release: &str, namespace: &str, values: &Value, 
     let pulled = HelmChart::pull(chart, release, namespace).await?;
     let manifests = pulled.render(values).await?;
     if renderers.is_empty() { Ok(manifests) } else { pulled.post_render(manifests, renderers).await }
-}
-
-fn git_renderers(files: &Files, release: &flux::Release) -> Vec<Value> {
-    flux::git_document(files, release).map(|document| flux::renderers(&document)).unwrap_or_default()
 }
 
 async fn materialize(workdir: &Path, files: &Files) -> Result<tempfile::TempDir> {
@@ -336,26 +334,25 @@ async fn materialize(workdir: &Path, files: &Files) -> Result<tempfile::TempDir>
 impl Templates for Cluster {
     async fn renderings(&self, base: &Files, files: &Files, changed: &Files) -> Result<Vec<Rendering>> {
         let mut renderings = Vec::new();
-        for key in &self.releases {
-            let Some(resolved) = flux::resolve(&self.client, base, key).await? else {
+        for owner in &self.releases {
+            let deployed = match platforms::release(Some(&self.client), &self.repository, base, owner).await {
+                Err(error) if unreadable(&error).is_some() => continue,
+                found => found?,
+            };
+            let Some((after, before)) = deployed.and_then(|deployed| Some((deployed.read(files)?, deployed.release))) else {
                 continue;
             };
-            let Some(after) = resolved.reload(files) else {
-                continue;
-            };
-            let before = &resolved.found.release;
-            let (control_values, candidate_values) = (before.merged(), after.release.merged());
-            let (control_renderers, candidate_renderers) = (git_renderers(base, before), git_renderers(files, &after.release));
-            if control_values == candidate_values && before.chart == after.release.chart && control_renderers == candidate_renderers {
+            let (control_values, candidate_values) = (before.merged(), after.merged());
+            if control_values == candidate_values && before.chart == after.chart && before.renderers == after.renderers {
                 continue;
             }
-            let unknown = || format!("the chart of HelmRelease {} is not known", key.name);
+            let unknown = || format!("the chart of {} {} is not known", owner.kind, owner.name);
             let control_chart = before.chart.as_ref().with_context(unknown)?;
-            let candidate_chart = after.release.chart.as_ref().with_context(unknown)?;
-            let control = helm(control_chart, &before.name, &resolved.namespace, &control_values, &control_renderers).await?;
-            let candidate = helm(candidate_chart, &after.release.name, &resolved.namespace, &candidate_values, &candidate_renderers).await?;
-            let source = format!("HelmRelease {}/{}", resolved.namespace, key.name);
-            renderings.push(Rendering { source, namespace: Some(resolved.namespace.clone()), control, candidate });
+            let candidate_chart = after.chart.as_ref().with_context(unknown)?;
+            let control = helm(control_chart, &before.name, &before.namespace, &control_values, &before.renderers).await?;
+            let candidate = helm(candidate_chart, &after.name, &before.namespace, &candidate_values, &after.renderers).await?;
+            let source = format!("{} {}/{}", owner.kind, before.namespace, owner.name);
+            renderings.push(Rendering { source, namespace: Some(before.namespace.clone()), control, candidate });
         }
         let directories: Vec<String> = changed.keys().filter_map(|path| nearest_kustomization(files, path)).filter(|directory| has_kustomization(base, directory)).collect();
         if directories.is_empty() {
@@ -410,6 +407,43 @@ mod tests {
         assert!(paired(&[rendered(CONTROL, CONTROL, Some("web"))]).is_empty());
         let moved = CONTROL.replace("postgres:17", "postgres:18");
         assert_eq!(paired(&[rendered(CONTROL, &moved, None)]), ["StatefulSet data/db"]);
+    }
+
+    #[tokio::test]
+    async fn a_release_is_rendered_when_its_change_can_be_read() {
+        let text = |replicas: u8| format!("kind: HelmRelease\nmetadata:\n  name: web\nspec:\n  values:\n    replicas: {replicas}\n");
+        let files = |replicas: u8| Files::from([("values.yaml".to_string(), format!("replicas: {replicas}\n")), ("release.yaml".to_string(), text(replicas))]);
+        let release = json!({"apiVersion": "helm.toolkit.fluxcd.io/v2", "kind": "HelmRelease", "metadata": {"name": "web", "namespace": "shop"}});
+        let application = |values: &str| {
+            let chart = json!({"repoURL": "s3://charts", "chart": "generic", "helm": {"valueFiles": ["$values/values.yaml"], "values": values}});
+            json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {"name": "web", "namespace": "shop"}, "spec": {"sources": [chart, {"repoURL": "https://example.com/example/gitops", "ref": "values"}]}})
+        };
+        let cases = [
+            ("HelmRelease", release.clone(), 1, None),
+            ("HelmRelease", release, 2, Some("the chart of HelmRelease web is not known")),
+            ("Application", application(""), 1, None),
+            ("Application", application(""), 2, Some("chart generic has no oci:// or https:// repository")),
+            ("Application", application("port: 1\n"), 2, None),
+            ("Service", json!({}), 2, None),
+        ];
+        for (kind, object, replicas, problem) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let owner = ObjectRef { api_version: object["apiVersion"].as_str().unwrap_or("v1").into(), kind: kind.into(), namespace: Some("shop".into()), name: "web".into() };
+            let served = ["/apis/helm.toolkit.fluxcd.io/v2/namespaces/shop/helmreleases/web", "/apis/argoproj.io/v1alpha1/namespaces/shop/applications/web"];
+            let objects = served.into_iter().filter(|path| path.contains(&format!("/{}s/", kind.to_ascii_lowercase()))).map(|path| (path, axum::http::StatusCode::OK, object.clone())).collect();
+            let cluster = Cluster {
+                client: crate::modules::sources::kubescape::tests::storage(objects).await.0,
+                kustomize: root.path().join("kustomize"),
+                workdir: root.path().into(),
+                repository: RepositorySpec { owner: "example".into(), name: "gitops".into(), ..RepositorySpec::default() },
+                releases: vec![owner],
+                namespace: None,
+            };
+            let found = cluster.renderings(&files(1), &files(replicas), &Files::new()).await;
+            let said = found.as_ref().err().map(|error| format!("{error:#}"));
+            assert_eq!(said.as_deref(), problem, "{kind} {object} {replicas}");
+            assert!(found.is_err() || found.is_ok_and(|renderings| renderings.is_empty()), "{kind} {object} {replicas}");
+        }
     }
 
     #[test]

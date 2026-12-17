@@ -8,7 +8,8 @@ use serde_json::{Map, Value, json};
 use super::provenance::Owned;
 use super::{DEFAULT_CAPABILITIES, Node, SETUID_TOOLS, SYSTEM_PATHS, parse_documents, reaches_api, under};
 use crate::api::{AllowedKey, ChartRef, KeyScope, ValueChange};
-use crate::modules::platforms::flux::{Release, clip, dotted, pointer};
+use crate::modules::platforms::release::{clip, dotted, pointer};
+use crate::modules::platforms::{Deployed, Patching, Place, Release};
 use crate::tools::image::ImageRef;
 use crate::tools::posture::{self, Check, ContainerEvidence, Gap, Posture, RUNTIME_DEFAULT, Workload};
 use crate::tools::registry::Registry;
@@ -16,7 +17,6 @@ use crate::tools::render::{self, LocalChart};
 use crate::tools::repo::Files;
 use crate::tools::{schema, trial, work, yamledit};
 
-pub const POST_RENDERERS: &str = "spec.postRenderers[+]";
 pub const CORRECTION: &str = "correction of PR #";
 const MAX_PROBES: usize = 60;
 const MAX_DEPTH: usize = 12;
@@ -24,8 +24,6 @@ const MAX_VISITS: usize = 20_000;
 const PATCH_LIMIT: usize = 500;
 const TMP: &str = "/tmp";
 const TMP_VOLUME: &str = "tmp";
-const PERSISTENCE: &str = "persistence";
-const PROBE_VOLUME: &str = "remediator-probe";
 const EMPTY_DIR: &str = "emptyDir";
 const KUBELET_FILES: [&str; 4] = ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf", "/dev/termination-log"];
 const POD_FIELDS: [&str; 5] = ["automountServiceAccountToken", "automount", "hostNetwork", "hostPID", "hostIPC"];
@@ -40,6 +38,7 @@ const MAX_ID: u32 = 2_147_483_647;
 const USER_LIMIT: usize = 32;
 const ERROR_LIMIT: usize = 200;
 const LATEST: &str = "latest";
+const APPEND: &str = "[+]";
 const ID_FIELDS: [&str; 3] = ["runAsUser", "runAsGroup", "fsGroup"];
 const FS_GROUP: &str = "fsGroup";
 const CONTEXT_FIELDS: [&str; 19] = [
@@ -241,24 +240,9 @@ impl Ids {
     }
 }
 
-pub struct Loaded {
-    pub values: Value,
-    pub renderers: Vec<Value>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Patching {
-    Allowed,
-    Refused(String),
-}
-
 pub struct Subject<'a> {
     pub files: &'a Files,
-    pub release: &'a Release,
-    pub document: Option<String>,
-    pub reload: &'a (dyn Fn(&Files) -> Option<Loaded> + Send + Sync),
-    pub live_renderers: Option<&'a [Value]>,
-    pub patching: Patching,
+    pub deployed: &'a Deployed,
     pub evidence: &'a RuntimeEvidence,
     pub api_addresses: Option<&'a [String]>,
     pub scope: Option<&'a str>,
@@ -472,6 +456,12 @@ struct Spot {
     key: String,
 }
 
+impl Spot {
+    fn at(place: &Place, files: &Files, path: &[String]) -> Spot {
+        Spot { file: place.file.clone(), document: place.selector(files), key: place.key(path) }
+    }
+}
+
 struct Probed {
     candidate: Candidate,
     effect: Option<Effect>,
@@ -487,7 +477,7 @@ struct Bundle {
 
 impl Bundle {
     fn push(&mut self, change: ValueChange) {
-        let known = self.changes.iter().any(|known| known.file == change.file && known.document == change.document && known.key == change.key && known.key != POST_RENDERERS);
+        let known = self.changes.iter().any(|known| known.file == change.file && known.document == change.document && known.key == change.key && !known.key.ends_with(APPEND));
         if !known {
             self.changes.push(change);
         }
@@ -508,10 +498,10 @@ impl Bundle {
 }
 
 pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
-    let loaded = (subject.reload)(subject.files).context("the HelmRelease values could not be read from the repository")?;
-    let renderers = subject.live_renderers.map_or_else(|| loaded.renderers.clone(), <[Value]>::to_vec);
-    let mut renderer = Renderer { chart, renderers, probes: 0 };
-    let baseline = renderer.rendered(&loaded.values, &[]).await.context("the chart could not be rendered with the release values")?;
+    let release = &subject.deployed.release;
+    let values = release.merged();
+    let mut renderer = Renderer { chart, renderers: subject.deployed.live_renderers.clone(), probes: 0 };
+    let baseline = renderer.rendered(&values, &[]).await.context("the chart could not be rendered with the release values")?;
     let in_scope = |workload: &str| subject.scope.is_none_or(|scope| scope == workload);
     let mut audit = Audit::default();
     for workload in baseline.workloads.iter().filter(|workload| in_scope(&workload.key())) {
@@ -538,15 +528,14 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
     }
     let corrected = corrections(&renderer, subject, &mut audit).await;
     let mut merged = chart.defaults().clone();
-    merge(&mut merged, &loaded.values);
-    let persistence = persistence_probe(&mut renderer, &loaded.values, &baseline, chart.defaults()).await;
-    let candidates = discover(chart.defaults(), &loaded.values, chart.schema());
+    merge(&mut merged, &values);
+    let candidates = discover(chart.defaults(), &values, chart.schema());
     let mut probes = Vec::new();
     let mut unprobed = 0;
     for candidate in candidates.into_iter().filter(|candidate| worth(candidate, &baseline, &merged)) {
         let spot = spot(subject, &candidate.path);
-        let shared = shared(subject.files, subject.release, &spot);
-        match probe(&mut renderer, &loaded.values, &baseline, &candidate).await {
+        let shared = shared(subject.files, place(release, &candidate.path), &spot.key);
+        match probe(&mut renderer, &values, &baseline, &candidate).await {
             Some(effect) => probes.push(Probed { candidate, effect, shared, spot }),
             None => unprobed += 1,
         }
@@ -567,8 +556,8 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
         audit.concern(concern);
     }
     audit.waiting = plan.waiting.iter().any(|slot| in_scope(&slot.0));
-    audit.allowed = allowed_keys(subject, &probes, persistence.then(|| spot(subject, &[PERSISTENCE.to_string()])), &baseline, &ids);
-    let context = Context { subject, plan: &plan, probes: &probes, baseline: &baseline, merged: &merged, persistence, corrected: &corrected.leaves };
+    audit.allowed = allowed_keys(subject, &probes, &baseline, &ids);
+    let context = Context { subject, plan: &plan, probes: &probes, baseline: &baseline, merged: &merged, corrected: &corrected.leaves };
     let mut accepted = Bundle::default();
     let mut current: Option<Rendered> = None;
     let mut leftovers = Leftovers::new();
@@ -646,11 +635,12 @@ struct Corrected {
 
 async fn corrections(renderer: &Renderer<'_>, subject: &Subject<'_>, audit: &mut Audit) -> Corrected {
     let mut corrected = Corrected::default();
-    let own: Vec<&Owned> = subject.owned.iter().filter(|owned| id_field(owned).is_some() && current(subject.release, owned) == Some(&owned.value)).collect();
+    let release = &subject.deployed.release;
+    let own: Vec<&Owned> = subject.owned.iter().filter(|owned| id_field(owned).is_some() && current(release, owned) == Some(&owned.value)).collect();
     if own.is_empty() {
         return corrected;
     }
-    let bare = match renderer.rendered(&restored(subject.release, &own, None), &[]).await {
+    let bare = match renderer.rendered(&restored(release, &own, None), &[]).await {
         Ok(bare) => bare,
         Err(error) => {
             audit.notes.push(format!("No run-as id an earlier pull request set is corrected because the chart could not be rendered without them: {}", clip(&format!("{error:#}"), ERROR_LIMIT)));
@@ -660,11 +650,11 @@ async fn corrections(renderer: &Renderer<'_>, subject: &Subject<'_>, audit: &mut
     let ids = derive_ids(&bare, subject.images).await;
     for (index, owned) in own.iter().enumerate() {
         let field = id_field(owned).unwrap_or_default();
-        let spot = owned_spot(subject, owned);
+        let spot = Spot::at(source_place(release, &owned.file), subject.files, &owned.path);
         let from = scalar(&owned.value);
-        let shown = spot.key.strip_prefix("spec.values.").unwrap_or(&spot.key).to_string();
+        let shown = dotted(&owned.path);
         let kept = |reason: String| format!("{shown} keeps {from}, which PR #{} set, because {reason}", owned.pull);
-        let alone = match renderer.rendered(&restored(subject.release, &own, Some(index)), &[]).await {
+        let alone = match renderer.rendered(&restored(release, &own, Some(index)), &[]).await {
             Ok(alone) => alone,
             Err(error) => {
                 audit.notes.push(kept(format!("the chart could not be rendered with it alone: {}", clip(&format!("{error:#}"), ERROR_LIMIT))));
@@ -710,14 +700,14 @@ fn scalar(value: &Value) -> String {
 }
 
 fn current<'r>(release: &'r Release, owned: &Owned) -> Option<&'r Value> {
-    release.sources.iter().rev().find(|source| source.path == owned.file)?.values.pointer(&pointer(&owned.path))
+    release.sources.iter().rev().find(|source| source.place.file == owned.file)?.values.pointer(&pointer(&owned.path))
 }
 
 fn restored(release: &Release, own: &[&Owned], keep: Option<usize>) -> Value {
     let mut merged = Value::Object(Map::new());
     for source in &release.sources {
         let mut values = source.values.clone();
-        for (_, owned) in own.iter().enumerate().filter(|(index, owned)| keep != Some(*index) && owned.file == source.path) {
+        for (_, owned) in own.iter().enumerate().filter(|(index, owned)| keep != Some(*index) && owned.file == source.place.file) {
             match &owned.before {
                 Some(before) => set_at(&mut values, &owned.path, before.clone()),
                 None => remove_at(&mut values, &owned.path),
@@ -737,12 +727,8 @@ fn remove_at(values: &mut Value, path: &[String]) {
     }
 }
 
-fn owned_spot(subject: &Subject<'_>, owned: &Owned) -> Spot {
-    if owned.file == subject.release.overrides {
-        Spot { file: owned.file.clone(), document: subject.document.clone(), key: format!("spec.values.{}", dotted(&owned.path)) }
-    } else {
-        Spot { file: owned.file.clone(), document: None, key: dotted(&owned.path) }
-    }
+fn source_place<'r>(release: &'r Release, file: &str) -> &'r Place {
+    release.sources.iter().rev().map(|source| &source.place).find(|place| place.file == file).unwrap_or(&release.overrides)
 }
 
 fn id_value(field: &str, posture: &Posture) -> Option<i64> {
@@ -1324,22 +1310,6 @@ async fn probe(renderer: &mut Renderer<'_>, values: &Value, baseline: &Rendered,
     }
 }
 
-async fn persistence_probe(renderer: &mut Renderer<'_>, values: &Value, baseline: &Rendered, defaults: &Value) -> bool {
-    if !defaults.get(PERSISTENCE).is_some_and(Value::is_object) {
-        return false;
-    }
-    let path = [PERSISTENCE.to_string(), PROBE_VOLUME.to_string(), "type".to_string()];
-    let mut probed = values.clone();
-    set_at(&mut probed, &path, json!(EMPTY_DIR));
-    let Some(Ok(rendered)) = renderer.probe(&probed).await else {
-        return false;
-    };
-    let mount = format!("/{PROBE_VOLUME}");
-    rendered.workloads.iter().any(|workload| {
-        baseline.workload(&workload.key()).is_some() && workload.containers().iter().any(|container| posture::posture(&workload.pod, container.spec).mounts.contains(&mount))
-    })
-}
-
 fn check_value(check: Check, posture: &Posture) -> String {
     match check {
         Check::Seccomp => format!("{:?}", posture.seccomp),
@@ -1519,33 +1489,31 @@ fn effect(baseline: &Rendered, probed: &Rendered) -> Effect {
     effect
 }
 
+fn place<'r>(release: &'r Release, path: &[String]) -> &'r Place {
+    (1..=path.len()).rev().find_map(|depth| release.defining(&pointer(&path[..depth]))).unwrap_or_else(|| release.fallback())
+}
+
 fn spot(subject: &Subject<'_>, path: &[String]) -> Spot {
-    let release = subject.release;
-    let file = (1..=path.len()).rev().find_map(|depth| release.defining(&pointer(&path[..depth]))).unwrap_or(&release.fallback).to_string();
-    if file == release.overrides {
-        Spot { file, document: subject.document.clone(), key: format!("spec.values.{}", dotted(path)) }
-    } else {
-        Spot { file, document: None, key: dotted(path) }
-    }
+    Spot::at(place(&subject.deployed.release, path), subject.files, path)
 }
 
-fn document_node<'n>(documents: &'n [Node], release: &Release, overrides: bool) -> Option<&'n Node> {
-    if !overrides {
-        return documents.first();
-    }
-    documents.iter().find(|document| {
-        document.get("kind").and_then(Node::text) == Some("HelmRelease") && document.get("metadata").and_then(|metadata| metadata.get("name")).and_then(Node::text) == Some(release.owner.name.as_str())
-    })
+fn named(document: &Node, object: &str) -> bool {
+    let text = |key: &str| document.at(key).and_then(Node::text).unwrap_or_default();
+    format!("{}/{}", text("kind"), text("metadata.name")) == object
 }
 
-fn shared(files: &Files, release: &Release, spot: &Spot) -> bool {
-    let Some(documents) = files.get(&spot.file).and_then(|text| parse_documents(text).ok()) else {
+fn shared(files: &Files, place: &Place, key: &str) -> bool {
+    let Some(documents) = files.get(&place.file).and_then(|text| parse_documents(text).ok()) else {
         return false;
     };
-    document_node(&documents, release, spot.file == release.overrides).is_some_and(|node| node.shared_along(&spot.key))
+    let document = match &place.object {
+        Some(object) => documents.iter().find(|document| named(document, object)),
+        None => documents.first(),
+    };
+    document.is_some_and(|document| document.shared_along(key))
 }
 
-fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], persistence: Option<Spot>, baseline: &Rendered, ids: &BTreeMap<Slot, Ids>) -> Vec<AllowedKey> {
+fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], baseline: &Rendered, ids: &BTreeMap<Slot, Ids>) -> Vec<AllowedKey> {
     let touches = |effect: &Effect| subject.scope.is_none_or(|scope| effect.workloads.contains(scope));
     let mut scoped = Vec::new();
     for probed in probes {
@@ -1583,9 +1551,6 @@ fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], persistence: Option<Sp
             allowed.insert(AllowedKey { file: probed.spot.file.clone(), document: probed.spot.document.clone(), key: probed.spot.key.clone(), scope: *scope, run_as_id });
         }
     }
-    if let Some(spot) = persistence {
-        allowed.insert(AllowedKey { file: spot.file, document: spot.document, key: spot.key, scope: KeyScope::Persistence, run_as_id: None });
-    }
     allowed.into_iter().collect()
 }
 
@@ -1595,17 +1560,12 @@ struct Context<'a> {
     probes: &'a [Probed],
     baseline: &'a Rendered,
     merged: &'a Value,
-    persistence: bool,
     corrected: &'a BTreeMap<(String, String), String>,
 }
 
 impl Context<'_> {
     fn in_scope(&self, slot: &Slot) -> bool {
         self.subject.scope.is_none_or(|scope| scope == slot.0)
-    }
-
-    fn tmp_by_values(&self) -> bool {
-        self.persistence && self.merged.pointer(&pointer(&[PERSISTENCE, TMP_VOLUME])).is_none()
     }
 
     fn usable(&self, probed: &Probed, check: Check, uncovered: &BTreeSet<Slot>) -> Option<BTreeSet<Slot>> {
@@ -1622,7 +1582,7 @@ impl Context<'_> {
             return None;
         }
         let needs_tmp = changed.iter().any(|slot| self.plan.tmp.contains(slot) && !effect.tmp_mounts.contains(slot));
-        if check == Check::ReadOnlyRoot && needs_tmp && !self.tmp_by_values() {
+        if check == Check::ReadOnlyRoot && needs_tmp {
             return None;
         }
         changed.iter().any(|slot| uncovered.contains(slot)).then_some(changed)
@@ -1665,15 +1625,7 @@ impl Context<'_> {
             Check::Seccomp => step.push(self.change(at(&["seccompProfile", "type"]), RUNTIME_DEFAULT.into(), check)),
             Check::RunAsNonRoot => step.push(self.change(at(&["runAsNonRoot"]), "true".into(), check)),
             Check::PrivilegeEscalation => step.push(self.change(at(&["allowPrivilegeEscalation"]), "false".into(), check)),
-            Check::ReadOnlyRoot => {
-                step.push(self.change(at(&["readOnlyRootFilesystem"]), "true".into(), check));
-                let tmp_mounts = probed.effect.as_ref().map(|effect| &effect.tmp_mounts);
-                let needs_tmp = changed.iter().any(|slot| self.plan.tmp.contains(slot) && !tmp_mounts.is_some_and(|mounts| mounts.contains(slot)));
-                if needs_tmp {
-                    let tmp = spot(self.subject, &[PERSISTENCE.to_string(), TMP_VOLUME.to_string(), "type".to_string()]);
-                    step.push(self.change(tmp, EMPTY_DIR.into(), check));
-                }
-            }
+            Check::ReadOnlyRoot => step.push(self.change(at(&["readOnlyRootFilesystem"]), "true".into(), check)),
             Check::Capabilities => {
                 step.push(self.change(at(&["capabilities", "drop"]), "[ALL]".into(), check));
                 let needed: BTreeSet<String> = changed.iter().filter_map(|slot| self.plan.add_back.get(slot)).flatten().cloned().collect();
@@ -1709,10 +1661,13 @@ impl Context<'_> {
                     None => format!("no values key of the chart sets {} for {key}", names.join(", ")),
                 }
             };
-            if let Patching::Refused(reason) = &self.subject.patching {
-                uncovered.extend(containers.iter().map(|(container, checks)| format!("{} and {reason}", describe(container, checks))));
-                continue;
-            }
+            let place = match &self.subject.deployed.patching {
+                Patching::Allowed(place) => place,
+                Patching::Refused(reason) => {
+                    uncovered.extend(containers.iter().map(|(container, checks)| format!("{} and {reason}", describe(container, checks))));
+                    continue;
+                }
+            };
             let Some(workload) = self.baseline.workload(&key) else {
                 continue;
             };
@@ -1720,9 +1675,9 @@ impl Context<'_> {
                 Ok(values) => {
                     for value in values {
                         bundle.changes.push(ValueChange {
-                            file: self.subject.release.overrides.clone(),
-                            document: self.subject.document.clone(),
-                            key: POST_RENDERERS.into(),
+                            file: place.file.clone(),
+                            document: place.selector(self.subject.files),
+                            key: place.root.clone(),
                             value,
                             reason: format!("{key} has no values key for these settings"),
                         });
@@ -1864,11 +1819,11 @@ async fn verify(renderer: &Renderer<'_>, context: &Context<'_>, bundle: &Bundle)
             Err(error) => return Err(vec![format!("{} cannot be written in {}: {error:#}", change.key, change.file)]),
         }
     }
-    let Some(loaded) = (subject.reload)(&files) else {
-        return Err(vec!["the changed HelmRelease values could not be read".into()]);
+    let Some(changed) = subject.deployed.read(&files) else {
+        return Err(vec!["the changed values could not be read".into()]);
     };
-    let added: Vec<Value> = bundle.changes.iter().filter(|change| change.key == POST_RENDERERS).filter_map(|change| serde_saphyr::from_str::<Value>(&change.value).ok()).collect();
-    let after = match renderer.rendered(&loaded.values, &added).await {
+    let added: Vec<Value> = bundle.changes.iter().filter(|change| is_patch(change)).filter_map(|change| serde_saphyr::from_str::<Value>(&change.value).ok()).collect();
+    let after = match renderer.rendered(&changed.merged(), &added).await {
         Ok(after) => after,
         Err(error) => return Err(vec![format!("the chart could not be rendered with the proposed values: {error:#}")]),
     };
@@ -1952,6 +1907,10 @@ pub fn rewrite_patch(value: &str, edit: impl FnOnce(&mut Map<String, Value>) -> 
     (value.chars().count() <= PATCH_LIMIT && !text.contains('\'')).then_some(value)
 }
 
+pub fn is_patch(change: &ValueChange) -> bool {
+    describe_patch(&change.value).is_some()
+}
+
 pub fn describe_patch(value: &str) -> Option<(String, String, Vec<String>)> {
     let renderer: Value = serde_saphyr::from_str(value).ok()?;
     let patch = renderer.pointer("/kustomize/patches/0")?;
@@ -2007,7 +1966,7 @@ mod tests {
     use crate::api::RemediationOption;
     use crate::modules::analysts::prompt;
     use crate::modules::forges::{Merged, MergedFile};
-    use crate::modules::platforms::flux::flux_release;
+    use crate::modules::platforms::flux;
 
     type Template = dyn Fn(&Value) -> Result<Vec<Value>> + Send + Sync;
 
@@ -2160,17 +2119,16 @@ mod tests {
     }
 
     async fn set_up(chart: &Fake, files: &Files, name: &str, setup: Setup<'_>) -> Audit {
-        let live = live(name);
-        let release = flux_release(files, None, &live).expect("the release resolves").release;
-        let reload = |files: &Files| flux_release(files, None, &live).map(|found| Loaded { values: found.release.merged(), renderers: Vec::new() });
+        let mut deployed = flux::deployed(files, None, live(name)).expect("the release resolves");
+        deployed.patching = setup.patching.clone();
+        examine(chart, files, &deployed, setup).await
+    }
+
+    async fn examine(chart: &Fake, files: &Files, deployed: &Deployed, setup: Setup<'_>) -> Audit {
         let addresses = vec!["api-address".to_string()];
         let subject = Subject {
             files,
-            release: &release,
-            document: None,
-            reload: &reload,
-            live_renderers: Some(&[]),
-            patching: setup.patching,
+            deployed,
             evidence: setup.evidence,
             api_addresses: Some(&addresses),
             scope: None,
@@ -2262,9 +2220,8 @@ mod tests {
     }
 
     fn app_template() -> Fake {
-        let defaults = json!({"defaultPodOptions": {"securityContext": {}}, "controllers": {}, "persistence": {}});
+        let defaults = json!({"defaultPodOptions": {"securityContext": {}}, "controllers": {}});
         let template = |values: &Value| -> Result<Vec<Value>> {
-            let volumes: Vec<&String> = values["persistence"].as_object().into_iter().flatten().filter(|(_, volume)| volume["type"] == "emptyDir").map(|(name, _)| name).collect();
             let mut documents = Vec::new();
             for (controller, spec) in values["controllers"].as_object().into_iter().flatten() {
                 let mut context = values["defaultPodOptions"]["securityContext"].clone();
@@ -2280,12 +2237,10 @@ mod tests {
                     .flatten()
                     .map(|(name, container)| {
                         let image = format!("{}:{}", container["image"]["repository"].as_str().unwrap_or_default(), container["image"]["tag"].as_str().unwrap_or_default());
-                        let mounts: Vec<Value> = volumes.iter().map(|volume| json!({"name": volume, "mountPath": format!("/{volume}")})).collect();
-                        json!({"name": name, "image": image, "securityContext": container["securityContext"], "volumeMounts": mounts, "resources": resources()})
+                        json!({"name": name, "image": image, "securityContext": container["securityContext"], "resources": resources()})
                     })
                     .collect();
-                let sources: Vec<Value> = volumes.iter().map(|volume| json!({"name": volume, "emptyDir": {}})).collect();
-                documents.push(workload("Deployment", &format!("tqm-{controller}"), json!({"securityContext": context, "containers": containers, "volumes": sources})));
+                documents.push(workload("Deployment", &format!("tqm-{controller}"), json!({"securityContext": context, "containers": containers})));
             }
             Ok(documents)
         };
@@ -2415,7 +2370,7 @@ mod tests {
             let only = CONTAINER_ONLY.iter().any(|only| field.starts_with(only));
             if only {
                 let error = prompt::check_change(&pod, &option).expect_err(field);
-                assert!(error.to_string().contains("is not a security context or persistence setting"), "{field}: {error}");
+                assert!(error.to_string().contains("is not a security context setting"), "{field}: {error}");
             }
             if !field.starts_with("runAs") || field == "runAsNonRoot" {
                 prompt::check_change(&container, &option).unwrap_or_else(|error| panic!("{field}: {error:#}"));
@@ -2493,7 +2448,7 @@ mod tests {
     }
 
     fn ids_of(found: &Audit) -> Vec<(String, Option<u32>)> {
-        found.allowed.iter().filter(|allowed| allowed.scope != KeyScope::Persistence).map(|allowed| (allowed.key.clone(), allowed.run_as_id)).collect()
+        found.allowed.iter().map(|allowed| (allowed.key.clone(), allowed.run_as_id)).collect()
     }
 
     #[tokio::test]
@@ -2706,7 +2661,7 @@ mod tests {
         let before = "    operator:\n      replicaCount: 1\n";
         let after = "    operator:\n      replicaCount: 1\n      containerSecurityContext:\n        runAsGroup: 65532\n        allowPrivilegeEscalation: false\n        capabilities:\n          drop:\n            - ALL\n        seccompProfile:\n          type: RuntimeDefault\n";
         let files = release_file("toolhive-operator", after);
-        let release = flux_release(&files, None, &live("toolhive-operator")).expect("the release resolves").release;
+        let release = flux::deployed(&files, None, live("toolhive-operator")).expect("the release resolves").release;
         let merged = Merged { number: 5076, merged_at: "2026-12-15T00:34:16+00:00".into(), files: vec![MergedFile { path: RELEASE_FILE.into(), before: Some(release_file("toolhive-operator", before)[RELEASE_FILE].clone()), after: Some(files[RELEASE_FILE].clone()) }] };
         let owned = super::super::provenance::owned(&release, &[merged]);
         assert_eq!(owned.len(), 4, "{owned:?}");
@@ -2858,7 +2813,6 @@ mod tests {
         }
         assert!(content.contains("<<: *controller"), "{content}");
         assert!(allowed(&found).contains(&("spec.values.defaultPodOptions.securityContext".into(), KeyScope::PodSecurityContext)), "{:?}", found.allowed);
-        assert!(allowed(&found).contains(&("spec.values.persistence".into(), KeyScope::Persistence)), "{:?}", found.allowed);
     }
 
     #[tokio::test]
@@ -2903,11 +2857,12 @@ mod tests {
         let app = ContainerEvidence { capabilities: ["NET_BIND_SERVICE".to_string()].into(), writes: ["/tmp/cache/data".to_string()].into(), ..profile() };
         let runtime = evidence(vec![("Deployment/plain", "app", app)]);
         let files = release_file("plain", "    image:\n      tag: '2'\n");
-        let found = run(&plain(false), &files, "plain", &runtime, Patching::Allowed).await;
+        let renderers = Place { file: RELEASE_FILE.into(), object: Some("HelmRelease/plain".into()), root: "spec.postRenderers[+]".into() };
+        let found = run(&plain(false), &files, "plain", &runtime, Patching::Allowed(renderers)).await;
         assert!(!found.changes.is_empty() && found.changes.len() <= 2, "{:?} {:?}", found.changes, found.concerns);
         let mut settings = Vec::new();
         for change in &found.changes {
-            assert_eq!((change.file.as_str(), change.key.as_str()), (RELEASE_FILE, POST_RENDERERS));
+            assert_eq!((change.file.as_str(), change.key.as_str()), (RELEASE_FILE, "spec.postRenderers[+]"));
             assert!(change.value.chars().count() <= PATCH_LIMIT, "{}", change.value);
             let (kind, name, described) = describe_patch(&change.value).expect("the patch is described");
             assert_eq!((kind.as_str(), name.as_str()), ("Deployment", "plain"));
@@ -2927,7 +2882,7 @@ mod tests {
         }
         assert_eq!(found.fixed.len(), 5, "{:?}", found.fixed);
         assert!(found.concerns.iter().any(|concern| concern.contains("app in Deployment/plain sets no runAsUser")), "{:?}", found.concerns);
-        let written = yamledit::set(&files[RELEASE_FILE], None, POST_RENDERERS, &change.value).expect("the post-renderer is written");
+        let written = yamledit::set(&files[RELEASE_FILE], None, &change.key, &change.value).expect("the post-renderer is written");
         let document: Value = serde_saphyr::from_str(&written).expect("the file stays YAML");
         assert_eq!(document.pointer("/spec/values/image/tag"), Some(&json!("2")));
         let patch = document.pointer("/spec/postRenderers/0/kustomize/patches/0/patch").and_then(Value::as_str).expect("the patch is a string");
@@ -2937,6 +2892,50 @@ mod tests {
         assert_eq!(title, "Harden the Helm values of plain");
         assert!(body.contains("- Patch Deployment `plain` with a post-renderer that sets"), "{body}");
         assert!(!body.contains("postRenderers"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_container_that_writes_to_tmp_gets_its_volume_with_the_read_only_root() {
+        let writing = ContainerEvidence { writes: ["/tmp/upload".to_string()].into(), ..profile() };
+        let runtime = evidence(vec![("Deployment/single", "app", writing)]);
+        let files = release_file("single", "    replicas: 1\n");
+        let renderers = Place { file: RELEASE_FILE.into(), object: Some("HelmRelease/single".into()), root: "spec.postRenderers[+]".into() };
+        let expected = vec!["readOnlyRootFilesystem to true for app".to_string(), "an emptyDir on /tmp for app".to_string()];
+        for (patching, settings, reason) in [(Patching::Allowed(renderers), expected, None), (Patching::Refused("patches are off".into()), Vec::new(), Some("and patches are off"))] {
+            let found = run(&single(json!({})), &files, "single", &runtime, patching).await;
+            assert!(changes(&found).contains(&("spec.values.securityContext.allowPrivilegeEscalation".into(), "false".into())), "{:?}", found.changes);
+            assert!(found.changes.iter().all(|change| !change.key.ends_with("readOnlyRootFilesystem")), "{:?}", found.changes);
+            assert_eq!(found.changes.iter().filter_map(|change| describe_patch(&change.value)).flat_map(|(_, _, settings)| settings).collect::<Vec<_>>(), settings, "{:?}", found.changes);
+            assert_eq!(found.concerns.iter().any(|concern| reason.is_some_and(|reason| concern.ends_with(reason))), reason.is_some(), "{:?}", found.concerns);
+            assert!(found.concerns.iter().all(|concern| !concern.contains("did not set")), "{:?}", found.concerns);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_application_is_hardened_in_the_values_that_win() {
+        let manifest = |inline: &str| format!("apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: web\n  namespace: shop\nspec:\n  sources:\n    - repoURL: registry.example.com/charts\n      chart: generic\n      targetRevision: 1.0.0\n      helm:\n        valueFiles:\n          - $values/values.yaml\n{inline}    - repoURL: https://example.com/example/gitops\n      ref: values\n");
+        let inline = "        valuesObject:\n          replicas: 2\n";
+        let beside = format!("kind: AppProject\nmetadata:\n  name: shop\n---\n{}", manifest(inline));
+        let repository = crate::api::RepositorySpec { owner: "example".into(), name: "gitops".into(), ..crate::api::RepositorySpec::default() };
+        let cases = [(manifest(""), ("values.yaml", None, "")), (manifest(inline), ("web.yaml", None, "spec.sources[0].helm.valuesObject.")), (beside, ("web.yaml", Some("Application/web"), "spec.sources[0].helm.valuesObject."))];
+        for (content, (file, document, root)) in cases {
+            let files = Files::from([("values.yaml".to_string(), "replicas: 1\n".to_string()), ("web.yaml".to_string(), content.clone())]);
+            let deployed = crate::modules::platforms::named(None, &repository, &files, "shop", "web").await.expect("the application is read").expect("the application is in the repository");
+            let runtime = evidence(vec![("Deployment/single", "app", profile()), ("Deployment/plain", "app", profile())]);
+            let users = Users::default();
+            let setup = || Setup { evidence: &runtime, patching: deployed.patching.clone(), seccomp_default: false, images: &users, owned: &[] };
+            let found = examine(&single(json!({})), &files, &deployed, setup()).await;
+            let expected = BTreeSet::from(
+                [("allowPrivilegeEscalation", "false"), ("capabilities.drop", "[ALL]"), ("readOnlyRootFilesystem", "true"), ("seccompProfile.type", "RuntimeDefault")]
+                    .map(|(field, value)| (format!("{root}securityContext.{field}"), value.to_string())),
+            );
+            assert_eq!(changes(&found), expected, "{content}");
+            assert!(found.changes.iter().all(|change| (change.file.as_str(), change.document.as_deref()) == (file, document)), "{content}: {:?}", found.changes);
+            assert_eq!(found.fixed.len(), 4, "{content}: {:?}", found.fixed);
+            let without_key = examine(&plain(false), &files, &deployed, setup()).await;
+            assert!(without_key.changes.is_empty(), "{content}: {:?}", without_key.changes);
+            assert!(without_key.concerns.iter().any(|concern| concern.ends_with("and Argo CD runs no post-renderers")), "{content}: {:?}", without_key.concerns);
+        }
     }
 
     #[tokio::test]

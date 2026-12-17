@@ -128,7 +128,6 @@ pub enum KeyScope {
     PodSecurityContext,
     CommonSecurityContext,
     PodField,
-    Persistence,
     NetworkPolicy,
 }
 
