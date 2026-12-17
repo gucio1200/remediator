@@ -70,7 +70,9 @@ spec:
     timeoutSeconds: 300
     readySeconds: 30
     maxConcurrent: 1
-    cephfsCloneLimitGi: 10
+    copyLimitGi: 10
+    storageClassCopyLimitsGi:
+      block: 50
   limits:
     maxOpenPullRequests: 3
     evaluationIntervalHours: 24

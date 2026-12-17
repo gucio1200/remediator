@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,6 +28,8 @@ use crate::research::exposure;
 use crate::tools::image::ImageRef;
 use crate::tools::sanitize::Hosts;
 use crate::tools::scan::{self, Database, Report, Scanner, Unavailable};
+use crate::tools::trial::copies::Refusals;
+use crate::tools::trial::seal::Seal;
 
 #[derive(Debug)]
 pub struct Error(pub anyhow::Error);
@@ -59,6 +62,8 @@ pub struct Settings {
     pub controllers: Vec<String>,
     pub build: Option<String>,
     pub volume_copies: bool,
+    pub trial_policies: bool,
+    pub seal: Option<Seal>,
 }
 
 const MIN_RESYNC_SECONDS: u64 = 60;
@@ -86,6 +91,10 @@ impl Settings {
                 .ok_or_else(|| anyhow!("METRICS_PORT must be a port from 1 to 65535, not {value:?}"))?,
             None => 8080,
         };
+        let enabled = |name: &str| var(name).is_some_and(|value| value == "true");
+        let trial_policies = enabled("TRIAL_NETWORK_POLICY");
+        let address = var("TRIAL_PEER_ADDRESS").and_then(|address| address.parse().ok()).filter(|_| trial_policies);
+        let seal = var("BUILD").zip(address).map(|(image, address)| Seal { image, peer: SocketAddr::new(address, metrics_port) });
         Ok(Settings {
             namespace: var("POD_NAMESPACE").unwrap_or_else(|| "remediator".into()),
             policy: var("POLICY").unwrap_or_else(|| "default".into()),
@@ -100,7 +109,9 @@ impl Settings {
                 .map(|value| value.split(',').map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect())
                 .unwrap_or_default(),
             build: var("BUILD"),
-            volume_copies: var("TRIAL_VOLUME_COPIES").is_some_and(|value| value == "true"),
+            volume_copies: enabled("TRIAL_VOLUME_COPIES") && (seal.is_some() || !trial_policies),
+            trial_policies,
+            seal,
         })
     }
 
@@ -153,6 +164,7 @@ pub struct Context {
     pub recorder: Recorder,
     pub metrics: Arc<Metrics>,
     pub started: DateTime<Utc>,
+    pub refusals: Refusals,
     forge: Mutex<Option<(String, Arc<dyn Forge>)>>,
     snapshot: Mutex<Option<(String, Arc<Snapshot>)>>,
     scans: Mutex<HashMap<String, (Instant, Arc<Report>)>>,
@@ -171,6 +183,7 @@ impl Context {
             recorder,
             metrics,
             started: Utc::now(),
+            refusals: Refusals::default(),
             forge: Mutex::new(None),
             snapshot: Mutex::new(None),
             scans: Mutex::new(HashMap::new()),
@@ -448,6 +461,8 @@ exit 1"#;
             controllers: Vec::new(),
             build: None,
             volume_copies: false,
+            trial_policies: false,
+            seal: None,
         };
         let client = Client::try_from(kube::Config::new("http://127.0.0.1:9".parse().unwrap())).unwrap();
         let hosts = Mutex::new(Some((Instant::now() + HOSTS_REFRESH, Arc::default())));
@@ -555,10 +570,9 @@ exit 1"#;
         let defaults = settings(&[]).unwrap();
         assert_eq!(defaults.metrics_port, 8080);
         assert_eq!(defaults.resync, Duration::from_secs(900));
-        assert_eq!((defaults.build, defaults.volume_copies), (None, false));
+        assert_eq!((defaults.build, defaults.volume_copies, defaults.trial_policies, defaults.seal), (None, false, false, None));
         assert_eq!(defaults.kustomize, PathBuf::from("kustomize"));
-        let set = settings(&[("METRICS_PORT", " 9090 "), ("RESYNC_SECONDS", "60"), ("BUILD", "ghcr.io/example/remediator:abc1234"), ("TRIAL_VOLUME_COPIES", "true"), ("KUSTOMIZE_PATH", "/opt/kustomize")]).unwrap();
-        assert!(set.volume_copies);
+        let set = settings(&[("METRICS_PORT", " 9090 "), ("RESYNC_SECONDS", "60"), ("BUILD", "ghcr.io/example/remediator:abc1234"), ("KUSTOMIZE_PATH", "/opt/kustomize")]).unwrap();
         assert_eq!(set.kustomize, PathBuf::from("/opt/kustomize"));
         assert_eq!(set.metrics_port, 9090);
         assert_eq!(set.resync, Duration::from_secs(60));
@@ -570,6 +584,25 @@ exit 1"#;
         for seconds in ["0", "59", "1.5", "soon"] {
             let error = settings(&[("RESYNC_SECONDS", seconds)]).unwrap_err();
             assert!(error.to_string().starts_with("RESYNC_SECONDS must be a whole number of seconds, at least 60"), "{error}");
+        }
+    }
+
+    #[test]
+    fn volumes_are_copied_only_where_trial_pods_can_prove_that_they_are_cut_off() {
+        let build = ("BUILD", "ghcr.io/example/remediator:abc1234");
+        let (copies, policy, peer) = (("TRIAL_VOLUME_COPIES", "true"), ("TRIAL_NETWORK_POLICY", "true"), ("TRIAL_PEER_ADDRESS", "fd00::7"));
+        let cases = [
+            (vec![copies, build], true, false),
+            (vec![copies, build, peer], true, false),
+            (vec![copies, build, policy], false, false),
+            (vec![copies, policy, peer], false, false),
+            (vec![policy, build, peer], false, true),
+            (vec![copies, policy, build, peer], true, true),
+        ];
+        for (pairs, copied, sealed) in cases {
+            let set = settings(&pairs).unwrap();
+            assert_eq!((set.volume_copies, set.seal.is_some()), (copied, sealed), "{pairs:?}");
+            assert!(set.seal.is_none_or(|seal| seal.image == build.1 && seal.peer.to_string() == "[fd00::7]:8080"), "{pairs:?}");
         }
     }
 

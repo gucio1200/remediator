@@ -81,6 +81,16 @@ spec:
             - name: TRIAL_VOLUME_COPIES
               value: "true"
             {{- end }}
+            {{- if include "remediator.trialPolicies" . }}
+            - name: TRIAL_NETWORK_POLICY
+              value: "true"
+            {{- if .Values.trials.networkPolicy.enforced }}
+            - name: TRIAL_PEER_ADDRESS
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            {{- end }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use k8s_openapi::api::core::v1::{
-    Container, EphemeralVolumeSource, PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeClaimTemplate, Pod, PodSpec, TypedLocalObjectReference, Volume,
-    VolumeResourceRequirements,
+    Container, EphemeralVolumeSource, PersistentVolume, PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeClaimTemplate, Pod, PodSpec, TypedLocalObjectReference,
+    Volume, VolumeResourceRequirements,
 };
+use k8s_openapi::api::storage::v1::StorageClass;
 use kube::ResourceExt;
 use serde_json::Value;
 
@@ -12,18 +13,17 @@ use crate::api::{TrialVolume, UntestedChange, VolumeData, WorkloadRef};
 use crate::tools::posture::{DEFAULT_CAPABILITIES, normalize_capability};
 use crate::tools::quantity;
 
-const PROVISIONERS: [&str; 2] = ["volume.kubernetes.io/storage-provisioner", "volume.beta.kubernetes.io/storage-provisioner"];
-const RBD: &str = "rbd.csi.ceph.com";
-const CEPHFS: &str = "cephfs.csi.ceph.com";
+pub const PROVISIONERS: [&str; 2] = ["volume.kubernetes.io/storage-provisioner", "volume.beta.kubernetes.io/storage-provisioner"];
 const CLAIM: &str = "PersistentVolumeClaim";
 const STORAGE: &str = "storage";
+pub const DELETE: &str = "Delete";
 const GIB: f64 = 1_073_741_824.0;
 const TRANSIENT: [&str; 7] = ["configMap", "secret", "projected", "downwardAPI", "emptyDir", "image", "ephemeral"];
 const READ_ONLY: &str = "read-only file system";
 const ALL: &str = "ALL";
 const DATA_CAPABILITIES: [&str; 3] = ["CHOWN", "DAC_OVERRIDE", "FOWNER"];
 const UNCOVERED: &str = "no trial copied it";
-const COPIES_OFF: &str = "trials may not copy volumes in this cluster";
+pub const COPIES_OFF: &str = "trials may not copy volumes in this cluster";
 const NFS_READ_ONLY: &str = "a trial mounts NFS read-only";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,11 +56,9 @@ fn backing(volume: &Volume) -> Option<Persistent> {
 pub fn persistent(spec: &PodSpec, workload: &WorkloadRef) -> BTreeMap<String, Persistent> {
     let declared: BTreeSet<&str> = spec.volumes.iter().flatten().map(|volume| volume.name.as_str()).collect();
     let mut found: BTreeMap<String, Persistent> = spec.volumes.iter().flatten().filter_map(|volume| Some((volume.name.clone(), backing(volume)?))).collect();
-    if workload.kind == "StatefulSet" {
-        for mount in containers(spec).flat_map(|container| container.volume_mounts.iter().flatten()).filter(|mount| !declared.contains(mount.name.as_str())) {
-            let claim = format!("{}-{}-0", mount.name, workload.name);
-            found.insert(mount.name.clone(), Persistent { backing: Backing::Claim(claim), read_only: false });
-        }
+    for mount in containers(spec).flat_map(|container| container.volume_mounts.iter().flatten()).filter(|mount| !declared.contains(mount.name.as_str())) {
+        let claim = format!("{}-{}-0", mount.name, workload.name);
+        found.insert(mount.name.clone(), Persistent { backing: Backing::Claim(claim), read_only: false });
     }
     found
 }
@@ -81,14 +79,23 @@ pub enum Plan {
     Skip(TrialVolume),
 }
 
-pub fn plan(spec: &PodSpec, workload: &WorkloadRef, copies: bool) -> BTreeMap<String, Plan> {
+impl Plan {
+    pub fn claim(&self) -> Option<&str> {
+        match self {
+            Plan::Copy(claim) => Some(claim),
+            Plan::Mount(_) | Plan::Skip(_) => None,
+        }
+    }
+}
+
+pub fn plan(spec: &PodSpec, workload: &WorkloadRef, denied: Option<&str>) -> BTreeMap<String, Plan> {
     let persistent = persistent(spec, workload);
     let written: BTreeSet<String> = containers(spec).flat_map(|container| written(container, &persistent)).collect();
     let mut plans = BTreeMap::new();
     for (name, volume) in persistent {
-        let skip = |claim: Option<String>, reason: String| Plan::Skip(TrialVolume { name: name.clone(), claim, data: VolumeData::Empty, reason: Some(reason) });
-        let plan = match volume.backing {
-            Backing::Nfs if copies => {
+        let skip = |claim: Option<String>, reason: &str| Plan::Skip(TrialVolume { name: name.clone(), claim, data: VolumeData::Empty, reason: Some(reason.to_string()) });
+        let plan = match (volume.backing, denied) {
+            (Backing::Nfs, None) => {
                 let Some(mut mounted) = spec.volumes.iter().flatten().find(|declared| declared.name == name).cloned() else {
                     continue;
                 };
@@ -98,56 +105,112 @@ pub fn plan(spec: &PodSpec, workload: &WorkloadRef, copies: bool) -> BTreeMap<St
                 Plan::Mount(Box::new(mounted))
             }
             _ if !written.contains(&name) => continue,
-            Backing::Claim(claim) if copies => Plan::Copy(claim),
-            Backing::Claim(claim) => skip(Some(claim), COPIES_OFF.into()),
-            Backing::Nfs => skip(None, COPIES_OFF.into()),
-            Backing::Other(kind) => skip(None, format!("a trial cannot copy {kind} volumes")),
+            (Backing::Claim(claim), None) => Plan::Copy(claim),
+            (Backing::Claim(claim), Some(reason)) => skip(Some(claim), reason),
+            (Backing::Nfs, Some(reason)) => skip(None, reason),
+            (Backing::Other(kind), _) => skip(None, &format!("a trial cannot copy {kind} volumes")),
         };
         plans.insert(name, plan);
     }
     plans
 }
 
-pub fn read_only(name: &str) -> TrialVolume {
-    TrialVolume { name: name.to_string(), claim: None, data: VolumeData::ReadOnly, reason: Some(NFS_READ_ONLY.into()) }
+pub fn mounts(plans: BTreeMap<String, Plan>, sources: &BTreeMap<String, Result<Source, String>>) -> (BTreeMap<String, Volume>, Vec<TrialVolume>) {
+    let (mut real, mut recorded) = (BTreeMap::new(), Vec::new());
+    for (name, plan) in plans {
+        let volume = match plan {
+            Plan::Skip(skipped) => skipped,
+            Plan::Mount(volume) => {
+                real.insert(name.clone(), *volume);
+                TrialVolume { name, claim: None, data: VolumeData::ReadOnly, reason: Some(NFS_READ_ONLY.into()) }
+            }
+            Plan::Copy(claim) => match sources.get(&claim) {
+                Some(Ok(source)) => {
+                    real.insert(name.clone(), source.copy(&name));
+                    TrialVolume { name, claim: Some(claim), data: VolumeData::Copy, reason: None }
+                }
+                refused => {
+                    let reason = refused.and_then(|source| source.as_ref().err()).cloned();
+                    TrialVolume { name, claim: Some(claim), data: VolumeData::Empty, reason }
+                }
+            },
+        };
+        recorded.push(volume);
+    }
+    (real, recorded)
 }
 
-pub fn copy(name: &str, claim: &PersistentVolumeClaim, cephfs_limit_gi: u32) -> Result<Volume, String> {
-    let source = claim.name_any();
+fn too_large(claim: &str, class: &str, (bytes, size): (f64, &str), limit_gi: u32, exceptions: &BTreeMap<String, u32>) -> Option<String> {
+    let own = exceptions.get(class);
+    let limit = own.copied().unwrap_or(limit_gi);
+    let claims = if own.is_some() { format!("claims of the storage class {class}") } else { "claims".to_string() };
+    match limit {
+        _ if bytes <= f64::from(limit) * GIB => None,
+        0 => Some(format!("trials copy no {claims}")),
+        _ => Some(format!("the claim {claim} has {size} and trials copy {claims} up to {limit}Gi")),
+    }
+}
+
+pub struct Source {
+    pub claim: String,
+    pub class: String,
+    pub driver: String,
+    copy: PersistentVolumeClaimSpec,
+}
+
+pub fn source(claim: &PersistentVolumeClaim, limit_gi: u32, exceptions: &BTreeMap<String, u32>) -> Result<Source, String> {
+    let name = claim.name_any();
     let status = claim.status.clone().unwrap_or_default();
     if status.phase.as_deref() != Some("Bound") || claim.metadata.deletion_timestamp.is_some() {
-        return Err(format!("the claim {source} is not bound"));
+        return Err(format!("the claim {name} is not bound"));
     }
     let spec = claim.spec.clone().unwrap_or_default();
-    if spec.storage_class_name.as_deref().unwrap_or_default().is_empty() {
-        return Err(format!("the claim {source} names no storage class"));
-    }
+    let Some(class) = spec.storage_class_name.filter(|class| !class.is_empty()) else {
+        return Err(format!("the claim {name} names no storage class"));
+    };
     let requested = spec.resources.and_then(|resources| resources.requests);
     let sizes = [requested, status.capacity].into_iter().flatten().filter_map(|sizes| sizes.get(STORAGE).cloned());
     let Some((bytes, size)) = sizes.filter_map(|size| Some((quantity::parse(&size.0)?, size))).max_by(|one, other| one.0.total_cmp(&other.0)) else {
-        return Err(format!("the size of the claim {source} is not known"));
+        return Err(format!("the size of the claim {name} is not known"));
     };
-    let Some(driver) = PROVISIONERS.iter().find_map(|key| claim.annotations().get(*key)) else {
-        return Err(format!("the claim {source} names no storage driver"));
-    };
-    let served_by = |kind: &str| driver == kind || driver.strip_suffix(kind).is_some_and(|prefix| prefix.ends_with('.'));
-    if served_by(CEPHFS) {
-        if bytes > f64::from(cephfs_limit_gi) * GIB {
-            return Err(format!("the claim {source} has {} and trials copy CephFS volumes up to {cephfs_limit_gi}Gi", size.0));
-        }
-    } else if !served_by(RBD) {
-        return Err(format!("the storage driver {driver} of the claim {source} is not known to clone volumes"));
+    if let Some(reason) = too_large(&name, &class, (bytes, &size.0), limit_gi, exceptions) {
+        return Err(reason);
     }
-    let spec = PersistentVolumeClaimSpec {
+    let Some(driver) = PROVISIONERS.iter().find_map(|key| claim.annotations().get(*key)).cloned() else {
+        return Err(format!("the claim {name} names no storage driver"));
+    };
+    let copy = PersistentVolumeClaimSpec {
         access_modes: spec.access_modes,
-        data_source: Some(TypedLocalObjectReference { api_group: None, kind: CLAIM.into(), name: source }),
+        data_source: Some(TypedLocalObjectReference { api_group: None, kind: CLAIM.into(), name: name.clone() }),
         resources: Some(VolumeResourceRequirements { requests: Some(BTreeMap::from([(STORAGE.to_string(), size)])), limits: None }),
-        storage_class_name: spec.storage_class_name,
+        storage_class_name: Some(class.clone()),
         volume_mode: spec.volume_mode,
         ..PersistentVolumeClaimSpec::default()
     };
-    let template = PersistentVolumeClaimTemplate { metadata: None, spec };
-    Ok(Volume { name: name.to_string(), ephemeral: Some(EphemeralVolumeSource { volume_claim_template: Some(template) }), ..Volume::default() })
+    Ok(Source { claim: name, class, driver, copy })
+}
+
+impl Source {
+    pub fn unfit(&self, class: &StorageClass) -> Option<String> {
+        let Source { claim, class: name, driver, .. } = self;
+        if class.provisioner != *driver {
+            return Some(format!("the storage class {name} belongs to {}, but {driver} made the claim {claim}", class.provisioner));
+        }
+        let kept = class.reclaim_policy.as_deref().is_some_and(|policy| policy != DELETE);
+        kept.then(|| format!("the storage class {name} keeps the volumes of deleted claims, so a copy would outlive its trial"))
+    }
+
+    pub fn diverted(&self, volumes: &[PersistentVolume]) -> Option<String> {
+        let Source { claim, class, .. } = self;
+        let unclaimed = |volume: &&PersistentVolume| volume.spec.as_ref().is_some_and(|spec| spec.claim_ref.is_none() && spec.storage_class_name.as_ref() == Some(class));
+        let volume = volumes.iter().find(unclaimed)?.name_any();
+        Some(format!("the cluster would give the unclaimed volume {volume} of the storage class {class} to a copy of the claim {claim}"))
+    }
+
+    pub fn copy(&self, name: &str) -> Volume {
+        let template = PersistentVolumeClaimTemplate { metadata: None, spec: self.copy.clone() };
+        Volume { name: name.to_string(), ephemeral: Some(EphemeralVolumeSource { volume_claim_template: Some(template) }), ..Volume::default() }
+    }
 }
 
 pub fn users(pod: Option<&Pod>) -> BTreeMap<String, i64> {
@@ -336,9 +399,9 @@ pub mod tests {
     #[test]
     fn written_claims_are_copied_and_nfs_is_mounted_read_only() {
         let pod = spec(&music_server());
-        assert_eq!(shown(&plan(&pod, &workload("Deployment"), true)), ["data: copy music-data", r#"media: mount {"path":"/music","readOnly":true,"server":"nas"}"#]);
+        assert_eq!(shown(&plan(&pod, &workload("Deployment"), None)), ["data: copy music-data", r#"media: mount {"path":"/music","readOnly":true,"server":"nas"}"#]);
         let off = "trials may not copy volumes in this cluster";
-        assert_eq!(shown(&plan(&pod, &workload("Deployment"), false)), [format!("data: skip music-data: {off}"), format!("media: skip -: {off}")]);
+        assert_eq!(shown(&plan(&pod, &workload("Deployment"), Some(off))), [format!("data: skip music-data: {off}"), format!("media: skip -: {off}")]);
 
         let mixed = spec(&json!({
             "initContainers": [{"name": "setup", "volumeMounts": [{"name": "shared", "mountPath": "/shared"}]}],
@@ -358,52 +421,97 @@ pub mod tests {
                 {"name": "work", "ephemeral": {"volumeClaimTemplate": {"spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}}}}
             ]
         }));
-        assert_eq!(shown(&plan(&mixed, &workload("StatefulSet"), true)), ["disk: skip -: a trial cannot copy iscsi volumes", "shared: copy shared", "state: copy state-music-0"]);
-        assert_eq!(shown(&plan(&mixed, &workload("Deployment"), true)), ["disk: skip -: a trial cannot copy iscsi volumes", "shared: copy shared"]);
+        for kind in ["StatefulSet", "Database"] {
+            assert_eq!(shown(&plan(&mixed, &workload(kind), None)), ["disk: skip -: a trial cannot copy iscsi volumes", "shared: copy shared", "state: copy state-music-0"]);
+        }
+    }
+
+    const DRIVER: &str = "block.csi.example.com";
+
+    fn found(claim: &PersistentVolumeClaim) -> Result<Source, String> {
+        source(claim, 10, &BTreeMap::new())
     }
 
     #[test]
-    fn only_storage_that_clones_is_copied_and_cephfs_up_to_the_limit() {
-        let copied = copy("data", &claim("music-data", "rook-ceph.rbd.csi.ceph.com", "10Gi"), 0).unwrap();
+    fn claims_are_copied_up_to_the_limit_of_their_storage_class() {
+        let cases = [
+            ("10Gi", 10, None, None),
+            ("11Gi", 10, None, Some("the claim web-data has 11Gi and trials copy claims up to 10Gi")),
+            ("11Gi", 10, Some(("block", 20)), None),
+            ("21Gi", 10, Some(("block", 20)), Some("the claim web-data has 21Gi and trials copy claims of the storage class block up to 20Gi")),
+            ("11Gi", 10, Some(("files", 20)), Some("the claim web-data has 11Gi and trials copy claims up to 10Gi")),
+            ("5Gi", 10, Some(("block", 0)), Some("trials copy no claims of the storage class block")),
+            ("5Gi", 0, Some(("block", 10)), None),
+            ("5Gi", 0, None, Some("trials copy no claims")),
+        ];
+        for (size, limit, exception, expected) in cases {
+            let exceptions = exception.into_iter().map(|(class, limit)| (class.to_string(), limit)).collect();
+            let found = source(&claim("web-data", DRIVER, size), limit, &exceptions);
+            assert_eq!(found.err().as_deref(), expected, "{size} with {limit} and {exception:?}");
+        }
+    }
+
+    #[test]
+    fn a_copy_asks_for_the_storage_of_its_claim() {
+        let copy = found(&claim("web-data", DRIVER, "10Gi")).unwrap().copy("data");
         let expected = json!({"name": "data", "ephemeral": {"volumeClaimTemplate": {"spec": {
             "accessModes": ["ReadWriteOnce"],
-            "dataSource": {"kind": "PersistentVolumeClaim", "name": "music-data"},
+            "dataSource": {"kind": "PersistentVolumeClaim", "name": "web-data"},
             "resources": {"requests": {"storage": "10Gi"}},
             "storageClassName": "block",
             "volumeMode": "Filesystem"
         }}}});
-        assert_eq!(serde_json::to_value(&copied).unwrap(), expected);
-        let refused = |claim: &PersistentVolumeClaim, limit| copy("data", claim, limit).unwrap_err();
-        let shared = claim("shared", "rook-ceph.cephfs.csi.ceph.com", "10Gi");
-        assert!(copy("data", &shared, 10).is_ok());
-        assert_eq!(refused(&shared, 9), "the claim shared has 10Gi and trials copy CephFS volumes up to 9Gi");
-        for driver in ["nfs.csi.k8s.io", "notrbd.csi.ceph.com", "rancher.io/local-path"] {
-            assert_eq!(refused(&claim("files", driver, "1Gi"), 10), format!("the storage driver {driver} of the claim files is not known to clone volumes"));
-        }
-        let mut pending = claim("music-data", "rbd.csi.ceph.com", "10Gi");
-        pending.status.as_mut().unwrap().phase = Some("Pending".into());
-        assert_eq!(refused(&pending, 10), "the claim music-data is not bound");
-        let size = |claim: &PersistentVolumeClaim| copy("data", claim, 10).unwrap().ephemeral.unwrap().volume_claim_template.unwrap().spec.resources.unwrap().requests.unwrap()["storage"].0.clone();
-        let mut growing = claim("music-data", "rbd.csi.ceph.com", "512Mi");
+        assert_eq!(serde_json::to_value(&copy).unwrap(), expected);
+        let size = |claim: &PersistentVolumeClaim| serde_json::to_value(found(claim).unwrap().copy("data")).unwrap()["ephemeral"]["volumeClaimTemplate"]["spec"]["resources"]["requests"]["storage"].clone();
+        let mut growing = claim("web-data", DRIVER, "512Mi");
         assert_eq!(size(&growing), "1Gi");
         growing.status.as_mut().unwrap().capacity = None;
         assert_eq!(size(&growing), "1Gi");
-        let mut bare = growing;
-        bare.spec.as_mut().unwrap().resources = None;
-        assert_eq!(refused(&bare, 10), "the size of the claim music-data is not known");
-        bare.spec = None;
-        assert_eq!(refused(&bare, 10), "the claim music-data names no storage class");
-        bare.metadata.annotations = None;
-        bare.spec = pending.spec;
-        assert_eq!(refused(&bare, 10), "the claim music-data names no storage driver");
+    }
+
+    #[test]
+    fn a_claim_that_does_not_say_how_to_copy_it_is_not_copied() {
+        let refused = |change: fn(&mut PersistentVolumeClaim)| {
+            let mut claim = claim("web-data", DRIVER, "10Gi");
+            change(&mut claim);
+            found(&claim).err().unwrap()
+        };
+        assert_eq!(refused(|claim| claim.status.as_mut().unwrap().phase = Some("Pending".into())), "the claim web-data is not bound");
+        assert_eq!(refused(|claim| claim.status = None), "the claim web-data is not bound");
+        assert_eq!(refused(|claim| claim.metadata.deletion_timestamp = serde_json::from_value(json!("2030-01-01T00:00:00Z")).unwrap()), "the claim web-data is not bound");
+        assert_eq!(refused(|claim| claim.spec.as_mut().unwrap().storage_class_name = Some(String::new())), "the claim web-data names no storage class");
+        assert_eq!(refused(|claim| claim.spec = None), "the claim web-data names no storage class");
+        assert_eq!(
+            refused(|claim| {
+                claim.spec.as_mut().unwrap().resources = None;
+                claim.status.as_mut().unwrap().capacity = None;
+            }),
+            "the size of the claim web-data is not known"
+        );
+        assert_eq!(refused(|claim| claim.metadata.annotations = None), "the claim web-data names no storage driver");
+    }
+
+    #[test]
+    fn a_storage_class_must_belong_to_the_driver_of_the_claim_and_make_and_delete_every_volume() {
+        let source = found(&claim("web-data", DRIVER, "10Gi")).unwrap();
+        let unfit = |provisioner: &str, policy: Option<&str>| source.unfit(&serde_json::from_value(json!({"metadata": {"name": "block"}, "provisioner": provisioner, "reclaimPolicy": policy})).unwrap());
+        assert_eq!((unfit(DRIVER, None), unfit(DRIVER, Some("Delete"))), (None, None));
+        assert_eq!(unfit(DRIVER, Some("Retain")).unwrap(), "the storage class block keeps the volumes of deleted claims, so a copy would outlive its trial");
+        assert_eq!(unfit("example.com/files", None).unwrap(), "the storage class block belongs to example.com/files, but block.csi.example.com made the claim web-data");
+        let volume = |name: &str, class: &str, claim: Value| serde_json::from_value(json!({"metadata": {"name": name}, "spec": {"storageClassName": class, "claimRef": claim}})).unwrap();
+        let others = [volume("pvc-1", "block", json!({"namespace": "shop", "name": "web-data"})), volume("pvc-2", "files", Value::Null)];
+        assert_eq!(source.diverted(&others), None);
+        let [claimed, other] = others;
+        let expected = "the cluster would give the unclaimed volume spare of the storage class block to a copy of the claim web-data";
+        assert_eq!(source.diverted(&[claimed, other, volume("spare", "block", Value::Null)]).unwrap(), expected);
     }
 
     #[test]
     fn copies_carry_the_trial_labels_and_read_only_volumes_lose_their_writes() {
         let pod = spec(&music_server());
         let real = BTreeMap::from([
-            ("data".to_string(), copy("data", &claim("music-data", "rbd.csi.ceph.com", "10Gi"), 10).unwrap()),
-            ("media".to_string(), match plan(&pod, &workload("Deployment"), true).remove("media") {
+            ("data".to_string(), found(&claim("music-data", DRIVER, "10Gi")).unwrap().copy("data")),
+            ("media".to_string(), match plan(&pod, &workload("Deployment"), None).remove("media") {
                 Some(Plan::Mount(volume)) => *volume,
                 _ => panic!("media is not mounted"),
             }),
@@ -420,7 +528,7 @@ pub mod tests {
             assert_eq!(*mounts, json!([{"name": "data", "mountPath": "/data"}, {"name": "media", "mountPath": "/media", "readOnly": true}, {"name": "tmp", "mountPath": "/tmp"}]));
         }
         let templated = spec(&json!({"containers": [{"name": "app", "volumeMounts": [{"name": "state", "mountPath": "/state"}]}]}));
-        let state = BTreeMap::from([("state".to_string(), copy("state", &claim("state-music-0", "rbd.csi.ceph.com", "10Gi"), 10).unwrap())]);
+        let state = BTreeMap::from([("state".to_string(), found(&claim("state-music-0", DRIVER, "10Gi")).unwrap().copy("state"))]);
         let tried = trial_pod(templated, "music-0a1b2c3d4e", Role::Control, "media", 420, &state).spec.unwrap();
         assert!(tried.volumes.unwrap()[0].ephemeral.is_some());
     }

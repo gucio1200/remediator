@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
-use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod, PodSpec, Volume};
+use k8s_openapi::api::core::v1::Pod;
 use kube::ResourceExt;
 use kube::api::{Api, DeleteParams, ListParams, LogParams, Patch, PatchParams, PostParams};
 use kube::runtime::controller::{Action, Config as ControllerConfig, Controller};
@@ -14,20 +14,29 @@ use kube::runtime::watcher;
 use serde_json::json;
 use tracing::warn;
 
-use crate::api::{LABEL_TRIAL, PodOutcome, Trial, TrialPhase, TrialPod, TrialPort, TrialStatus, TrialVolume, VolumeData};
+use self::data::Progress;
+use crate::api::{LABEL_TRIAL, PodOutcome, Trial, TrialPhase, TrialPod, TrialPort, TrialSpec, TrialStatus, TrialVolume, VolumeData};
 use crate::context::{Context, Error, now};
 use crate::flow;
 use crate::metrics::TrialLabels;
 use crate::modules::analysts::prompt;
 use crate::research::exposure;
 use crate::tools::process;
-use crate::tools::trial::volumes::{self, Exposure, Plan};
-use crate::tools::trial::{self, Clock, DEADLINE_MARGIN, Role};
+use crate::tools::trial::copies::{Copied, Refusal, Subject};
+use crate::tools::trial::network::Isolation;
+use crate::tools::trial::seal;
+use crate::tools::trial::volumes::{self, Exposure};
+use crate::tools::trial::{self, Clock, Role};
 use crate::tools::work;
+
+mod data;
+mod network;
 
 pub const FINALIZER: &str = "remediation.gucio1200.github.io/trial-pods";
 const POLL: Duration = Duration::from_secs(15);
 const SLOT_WAIT: Duration = Duration::from_secs(30);
+const CLEANUP_WAIT: Duration = Duration::from_secs(5);
+const CLEANUP_SECONDS: i64 = 600;
 const LOG_BYTES: i64 = 256 * 1024;
 const LOG_LINES: i64 = 2_000;
 const REASON_LIMIT: usize = 400;
@@ -60,16 +69,15 @@ async fn step(ctx: &Context, cached: &Trial) -> Result<Action> {
         return Ok(Action::await_change());
     };
     if trial.metadata.deletion_timestamp.is_some() {
-        remove_pods(ctx, &trial).await?;
+        if !cleaned(ctx, &trial).await? {
+            return Ok(Action::requeue(CLEANUP_WAIT));
+        }
         release(ctx, &trial).await?;
         return Ok(Action::await_change());
     }
     let status = trial.status.clone().unwrap_or_default();
     match status.phase {
-        phase if phase.settled() => {
-            remove_pods(ctx, &trial).await?;
-            Ok(Action::await_change())
-        }
+        phase if phase.settled() => Ok(if cleaned(ctx, &trial).await? { Action::await_change() } else { Action::requeue(CLEANUP_WAIT) }),
         TrialPhase::Pending => start(ctx, &trial, status).await,
         _ => watch(ctx, &trial, status).await,
     }
@@ -89,6 +97,14 @@ async fn start(ctx: &Context, trial: &Trial, mut status: TrialStatus) -> Result<
     if let Some(reason) = trial::untrialable(&control).or_else(|| trial::untrialable(&candidate)) {
         return conclude(ctx, trial, status, TrialPhase::Inconclusive, format!("the pod cannot be tried safely: {reason}"), 0).await;
     }
+    let left = remove_pods(ctx, trial).await?;
+    if let Some(pod) = left.iter().find(|pod| stuck(pod)) {
+        let reason = format!("the pod {} of an earlier start could not be removed", pod.name_any());
+        return conclude(ctx, trial, status, TrialPhase::Inconclusive, reason, 0).await;
+    }
+    if !left.is_empty() {
+        return Ok(Action::requeue(CLEANUP_WAIT));
+    }
     let policy = ctx.policy().await?;
     let running = ctx.api::<Trial>().list(&ListParams::default()).await.context("list the trials")?.items;
     let busy = running.iter().filter(|other| other.name_any() != name && other.status.as_ref().is_some_and(|status| status.phase == TrialPhase::Running)).count();
@@ -99,21 +115,36 @@ async fn start(ctx: &Context, trial: &Trial, mut status: TrialStatus) -> Result<
         }
         return Ok(Action::requeue(SLOT_WAIT));
     }
+    let isolation = if ctx.settings.trial_policies { network::isolation(ctx, trial).await? } else { Isolation::Closed };
+    let open = match isolation {
+        Isolation::Missing => {
+            if let Err(problem) = network::create(ctx, trial).await? {
+                let reason = format!("the network policy of the trial could not be created: {problem}");
+                return conclude(ctx, trial, status, TrialPhase::Inconclusive, reason, 0).await;
+            }
+            return Ok(Action::requeue(CLEANUP_WAIT));
+        }
+        Isolation::Fresh => return Ok(Action::requeue(CLEANUP_WAIT)),
+        Isolation::Open(policy) => Some(format!("the network policy {policy} lets traffic through to trial pods")),
+        Isolation::Closed => ctx.refusals.noted(&[Subject::Network, unsealed(trial)]),
+    };
+    let seal = ctx.settings.seal.as_ref().filter(|_| open.is_none());
+    let denied = if spec.copy_volumes && ctx.settings.volume_copies { open.as_deref() } else { Some(volumes::COPIES_OFF) };
     let namespace = &spec.workload.namespace;
     let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), namespace);
-    let deadline = spec.timeout_seconds.saturating_add(DEADLINE_MARGIN);
     let services = exposure::services(ctx, &spec.workload).await?;
     let watched = |role: Role, ports: Vec<TrialPort>| Some(TrialPod { name: trial::pod_name(&name, role), ports, ..TrialPod::default() });
     let control_pod = watched(Role::Control, trial::ports::add(&mut control, &services));
     let candidate_pod = watched(Role::Candidate, trial::ports::add(&mut candidate, &services));
-    let mut data = Vec::new();
-    for (role, pod_spec) in [(Role::Control, control), (Role::Candidate, candidate)] {
-        let (real, found) = volumes_for(ctx, trial, &pod_spec).await?;
-        data = found;
-        let pod = trial::trial_pod(pod_spec, &name, role, namespace, deadline, &real);
+    let data = data::prepare(ctx, spec, [&control, &candidate], denied, &status.volumes).await?;
+    let lifetime = trial::lifetime(spec.timeout_seconds, data.copies() || seal.is_some());
+    for (role, mut pod_spec, real) in [(Role::Control, control, &data.control), (Role::Candidate, candidate, &data.candidate)] {
+        if let Some(seal) = seal {
+            seal.add(&mut pod_spec);
+        }
+        let pod = trial::trial_pod(pod_spec, &name, role, namespace, lifetime, real);
         match pods.create(&PostParams::default(), &pod).await {
             Ok(_) => {}
-            Err(kube::Error::Api(response)) if response.is_already_exists() => {}
             Err(kube::Error::Api(response)) if (400..500).contains(&response.code) => {
                 remove_pods(ctx, trial).await?;
                 let reason = format!("the trial pods could not be created: {}", process::redact(&response.message));
@@ -127,7 +158,7 @@ async fn start(ctx: &Context, trial: &Trial, mut status: TrialStatus) -> Result<
         phase: TrialPhase::Running,
         control: control_pod,
         candidate: candidate_pod,
-        volumes: data,
+        volumes: data.volumes,
         started_at: Some(now()),
         ..TrialStatus::default()
     };
@@ -139,40 +170,23 @@ async fn start(ctx: &Context, trial: &Trial, mut status: TrialStatus) -> Result<
     Ok(Action::requeue(POLL))
 }
 
-async fn volumes_for(ctx: &Context, trial: &Trial, pod: &PodSpec) -> Result<(BTreeMap<String, Volume>, Vec<TrialVolume>)> {
-    let spec = &trial.spec;
-    let claims: Api<PersistentVolumeClaim> = Api::namespaced(ctx.client.clone(), &spec.workload.namespace);
-    let (mut real, mut data) = (BTreeMap::new(), Vec::new());
-    for (name, plan) in volumes::plan(pod, &spec.workload, spec.copy_volumes) {
-        match plan {
-            Plan::Skip(skipped) => data.push(skipped),
-            Plan::Mount(volume) => {
-                data.push(volumes::read_only(&name));
-                real.insert(name, *volume);
-            }
-            Plan::Copy(claim) => {
-                let copied = match claims.get_opt(&claim).await {
-                    Ok(Some(found)) => volumes::copy(&name, &found, spec.cephfs_clone_limit_gi),
-                    Ok(None) => Err(format!("the claim {claim} does not exist")),
-                    Err(kube::Error::Api(response)) if response.is_forbidden() => Err(format!("the claim {claim} cannot be read")),
-                    Err(error) => return Err(error).with_context(|| format!("read claim {claim}")),
-                };
-                let (kind, reason) = match copied {
-                    Ok(volume) => {
-                        real.insert(name.clone(), volume);
-                        (VolumeData::Copy, None)
-                    }
-                    Err(reason) => (VolumeData::Empty, Some(reason)),
-                };
-                data.push(TrialVolume { name, claim: Some(claim), data: kind, reason });
-            }
-        }
-    }
-    Ok((real, data))
+fn unsealed(trial: &Trial) -> Subject {
+    Subject::Trial(trial.uid().unwrap_or_else(|| trial.name_any()))
+}
+
+fn stuck(pod: &Pod) -> bool {
+    pod.metadata.deletion_timestamp.as_ref().is_some_and(|since| Utc::now().timestamp() - since.0.as_second() >= CLEANUP_SECONDS)
 }
 
 fn epoch(at: Option<&str>) -> Option<i64> {
     at.and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.timestamp())
+}
+
+fn clock(spec: &TrialSpec, started: i64, now: i64, progress: &Progress) -> Clock {
+    let begun = progress.ready.map_or(started, |ready| ready.max(started));
+    let held = !progress.copying.is_empty() || matches!(progress.seal, seal::State::Checking(_));
+    let deadline = if held { i64::MAX } else { begun + i64::from(spec.timeout_seconds) };
+    Clock { now, deadline, ready_seconds: spec.ready_seconds, copied: progress.ready }
 }
 
 async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<Action> {
@@ -180,18 +194,38 @@ async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<Acti
     let name = trial.name_any();
     let current = Utc::now().timestamp();
     let started = epoch(status.started_at.as_deref()).unwrap_or(current);
-    let clock = Clock { now: current, deadline: started + i64::from(spec.timeout_seconds), ready_seconds: spec.ready_seconds };
+    let seconds = u64::try_from(current - started).unwrap_or(0);
+    if let Some(reason) = exposed(ctx, trial, &status).await? {
+        remove_pods(ctx, trial).await?;
+        return conclude(ctx, trial, status, TrialPhase::Inconclusive, reason, seconds).await;
+    }
     let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), &spec.workload.namespace);
     let control_name = trial::pod_name(&name, Role::Control);
     let candidate_name = trial::pod_name(&name, Role::Candidate);
     let control_pod = pods.get_opt(&control_name).await.with_context(|| format!("read pod {control_name}"))?;
     let candidate_pod = pods.get_opt(&candidate_name).await.with_context(|| format!("read pod {candidate_name}"))?;
+    let control_data = data::follow(ctx, control_pod.as_ref(), current).await?;
+    let candidate_data = data::follow(ctx, candidate_pod.as_ref(), current).await?;
+    let refused = [control_data.refused.as_slice(), &candidate_data.refused].concat();
+    if !refused.is_empty() {
+        return refuse(ctx, trial, status, &refused).await;
+    }
+    let [control_clock, candidate_clock] = [&control_data, &candidate_data].map(|data| clock(spec, started, current, data));
+    for (seal, clock) in [(&control_data.seal, &control_clock), (&candidate_data.seal, &candidate_clock)] {
+        if let Some(problem) = seal.problem(clock) {
+            let how = format!("without data: {problem}");
+            ctx.refusals.note(if *seal == seal::State::Open { Subject::Network } else { unsealed(trial) }, problem);
+            return restart(ctx, trial, Vec::new(), &how).await;
+        }
+    }
     let checks = |pod: Option<&TrialPod>| pod.map(|pod| pod.ports.clone()).unwrap_or_default();
-    let (control, control_settled) = trial::observe(&control_name, control_pod.as_ref(), &clock, &checks(status.control.as_ref()));
-    let (candidate, candidate_settled) = trial::observe(&candidate_name, candidate_pod.as_ref(), &clock, &checks(status.candidate.as_ref()));
+    let (control, control_settled) = trial::observe(&control_name, control_pod.as_ref(), &control_clock, &checks(status.control.as_ref()));
+    let (candidate, candidate_settled) = trial::observe(&candidate_name, candidate_pod.as_ref(), &candidate_clock, &checks(status.candidate.as_ref()));
     let hopeless = control_settled && !matches!(control.outcome, PodOutcome::Healthy | PodOutcome::Running | PodOutcome::Completed);
     if !(control_settled && candidate_settled) && !hopeless {
-        let observed = TrialStatus { control: Some(control), candidate: Some(candidate), ..status.clone() };
+        let copying: Vec<String> = control_data.copying.union(&candidate_data.copying).cloned().collect();
+        let reason = (!copying.is_empty()).then(|| prompt::clip(&format!("Copying {}", volumes::listed(&copying)), REASON_LIMIT));
+        let observed = TrialStatus { reason, control: Some(control), candidate: Some(candidate), ..status.clone() };
         if observed != status {
             ctx.apply_status::<Trial, _>(&name, &observed).await?;
         }
@@ -212,10 +246,41 @@ async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<Acti
     };
     let start_only = Some(trial::start_only(&control));
     let finished = TrialStatus { control: Some(control), candidate: Some(candidate), untested: Some(exposure.untested), start_only, ..status };
-    let seconds = u64::try_from(current - started).unwrap_or(0);
     let action = conclude(ctx, trial, finished, phase, reason, seconds).await?;
     remove_pods(ctx, trial).await?;
     Ok(action)
+}
+
+async fn exposed(ctx: &Context, trial: &Trial, status: &TrialStatus) -> Result<Option<String>> {
+    if !ctx.settings.trial_policies {
+        return Ok(None);
+    }
+    let real = status.volumes.iter().any(|volume| volume.data != VolumeData::Empty);
+    Ok(match network::isolation(ctx, trial).await? {
+        Isolation::Missing => Some("the trial was stopped, because the network policy that cuts its pods off was removed or changed".into()),
+        Isolation::Open(policy) if real => Some(format!("the trial was stopped, because the network policy {policy} lets traffic through to its pods")),
+        _ => None,
+    })
+}
+
+async fn refuse(ctx: &Context, trial: &Trial, status: TrialStatus, refused: &[(Copied, Refusal)]) -> Result<Action> {
+    let mut volumes = status.volumes;
+    for (copied, refusal) in refused {
+        ctx.refusals.remember(&trial.spec.workload.namespace, copied, refusal);
+        volumes.retain(|volume| volume.claim.as_ref() != Some(&copied.source));
+        volumes.push(TrialVolume { name: copied.volume.clone(), claim: Some(copied.source.clone()), data: VolumeData::Empty, reason: Some(refusal.reason.clone()) });
+    }
+    let reasons: BTreeSet<&str> = refused.iter().map(|(_, refusal)| refusal.reason.as_str()).collect();
+    restart(ctx, trial, volumes, &format!("with empty volumes: {}", reasons.into_iter().collect::<Vec<_>>().join("; "))).await
+}
+
+async fn restart(ctx: &Context, trial: &Trial, volumes: Vec<TrialVolume>, how: &str) -> Result<Action> {
+    let reason = prompt::clip(&format!("Starting again {how}"), REASON_LIMIT);
+    let status = TrialStatus { observed_generation: trial.metadata.generation, reason: Some(reason.clone()), volumes, ..TrialStatus::default() };
+    ctx.apply_status::<Trial, _>(&trial.name_any(), &status).await?;
+    remove_pods(ctx, trial).await?;
+    ctx.event(trial, true, "Restarted", &reason).await;
+    Ok(Action::requeue(CLEANUP_WAIT))
 }
 
 fn count(lines: usize) -> u32 {
@@ -258,7 +323,7 @@ async fn conclude(ctx: &Context, trial: &Trial, status: TrialStatus, phase: Tria
     Ok(Action::await_change())
 }
 
-async fn remove_pods(ctx: &Context, trial: &Trial) -> Result<()> {
+async fn remove_pods(ctx: &Context, trial: &Trial) -> Result<Vec<Pod>> {
     let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), &trial.spec.workload.namespace);
     let selector = format!("{LABEL_TRIAL}={}", trial.name_any());
     let found = pods.list(&ListParams::default().labels(&selector)).await.context("list the trial pods")?;
@@ -269,7 +334,19 @@ async fn remove_pods(ctx: &Context, trial: &Trial) -> Result<()> {
             Err(error) => return Err(error).with_context(|| format!("delete pod {}", pod.name_any())),
         }
     }
-    Ok(())
+    Ok(found.items)
+}
+
+async fn cleaned(ctx: &Context, trial: &Trial) -> Result<bool> {
+    let left = remove_pods(ctx, trial).await?;
+    if !ctx.settings.trial_policies {
+        return Ok(true);
+    }
+    if !left.is_empty() {
+        return Ok(left.iter().all(stuck));
+    }
+    network::remove(ctx, &trial.spec.workload.namespace, &trial.name_any()).await?;
+    Ok(true)
 }
 
 async fn release(ctx: &Context, trial: &Trial) -> Result<()> {
@@ -310,10 +387,16 @@ async fn sweep(ctx: &Context) {
             }
         }
     }
+    if ctx.settings.trial_policies
+        && let Err(error) = network::sweep(ctx, network::SWEEP_WAIT).await
+    {
+        warn!(error = %format!("{error:#}"), "leftover network policies of trials could not be removed");
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::net::Ipv4Addr;
     use std::sync::Mutex;
 
@@ -323,19 +406,24 @@ mod tests {
     use axum::http::{Method, StatusCode, Uri};
     use chrono::TimeDelta;
     use k8s_openapi::api::apps::v1::Deployment;
-    use k8s_openapi::api::core::v1::Service;
+    use k8s_openapi::api::core::v1::{PersistentVolume, PersistentVolumeClaim, Service};
+    use k8s_openapi::api::events::v1::Event;
+    use k8s_openapi::api::networking::v1::NetworkPolicy;
+    use k8s_openapi::api::storage::v1::{CSIDriver, StorageClass};
     use kube::{Client, Resource};
     use serde_json::Value;
 
     use super::*;
-    use crate::api::{LABEL_TRIAL_ROLE, RemediationPolicy, TrialSpec, WorkloadRef};
+    use crate::api::{LABEL_TRIAL_ROLE, RemediationPolicy, WorkloadRef};
+    use crate::context::Settings;
     use crate::context::tests::context;
     use crate::controllers::proposal::trials::{Outcome, combine, notes, result_of};
+    use crate::tools::trial::seal::Seal;
     use crate::tools::trial::ports::tests::service;
     use crate::tools::trial::volumes::tests::{claim, music_server, without_capabilities};
 
     const TRIAL: &str = "music-0a1b2c3d4e";
-    const RBD: &str = "rook-ceph.rbd.csi.ceph.com";
+    const DRIVER: &str = "block.csi.example.com";
     const LOCKED: &str = "sqlite3.OperationalError: attempt to write a readonly database\n";
 
     #[derive(Default)]
@@ -348,8 +436,24 @@ mod tests {
         format!("{}/{name}", K::url_path(&(), Some(namespace)))
     }
 
+    fn shared<K: Resource<DynamicType = ()>>(name: &str) -> String {
+        format!("{}/{name}", K::url_path(&(), None))
+    }
+
+    fn listed(object: &str, collection: &str) -> bool {
+        let Some((parent, _)) = object.rsplit_once('/') else {
+            return false;
+        };
+        let everywhere = parent.split_once("/namespaces/").and_then(|(group, rest)| Some(format!("{group}/{}", rest.split_once('/')?.1)));
+        parent == collection || everywhere.as_deref() == Some(collection)
+    }
+
     fn selected(object: &Value, query: &str) -> bool {
-        let Some(selector) = query.split('&').find_map(|part| part.strip_prefix("labelSelector=")) else {
+        let part = |name: &str| query.split('&').find_map(|part| part.strip_prefix(name));
+        if let Some(uid) = part("fieldSelector=regarding.uid%3D") {
+            return object["regarding"]["uid"] == uid;
+        }
+        let Some(selector) = part("labelSelector=") else {
             return true;
         };
         let decoded = selector.replace("%2F", "/").replace("%3D", "=");
@@ -390,7 +494,8 @@ mod tests {
                 let owner = json!([{"apiVersion": "v1", "kind": "Pod", "name": name, "uid": uid, "controller": true}]);
                 let source = path::<PersistentVolumeClaim>("media", template["spec"]["dataSource"]["name"].as_str().unwrap());
                 assert!(objects.contains_key(&source), "{source} is missing");
-                let object = json!({"metadata": {"name": copy, "namespace": "media", "labels": template["metadata"]["labels"], "ownerReferences": owner}, "spec": template["spec"]});
+                let metadata = json!({"name": copy, "namespace": "media", "uid": format!("uid-{copy}"), "creationTimestamp": ago(90), "labels": template["metadata"]["labels"], "ownerReferences": owner});
+                let object = json!({"metadata": metadata, "spec": template["spec"]});
                 objects.insert(path::<PersistentVolumeClaim>("media", &copy), object);
             }
             objects.insert(format!("{collection}/{name}"), sent.clone());
@@ -409,13 +514,16 @@ mod tests {
             let sent: Value = serde_json::from_slice(body).unwrap_or_default();
             let path = uri.path();
             match *method {
-                Method::GET if path.ends_with("s") => {
+                Method::GET if path.ends_with("s") && !self.objects.lock().unwrap().contains_key(path) => {
                     let query = uri.query().unwrap_or_default();
                     let objects = self.objects.lock().unwrap();
-                    let items: Vec<Value> = objects.iter().filter(|(key, object)| key.rsplit_once('/').is_some_and(|(parent, _)| parent == path) && selected(object, query)).map(|(_, object)| object.clone()).collect();
+                    let items: Vec<Value> = objects.iter().filter(|(key, object)| listed(key, path) && selected(object, query)).map(|(_, object)| object.clone()).collect();
                     (StatusCode::OK, json!({"kind": "List", "apiVersion": "v1", "metadata": {}, "items": items}))
                 }
-                Method::GET => self.objects.lock().unwrap().get(path).cloned().map_or_else(missing, |object| (StatusCode::OK, object)),
+                Method::GET => self.objects.lock().unwrap().get(path).cloned().map_or_else(missing, |object| (if object["code"] == 403 { StatusCode::FORBIDDEN } else { StatusCode::OK }, object)),
+                Method::POST if self.objects.lock().unwrap().contains_key(&format!("{path}/{}", sent["metadata"]["name"].as_str().unwrap_or_default())) => {
+                    (StatusCode::CONFLICT, json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "AlreadyExists", "message": "the object already exists", "code": 409}))
+                }
                 Method::POST => (StatusCode::CREATED, self.create(path, sent)),
                 Method::DELETE => self.delete(path).map_or_else(missing, |object| (StatusCode::OK, object)),
                 Method::PATCH => {
@@ -443,8 +551,12 @@ mod tests {
         (status, serde_json::to_vec(&value).unwrap())
     }
 
+    thread_local! {
+        static BEGUN: DateTime<Utc> = Utc::now();
+    }
+
     fn ago(seconds: i64) -> String {
-        (Utc::now() - TimeDelta::seconds(seconds)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        (BEGUN.with(|begun| *begun) - TimeDelta::seconds(seconds)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     }
 
     struct Case {
@@ -466,13 +578,17 @@ mod tests {
                 timeout_seconds: 300,
                 ready_seconds: 30,
                 copy_volumes: true,
-                cephfs_clone_limit_gi: 10,
+                copy_limit_gi: 10,
+                storage_class_copy_limits_gi: BTreeMap::new(),
             };
             let mut trial = Trial::new(TRIAL, spec);
             trial.metadata.finalizers = Some(vec![FINALIZER.into()]);
             cluster.put(path::<Trial>("remediator", TRIAL), &trial);
             cluster.put(path::<RemediationPolicy>("remediator", "default"), &RemediationPolicy::new("default", Default::default()));
             cluster.put(path::<PersistentVolumeClaim>("media", "music-data"), &claim("music-data", driver, "10Gi"));
+            cluster.put(shared::<CSIDriver>(DRIVER), &json!({"metadata": {"name": DRIVER}, "spec": {}}));
+            cluster.put(shared::<StorageClass>("block"), &json!({"metadata": {"name": "block"}, "provisioner": DRIVER, "reclaimPolicy": "Delete"}));
+            cluster.put(shared::<PersistentVolume>("other"), &json!({"metadata": {"name": "other"}, "spec": {"storageClassName": "files"}}));
             let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let address = listener.local_addr().unwrap();
             let app = Router::new().fallback(handle).with_state(cluster.clone());
@@ -480,8 +596,37 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let base = context(root.path(), "exit 0");
             let client = Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap();
-            let ctx = Context::new(client, base.settings.clone(), base.metrics.clone());
+            let ctx = Context::new(client, Settings { volume_copies: true, ..base.settings.clone() }, base.metrics.clone());
             Case { cluster, ctx, _root: root }
+        }
+
+        async fn guarded() -> Case {
+            let mut case = Case::new(DRIVER, strict()).await;
+            case.ctx.settings.trial_policies = true;
+            case.ctx.settings.seal = Some(Seal { image: "operator".into(), peer: (Ipv4Addr::LOCALHOST, 8080).into() });
+            case
+        }
+
+        async fn begun() -> Case {
+            let case = Case::guarded().await;
+            case.step().await;
+            assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+            case
+        }
+
+        fn deadline(&self) -> i64 {
+            self.cluster.object(&self.pod(Role::Control))["spec"]["activeDeadlineSeconds"].as_i64().unwrap()
+        }
+
+        fn sealed(&self) -> bool {
+            let first = |role: &Role| self.cluster.object(&self.pod(*role))["spec"]["initContainers"][0].clone();
+            [Role::Control, Role::Candidate].iter().all(|role| first(role)["args"] == json!([seal::COMMAND, "127.0.0.1:8080"]))
+        }
+
+        fn check(&self, role: Role, state: Value) {
+            let mut objects = self.cluster.objects.lock().unwrap();
+            let status = json!({"name": seal::NAME, "image": "operator", "imageID": "", "ready": false, "restartCount": 0, "state": state});
+            objects.get_mut(&self.pod(role)).unwrap()["status"]["initContainerStatuses"] = json!([status]);
         }
 
         async fn step(&self) -> Trial {
@@ -493,7 +638,43 @@ mod tests {
             path::<Pod>("media", &trial::pod_name(TRIAL, role))
         }
 
+        fn copy(role: Role) -> String {
+            format!("{}-data", trial::pod_name(TRIAL, role))
+        }
+
+        fn bind(&self, role: Role, change: impl Fn(&mut Value)) {
+            let mut objects = self.cluster.objects.lock().unwrap();
+            let Some(claim) = objects.get_mut(&path::<PersistentVolumeClaim>("media", &Case::copy(role))) else {
+                return;
+            };
+            let name = format!("pvc-{}", Case::copy(role));
+            claim["spec"]["volumeName"] = json!(name);
+            claim["status"] = json!({"phase": "Bound"});
+            let spec = json!({"csi": {"driver": DRIVER, "volumeHandle": name, "volumeAttributes": {"storage.kubernetes.io/csiProvisionerIdentity": DRIVER}}, "persistentVolumeReclaimPolicy": "Delete"});
+            let mut volume = json!({"metadata": {"name": name, "creationTimestamp": ago(80)}, "spec": spec});
+            change(&mut volume);
+            objects.insert(shared::<PersistentVolume>(&name), volume);
+        }
+
+        fn tell(&self, about: &str, reason: &str, note: &str) {
+            let event = json!({"metadata": {"name": reason}, "regarding": {"uid": format!("uid-{about}")}, "reason": reason, "note": note, "deprecatedFirstTimestamp": ago(80), "deprecatedLastTimestamp": ago(1)});
+            self.cluster.put(path::<Event>("media", &format!("{about}-{reason}")), &event);
+        }
+
+        fn recorded(&self, field: &str, value: Value) {
+            self.cluster.objects.lock().unwrap().get_mut(&path::<Trial>("remediator", TRIAL)).unwrap()["status"][field] = value;
+        }
+
+        fn mounts(&self, kind: &str) -> bool {
+            [Role::Control, Role::Candidate].iter().all(|role| self.cluster.object(&self.pod(*role))["spec"]["volumes"][0][kind].is_object())
+        }
+
         fn report(&self, role: Role, ready: bool) {
+            self.bind(role, |_| {});
+            self.run(role, ready);
+        }
+
+        fn run(&self, role: Role, ready: bool) {
             let pod = self.pod(role);
             let mut objects = self.cluster.objects.lock().unwrap();
             let status = if ready { "True" } else { "False" };
@@ -526,8 +707,11 @@ mod tests {
         }
 
         fn expire(&self) {
+            self.recorded("startedAt", json!(ago(400)));
             let mut objects = self.cluster.objects.lock().unwrap();
-            objects.get_mut(&path::<Trial>("remediator", TRIAL)).unwrap()["status"]["startedAt"] = json!(ago(400));
+            for volume in [Role::Control, Role::Candidate].map(|role| shared::<PersistentVolume>(&format!("pvc-{}", Case::copy(role)))) {
+                objects.entry(volume).and_modify(|volume| volume["metadata"]["creationTimestamp"] = json!(ago(390)));
+            }
         }
 
         fn left(&self) -> (Vec<String>, Vec<String>) {
@@ -545,7 +729,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_root_container_that_cannot_write_its_copied_data_fails_its_trial() {
-        let case = Case::new(RBD, strict()).await;
+        let case = Case::new(DRIVER, strict()).await;
         let status = case.step().await.status.unwrap();
         assert_eq!(status.phase, TrialPhase::Running);
         let expected = [("data", Some("music-data"), VolumeData::Copy), ("media", None, VolumeData::ReadOnly)];
@@ -573,7 +757,7 @@ mod tests {
     #[tokio::test]
     async fn copies_go_away_when_the_trial_passes_fails_times_out_or_is_deleted() {
         for (ready, log, expired, phase) in [(true, "ready\n", false, TrialPhase::Passed), (true, LOCKED, false, TrialPhase::Failed), (false, "ready\n", true, TrialPhase::Failed)] {
-            let case = Case::new(RBD, strict()).await;
+            let case = Case::new(DRIVER, strict()).await;
             case.step().await;
             assert_eq!((case.left().0.len(), case.left().1.len()), (2, 3));
             case.report(Role::Control, true);
@@ -586,7 +770,7 @@ mod tests {
             assert_eq!(status.phase, phase, "{:?}", status.reason);
             assert_eq!(case.left(), source(), "{phase:?}");
         }
-        let case = Case::new(RBD, strict()).await;
+        let case = Case::new(DRIVER, strict()).await;
         case.step().await;
         case.cluster.objects.lock().unwrap().get_mut(&path::<Trial>("remediator", TRIAL)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(1));
         assert_eq!(case.step().await.metadata.finalizers, Some(Vec::new()));
@@ -601,7 +785,7 @@ mod tests {
         let mut hardened = music_server();
         hardened["containers"][0]["securityContext"] = json!({"allowPrivilegeEscalation": false});
         for (control, candidate, phase, expected) in cases {
-            let case = Case::new(RBD, hardened.clone()).await;
+            let case = Case::new(DRIVER, hardened.clone()).await;
             case.serve("music", web.clone());
             let status = case.step().await.status.unwrap();
             assert_eq!(status.control.unwrap().ports, [TrialPort { container: "app".into(), service: "music".into(), port: 8095, opened: false }]);
@@ -628,7 +812,7 @@ mod tests {
             pod["containers"][0]["readinessProbe"] = json!({"httpGet": {"path": "/health", "port": 8095}});
             pod
         };
-        let case = Case::new(RBD, own(strict())).await;
+        let case = Case::new(DRIVER, own(strict())).await;
         case.serve("music", json!([{"port": 80, "targetPort": 8095}]));
         case.change("controlPod", own(music_server()));
         assert!(case.step().await.status.unwrap().control.unwrap().ports.is_empty());
@@ -644,7 +828,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_tcp_port_of_a_service_that_selects_the_workload_is_checked() {
         for (selector, ports) in [("other", json!([{"port": 8095}])), ("music", json!([{"port": 5353, "protocol": "UDP"}]))] {
-            let case = Case::new(RBD, strict()).await;
+            let case = Case::new(DRIVER, strict()).await;
             case.serve(selector, ports);
             assert!(case.step().await.status.unwrap().control.unwrap().ports.is_empty());
             assert_eq!([Role::Control, Role::Candidate].map(|role| case.probe(role)), [Value::Null, Value::Null]);
@@ -652,10 +836,326 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_root_container_whose_data_is_not_copied_stays_untested() {
-        let case = Case::new("nfs.csi.k8s.io", strict()).await;
+    async fn a_claim_is_copied_only_by_its_own_csi_driver_and_a_class_that_deletes_its_volumes() {
+        let class = |provisioner: &str, policy: &str| json!({"metadata": {"name": "block"}, "provisioner": provisioner, "reclaimPolicy": policy});
+        let spare = json!({"metadata": {"name": "spare"}, "spec": {"storageClassName": "block"}});
+        let forbidden = json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "Forbidden", "message": "not allowed", "code": 403});
+        let cases = [
+            (shared::<CSIDriver>(DRIVER), Some(forbidden.clone()), "the CSI driver block.csi.example.com cannot be read, so the claim music-data cannot be copied"),
+            (PersistentVolume::url_path(&(), None), Some(forbidden), "the volumes of the cluster cannot be listed, so the claim music-data cannot be copied"),
+            (shared::<CSIDriver>(DRIVER), None, "the CSI driver block.csi.example.com does not exist, so the claim music-data cannot be copied"),
+            (shared::<StorageClass>("block"), None, "the storage class block does not exist, so the claim music-data cannot be copied"),
+            (shared::<StorageClass>("block"), Some(class("example.com/local-path", "Delete")), "the storage class block belongs to example.com/local-path, but block.csi.example.com made the claim music-data"),
+            (shared::<StorageClass>("block"), Some(class(DRIVER, "Retain")), "the storage class block keeps the volumes of deleted claims, so a copy would outlive its trial"),
+            (shared::<PersistentVolume>("spare"), Some(spare), "the cluster would give the unclaimed volume spare of the storage class block to a copy of the claim music-data"),
+            (path::<PersistentVolumeClaim>("media", "music-data"), None, "the claim music-data does not exist"),
+        ];
+        for (path, object, expected) in cases {
+            let case = Case::new(DRIVER, strict()).await;
+            case.cluster.objects.lock().unwrap().remove(&path);
+            if let Some(object) = object {
+                case.cluster.put(path, &object);
+            }
+            let volumes = case.step().await.status.unwrap().volumes;
+            assert_eq!((volumes[0].data, volumes[0].reason.as_deref()), (VolumeData::Empty, Some(expected)));
+            for role in [Role::Control, Role::Candidate] {
+                assert!(case.cluster.object(&case.pod(role))["spec"]["volumes"][0]["emptyDir"].is_object());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn data_is_copied_only_where_the_cluster_and_the_trial_allow_it() {
+        let cases = [(true, true, VolumeData::Copy, None, 4_020), (false, true, VolumeData::Empty, Some(volumes::COPIES_OFF), 420), (true, false, VolumeData::Empty, Some(volumes::COPIES_OFF), 420)];
+        for (cluster, trial, data, reason, deadline) in cases {
+            let mut case = Case::new(DRIVER, strict()).await;
+            case.ctx.settings.volume_copies = cluster;
+            case.change("copyVolumes", json!(trial));
+            let status = case.step().await.status.unwrap();
+            assert_eq!((status.volumes[0].data, status.volumes[0].reason.as_deref(), case.deadline()), (data, reason, deadline), "{cluster} {trial}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_class_that_cannot_clone_costs_one_restart_and_is_remembered() {
+        let case = Case::new(DRIVER, strict()).await;
+        let running = case.step().await;
+        case.tell(&Case::copy(Role::Candidate), "ProvisioningFailed", "CSI driver does not support clone operations");
+        let trial = case.step().await;
+        let status = trial.status.clone().unwrap();
+        let refused = "the claim music-data could not be copied: CSI driver does not support clone operations";
+        assert_eq!((status.phase, status.started_at, status.reason.unwrap()), (TrialPhase::Pending, None, format!("Starting again with empty volumes: {refused}")));
+        assert!(matches!(combine(&[result_of(&trial)]), Outcome::Running));
+        assert_eq!(status.volumes.iter().map(|volume| (volume.name.as_str(), volume.data)).collect::<Vec<_>>(), [("media", VolumeData::ReadOnly), ("data", VolumeData::Empty)]);
+        assert_eq!(case.left(), source());
         let status = case.step().await.status.unwrap();
-        let refused = "the storage driver nfs.csi.k8s.io of the claim music-data is not known to clone volumes";
+        assert_eq!((status.phase, status.volumes.len()), (TrialPhase::Running, 2));
+        let data = status.volumes.iter().find(|volume| volume.name == "data").unwrap();
+        assert_eq!((data.data, data.reason.as_deref()), (VolumeData::Empty, Some(refused)));
+        assert!(case.mounts("emptyDir"));
+        for role in [Role::Control, Role::Candidate] {
+            case.report(role, true);
+        }
+        let status = case.step().await.status.unwrap();
+        assert!(status.phase == TrialPhase::Untested && status.reason.as_ref().unwrap().contains(refused), "{status:?}");
+
+        case.cluster.put(path::<Trial>("remediator", TRIAL), &Trial { status: None, ..running });
+        let status = case.step().await.status.unwrap();
+        let remembered = format!("an earlier copy from the storage class block failed: {refused}");
+        assert_eq!((status.phase, status.volumes[0].reason.as_ref()), (TrialPhase::Running, Some(&remembered)));
+        assert!(case.mounts("emptyDir"));
+    }
+
+    #[tokio::test]
+    async fn the_time_a_copy_takes_is_not_taken_from_the_application() {
+        let case = Case::new(DRIVER, strict()).await;
+        case.step().await;
+        case.expire();
+        for role in [Role::Control, Role::Candidate] {
+            case.tell(&Case::copy(role), "ProvisioningFailed", "rpc error: code = Aborted desc = the copy is still in progress");
+        }
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Running, Some("Copying music-data")));
+        case.report(Role::Control, true);
+        case.bind(Role::Candidate, |_| {});
+        case.tell(&trial::pod_name(TRIAL, Role::Candidate), "FailedAttachVolume", &format!("AttachVolume.Attach failed for volume \"pvc-{}\" : rpc error: code = Aborted", Case::copy(Role::Candidate)));
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Running, Some("Copying music-data")));
+        case.run(Role::Candidate, false);
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.reason, status.control.unwrap().seconds_to_ready), (TrialPhase::Running, None, Some(20)));
+        case.expire();
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Failed, Some("the candidate never became ready while the current version became ready after 30 s")));
+        assert_eq!(case.left(), source());
+    }
+
+    #[tokio::test]
+    async fn a_volume_that_is_no_copy_never_counts_as_one() {
+        let existing: fn(&mut Value) = |volume| volume["metadata"]["annotations"] = json!({"pv.kubernetes.io/bound-by-controller": "yes"});
+        let unmarked: fn(&mut Value) = |volume| volume["spec"]["csi"]["volumeAttributes"] = json!({});
+        for (reason, change, wrong) in [("existed before", existing, Role::Candidate), ("not make the volume", unmarked, Role::Control)] {
+            let case = Case::new(DRIVER, strict()).await;
+            case.step().await;
+            case.report(Role::Control, true);
+            case.report(Role::Candidate, true);
+            case.bind(wrong, change);
+            assert_eq!((case.step().await.status.unwrap().phase, case.left()), (TrialPhase::Pending, source()));
+            case.step().await;
+            assert!(case.mounts("emptyDir"));
+            case.report(Role::Control, true);
+            case.report(Role::Candidate, true);
+            let status = case.step().await.status.unwrap();
+            assert!(status.phase == TrialPhase::Untested && status.reason.as_ref().unwrap().contains(reason), "{status:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_removes_the_pods_of_an_earlier_one_first() {
+        let case = Case::new(DRIVER, strict()).await;
+        let trial = case.step().await;
+        let pending = || case.cluster.put(path::<Trial>("remediator", TRIAL), &Trial { status: None, ..trial.clone() });
+        pending();
+        assert_eq!((case.step().await.status, case.left()), (None, source()));
+        assert_eq!((case.step().await.status.unwrap().phase, case.left().0.len()), (TrialPhase::Running, 2));
+        pending();
+        case.cluster.objects.lock().unwrap().get_mut(&case.pod(Role::Control)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(590));
+        assert_eq!((case.step().await.status, case.left().0), (None, vec![trial::pod_name(TRIAL, Role::Control)]));
+        case.cluster.objects.lock().unwrap().get_mut(&case.pod(Role::Control)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(600));
+        let status = case.step().await.status.unwrap();
+        let reason = format!("the pod {} of an earlier start could not be removed", trial::pod_name(TRIAL, Role::Control));
+        assert_eq!((status.phase, status.reason), (TrialPhase::Inconclusive, Some(reason)));
+    }
+
+    #[tokio::test]
+    async fn the_network_policy_of_a_trial_exists_before_its_pods_and_until_they_are_gone() {
+        for deleted in [false, true] {
+            let case = Case::guarded().await;
+            let policies = || case.cluster.names("networkpolicies");
+            assert_eq!((case.step().await.status, case.left().0, policies()), (None, Vec::new(), vec![TRIAL.to_string()]));
+            let status = case.step().await.status.unwrap();
+            assert_eq!((status.phase, status.volumes[0].data, case.left().0.len()), (TrialPhase::Running, VolumeData::Copy, 2));
+            case.report(Role::Control, true);
+            case.report(Role::Candidate, true);
+            if deleted {
+                case.cluster.objects.lock().unwrap().get_mut(&path::<Trial>("remediator", TRIAL)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(1));
+            }
+            let trial = case.step().await;
+            assert_eq!((trial.status.unwrap().phase.settled(), trial.metadata.finalizers.unwrap().len()), (!deleted, 1));
+            assert_eq!((case.left(), policies()), (source(), vec![TRIAL.to_string()]));
+            let trial = case.step().await;
+            assert_eq!((policies(), trial.metadata.finalizers.unwrap().len()), (Vec::new(), usize::from(!deleted)));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_network_policy_of_a_trial_stays_as_long_as_a_pod_that_cannot_be_removed() {
+        for deleted in [false, true] {
+            let case = Case::guarded().await;
+            case.step().await;
+            case.step().await;
+            if deleted {
+                case.cluster.objects.lock().unwrap().get_mut(&path::<Trial>("remediator", TRIAL)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(1));
+            } else {
+                case.recorded("phase", json!("Passed"));
+            }
+            let finalizers = |trial: Trial| trial.metadata.finalizers.unwrap().len();
+            for (since, left) in [(590, 1), (600, usize::from(!deleted))] {
+                case.cluster.objects.lock().unwrap().get_mut(&case.pod(Role::Control)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(since));
+                assert_eq!((finalizers(case.step().await), case.left().0.len(), case.cluster.names("networkpolicies").len()), (left, 1, 1), "{deleted} {since}");
+            }
+            case.cluster.delete(&case.pod(Role::Control));
+            case.step().await;
+            assert_eq!(case.cluster.names("networkpolicies"), Vec::<String>::new());
+        }
+    }
+
+    #[tokio::test]
+    async fn pods_the_network_can_reach_get_no_data() {
+        let case = Case::guarded().await;
+        let shared = json!({"metadata": {"name": "shared-dns", "namespace": "media"}, "spec": {"podSelector": {}, "egress": [{"ports": [{"port": 53}]}]}});
+        case.step().await;
+        case.cluster.put(path::<NetworkPolicy>("media", "shared-dns"), &shared);
+        let status = case.step().await.status.unwrap();
+        let open = "the network policy shared-dns lets traffic through to trial pods";
+        assert_eq!(status.volumes.iter().map(|volume| (volume.data, volume.reason.as_deref())).collect::<Vec<_>>(), [(VolumeData::Empty, Some(open)); 2]);
+        assert!(case.mounts("emptyDir") && !case.sealed());
+        assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+
+        let stopped = |status: TrialStatus| (status.phase, status.reason.unwrap());
+        let case = Case::guarded().await;
+        case.step().await;
+        assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+        case.cluster.put(path::<NetworkPolicy>("media", "shared-dns"), &shared);
+        let reason = "the trial was stopped, because the network policy shared-dns lets traffic through to its pods";
+        assert_eq!((stopped(case.step().await.status.unwrap()), case.left()), ((TrialPhase::Inconclusive, reason.into()), source()));
+
+        let case = Case::guarded().await;
+        case.step().await;
+        case.step().await;
+        case.cluster.delete(&path::<NetworkPolicy>("media", TRIAL));
+        let reason = "the trial was stopped, because the network policy that cuts its pods off was removed or changed";
+        assert_eq!((stopped(case.step().await.status.unwrap()), case.left()), ((TrialPhase::Inconclusive, reason.into()), source()));
+    }
+
+    #[tokio::test]
+    async fn every_trial_pod_waits_until_it_is_cut_off_and_its_time_starts_then() {
+        let case = Case::guarded().await;
+        case.change("copyVolumes", json!(false));
+        case.step().await;
+        assert_eq!((case.step().await.status.unwrap().phase, case.sealed(), case.deadline()), (TrialPhase::Running, true, 4_020));
+
+        let case = Case::begun().await;
+        assert!(case.sealed() && case.mounts("ephemeral"));
+        for role in [Role::Control, Role::Candidate] {
+            case.report(role, false);
+            case.check(role, json!({"running": {"startedAt": ago(60)}}));
+        }
+        case.expire();
+        assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+        for role in [Role::Control, Role::Candidate] {
+            case.run(role, true);
+            case.check(role, json!({"terminated": {"exitCode": 0, "reason": "Completed", "finishedAt": ago(65)}}));
+        }
+        let status = case.step().await.status.unwrap();
+        let control = status.control.unwrap();
+        assert_eq!((status.phase, control.seconds_to_ready, control.terminated, control.exit_code), (TrialPhase::Passed, Some(5), None, None));
+    }
+
+    #[tokio::test]
+    async fn a_network_that_stays_open_takes_the_data_from_this_trial_and_later_ones() {
+        let case = Case::begun().await;
+        let first = case.cluster.trial();
+        case.check(Role::Candidate, json!({"terminated": {"exitCode": 1, "reason": "Error"}}));
+        let status = case.step().await.status.unwrap();
+        let open = "trial pods could still reach the operator 60 s after they started";
+        assert_eq!((status.phase, status.reason.unwrap(), status.volumes.len()), (TrialPhase::Pending, format!("Starting again without data: {open}"), 0));
+        assert_eq!((case.left(), case.cluster.names("networkpolicies").len()), (source(), 1));
+        for uid in ["uid-first", "uid-later"] {
+            let mut trial = Trial { status: None, ..first.clone() };
+            trial.metadata.uid = Some(uid.into());
+            case.cluster.put(path::<Trial>("remediator", TRIAL), &trial);
+            let status = case.step().await.status.unwrap();
+            assert_eq!((status.phase, case.mounts("emptyDir"), case.sealed()), (TrialPhase::Running, true, false), "{uid}");
+            assert!(status.volumes.iter().all(|volume| volume.data == VolumeData::Empty && volume.reason.as_deref() == Some(open)), "{uid}");
+            case.cluster.delete(&case.pod(Role::Control));
+            case.cluster.delete(&case.pod(Role::Candidate));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_that_cannot_run_takes_the_data_from_its_own_trial_only() {
+        let case = Case::begun().await;
+        let first = case.cluster.trial();
+        case.check(Role::Control, json!({"waiting": {"reason": "ErrImagePull"}}));
+        assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+        case.expire();
+        let status = case.step().await.status.unwrap();
+        let blocked = "Starting again without data: the check that trial pods are cut off could not start (ErrImagePull)";
+        assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Pending, Some(blocked)));
+        assert_eq!((case.step().await.status.unwrap().phase, case.mounts("emptyDir"), case.sealed()), (TrialPhase::Running, true, false));
+        case.cluster.delete(&case.pod(Role::Control));
+        case.cluster.delete(&case.pod(Role::Candidate));
+        let mut later = Trial { status: None, ..first };
+        later.metadata.uid = Some("uid-later".into());
+        case.cluster.put(path::<Trial>("remediator", TRIAL), &later);
+        assert_eq!((case.step().await.status.unwrap().phase, case.mounts("ephemeral"), case.sealed()), (TrialPhase::Running, true, true));
+    }
+
+    #[tokio::test]
+    async fn a_trial_without_its_network_policy_does_not_start() {
+        let case = Case::guarded().await;
+        let wider = json!({"metadata": {"name": TRIAL, "namespace": "media"}, "spec": {"podSelector": {}, "policyTypes": ["Ingress"]}});
+        case.cluster.put(path::<NetworkPolicy>("media", TRIAL), &wider);
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Inconclusive, Some("the network policy of the trial could not be created: the object already exists")));
+        case.step().await;
+        assert_eq!((case.left(), case.cluster.names("networkpolicies")), (source(), vec![TRIAL.to_string()]));
+    }
+
+    #[tokio::test]
+    async fn the_sweep_at_start_removes_what_a_lost_trial_left_behind() {
+        let case = Case::guarded().await;
+        case.step().await;
+        case.step().await;
+        sweep(&case.ctx).await;
+        assert_eq!((case.left().0.len(), case.cluster.names("networkpolicies").len()), (2, 1));
+        case.cluster.objects.lock().unwrap().remove(&path::<Trial>("remediator", TRIAL));
+        sweep(&case.ctx).await;
+        assert_eq!((case.left(), case.cluster.names("networkpolicies")), (source(), Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn the_sweep_keeps_the_policy_of_a_trial_that_exists_or_still_has_pods() {
+        for (known, started, kept) in [(true, false, 1), (false, true, 1), (false, false, 0)] {
+            let case = Case::guarded().await;
+            case.step().await;
+            if started {
+                case.step().await;
+            }
+            if !known {
+                case.cluster.objects.lock().unwrap().remove(&path::<Trial>("remediator", TRIAL));
+            }
+            network::sweep(&case.ctx, Duration::ZERO).await.unwrap();
+            assert_eq!(case.cluster.names("networkpolicies").len(), kept, "{known} {started}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_volume_of_the_current_version_alone_is_copied_and_recorded_too() {
+        let mut candidate = music_server();
+        candidate["volumes"][0] = json!({"name": "data", "emptyDir": {}});
+        let case = Case::new(DRIVER, candidate).await;
+        let volumes = case.step().await.status.unwrap().volumes;
+        assert_eq!(volumes.iter().map(|volume| (volume.name.as_str(), volume.data)).collect::<Vec<_>>(), [("media", VolumeData::ReadOnly), ("data", VolumeData::Copy)]);
+        assert_eq!(case.left().1, [format!("{TRIAL}-control-data"), "music-data".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_root_container_whose_data_is_not_copied_stays_untested() {
+        let case = Case::new("example.com/local-path", strict()).await;
+        let status = case.step().await.status.unwrap();
+        let refused = "the CSI driver example.com/local-path does not exist, so the claim music-data cannot be copied";
         assert_eq!((status.volumes[0].data, status.volumes[0].reason.as_deref()), (VolumeData::Empty, Some(refused)));
         assert_eq!(case.left().1, ["music-data"]);
         assert!(case.cluster.object(&case.pod(Role::Control))["spec"]["volumes"][0]["emptyDir"].is_object());
@@ -669,7 +1169,7 @@ mod tests {
         assert_eq!(status.untested.unwrap()[0].volumes, ["data", "media"]);
         assert!(matches!(combine(&[result_of(&trial)]), Outcome::Untested(_)));
 
-        let startup = Case::new("nfs.csi.k8s.io", without_capabilities(music_server(), &trial::STARTUP_CAPABILITIES)).await;
+        let startup = Case::new("example.com/local-path", without_capabilities(music_server(), &trial::STARTUP_CAPABILITIES)).await;
         startup.step().await;
         startup.report(Role::Control, true);
         startup.report(Role::Candidate, true);

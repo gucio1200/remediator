@@ -48,11 +48,34 @@ rules:
       - create
       - delete
   {{- end }}
+  {{- if include "remediator.trialPolicies" . }}
+  - apiGroups:
+      - networking.k8s.io
+    resources:
+      - networkpolicies
+    verbs:
+      - create
+      - delete
+  {{- end }}
   {{- if include "remediator.trialCopies" . }}
   - apiGroups:
       - ""
     resources:
       - persistentvolumeclaims
+    verbs:
+      - get
+  - apiGroups:
+      - ""
+    resources:
+      - persistentvolumes
+    verbs:
+      - get
+      - list
+  - apiGroups:
+      - storage.k8s.io
+    resources:
+      - csidrivers
+      - storageclasses
     verbs:
       - get
   {{- end }}

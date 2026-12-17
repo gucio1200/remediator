@@ -13,12 +13,16 @@ use crate::modules::analysts::prompt;
 use crate::tools::posture::normalize_capability;
 use crate::tools::{process, schema};
 
+pub mod copies;
+pub mod network;
 pub mod ports;
+pub mod seal;
 pub mod volumes;
 
 pub const STARTUP_CAPABILITIES: [&str; 5] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"];
 pub const ALLOWED_ADDITIONS: [&str; 6] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID", "NET_BIND_SERVICE"];
-pub const DEADLINE_MARGIN: u32 = 120;
+const DEADLINE_MARGIN: u32 = 120;
+const LIFETIME_LIMIT: u32 = 7_200;
 const GRACE_SECONDS: i64 = 5;
 const SCRATCH_LIMIT: &str = "1Gi";
 const KEPT_VOLUMES: [&str; 6] = ["configMap", "secret", "projected", "downwardAPI", "emptyDir", "image"];
@@ -159,8 +163,17 @@ pub fn pod_name(trial: &str, role: Role) -> String {
     format!("{trial}-{}", role.label())
 }
 
+fn labels(trial: &str, role: Role) -> BTreeMap<String, String> {
+    BTreeMap::from([(LABEL_TRIAL.to_string(), trial.to_string()), (LABEL_TRIAL_ROLE.to_string(), role.label().to_string())])
+}
+
+pub fn lifetime(timeout_seconds: u32, waits: bool) -> u32 {
+    let plain = timeout_seconds.saturating_add(DEADLINE_MARGIN);
+    if waits { plain.saturating_add(copies::LIMIT_SECONDS).min(LIFETIME_LIMIT).max(plain) } else { plain }
+}
+
 pub fn trial_pod(mut spec: PodSpec, trial: &str, role: Role, namespace: &str, deadline_seconds: u32, real: &BTreeMap<String, Volume>) -> Pod {
-    let labels = BTreeMap::from([(LABEL_TRIAL.to_string(), trial.to_string()), (LABEL_TRIAL_ROLE.to_string(), role.label().to_string())]);
+    let labels = labels(trial, role);
     spec.restart_policy = Some("Never".into());
     spec.active_deadline_seconds = Some(i64::from(deadline_seconds));
     spec.automount_service_account_token = Some(false);
@@ -217,6 +230,7 @@ pub struct Clock {
     pub now: i64,
     pub deadline: i64,
     pub ready_seconds: u32,
+    pub copied: Option<i64>,
 }
 
 fn seconds(time: &Time) -> i64 {
@@ -236,10 +250,10 @@ pub fn observe(name: &str, pod: Option<&Pod>, clock: &Clock, checks: &[TrialPort
     seen.ready = ready.is_some();
     let created = pod.metadata.creation_timestamp.as_ref().or(status.start_time.as_ref()).map(seconds);
     let ready_since = ready.and_then(|condition| condition.last_transition_time.as_ref()).map(seconds);
-    if let (Some(created), Some(since)) = (created, ready_since) {
-        seen.seconds_to_ready = u32::try_from(since - created).ok();
+    if let (Some(begun), Some(since)) = (created.max(clock.copied), ready_since) {
+        seen.seconds_to_ready = u32::try_from(since - begun).ok();
     }
-    let init = status.init_container_statuses.iter().flatten();
+    let init = status.init_container_statuses.iter().flatten().filter(|container| container.name != seal::NAME);
     let main: Vec<_> = status.container_statuses.iter().flatten().collect();
     let started: Vec<_> = init.clone().chain(main.iter().copied()).collect();
     seen.ports = ports::opened(checks, &started);
@@ -536,7 +550,7 @@ mod tests {
     }
 
     fn clock(offset: i64) -> Clock {
-        Clock { now: at(offset), deadline: at(300), ready_seconds: 30 }
+        Clock { now: at(offset), deadline: at(300), ready_seconds: 30, copied: None }
     }
 
     fn scheduled() -> Value {

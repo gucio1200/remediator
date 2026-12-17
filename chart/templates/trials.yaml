@@ -72,6 +72,53 @@ spec:
   validationActions:
     - Deny
 {{- end }}
+{{- if and (include "remediator.trialPolicies" .) .Values.trials.admissionPolicy.enabled }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "remediator.fullname" . }}-trial-policies
+  labels:
+    {{- include "remediator.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - networking.k8s.io
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+          - DELETE
+        resources:
+          - networkpolicies
+  matchConditions:
+    - name: remediator
+      expression: request.userInfo.username == "system:serviceaccount:{{ .Release.Namespace }}:{{ include "remediator.serviceAccountName" . }}"
+  variables:
+    - name: metadata
+      expression: "request.operation == 'DELETE' ? oldObject.metadata : object.metadata"
+  validations:
+    - expression: "has(variables.metadata.labels) && '{{ $trial }}' in variables.metadata.labels"
+      message: The remediator only creates and deletes the network policies of trials
+    - expression: "request.operation == 'DELETE' || (has(object.spec.podSelector.matchLabels) && '{{ $trial }}' in object.spec.podSelector.matchLabels)"
+      message: The network policy of a trial must select its pods only
+    - expression: "request.operation == 'DELETE' || ('Ingress' in object.spec.policyTypes && 'Egress' in object.spec.policyTypes && (!has(object.spec.ingress) || size(object.spec.ingress) == 0) && (!has(object.spec.egress) || size(object.spec.egress) == 0))"
+      message: The network policy of a trial must deny all traffic
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "remediator.fullname" . }}-trial-policies
+  labels:
+    {{- include "remediator.labels" . | nindent 4 }}
+spec:
+  policyName: {{ include "remediator.fullname" . }}-trial-policies
+  validationActions:
+    - Deny
+{{- end }}
 {{- if include "remediator.trialsIsolated" . }}
 ---
 apiVersion: cilium.io/v2
