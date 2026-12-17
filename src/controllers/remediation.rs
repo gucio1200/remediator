@@ -2729,7 +2729,7 @@ mod tests {
     async fn nothing_is_published_before_the_hostnames_of_the_cluster_are_known() {
         let mut case = Case::hardening();
         case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
-        case.settle(Phase::DryRun, "Would open: Set the security context of sonarr");
+        case.settle(Phase::DryRun, "Would open: Set the security context of web");
         case.propose(true, 1, ProposalStatus { phase: ProposalPhase::DryRun, ..ProposalStatus::default() });
         let allowed = policy(false, |_| {});
         let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });

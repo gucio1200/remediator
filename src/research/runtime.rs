@@ -496,7 +496,7 @@ mod tests {
             json!({"ipAddresses": ["192.0.2.12/30", "198.51.100.0/24", "fd00:1::/64", "a60:1::/32"], "ports": web}),
             json!({"dnsNames": ["updates.example.com."], "ipAddress": "198.51.100.7", "ports": web}),
             json!({"dnsNames": ["*.example.com.", "kubernetes.example.com.", "default.*", "*.svc.cluster.local."], "ports": web}),
-            json!({"serviceRefNamespace": "default", "serviceRefName": "kubernetes-dashboard"}),
+            json!({"serviceRefNamespace": "default", "serviceRefName": "kubernetes-web"}),
             json!({"serviceRefNamespace": "shop", "serviceRefName": "kubernetes"}),
             json!({"podSelector": {}, "namespaceSelector": {"matchLabels": {NAMESPACE_NAME_LABEL: "default"}}, "ports": web}),
             pods(json!({}), "default"),
