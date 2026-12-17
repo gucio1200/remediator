@@ -216,6 +216,22 @@ impl GitHub {
         bail!("list the files of PR #{number}: it changes more than {} files", FILE_PAGES * u32::from(PULLS_PER_PAGE))
     }
 
+    async fn files_of(&self, pull: &PullRequest) -> Result<Vec<MergedFile>> {
+        let mut files = Vec::new();
+        for changed in self.changed_files(pull.number).await?.iter().filter(|changed| repo::relevant(&changed.filename, &self.prefix)) {
+            files.push(self.merged_file(pull.number, &pull.head.sha, changed).await?);
+        }
+        Ok(files)
+    }
+
+    async fn taken_over(&self, pull: &PullRequest) -> Result<bool> {
+        let number = pull.number;
+        let query = [("per_page", PULLS_PER_PAGE.to_string())];
+        let commits: Vec<Commit> = retried!(format!("list the commits of PR #{number}"), self.client.get(self.route(&format!("pulls/{number}/commits")), Some(&query[..])))?;
+        let mut changes = commits.iter().filter(|commit| commit.parents.len() < 2);
+        Ok(changes.next().is_some_and(|first| !first.authored_for(pull)) || changes.next().is_some())
+    }
+
     async fn pushed(&self, pull: &PullRequest) -> Result<Option<Commit>> {
         let number = pull.number;
         let query = [("per_page", "1")];
@@ -377,6 +393,11 @@ impl Forge for GitHub {
             bail!("the change for {} names no base commit", draft.branch);
         }
         let found = self.find_pull(&draft.branch).await?;
+        if let Some(pull) = &found
+            && self.taken_over(pull).await?
+        {
+            return Err(Refused(format!("someone else committed to the branch of PR #{}, so the operator no longer changes it", pull.number)).into());
+        }
         let entries = self.entries(draft).await?;
         let kept = match &found {
             Some(pull) => self.unchanged(&pull.head.sha, &entries).await?.then(|| pull.head.sha.clone()),
@@ -512,11 +533,12 @@ impl Forge for GitHub {
         if !self.declined(number, withdrawals).await? {
             return Ok(Some(Closed::default()));
         }
-        let mut files = Vec::new();
-        for changed in self.changed_files(number).await?.iter().filter(|changed| repo::relevant(&changed.filename, &self.prefix)) {
-            files.push(self.merged_file(number, &pull.head.sha, changed).await?);
-        }
-        Ok(Some(Closed { declined: true, files }))
+        Ok(Some(Closed { declined: true, files: self.files_of(&pull).await? }))
+    }
+
+    async fn changes(&self, number: u64) -> Result<Vec<MergedFile>> {
+        let pull = self.read_pull(number).await?;
+        self.files_of(&pull).await
     }
 }
 
@@ -540,6 +562,8 @@ struct Commit {
     author: Option<Account>,
     committer: Option<Account>,
     #[serde(default)]
+    parents: Vec<Created>,
+    #[serde(default)]
     files: Vec<ChangedFile>,
 }
 
@@ -556,12 +580,16 @@ struct Account {
 }
 
 impl Commit {
+    fn authored_for(&self, pull: &PullRequest) -> bool {
+        matches!((&self.author, pull.user.as_deref()), (Some(author), Some(operator)) if author.login == operator.login)
+    }
+
     fn written_for(&self, pull: &PullRequest) -> bool {
         let Some(operator) = pull.user.as_deref() else {
             return false;
         };
-        let by = |account: &Option<Account>, logins: &[&str]| account.as_ref().is_some_and(|account| logins.contains(&account.login.as_str()));
-        let signed = by(&self.author, &[&operator.login]) && by(&self.committer, &[&operator.login, WEB_FLOW]);
+        let committed = self.committer.as_ref().is_some_and(|account| [operator.login.as_str(), WEB_FLOW].contains(&account.login.as_str()));
+        let signed = committed && self.authored_for(pull);
         let message = commit_message(pull.title.as_deref().unwrap_or_default(), pull.body.as_deref().unwrap_or_default());
         signed && (operator.r#type == BOT || self.commit.message.trim() == message.trim())
     }
@@ -1042,17 +1070,26 @@ mod tests {
             pull["head"]["sha"] = json!("head1");
             pull["title"] = json!(title);
             pull["body"] = json!("Body");
+            pull["user"] = account(OPERATOR, "Bot");
             reply("200 OK", &json, &json!([pull]).to_string())
         };
+        let commits = || reply("200 OK", &json, &json!([written("head1", OPERATOR, WEB_FLOW, "Bump app")]).to_string());
         let blob = || reply("201 Created", &json, r#"{"url":"https://api.github.com/repos/o/n/git/blobs/b1","sha":"b1"}"#);
         let commit = |sha: &str, tree: &str, parents: &[&str]| {
             let parents: Vec<Value> = parents.iter().map(|parent| json!({"sha": parent})).collect();
             reply("200 OK", &json, &json!({"sha": sha, "tree": {"sha": tree}, "parents": parents}).to_string())
         };
         let tree = |sha: &str| reply("201 Created", &json, &json!({"sha": sha}).to_string());
-        let compared = ["GET /repos/o/n/pulls", "POST /repos/o/n/git/blobs", "GET /repos/o/n/git/commits/head1", "GET /repos/o/n/git/commits/base0", "POST /repos/o/n/git/trees"];
+        let compared = [
+            "GET /repos/o/n/pulls",
+            "GET /repos/o/n/pulls/7/commits",
+            "POST /repos/o/n/git/blobs",
+            "GET /repos/o/n/git/commits/head1",
+            "GET /repos/o/n/git/commits/base0",
+            "POST /repos/o/n/git/trees",
+        ];
 
-        let (github, requests) = recording(vec![open("Bump app"), blob(), commit("head1", "t1", &["base0"]), commit("base0", "t0", &[]), tree("t1")]).await;
+        let (github, requests) = recording(vec![open("Bump app"), commits(), blob(), commit("head1", "t1", &["base0"]), commit("base0", "t0", &[]), tree("t1")]).await;
         let pull = github.propose(&draft).await.unwrap();
         assert_eq!((pull.number, pull.head_sha.as_str()), (7, "head1"));
         assert_eq!(*requests.lock().unwrap(), compared);
@@ -1063,6 +1100,7 @@ mod tests {
         };
         let responses = vec![
             open("Old title"),
+            commits(),
             blob(),
             commit("head1", "t1", &["base0"]),
             commit("base0", "t0", &[]),
@@ -1087,6 +1125,43 @@ mod tests {
             "PATCH /repos/o/n/pulls/7",
         ];
         assert_eq!(requests, compared.iter().chain(&moved).map(|request| request.to_string()).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn a_branch_someone_else_committed_to_is_not_overwritten() {
+        use crate::tools::endpoint::tests::reply;
+        let json = [("content-type", "application/json")];
+        let draft = Draft { files: [("app.yaml".to_string(), Some("a: 1\n".to_string()))].into(), ..draft() };
+        let by = |sha: &str, author: &str, committer: &str| written(sha, author, committer, "Bump app");
+        let merge = || {
+            let mut commit = by("c9", "owner", WEB_FLOW);
+            commit["parents"] = json!([{"sha": "c1"}, {"sha": "c8"}]);
+            commit
+        };
+        let unknown = || json!({"sha": "c1", "commit": {"message": "Bump app"}, "author": null, "committer": null});
+        let cases = [
+            (vec![by("c1", OPERATOR, WEB_FLOW)], false),
+            (vec![by("c1", OPERATOR, "owner")], false),
+            (vec![by("c1", OPERATOR, WEB_FLOW), merge()], false),
+            (Vec::new(), false),
+            (vec![by("c1", OPERATOR, WEB_FLOW), by("c2", "owner", "owner")], true),
+            (vec![by("c1", OPERATOR, WEB_FLOW), merge(), by("c2", "owner", "owner")], true),
+            (vec![by("c1", OPERATOR, WEB_FLOW), by("c2", OPERATOR, WEB_FLOW)], true),
+            (vec![by("c2", "owner", "owner")], true),
+            (vec![unknown()], true),
+        ];
+        for (commits, left) in cases {
+            let mut pull: Value = serde_json::from_str(&pull_json(7)).unwrap();
+            pull["user"] = account(OPERATOR, "Bot");
+            let unavailable = reply("502 Bad Gateway", &json, r#"{"message":"Server Error"}"#);
+            let (github, requests) = recording(vec![reply("200 OK", &json, &json!([pull]).to_string()), reply("200 OK", &json, &json!(commits).to_string()), unavailable]).await;
+            let error = github.propose(&draft).await.unwrap_err();
+            assert_eq!(error.downcast_ref::<Refused>().is_some(), left, "{commits:?}: {error:#}");
+            assert_eq!(requests.lock().unwrap().iter().any(|request| request.starts_with("POST")), !left, "{commits:?}");
+            if left {
+                assert_eq!(error.to_string(), "someone else committed to the branch of PR #7, so the operator no longer changes it");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1343,6 +1418,11 @@ mod tests {
 
         let mut reopened = closed(7, "o:remediation/app", None);
         reopened["state"] = json!("open");
+        let changed = json!([{"filename": "k8s/app/helmrelease.yaml", "status": "modified", "patch": PATCH}]);
+        let (github, requests) = recording(vec![reply("200 OK", &json, &reopened.to_string()), reply("200 OK", &json, &changed.to_string()), reply("200 OK", &[("content-type", "text/plain")], AFTER)]).await;
+        let file = MergedFile { path: "k8s/app/helmrelease.yaml".into(), before: Some(BEFORE.into()), after: Some(AFTER.into()) };
+        assert_eq!(github.changes(7).await.unwrap(), vec![file]);
+        assert_eq!(*requests.lock().unwrap(), ["GET /repos/o/n/pulls/7", "GET /repos/o/n/pulls/7/files", "GET /repos/o/n/contents/k8s/app/helmrelease.yaml"]);
         for other in [reopened, closed(7, "o:remediation/app", Some("2026-12-15T00:30:00Z")), closed(7, "o:remediation/other", None), closed(7, "someone:remediation/app", None)] {
             let github = forge(vec![reply("200 OK", &json, &other.to_string())]).await;
             assert_eq!(github.closed("remediation/app", 7, &[]).await.unwrap(), None, "{other}");

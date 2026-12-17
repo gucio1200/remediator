@@ -13,7 +13,7 @@ use kube::api::DeleteParams;
 use kube::runtime::controller::{Action, Config as ControllerConfig, Controller};
 use kube::runtime::watcher;
 use serde_json::Value;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::api::{
     FileChange, GateCheck, Mode, Proposal, ProposalPhase, ProposalSpec, ProposalStatus, PullRequestRef, RemediationPolicy, RemediationPolicySpec, Replacement,
@@ -137,7 +137,7 @@ pub(super) async fn step(ctx: &Context, proposal: &Proposal) -> Result<Action> {
             | ProposalPhase::Unneeded
             | ProposalPhase::Repeated,
             Some(pull),
-        ) if fresh => watch(ctx, pull, &mut status).await?,
+        ) if fresh => hold(ctx, proposal, pull, &mut status).await?,
         _ if fresh && settled(&before) => None,
         _ => evaluate(ctx, proposal, &mut status).await,
     };
@@ -269,10 +269,44 @@ async fn withdrawn(ctx: &Context, proposal: &Proposal, pull: &PullRequestRef, st
 
 fn keep(status: &mut ProposalStatus, pull: PullRequestRef, wait: Option<Duration>) -> Option<Duration> {
     let reason = status.message.take().unwrap_or_default();
-    status.message = Some(short(&format!("PR #{} keeps the previous change: {reason}", pull.number)));
+    status.message = Some(short(&format!("{}{reason}", kept(pull.number))));
     status.pull_request = Some(pull);
     status.earlier_change = true;
     wait.or(Some(POLL))
+}
+
+async fn hold(ctx: &Context, proposal: &Proposal, pull: &PullRequestRef, status: &mut ProposalStatus) -> Result<Option<Duration>> {
+    let wait = watch(ctx, pull, status).await?;
+    if wait.is_none() || !status.earlier_change || !overtaken(ctx, pull.number).await {
+        return Ok(wait);
+    }
+    if withdrawn(ctx, proposal, pull, status, &format!("{APPLIED}.")).await? {
+        let message = status.message.take().unwrap_or_default();
+        let reason = message.strip_prefix(&kept(pull.number)).unwrap_or(&message);
+        status.message = Some(short(&format!("{reason}; PR #{} was closed, the repository already has its change", pull.number)));
+        status.pull_request = None;
+        status.earlier_change = false;
+        info!(number = pull.number, "closed a pull request whose change the repository already has");
+    }
+    Ok(None)
+}
+
+async fn overtaken(ctx: &Context, number: u64) -> bool {
+    let compared = async {
+        let policy = ctx.policy().await?;
+        let files = ctx.forge(&policy).await?.changes(number).await?;
+        anyhow::Ok(rejections::applied(&files, &ctx.snapshot(&policy).await?.files))
+    };
+    compared.await.unwrap_or_else(|error| {
+        if error.downcast_ref::<Refused>().is_none() {
+            warn!(number, error = %format!("{error:#}"), "the change of the pull request could not be compared with the base branch");
+        }
+        false
+    })
+}
+
+fn kept(number: u64) -> String {
+    format!("PR #{number} keeps the previous change: ")
 }
 
 fn setback(status: &mut ProposalStatus, error: &anyhow::Error) -> Option<Duration> {
