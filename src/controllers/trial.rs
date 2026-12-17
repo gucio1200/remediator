@@ -23,6 +23,7 @@ use crate::research::exposure;
 use crate::tools::process;
 use crate::tools::trial::volumes::{self, Exposure, Plan};
 use crate::tools::trial::{self, Clock, DEADLINE_MARGIN, Role};
+use crate::tools::work;
 
 pub const FINALIZER: &str = "remediation.gucio1200.github.io/trial-pods";
 const POLL: Duration = Duration::from_secs(15);
@@ -232,7 +233,8 @@ async fn permission_lines(pods: &Api<Pod>, pod: Option<&Pod>) -> Vec<String> {
     for container in spec.init_containers.iter().flatten().chain(spec.containers.iter()) {
         let params = LogParams { container: Some(container.name.clone()), limit_bytes: Some(LOG_BYTES), tail_lines: Some(LOG_LINES), ..LogParams::default() };
         if let Ok(log) = pods.logs(&pod.name_any(), &params).await {
-            lines.extend(volumes::own_errors(spec, container, trial::permission_lines(&log)));
+            let found = work::heavy(move || trial::permission_lines(&log)).await.unwrap_or_default();
+            lines.extend(volumes::own_errors(spec, container, found));
         }
     }
     lines

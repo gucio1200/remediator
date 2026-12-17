@@ -10,6 +10,7 @@ use tracing::debug;
 use crate::api::ChartRef;
 use crate::tools::image::ImageRef;
 use crate::tools::render::{self, LocalChart, ValuesPath};
+use crate::tools::work;
 
 const PROBE_TAG: &str = "0.0.0-remediator-probe";
 const PROBE_DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
@@ -26,7 +27,8 @@ pub trait ImageTemplates: Sync {
 impl ImageTemplates for LocalChart {
     async fn images(&self, values: &Value, release: &str, namespace: &str) -> Result<Vec<String>> {
         let text = serde_json::to_string(values).context("writing the values for helm")?;
-        Ok(render::images(&self.template(&text, release, namespace).await?))
+        let manifests = self.template(&text, release, namespace).await?;
+        work::heavy(move || render::images(&manifests)).await.context("read the images of the rendered manifests")
     }
 }
 
@@ -38,7 +40,13 @@ pub struct ChartDefaults {
 impl ChartDefaults {
     pub async fn load(chart: &ChartRef) -> Result<ChartDefaults> {
         let local = render::helm_pull(chart).await?;
-        let values = default_values(&local.directory).with_context(|| format!("the values of chart {} {} could not be read", chart.name, chart.version))?;
+        let (local, values) = work::heavy(move || {
+            let values = default_values(&local.directory);
+            (local, values)
+        })
+        .await
+        .context("read the chart values")?;
+        let values = values.with_context(|| format!("the values of chart {} {} could not be read", chart.name, chart.version))?;
         Ok(ChartDefaults { values, chart: local })
     }
 

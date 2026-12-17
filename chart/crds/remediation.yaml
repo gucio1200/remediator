@@ -2630,18 +2630,34 @@ spec:
                         path:
                           type: string
                         value:
+                          nullable: true
                           type: string
                         workload:
                           type: string
                       required:
                       - path
-                      - value
                       - workload
                       type: object
                     type: array
                   jobs:
                     items:
                       type: string
+                    type: array
+                  leaves:
+                    items:
+                      properties:
+                        leaves:
+                          items:
+                            type: string
+                          type: array
+                        rendered:
+                          default: false
+                          type: boolean
+                        workload:
+                          type: string
+                      required:
+                      - workload
+                      type: object
                     type: array
                   logs:
                     default: false
@@ -2759,6 +2775,11 @@ spec:
               startedAt:
                 nullable: true
                 type: string
+              webhookFailures:
+                additionalProperties:
+                  format: int32
+                  type: integer
+                type: object
             type: object
         required:
         - spec

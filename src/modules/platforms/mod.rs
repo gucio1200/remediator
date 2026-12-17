@@ -23,6 +23,9 @@ pub trait Platform: Send + Sync {
     async fn health(&self, _ctx: &Context, _workloads: &[WorkloadRef]) -> anyhow::Result<Vec<String>> {
         Ok(Vec::new())
     }
+    async fn in_sync(&self, _ctx: &Context, _workloads: &[WorkloadRef]) -> anyhow::Result<bool> {
+        Ok(false)
+    }
 }
 
 pub fn all() -> Vec<Box<dyn Platform>> {

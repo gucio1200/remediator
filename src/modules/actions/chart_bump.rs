@@ -19,6 +19,7 @@ use crate::tools::render;
 use crate::tools::repo::Files;
 use crate::tools::scan::{Report, unavailable};
 use crate::tools::version::{self, Jump};
+use crate::tools::work;
 
 pub struct ChartBump;
 
@@ -215,7 +216,8 @@ async fn chart_versions(chart: &ChartRef) -> Result<Vec<String>> {
         .context("build an HTTP client")?;
     let response = client.get(address).send().await.and_then(reqwest::Response::error_for_status).with_context(|| format!("fetch {url}"))?;
     let body = endpoint::read_limited(response, MAX_INDEX).await.with_context(|| format!("read {url}"))?;
-    index_versions(&String::from_utf8_lossy(&body), &chart.name).with_context(|| format!("read the chart index {url}"))
+    let name = chart.name.clone();
+    work::heavy(move || index_versions(&String::from_utf8_lossy(&body), &name)).await?.with_context(|| format!("read the chart index {url}"))
 }
 
 fn index_versions(text: &str, name: &str) -> Result<Vec<String>> {
@@ -249,7 +251,7 @@ async fn rendered_images(site: &ChartSite, version: &str, current: &ImageRef) ->
             return None;
         }
     };
-    let images = matching_images(&render::images(&manifests), current);
+    let images = matching_images(&work::heavy(move || render::images(&manifests)).await.ok()?, current);
     (!images.is_empty() && !images.iter().any(|image| unchanged(image, current))).then_some(images)
 }
 

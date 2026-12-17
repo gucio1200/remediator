@@ -222,22 +222,52 @@ impl Metrics {
     }
 }
 
-pub async fn serve(metrics: Arc<Metrics>, port: u16) -> anyhow::Result<()> {
-    let app = Router::new().route("/healthz", get(|| async { "ok" })).route(
+fn router(metrics: Arc<Metrics>) -> Router {
+    Router::new().route("/healthz", get(|| async { "ok" })).route(
         "/metrics",
         get(move || {
             let metrics = metrics.clone();
             async move { ([(CONTENT_TYPE, "application/openmetrics-text; version=1.0.0; charset=utf-8")], metrics.render()) }
         }),
-    );
+    )
+}
+
+pub async fn serve(metrics: Arc<Metrics>, port: u16) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, router(metrics)).await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
+    use crate::controllers::proposal::trials::{self, Rendering};
+
+    #[tokio::test]
+    async fn health_answers_while_rendered_manifests_are_compared() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(Arc::new(Metrics::new()))).await });
+        let manifest = |image: &str| -> String {
+            let document = |index: usize| {
+                format!("---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app-{index}\nspec:\n  selector:\n    matchLabels:\n      app: app-{index}\n  template:\n    metadata:\n      labels:\n        app: app-{index}\n    spec:\n      containers:\n        - name: app\n          image: {image}\n")
+            };
+            (0..600).map(document).collect()
+        };
+        let rendering = Rendering { source: "HelmRelease media/apps".into(), namespace: Some("media".into()), control: manifest("app:1"), candidate: manifest("app:2") };
+        let compared = tokio::spawn(trials::compared(vec![rendering]));
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(b"GET /healthz HTTP/1.1\r\nHost: operator\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 OK") && answer.ends_with("ok"), "{answer}");
+        assert!(!compared.is_finished());
+        assert_eq!(compared.await.unwrap().unwrap().pairs.len(), 600);
+    }
 
     #[test]
     fn flow_metrics_render_with_low_cardinality_labels() {
