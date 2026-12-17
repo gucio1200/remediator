@@ -80,6 +80,16 @@ impl Release {
         self.sources.last().map_or(&self.overrides, |source| &source.place)
     }
 
+    pub fn places(&self) -> Vec<&Place> {
+        let mut places: Vec<&Place> = Vec::new();
+        for place in self.sources.iter().map(|source| &source.place).chain([&self.overrides]).chain(&self.own) {
+            if !place.file.is_empty() && !places.contains(&place) {
+                places.push(place);
+            }
+        }
+        places
+    }
+
     fn location(&self, form: LocationForm, place: &Place, values_path: Option<String>) -> Location {
         Location { platform: self.platform.into(), form, path: place.file.clone(), owner: Some(self.owner.clone()), values_path, chart: self.chart.clone() }
     }
@@ -141,12 +151,26 @@ pub struct Deployed {
     pub workloads: Vec<WorkloadRef>,
     pub live_renderers: Vec<Value>,
     pub patching: Patching,
+    pub readers: Vec<(Place, ObjectRef)>,
     pub(super) reread: Reread,
 }
 
 impl Deployed {
     pub fn read(&self, files: &Files) -> Option<Release> {
         (self.reread)(files)
+    }
+
+    pub fn readers_of(&self, place: &Place) -> Vec<&ObjectRef> {
+        self.readers.iter().filter(|(shared, _)| shared == place).map(|(_, reader)| reader).collect()
+    }
+}
+
+pub fn read_by(readers: &[&ObjectRef]) -> String {
+    let names: Vec<String> = readers.iter().map(|reader| format!("{} {}/{}", reader.kind, reader.namespace.as_deref().unwrap_or_default(), reader.name)).collect();
+    match names.split_last() {
+        Some((last, [])) => format!("{last} reads"),
+        Some((last, others)) => format!("{} and {last} read", others.join(", ")),
+        None => String::new(),
     }
 }
 

@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use super::provenance::Owned;
 use super::{DEFAULT_CAPABILITIES, Node, SYSTEM_PATHS, parse_documents, setuid_tool, under};
 use crate::api::{AllowedKey, ChartRef, KeyScope, ValueChange};
-use crate::modules::platforms::release::{clip, dotted, pointer};
+use crate::modules::platforms::release::{clip, dotted, pointer, read_by};
 use crate::modules::platforms::{Deployed, Patching, Place, Release};
 use crate::tools::image::ImageRef;
 use crate::tools::posture::{self, Check, ContainerEvidence, Gap, Posture, RUNTIME_DEFAULT, Workload};
@@ -471,7 +471,7 @@ struct Probed {
     candidate: Candidate,
     effect: Option<Effect>,
     shared: bool,
-    spot: Spot,
+    spot: Result<Spot, String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -538,8 +538,9 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
     let mut probes = Vec::new();
     let mut unprobed = 0;
     for candidate in candidates.into_iter().filter(|candidate| worth(candidate, &baseline, &merged)) {
-        let spot = spot(subject, &candidate.path);
-        let shared = shared(subject.files, place(release, &candidate.path), &spot.key);
+        let found = place(subject.deployed, &candidate.path);
+        let spot = found.clone().map(|place| Spot::at(place, subject.files, &candidate.path));
+        let shared = found.as_ref().ok().zip(spot.as_ref().ok()).is_some_and(|(place, spot)| shared(subject.files, place, &spot.key));
         match probe(&mut renderer, &values, &baseline, &candidate).await {
             Some(effect) => probes.push(Probed { candidate, effect, shared, spot }),
             None => unprobed += 1,
@@ -570,7 +571,7 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
         let Some(slots) = targets.get(&check) else {
             continue;
         };
-        let (steps, mut uncovered) = context.steps(check, slots);
+        let (steps, mut uncovered, blocked) = context.steps(check, slots);
         for step in steps {
             let trial = accepted.merged(&step);
             match verify(&renderer, &context, &trial).await {
@@ -590,6 +591,13 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
             let fixed = Fixed { workload: workload.clone(), container: container.clone(), check };
             if current.as_ref().is_some_and(|after| after.holds(&fixed, &plan)) {
                 accepted.fixed.push(fixed);
+                continue;
+            }
+            let reasons = blocked.get(&(workload.clone(), container.clone())).filter(|_| matches!(subject.deployed.patching, Patching::Refused(_)));
+            if let Some(reasons) = reasons {
+                for reason in reasons {
+                    audit.concern(reason.clone());
+                }
                 continue;
             }
             leftovers.entry(workload).or_default().entry(container).or_default().insert(check);
@@ -655,10 +663,16 @@ async fn corrections(renderer: &Renderer<'_>, subject: &Subject<'_>, audit: &mut
     let ids = derive_ids(&bare, subject.images).await;
     for (index, owned) in own.iter().enumerate() {
         let field = id_field(owned).unwrap_or_default();
-        let spot = Spot::at(source_place(release, &owned.file), subject.files, &owned.path);
+        let written = source_place(release, &owned.file);
+        let spot = Spot::at(written, subject.files, &owned.path);
         let from = scalar(&owned.value);
         let shown = dotted(&owned.path);
         let kept = |reason: String| format!("{shown} keeps {from}, which PR #{} set, because {reason}", owned.pull);
+        let readers = subject.deployed.readers_of(written);
+        if !readers.is_empty() {
+            audit.notes.push(kept(format!("{} {}, too", read_by(&readers), written.file)));
+            continue;
+        }
         let alone = match renderer.rendered(&restored(release, &own, Some(index)), &[]).await {
             Ok(alone) => alone,
             Err(error) => {
@@ -1485,12 +1499,21 @@ fn effect(baseline: &Rendered, probed: &Rendered) -> Effect {
     effect
 }
 
-fn place<'r>(release: &'r Release, path: &[String]) -> &'r Place {
-    (1..=path.len()).rev().find_map(|depth| release.defining(&pointer(&path[..depth]))).unwrap_or_else(|| release.fallback())
+fn place<'r>(deployed: &'r Deployed, path: &[String]) -> Result<&'r Place, String> {
+    let release = &deployed.release;
+    let wanted = (1..=path.len()).rev().find_map(|depth| release.defining(&pointer(&path[..depth]))).unwrap_or_else(|| release.fallback());
+    let readers = deployed.readers_of(wanted);
+    if readers.is_empty() {
+        return Ok(wanted);
+    }
+    let after = release.sources.iter().rposition(|source| &source.place == wanted).map_or(release.sources.len(), |index| index + 1);
+    let later = release.sources[after..].iter().rev().map(|source| &source.place).find(|place| deployed.readers_of(place).is_empty());
+    let own = release.own.as_ref().filter(|place| deployed.readers_of(place).is_empty());
+    later.or(own).ok_or_else(|| format!("{} can only be set in {}, which {}, too", dotted(path), wanted.file, read_by(&readers)))
 }
 
-fn spot(subject: &Subject<'_>, path: &[String]) -> Spot {
-    Spot::at(place(&subject.deployed.release, path), subject.files, path)
+fn spot(subject: &Subject<'_>, path: &[String]) -> Result<Spot, String> {
+    place(subject.deployed, path).map(|place| Spot::at(place, subject.files, path))
 }
 
 fn named(document: &Node, object: &str) -> bool {
@@ -1512,7 +1535,7 @@ fn shared(files: &Files, place: &Place, key: &str) -> bool {
 fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], baseline: &Rendered, ids: &BTreeMap<Slot, Ids>) -> Vec<AllowedKey> {
     let touches = |effect: &Effect| subject.scope.is_none_or(|scope| effect.workloads.contains(scope));
     let mut scoped = Vec::new();
-    for probed in probes {
+    for probed in probes.iter().filter(|probed| probed.spot.is_ok()) {
         let Some(effect) = probed.effect.as_ref().filter(|effect| touches(effect) || effect.policies) else {
             continue;
         };
@@ -1535,6 +1558,9 @@ fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], baseline: &Rendered, i
     };
     let mut allowed = BTreeSet::new();
     for (probed, effect, scope) in &scoped {
+        let Ok(spot) = &probed.spot else {
+            continue;
+        };
         let wanted = match scope {
             KeyScope::CommonSecurityContext => vec![KeyScope::PodSecurityContext, KeyScope::ContainerSecurityContext],
             other => vec![*other],
@@ -1544,7 +1570,7 @@ fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], baseline: &Rendered, i
         if !replaced {
             let contexts = matches!(scope, KeyScope::PodSecurityContext | KeyScope::ContainerSecurityContext | KeyScope::CommonSecurityContext);
             let run_as_id = common_id(ids, &effect.contexts).filter(|_| contexts && (!effect.pod || effect.contexts.iter().all(pod_user)));
-            allowed.insert(AllowedKey { file: probed.spot.file.clone(), document: probed.spot.document.clone(), key: probed.spot.key.clone(), scope: *scope, run_as_id });
+            allowed.insert(AllowedKey { file: spot.file.clone(), document: spot.document.clone(), key: spot.key.clone(), scope: *scope, run_as_id });
         }
     }
     allowed.into_iter().collect()
@@ -1584,46 +1610,65 @@ impl Context<'_> {
         changed.iter().any(|slot| uncovered.contains(slot)).then_some(changed)
     }
 
-    fn steps(&self, check: Check, targets: &BTreeSet<Slot>) -> (Vec<Bundle>, BTreeSet<Slot>) {
+    fn steps(&self, check: Check, targets: &BTreeSet<Slot>) -> (Vec<Bundle>, BTreeSet<Slot>, BTreeMap<Slot, Vec<String>>) {
         let mut uncovered: BTreeSet<Slot> = targets.iter().filter(|slot| self.in_scope(slot)).cloned().collect();
         let mut steps = Vec::new();
+        let mut blocked: BTreeMap<Slot, Vec<String>> = BTreeMap::new();
         loop {
-            let best = self.probes.iter().filter_map(|probed| self.usable(probed, check, &uncovered).map(|changed| (probed, changed))).min_by_key(|(probed, changed)| {
+            let mut usable: Vec<(&Probed, BTreeSet<Slot>)> = self.probes.iter().filter_map(|probed| self.usable(probed, check, &uncovered).map(|changed| (probed, changed))).collect();
+            usable.sort_by_key(|(probed, changed)| {
                 let pod_level = probed.effect.as_ref().is_some_and(|effect| effect.pod && !effect.container);
                 let covered = changed.intersection(&uncovered).count();
                 (check.pod_capable() && !pod_level, probed.shared, probed.candidate.origin, Reverse(covered), probed.candidate.path.len(), probed.candidate.path.clone())
             });
-            let Some((probed, changed)) = best else {
+            let mut chosen = None;
+            for (probed, changed) in usable {
+                let mut step = Bundle::default();
+                match self.key_changes(&mut step, probed, check, &changed) {
+                    Ok(()) => {
+                        chosen = Some((step, changed));
+                        break;
+                    }
+                    Err(reason) => {
+                        for slot in &changed {
+                            let reasons = blocked.entry(slot.clone()).or_default();
+                            if !reasons.contains(&reason) {
+                                reasons.push(reason.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((mut step, changed)) = chosen else {
                 break;
             };
-            let mut step = Bundle::default();
-            self.key_changes(&mut step, probed, check, &changed);
             for slot in &changed {
                 uncovered.remove(slot);
                 step.fixed.push(Fixed { workload: slot.0.clone(), container: slot.1.clone(), check });
             }
             steps.push(step);
         }
-        (steps, uncovered)
+        blocked.retain(|slot, _| uncovered.contains(slot));
+        (steps, uncovered, blocked)
     }
 
     fn change(&self, spot: Spot, value: String, check: Check) -> ValueChange {
         ValueChange { file: spot.file, document: spot.document, key: spot.key, value, reason: format!("{} in the values audit", check.title()) }
     }
 
-    fn key_changes(&self, step: &mut Bundle, probed: &Probed, check: Check, changed: &BTreeSet<Slot>) {
+    fn key_changes(&self, step: &mut Bundle, probed: &Probed, check: Check, changed: &BTreeSet<Slot>) -> Result<(), String> {
         let path = &probed.candidate.path;
-        let at = |leaf: &[&str]| -> Spot {
+        let at = |leaf: &[&str]| -> Result<Spot, String> {
             let full: Vec<String> = path.iter().cloned().chain(leaf.iter().map(|part| part.to_string())).collect();
             spot(self.subject, &full)
         };
         match check {
-            Check::Seccomp => step.push(self.change(at(&["seccompProfile", "type"]), RUNTIME_DEFAULT.into(), check)),
-            Check::RunAsNonRoot => step.push(self.change(at(&["runAsNonRoot"]), "true".into(), check)),
-            Check::PrivilegeEscalation => step.push(self.change(at(&["allowPrivilegeEscalation"]), "false".into(), check)),
-            Check::ReadOnlyRoot => step.push(self.change(at(&["readOnlyRootFilesystem"]), "true".into(), check)),
+            Check::Seccomp => step.push(self.change(at(&["seccompProfile", "type"])?, RUNTIME_DEFAULT.into(), check)),
+            Check::RunAsNonRoot => step.push(self.change(at(&["runAsNonRoot"])?, "true".into(), check)),
+            Check::PrivilegeEscalation => step.push(self.change(at(&["allowPrivilegeEscalation"])?, "false".into(), check)),
+            Check::ReadOnlyRoot => step.push(self.change(at(&["readOnlyRootFilesystem"])?, "true".into(), check)),
             Check::Capabilities => {
-                step.push(self.change(at(&["capabilities", "drop"]), "[ALL]".into(), check));
+                step.push(self.change(at(&["capabilities", "drop"])?, "[ALL]".into(), check));
                 let needed: BTreeSet<String> = changed.iter().filter_map(|slot| self.plan.add_back.get(slot)).flatten().cloned().collect();
                 if !needed.is_empty() {
                     let existing: Vec<String> = self
@@ -1637,13 +1682,14 @@ impl Context<'_> {
                         .collect();
                     let mut all = existing.clone();
                     all.extend(needed.into_iter().filter(|capability| !existing.contains(capability)));
-                    step.push(self.change(at(&["capabilities", "add"]), format!("[{}]", all.join(", ")), check));
+                    step.push(self.change(at(&["capabilities", "add"])?, format!("[{}]", all.join(", ")), check));
                 }
             }
-            Check::AddedCapabilities => step.push(self.change(at(&["capabilities", "add"]), "[]".into(), check)),
-            Check::ServiceAccountToken => step.push(self.change(spot(self.subject, path), "false".into(), check)),
+            Check::AddedCapabilities => step.push(self.change(at(&["capabilities", "add"])?, "[]".into(), check)),
+            Check::ServiceAccountToken => step.push(self.change(spot(self.subject, path)?, "false".into(), check)),
             _ => {}
         }
+        Ok(())
     }
 
     fn patches(&self, leftovers: Leftovers) -> (Bundle, Vec<String>) {
@@ -1961,7 +2007,7 @@ fn flatten_leaves(prefix: &str, value: Option<&Value>, leaves: &mut BTreeMap<Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::RemediationOption;
+    use crate::api::{ObjectRef, RemediationOption};
     use crate::modules::analysts::prompt::tests as prompt;
     use crate::modules::forges::{Merged, MergedFile};
     use crate::modules::platforms::flux;
@@ -3015,5 +3061,50 @@ mod tests {
         assert!(found.changes.is_empty(), "{:?}", found.changes);
         assert!(!found.allowed.iter().any(|allowed| allowed.key == "spec.values.securityContext"), "{:?}", found.allowed);
         assert!(found.concerns.iter().any(|concern| concern.contains("no values key of the chart sets") && concern.contains("for app in Deployment/plain")), "{:?}", found.concerns);
+    }
+
+    #[tokio::test]
+    async fn a_values_file_that_another_release_reads_is_left_alone() {
+        let chart = charted(json!({"securityContext": {}, "containerSecurityContext": {}}), vec![Part { kind: "Deployment", name: "web", pod: "securityContext", containers: vec![("containers", "web", "registry.example/web:1", "containerSecurityContext")] }]);
+        let runtime = evidence(vec![("Deployment/web", "web", profile())]);
+        let users = Users::default();
+        let shared = "apps/shared/values.yaml";
+        let release = |inline: &str| format!("apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: web\nspec:\n  valuesFrom:\n    - kind: ConfigMap\n      name: web-values\n{inline}");
+        let files = |inline: &str| {
+            Files::from([
+                (RELEASE_FILE.to_string(), release(inline)),
+                ("apps/example/kustomization.yaml".to_string(), "configMapGenerator:\n  - name: web-values\n    files:\n      - values.yaml=../shared/values.yaml\n".to_string()),
+                (shared.to_string(), "containerSecurityContext:\n  readOnlyRootFilesystem: false\n  runAsUser: 1000\n".to_string()),
+            ])
+        };
+        let worker = ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: "HelmRelease".into(), namespace: Some("apps".into()), name: "worker".into() };
+        let owned = [Owned { pull: 7, file: shared.into(), path: vec!["containerSecurityContext".into(), "runAsUser".into()], value: json!(1000), before: None }];
+        let setup = || Setup { evidence: &runtime, patching: Patching::Refused("patches are off".into()), seccomp_default: false, images: &users, owned: &owned };
+        let written = |found: &Audit| found.changes.iter().map(|change| (change.file.clone(), change.key.clone())).collect::<BTreeSet<_>>();
+        for inline in ["  values:\n    replicas: 1\n", ""] {
+            let files = files(inline);
+            let mut deployed = flux::deployed(&files, None, live("web")).expect("the release resolves");
+            let alone = examine(&chart, &files, &deployed, setup()).await;
+            assert!(written(&alone).contains(&(shared.to_string(), "containerSecurityContext.allowPrivilegeEscalation".to_string())), "{:?}", alone.changes);
+            assert!(!alone.notes.iter().any(|note| note.contains("apps/worker")), "{:?}", alone.notes);
+            deployed.readers = vec![(Place::whole(shared), worker.clone())];
+            let found = examine(&chart, &files, &deployed, setup()).await;
+            assert!(written(&found).contains(&(RELEASE_FILE.to_string(), "spec.values.containerSecurityContext.allowPrivilegeEscalation".to_string())), "{:?}", found.changes);
+            assert!(found.changes.iter().all(|change| change.file == RELEASE_FILE), "{:?}", found.changes);
+            assert_eq!(found.fixed, alone.fixed, "{inline}");
+            assert!(found.notes.contains(&"containerSecurityContext.runAsUser keeps 1000, which PR #7 set, because HelmRelease apps/worker reads apps/shared/values.yaml, too".to_string()), "{:?}", found.notes);
+            if inline.is_empty() {
+                deployed.release.own = None;
+                let patched = examine(&chart, &files, &deployed, setup()).await;
+                assert!(!patched.changes.is_empty() && patched.changes.iter().all(|change| change.file == RELEASE_FILE && change.key.starts_with("spec.postRenderers")), "{:?}", patched.changes);
+                deployed.patching = Patching::Refused("patches are off".into());
+                let blocked = examine(&chart, &files, &deployed, setup()).await;
+                assert!(blocked.changes.iter().all(|change| change.file != shared), "{:?}", blocked.changes);
+                let reason = "containerSecurityContext.allowPrivilegeEscalation can only be set in apps/shared/values.yaml, which HelmRelease apps/worker reads, too";
+                assert!(blocked.concerns.iter().any(|concern| concern == reason), "{:?}", blocked.concerns);
+                assert!(!blocked.fixed.iter().any(|fixed| fixed.check == Check::PrivilegeEscalation), "{:?}", blocked.fixed);
+                assert!(!blocked.allowed.iter().any(|allowed| allowed.file == shared), "{:?}", blocked.allowed);
+            }
+        }
     }
 }

@@ -69,10 +69,7 @@ impl Platform for ArgoCd {
     }
 
     async fn releases(&self, client: &kube::Client) -> Result<Vec<(ObjectRef, Vec<WorkloadRef>)>> {
-        let applications = match list_applications(client).await {
-            Err(error) if matches!(error.downcast_ref::<kube::Error>(), Some(kube::Error::Api(status)) if status.is_not_found()) => Vec::new(),
-            listed => listed?,
-        };
+        let applications = installed_applications(client).await?;
         let mut clusters = Clusters::default();
         let mut found = Vec::new();
         for application in applications.iter().filter(|application| renders_charts(application)) {
@@ -106,6 +103,11 @@ impl Platform for ArgoCd {
             None => None,
         };
         deployed(application, parent.map(|parent| Parent::of(&parent, repository)), files, repository).map(Some)
+    }
+
+    async fn places(&self, client: &kube::Client, repository: &RepositorySpec, files: &Files) -> Result<Vec<(ObjectRef, Vec<Place>)>> {
+        let applications = installed_applications(client).await?;
+        Ok(applications.iter().map(|application| (reference(application), read_places(application, files, repository))).filter(|(_, places)| !places.is_empty()).collect())
     }
 
     async fn locate(&self, ctx: &Context, repository: &RepositorySpec, snapshot: &Snapshot, target: &Target, workloads: &[WorkloadRef]) -> Result<Vec<Location>> {
@@ -199,6 +201,45 @@ impl Platform for ArgoCd {
 
 fn applications_resource() -> ApiResource {
     ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk("argoproj.io", "v1alpha1", APPLICATION), "applications")
+}
+
+async fn installed_applications(client: &kube::Client) -> Result<Vec<Value>> {
+    match list_applications(client).await {
+        Err(error) if matches!(error.downcast_ref::<kube::Error>(), Some(kube::Error::Api(status)) if status.is_not_found()) => Ok(Vec::new()),
+        listed => listed,
+    }
+}
+
+fn read_places(application: &Value, files: &Files, repository: &RepositorySpec) -> Vec<Place> {
+    let field = |pointer: &str| text(application, pointer).unwrap_or_default().to_string();
+    let view = Application {
+        files,
+        repository,
+        owner: reference(application),
+        instance: instance(application),
+        project: field("/spec/project"),
+        namespace: field("/spec/destination/namespace"),
+        kinds: source_kinds(application),
+        manifest: Manifest::default(),
+        sources: sources(&application["spec"]),
+    };
+    let mut read = BTreeSet::new();
+    for (_, source) in &view.sources {
+        let Some(url) = text(source, "/repoURL") else {
+            continue;
+        };
+        if text(source, "/chart").is_some_and(|chart| !chart.is_empty()) || url.starts_with(OCI) {
+            read.extend(view.reads(source, None));
+            continue;
+        }
+        if !same_repository(url, repository) || values::elsewhere(source, &repository.base_branch).is_some() {
+            continue;
+        }
+        if let Some(directory) = normalize(text(source, "/path").unwrap_or_default()).filter(|directory| files.contains_key(&format!("{directory}/Chart.yaml"))) {
+            read.extend(view.reads(source, Some(&directory)));
+        }
+    }
+    read.into_iter().map(|path| Place::whole(&path)).collect()
 }
 
 async fn list_applications(client: &kube::Client) -> Result<Vec<Value>> {
@@ -423,7 +464,7 @@ fn deployed(application: Value, parent: Option<Parent>, files: &Files, repositor
         }
         only_release(&current, parent.as_ref(), files, &repository).ok()
     };
-    Ok(Deployed { release, workloads, live_renderers: Vec::new(), patching: Patching::Refused(NO_PATCHES.into()), reread: Box::new(reread) })
+    Ok(Deployed { release, workloads, live_renderers: Vec::new(), patching: Patching::Refused(NO_PATCHES.into()), readers: Vec::new(), reread: Box::new(reread) })
 }
 
 fn renders_charts(application: &Value) -> bool {
@@ -922,5 +963,49 @@ mod tests {
         let mut old = synced("Synced", "Healthy");
         old["operationState"] = json!({"phase": "Failed", "retryCount": 1, "message": "an older sync failed"});
         assert_eq!(state::failure(&object(old)), None);
+    }
+
+    #[test]
+    fn applications_name_the_files_they_read() {
+        let files = files(&[
+            ("apps/common.yaml", VALUES_FILE),
+            ("apps/web/values.yaml", VALUES_FILE),
+            ("apps/api/values.yaml", VALUES_FILE),
+            ("apps/web/extra.yaml", VALUES_FILE),
+            ("apps/api/extra.yaml", VALUES_FILE),
+            ("charts/web/Chart.yaml", "name: web\n"),
+            ("charts/web/values.yaml", VALUES_FILE),
+            ("charts/web/production.yaml", VALUES_FILE),
+        ]);
+        let status = json!({"controllerNamespace": "argocd"});
+        let listed = |entries: &[&str]| json!({"valueFiles": entries});
+        let read = |application: &Value| read_places(application, &files, &repository()).into_iter().map(|place| place.file).collect::<Vec<_>>();
+        let layered = application("web", json!({"sources": [chart(listed(&["$values/apps/common.yaml", "$values/apps/$ARGOCD_APP_NAME/values.yaml", "$values/apps/*/extra.yaml", "$values/apps/missing.yaml"])), values_source()]}), status.clone());
+        assert_eq!(read(&layered), ["apps/api/extra.yaml", "apps/common.yaml", "apps/web/extra.yaml", "apps/web/values.yaml"]);
+        let unknown = application("web", json!({"sources": [chart(listed(&["$values/apps/${ARGOCD_APP_NAME}/values.yaml"])), values_source()]}), json!({}));
+        assert_eq!(read(&unknown), ["apps/api/values.yaml", "apps/web/values.yaml"]);
+        let pinned = application("web", json!({"sources": [chart(listed(&["$values/apps/common.yaml"])), {"repoURL": OURS, "targetRevision": "v1", "ref": "values"}]}), status.clone());
+        assert!(read(&pinned).is_empty());
+        let foreign = application("web", json!({"sources": [chart(listed(&["$values/apps/common.yaml"])), {"repoURL": "https://git.example/other.git", "ref": "values"}]}), status.clone());
+        assert!(read(&foreign).is_empty());
+        let local = application("web", json!({"source": {"repoURL": OURS, "path": "charts/web", "helm": listed(&["production.yaml", "../../apps/common.yaml"])}}), status.clone());
+        assert_eq!(read(&local), ["apps/common.yaml", "charts/web/production.yaml", "charts/web/values.yaml"]);
+        let manifests = application("web", json!({"source": {"repoURL": OURS, "path": "apps/web"}}), status);
+        assert!(read(&manifests).is_empty());
+    }
+
+    #[tokio::test]
+    async fn releases_that_read_the_same_file_are_named() {
+        let spec = |files: &[&str]| json!({"destination": {"server": HERE, "namespace": "shop"}, "sources": [chart(json!({"valueFiles": files})), values_source()]});
+        let status = json!({"controllerNamespace": "argocd", "resources": [{"group": "apps", "version": "v1", "kind": "Deployment", "namespace": "shop", "name": "web"}]});
+        let web = application("web", spec(&["$values/apps/common.yaml", "$values/apps/web.yaml"]), status.clone());
+        let api = application("api", spec(&["$values/apps/common.yaml"]), status.clone());
+        let lone = application("lone", spec(&["$values/apps/lone.yaml"]), status);
+        let list = json!({"apiVersion": APPLICATION_API, "kind": "ApplicationList", "metadata": {}, "items": [web.clone(), api, lone]});
+        let client = serving(vec![("/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/web", web), ("/apis/argoproj.io/v1alpha1/applications", list)]).await;
+        let files = files(&[("apps/common.yaml", VALUES_FILE), ("apps/web.yaml", VALUES_FILE), ("apps/lone.yaml", VALUES_FILE)]);
+        let mut deployed = ArgoCd.release(Some(&client), &repository(), &files, &ArgoCd.owner("argocd", "web")).await.expect("the application is read").expect("the application exists");
+        crate::modules::platforms::share(&client, &repository(), &files, &mut deployed).await.expect("the releases are listed");
+        assert_eq!(deployed.readers, [(Place::whole("apps/common.yaml"), ArgoCd.owner("argocd", "api"))]);
     }
 }

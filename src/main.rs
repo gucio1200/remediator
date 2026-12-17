@@ -151,10 +151,19 @@ async fn audit(args: &[String]) -> Result<()> {
             }
             found => found?,
         };
-        let Some(deployed) = deployed else {
+        let Some(mut deployed) = deployed else {
             println!("unmanaged {release}");
             continue;
         };
+        if let Some(client) = &client {
+            if let Err(error) = platforms::share(client, &repository, &files, &mut deployed).await {
+                println!("failed    {error:#}");
+                continue;
+            }
+            for (place, reader) in &deployed.readers {
+                println!("shared    {} {} {}/{}", place.file, reader.kind, reader.namespace.as_deref().unwrap_or_default(), reader.name);
+            }
+        }
         let chart = deployed.release.chart.as_ref().map(|chart| format!("{} {}", chart.name, chart.version)).unwrap_or_default();
         println!("release   {release} chart {chart}");
         let evidence = match &client {

@@ -34,6 +34,27 @@ pub trait Platform: Send + Sync {
     async fn in_sync(&self, _ctx: &Context, _workloads: &[WorkloadRef]) -> anyhow::Result<bool> {
         Ok(false)
     }
+    async fn places(&self, _client: &kube::Client, _repository: &RepositorySpec, _files: &Files) -> anyhow::Result<Vec<(ObjectRef, Vec<Place>)>> {
+        Ok(Vec::new())
+    }
+}
+
+pub async fn share(client: &kube::Client, repository: &RepositorySpec, files: &Files, deployed: &mut Deployed) -> anyhow::Result<()> {
+    let mine: Vec<Place> = deployed.release.places().into_iter().cloned().collect();
+    for platform in all() {
+        for (reader, places) in platform.places(client, repository, files).await? {
+            if reader == deployed.release.owner {
+                continue;
+            }
+            for place in places.into_iter().filter(|place| mine.contains(place)) {
+                let pair = (place, reader.clone());
+                if !deployed.readers.contains(&pair) {
+                    deployed.readers.push(pair);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn all() -> Vec<Box<dyn Platform>> {

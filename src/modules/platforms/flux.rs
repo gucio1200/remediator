@@ -73,6 +73,42 @@ impl Platform for Flux {
         }
     }
 
+    async fn places(&self, client: &kube::Client, repository: &RepositorySpec, files: &Files) -> Result<Vec<(ObjectRef, Vec<Place>)>> {
+        let mut directories: BTreeMap<(String, String), Option<Option<String>>> = BTreeMap::new();
+        let mut found = Vec::new();
+        for live in list_helm_releases(client).await?.iter().filter(|release| reads_config_maps(release)) {
+            let (Some(namespace), Some(name)) = (text(live, "/metadata/namespace"), text(live, "/metadata/name")) else {
+                continue;
+            };
+            let directory = match owner_key(&labels_of(live), KUSTOMIZE_LABELS) {
+                Some(key) => {
+                    let id = (key.namespace.clone(), key.name.clone());
+                    if !directories.contains_key(&id) {
+                        let kustomization = fetch_with(client, &kustomizations(), &key).await?;
+                        let read = match &kustomization {
+                            Some(found) if delivered(client, found, repository).await?.is_some() => None,
+                            found => Some(found.as_ref().and_then(|found| normalize(text(found, "/spec/path").unwrap_or_default()))),
+                        };
+                        directories.insert(id.clone(), read);
+                    }
+                    match directories.get(&id).cloned().flatten() {
+                        Some(directory) => directory,
+                        None => continue,
+                    }
+                }
+                None => None,
+            };
+            let Some(read) = flux_release(files, directory.as_deref(), live) else {
+                continue;
+            };
+            let places: Vec<Place> = read.release.sources.into_iter().map(|source| source.place).filter(|place| place.object.is_none()).collect();
+            if !places.is_empty() {
+                found.push((self.owner(namespace, name), places));
+            }
+        }
+        Ok(found)
+    }
+
     async fn locate(&self, ctx: &Context, repository: &RepositorySpec, snapshot: &Snapshot, target: &Target, workloads: &[WorkloadRef]) -> Result<Vec<Location>> {
         if let Some(owner) = &target.release {
             let found = self.release(Some(&ctx.client), &RepositorySpec::default(), &snapshot.files, owner).await?;
@@ -514,6 +550,10 @@ fn generated_values(files: &Files, directory: &str, name: &str, key: &str) -> Op
     None
 }
 
+fn reads_config_maps(release: &Value) -> bool {
+    release.pointer("/spec/valuesFrom").and_then(Value::as_array).is_some_and(|entries| entries.iter().any(|entry| text(entry, "/kind") == Some("ConfigMap") && entry.get("targetPath").is_none()))
+}
+
 fn values_from(files: &Files, path: &str, document: &Value) -> Vec<Source> {
     let Some(entries) = document.pointer("/spec/valuesFrom").and_then(Value::as_array) else {
         return Vec::new();
@@ -574,7 +614,7 @@ impl FluxRelease {
             }
             Some(found.release)
         };
-        Deployed { release, workloads, live_renderers, patching, reread: Box::new(reread) }
+        Deployed { release, workloads, live_renderers, patching, readers: Vec::new(), reread: Box::new(reread) }
     }
 }
 

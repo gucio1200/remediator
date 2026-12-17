@@ -50,6 +50,20 @@ fn expanded(entry: &str, variable: impl Fn(&str) -> Option<String>) -> Result<St
     Ok(path)
 }
 
+fn matches(pattern: &[u8], path: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => path.is_empty(),
+        Some((b'*', rest)) if rest.first() == Some(&b'*') => (0..=path.len()).any(|index| matches(&rest[1..], &path[index..])),
+        Some((b'*', rest)) => (0..=path.len()).take_while(|index| *index == 0 || path[index - 1] != b'/').any(|index| matches(rest, &path[index..])),
+        Some((b'?', rest)) => path.first().is_some_and(|byte| *byte != b'/') && matches(rest, &path[1..]),
+        Some((b'[', rest)) => match rest.iter().position(|byte| *byte == b']') {
+            Some(end) => path.first().is_some_and(|byte| *byte != b'/') && matches(&rest[end + 1..], &path[1..]),
+            None => path.first() == Some(&b'[') && matches(rest, &path[1..]),
+        },
+        Some((byte, rest)) => path.first() == Some(byte) && matches(rest, &path[1..]),
+    }
+}
+
 fn differ(first: &[Source], last: &[Source]) -> bool {
     let mut pointers = BTreeSet::new();
     first.iter().for_each(|source| leaves(&source.values, "", &mut pointers));
@@ -104,6 +118,29 @@ impl Application<'_> {
             return Err("and only .yaml and .yml files of this repository are read".into());
         }
         Ok(Listed { path, elsewhere })
+    }
+
+    fn pattern(&self, source: &Value, directory: Option<&str>, entry: &str) -> Option<String> {
+        let expand = |path: &str| expanded(path, |name| Some(self.variable(name, source).unwrap_or_else(|| "*".into()))).ok();
+        let (first, rest) = entry.split_once('/').unwrap_or((entry, ""));
+        match first.strip_prefix('$').and_then(|name| self.sources.iter().find(|(_, source)| text(source, "/ref") == Some(name))) {
+            Some((_, other)) => {
+                let ours = text(other, "/repoURL").is_some_and(|url| same_repository(url, self.repository));
+                (ours && elsewhere(other, &self.repository.base_branch).is_none()).then_some(())?;
+                normalize(&expand(rest)?)
+            }
+            None => {
+                let path = expand(entry)?;
+                let directory = directory.filter(|_| !path.contains("://"))?;
+                normalize(&format!("{}/{path}", if path.starts_with('/') { "" } else { directory }))
+            }
+        }
+    }
+
+    pub(super) fn reads(&self, source: &Value, directory: Option<&str>) -> BTreeSet<String> {
+        let entries = source.pointer("/helm/valueFiles").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+        let patterns: Vec<String> = entries.filter_map(|entry| self.pattern(source, directory, entry)).chain(directory.map(|directory| format!("{directory}/values.yaml"))).collect();
+        self.files.keys().filter(|path| patterns.iter().any(|pattern| matches(pattern.as_bytes(), path.as_bytes()))).cloned().collect()
     }
 
     pub(super) fn layers(&self, source: &Value, directory: Option<&str>) -> Layers {

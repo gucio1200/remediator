@@ -159,7 +159,8 @@ async fn release_options(input: &Input<'_>, owner: &ObjectRef, workload: Option<
 async fn audited(input: &Input<'_>, owner: &ObjectRef, workload: Option<&WorkloadRef>) -> anyhow::Result<audit::Audit> {
     let (client, files) = (&input.ctx.client, &input.snapshot.files);
     let deployed = platforms::release(Some(client), &input.policy.spec.repository, files, owner).await?;
-    let deployed = deployed.with_context(|| format!("{} {} is not in the repository", owner.kind, owner.name))?;
+    let mut deployed = deployed.with_context(|| format!("{} {} is not in the repository", owner.kind, owner.name))?;
+    platforms::share(client, &input.policy.spec.repository, files, &mut deployed).await?;
     let workloads: BTreeSet<WorkloadRef> = match workload {
         Some(workload) => BTreeSet::from([workload.clone()]),
         None => input.findings.iter().flat_map(|finding| finding.spec.workloads.iter().cloned()).collect(),
