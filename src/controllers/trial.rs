@@ -877,6 +877,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_trial_stored_by_the_previous_version_still_copies_its_data() {
+        let case = Case::new(DRIVER, strict()).await;
+        if let Some(spec) = case.cluster.objects.lock().unwrap().get_mut(&path::<Trial>("remediator", TRIAL)).and_then(|trial| trial["spec"].as_object_mut()) {
+            spec.remove("copyLimitGi");
+            spec.insert("cephfsCloneLimitGi".into(), json!(10));
+        }
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.volumes[0].data, status.volumes[0].reason.as_deref()), (TrialPhase::Running, VolumeData::Copy, None));
+        assert!(case.mounts("ephemeral"));
+    }
+
+    #[tokio::test]
     async fn a_class_that_cannot_clone_costs_one_restart_and_is_remembered() {
         let case = Case::new(DRIVER, strict()).await;
         let running = case.step().await;

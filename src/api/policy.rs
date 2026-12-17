@@ -406,7 +406,7 @@ fn single() -> u32 {
     1
 }
 
-fn copy_limit() -> u32 {
+pub fn copy_limit() -> u32 {
     10
 }
 
