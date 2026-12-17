@@ -228,10 +228,14 @@ async fn finish(ctx: &Context, analysis: &Analysis, mut status: AnalysisStatus) 
 
 #[cfg(test)]
 mod tests {
+    use axum::http::StatusCode;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+    use serde_json::json;
 
     use super::*;
-    use crate::api::{ActionKind, AnalysisSpec, Decision};
+    use crate::api::{ActionKind, AnalysisSpec, Decision, RemediationPolicySpec, ResearchSpec, ResearchStatus};
+    use crate::context::tests::{context, with_hosts};
+    use crate::modules::sources::kubescape::tests::storage;
 
     fn analysis(generation: Option<i64>, status: Option<AnalysisStatus>) -> Analysis {
         let spec = AnalysisSpec { remediation: "prowlarr-0a1b2c3d4e".into(), research: "prowlarr-0a1b2c3d4e".into(), evidence_hash: "abc".into() };
@@ -254,8 +258,29 @@ mod tests {
         assert!(!outdated(&analysis(Some(2), status(Some(2), StepPhase::Completed))));
         assert!(!outdated(&analysis(Some(2), status(Some(2), StepPhase::Failed))));
         let mut deleted = analysis(Some(1), None);
-        deleted.metadata.deletion_timestamp = Some(serde_json::from_value::<Time>(serde_json::json!("2026-12-10T10:00:00Z")).unwrap());
+        deleted.metadata.deletion_timestamp = Some(serde_json::from_value::<Time>(json!("2026-12-10T10:00:00Z")).unwrap());
         assert!(!outdated(&deleted));
+    }
+
+    #[tokio::test]
+    async fn no_analyst_is_asked_before_the_hostnames_of_the_cluster_are_known() {
+        let mut research = Research::new("web", ResearchSpec::default());
+        research.metadata.generation = Some(1);
+        research.status = Some(ResearchStatus { observed_generation: Some(1), phase: StepPhase::Completed, ..ResearchStatus::default() });
+        let policy = RemediationPolicy::new("default", RemediationPolicySpec::default());
+        let api = "/apis/remediation.gucio1200.github.io/v1alpha1/namespaces/remediator";
+        let (client, _) = storage(vec![
+            (&format!("{api}/researches/web"), StatusCode::OK, json!(research)),
+            (&format!("{api}/remediationpolicies/default"), StatusCode::OK, json!(policy)),
+        ])
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = context(root.path(), "exit 0");
+        ctx.client = client;
+        with_hosts(&ctx, None).await;
+        let asked = Analysis::new("web", AnalysisSpec { research: "web".into(), ..AnalysisSpec::default() });
+        let error = format!("{:#}", analyze(&ctx, &asked).await.unwrap_err());
+        assert!(error.starts_with("nothing can be published before the hostnames of the cluster are known: list Services"), "{error}");
     }
 
     fn option(requires_analyst: bool, note: &str) -> RemediationOption {

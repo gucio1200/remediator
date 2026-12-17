@@ -67,6 +67,8 @@ mod tests {
         assert!(selects(&everything, "default"));
         let nodes = json!({"spec": {"nodeSelector": {}}});
         assert!(!selects(&nodes, "default"));
+        let nobody = json!({"spec": {"ingress": [{}]}});
+        assert!(!selects(&nobody, "default"));
         let other = json!({"spec": {"endpointSelector": {"matchLabels": {"app.kubernetes.io/name": "db"}}}});
         assert!(!selects(&other, "default"));
     }

@@ -87,13 +87,17 @@ fn guarded(registry: &str, proxies: Vec<String>, names: impl Resolve + 'static) 
 }
 
 fn follow(registry: &str, attempt: Attempt) -> Action {
-    if attempt.previous().len() >= REDIRECTS {
-        return attempt.error("too many redirects");
-    }
-    match refusal(registry, attempt.url()) {
-        Some(reason) => attempt.error(format!("redirect to an address that {reason}")),
+    match stopped(registry, attempt.url(), attempt.previous().len()) {
+        Some(reason) => attempt.error(reason),
         None => attempt.follow(),
     }
+}
+
+fn stopped(registry: &str, url: &Url, visited: usize) -> Option<String> {
+    if visited >= REDIRECTS {
+        return Some("too many redirects".into());
+    }
+    refusal(registry, url).map(|reason| format!("redirect to an address that {reason}"))
 }
 
 pub fn refusal(registry: &str, url: &Url) -> Option<&'static str> {
@@ -259,6 +263,13 @@ mod tests {
         for (host, expected) in [("auth.shop.example", Some("shop.example")), ("shop.example", Some("shop.example")), ("registry", None), ("auth.example.", None), (".example", None), ("", None)] {
             assert_eq!(domain(host), expected, "{host:?}");
         }
+    }
+
+    #[test]
+    fn redirects_end_after_the_fifth_address() {
+        let url = Url::parse("https://files.example.net/blob").unwrap();
+        assert_eq!(stopped("registry.example", &url, 4), None);
+        assert_eq!(stopped("registry.example", &url, 5).as_deref(), Some("too many redirects"));
     }
 
     #[tokio::test]

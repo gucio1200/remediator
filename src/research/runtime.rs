@@ -499,6 +499,7 @@ mod tests {
             json!({"serviceRefNamespace": "default", "serviceRefName": "kubernetes-dashboard"}),
             json!({"serviceRefNamespace": "shop", "serviceRefName": "kubernetes"}),
             json!({"podSelector": {}, "namespaceSelector": {"matchLabels": {NAMESPACE_NAME_LABEL: "default"}}, "ports": web}),
+            pods(json!({}), "default"),
             pods(json!({"component": "web", "provider": "kubernetes"}), "default"),
             pods(json!({"component": "apiserver", "app": "shop"}), "shop"),
         ];

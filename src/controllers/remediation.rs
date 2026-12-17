@@ -2758,6 +2758,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_milder_change_is_written_before_the_hostnames_of_the_cluster_are_known() {
+        use crate::api::{DEFAULT_CANDIDATE, TrialPhase, TrialResult};
+        let mut case = Case::hardening();
+        case.files = [(SONARR.to_string(), UNHARDENED.to_string())].into();
+        case.analysed(Decision { changes: vec![change("capabilities.drop", "[ALL]"), change("allowPrivilegeEscalation", "false")], ..case.decision.clone() });
+        case.settle(Phase::Proposed, "PR #7 waits for checks");
+        let failed = TrialResult { candidate: DEFAULT_CANDIDATE.into(), phase: TrialPhase::Failed, reason: Some("the candidate never became ready".into()), ..TrialResult::default() };
+        case.propose(false, 2, ProposalStatus { phase: ProposalPhase::Open, pull_request: Some(opened()), trials: vec![failed], ..ProposalStatus::default() });
+        let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
+        let (ctx, _root) = case.connect(&policy(false, |_| {}), forge).await;
+        with_hosts(&ctx, None).await;
+        let remediation = case.remediation();
+        let error = Orchestrator::new(&ctx, &remediation).step().await.unwrap_err();
+        assert!(format!("{error:#}").starts_with("nothing can be published before the hostnames of the cluster are known: list Services"), "{error:#}");
+        let kept = case.proposal();
+        assert!(kept.metadata.generation == Some(2) && kept.spec.candidate.is_empty() && kept.spec.failed_candidates.is_empty(), "{kept:?}");
+
+        with_hosts(&ctx, Some(Default::default())).await;
+        case.step(&ctx).await;
+        let milder = case.proposal().spec;
+        assert!(!milder.candidate.is_empty() && !milder.fallbacks.is_empty(), "{milder:?}");
+        assert_eq!(milder.failed_candidates, [DEFAULT_CANDIDATE]);
+    }
+
+    #[tokio::test]
     async fn an_open_pull_request_that_only_sets_a_seccomp_profile_is_closed_once_the_nodes_apply_one() {
         let mut case = seccomp_only();
         case.build = Some("b1".into());
