@@ -934,12 +934,12 @@ mod tests {
     async fn a_volume_that_is_no_copy_never_counts_as_one() {
         let existing: fn(&mut Value) = |volume| volume["metadata"]["annotations"] = json!({"pv.kubernetes.io/bound-by-controller": "yes"});
         let unmarked: fn(&mut Value) = |volume| volume["spec"]["csi"]["volumeAttributes"] = json!({});
-        for (reason, change) in [("existed before", existing), ("not make the volume", unmarked)] {
+        for (reason, change, wrong) in [("existed before", existing, Role::Candidate), ("not make the volume", unmarked, Role::Control)] {
             let case = Case::new(DRIVER, strict()).await;
             case.step().await;
             case.report(Role::Control, true);
-            case.bind(Role::Candidate, change);
-            case.run(Role::Candidate, true);
+            case.report(Role::Candidate, true);
+            case.bind(wrong, change);
             assert_eq!((case.step().await.status.unwrap().phase, case.left()), (TrialPhase::Pending, source()));
             case.step().await;
             assert!(case.mounts("emptyDir"));
