@@ -657,8 +657,8 @@ async fn record(ctx: &Context, policy: &RemediationPolicy, verification: &Verifi
     let workloads = checked_workloads(spec, &baseline);
     let (mut comparable, mut carried) = (false, false);
     let mut log_pods: Vec<(String, &WorkloadRef, Vec<String>)> = Vec::new();
-    let mut consumers: Vec<Consumer> = Vec::new();
     let mut operators: Vec<Operator> = Vec::new();
+    let mut consumers: Vec<Consumer> = Vec::new();
     for workload in workloads.iter().filter(|workload| supported(workload)) {
         let label = label(workload);
         let Ok(Some((state, pods))) = load(ctx, workload).await else {
@@ -3020,7 +3020,7 @@ mod tests {
 
     const SHOP: &str = "shop.example.io";
 
-    fn shop() -> Cluster {
+    fn operator_cluster() -> Cluster {
         let cluster = Cluster::default();
         for kind in ["Queue", "Worker"] {
             cluster.kind(SHOP, kind, "Namespaced", "status");
@@ -3064,7 +3064,7 @@ mod tests {
         };
         let cases = [("the same account", pod(&[])), ("no token any more", pod(&[("automountServiceAccountToken", json!(false))])), ("an account without rights", pod(&[("serviceAccountName", json!("web"))]))];
         for (name, changed) in cases {
-            let cluster = shop();
+            let cluster = operator_cluster();
             let verdict = operated(&cluster, &changed).await;
             assert_eq!((verdict.phase, since_minute(&verdict)), (VerificationPhase::Failed, 14), "{name}: {}", message(&verdict));
             assert_eq!(message(&verdict), "after the change: dependents: Worker shop/web is no longer ready: Checked: the last check (since 2026-12-13T22:55:00Z)", "{name}");
@@ -3075,7 +3075,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_workload_does_not_answer_for_objects_it_only_reads_or_that_may_not_be_listed() {
-        let reader = shop();
+        let reader = operator_cluster();
         reader.state().rights.retain(|(holder, _, _)| holder == "self");
         reader.grant(&account("selfhosted", "default"), None, SHOP, "workers", "*");
         reader.grant(&account("selfhosted", "default"), None, SHOP, "workers/status", "get");
@@ -3083,7 +3083,7 @@ mod tests {
         assert_eq!((verdict.phase, since_minute(&verdict)), (VerificationPhase::Passed, 11), "{}", message(&verdict));
         assert!(verdict.evidence.iter().all(|line| !line.starts_with("custom resources")), "{:?}", verdict.evidence);
 
-        let blind = shop();
+        let blind = operator_cluster();
         blind.state().rights.retain(|(holder, _, _)| holder != "self");
         let verdict = operated(&blind, &hardened()).await;
         assert_eq!((verdict.phase, since_minute(&verdict)), (VerificationPhase::Passed, 11), "{}", message(&verdict));
@@ -3094,7 +3094,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_rights_are_reviewed_once_a_day_and_kept_in_the_baseline() {
-        let cluster = shop();
+        let cluster = operator_cluster();
         let (mut ctx, policy, _root) = stage(Vec::new(), Some(PullState::Open)).await;
         ctx.client = cluster.client().await;
         let mut baseline: Option<Baseline> = None;
@@ -3121,7 +3121,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_baseline_without_a_review_says_why_and_asks_again() {
-        let cluster = shop();
+        let cluster = operator_cluster();
         let (mut ctx, policy, _root) = stage(Vec::new(), Some(PullState::Open)).await;
         ctx.client = cluster.client().await;
         cluster.state().fixed.insert("/apis".into(), json!({"items": "unreadable"}));
@@ -3132,7 +3132,7 @@ mod tests {
         let second = record(&ctx, &policy, &pending(), Some(&first), minutes(5)).await;
         assert_eq!((second.ready.len(), second.survey.unwrap().notes.len()), (2, 0));
 
-        let quiet = shop();
+        let quiet = operator_cluster();
         let mut pod = searxng_pod(977, "searxng:1");
         pod["automountServiceAccountToken"] = json!(false);
         quiet.state().fixed.extend(cluster_with(&pod, Some(PodState::running(OLD_POD, at(-86400))), Vec::new(), "started"));
@@ -3143,7 +3143,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_baseline_remembers_for_an_hour_which_objects_were_not_ready() {
-        let cluster = shop();
+        let cluster = operator_cluster();
         let (mut ctx, policy, _root) = stage(Vec::new(), Some(PullState::Open)).await;
         ctx.client = cluster.client().await;
         let mut baseline: Option<Baseline> = None;
