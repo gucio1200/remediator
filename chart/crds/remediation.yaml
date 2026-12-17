@@ -2092,6 +2092,8 @@ spec:
           status:
             nullable: true
             properties:
+              blockedByHostnames:
+                type: boolean
               candidate:
                 nullable: true
                 type: string

@@ -731,6 +731,7 @@ async fn admit(spec: &ProposalSpec, gate: &Gate, base: &str, limit: u32, forge: 
     status.gate = gate.checks.clone();
     status.diff = gate.diff.clone();
     if !gate.passed() {
+        status.blocked_by_hostnames = gate.hostnames;
         settle(status, ProposalPhase::Blocked, gate.problems());
         return Ok(ControlFlow::Break(None));
     }
@@ -759,6 +760,9 @@ async fn open(spec: &ProposalSpec, gate: &Gate, base: &str, forge: &dyn Forge, s
 }
 
 pub async fn revert(spec: &ProposalSpec, number: u64, forge: &dyn Forge, hosts: &Hosts, status: &mut ProposalStatus) -> Result<Option<Duration>> {
+    let named = !screen(spec, hosts).passed && screen(spec, &Hosts::default()).passed;
+    let plain = ProposalSpec { title: format!("Revert PR #{number}"), ..spec.clone() };
+    let spec = if named { &plain } else { spec };
     let screened = screen(spec, hosts);
     status.gate = vec![screened.clone()];
     status.diff = None;
@@ -828,6 +832,7 @@ pub struct Gate {
     pub changed: Files,
     pub diff: Option<String>,
     pub notes: Vec<String>,
+    pub hostnames: bool,
 }
 
 impl Gate {
@@ -880,14 +885,19 @@ pub async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec
     checks.push(verdict("not-empty", empty, count(changed.len(), "file changes", "files change")));
     let written: Vec<String> = spec.files.iter().filter_map(|file| file.content.as_deref()).flat_map(sanitize::qualifiers).collect();
     let hosts = &hosts.published_in(changed.keys().filter_map(|path| base.get(path)).chain(&spec.names).chain(&written).map(String::as_str));
-    checks.push(screen(spec, hosts));
-    checks.push(verdict("public-files", findings(&added, |text| sanitize::public_text(text, hosts)), "the added lines are safe to publish".into()));
+    let public = |hosts: &Hosts| {
+        [screen(spec, hosts), verdict("public-files", findings(&added, |text| sanitize::public_text(text, hosts)), "the added lines are safe to publish".into())]
+    };
+    let passed = |checks: &[GateCheck]| checks.iter().all(|check| check.passed);
+    let screened = public(hosts);
+    let hostnames = !leaks && passed(&checks) && !passed(&screened) && passed(&public(&Hosts::default()));
+    checks.extend(screened);
     checks.push(verdict("secrets", secrets, "no secret-like text is added".into()));
     if checks.iter().all(|check| check.passed) {
         checks.push(render_check(renderer, base, &files, &changed).await?);
     }
     let diff = (!leaks).then(|| diff(base, &changed));
-    Ok(Gate { checks, changed, diff, notes: shared_note(&overrides, hosts).into_iter().collect() })
+    Ok(Gate { checks, changed, diff, notes: shared_note(&overrides, hosts).into_iter().collect(), hostnames })
 }
 
 fn applied(spec: &ProposalSpec, base: &Files) -> bool {
@@ -2082,7 +2092,41 @@ pub(super) mod tests {
             assert_eq!(POLICY.matches(from).count(), 1, "{from}");
             let gate = gate_with(&hosts, &network_policy(&POLICY.replace(from, to))).await;
             assert_eq!(gate.problems(), format!("public-files: {APP}/networkpolicy.yaml adds the internal hostname {host}"), "{to}");
+            assert!(gate.hostnames, "{to}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_change_refused_for_nothing_but_hostnames_of_the_cluster_may_be_tried_again() {
+        let titled = |title: &str| ProposalSpec { title: title.into(), ..bump() };
+        let release = format!("{APP}/helmrelease.yaml");
+        let added = |text: &str| ProposalSpec { replacements: vec![replacement(&release, "tag: 4.0.11", &format!("tag: 4.0.12 {text}"), 1)], ..bump() };
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let key = "AKIAABCDEFGHIJKLMNOP\u{2460}";
+        let cases = [
+            (bump(), true, false),
+            (titled("Bump web.shop to 4.0.12"), false, true),
+            (added("# web.shop"), false, true),
+            (ProposalSpec { title: "Bump web.shop to 4.0.12".into(), ..added("# web.shop") }, false, true),
+            (titled("Bump web.shop to 4.0.12 for CVE-2099-0001"), false, false),
+            (titled("Bump web.shop on nas.local"), false, false),
+            (titled("Bump web.shop on 192.0.2.10"), false, false),
+            (ProposalSpec { title: "Bump web.shop to 4.0.12".into(), ..added("# 192.0.2.10") }, false, false),
+            (added(&format!("# web.shop {token}")), false, false),
+            (added(&format!("# web.shop {key}")), false, false),
+            (ProposalSpec { replacements: vec![replacement(&release, "tag: 9.9.9", "tag: 4.0.12", 1)], ..titled("Bump web.shop to 4.0.12") }, false, false),
+            (titled("Bump nas.local to 4.0.12"), false, false),
+        ];
+        for (spec, passed, hostnames) in cases {
+            let gate = gate_with(&["web.shop"], &spec).await;
+            assert_eq!((gate.passed(), gate.hostnames), (passed, hostnames), "{}: {}", spec.title, gate.problems());
+            let mut status = ProposalStatus::default();
+            submit(&spec, &gate, "", 5, &FakeForge::default(), &mut status).await.unwrap();
+            assert_eq!((status.phase == ProposalPhase::Blocked, status.blocked_by_hostnames), (!passed, hostnames), "{}", spec.title);
+        }
+        let broken = FakeRender::breaking("tag: 4.0.12", "missing.yaml not found");
+        let gate = gate(&bump(), &base(), &repository("k8s/"), &broken).await.unwrap();
+        assert!(!gate.passed() && !gate.hostnames);
     }
 
     #[tokio::test]
@@ -2529,6 +2573,19 @@ pub(super) mod tests {
         assert_eq!(status.message.as_deref(), Some("PR #11 reverts PR #5"));
         assert_eq!(status.pull_request.as_ref().map(|pull| (pull.number, pull.checks.as_str())), Some((11, "pending")));
         assert!(forge.reverted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_revert_whose_title_names_a_host_of_the_cluster_gets_a_plain_title() {
+        let hosts: Hosts = ["web.shop"].into_iter().collect();
+        let named = "Revert \"Harden the Helm values of web\"";
+        for (title, sent) in [(named, named), ("Revert \"Harden the Helm values of web.shop\"", "Revert PR #5")] {
+            let spec = ProposalSpec { title: title.into(), revert_of: Some(5), ..bump() };
+            let (forge, mut status) = (FakeForge::default(), ProposalStatus::default());
+            super::revert(&spec, 5, &forge, &hosts, &mut status).await.unwrap();
+            assert_eq!(status.phase, ProposalPhase::Open, "{:?}", status.message);
+            assert_eq!(*forge.reverted.lock().unwrap(), vec![(5, sent.to_string(), spec.body)]);
+        }
     }
 
     #[tokio::test]

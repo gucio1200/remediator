@@ -1035,6 +1035,7 @@ impl<'a> Orchestrator<'a> {
             {
                 self.transition(Phase::Proposed, reason)
             }
+            ProposalPhase::Blocked if status.blocked_by_hostnames => self.held(policy, Phase::Waiting, format!("{NO_PULL}{reason}")),
             ProposalPhase::Blocked => {
                 self.reject(&self.chosen());
                 return self.restart(format!("The change did not pass the checks: {reason}")).await;
@@ -1272,6 +1273,7 @@ impl<'a> Orchestrator<'a> {
                 _ if status.pull_request.is_some() => false,
                 ProposalPhase::Failed | ProposalPhase::Inconclusive | ProposalPhase::Unneeded | ProposalPhase::Repeated => true,
                 ProposalPhase::DryRun => !existing.spec.dry_run,
+                ProposalPhase::Blocked => status.blocked_by_hostnames,
                 _ => false,
             });
             if stale {
@@ -2235,7 +2237,7 @@ mod tests {
             assert!(proposal.spec.dry_run);
             assert_eq!(proposal.metadata.generation, Some(3));
             assert_eq!(serde_json::to_value(ProposalSpec { dry_run: false, ..proposal.spec.clone() }).unwrap(), serde_json::to_value(&waiting.spec).unwrap());
-            let gate = Gate { checks: Vec::new(), changed: Files::new(), diff: None, notes: Vec::new() };
+            let gate = Gate { checks: Vec::new(), changed: Files::new(), diff: None, notes: Vec::new(), hostnames: false };
             let mut evaluated = ProposalStatus { observed_generation: Some(3), ..ProposalStatus::default() };
             submit(&proposal.spec, &gate, "c0ffee", 5, forge.as_ref(), &mut evaluated).await.unwrap();
             assert_eq!(evaluated.phase, ProposalPhase::DryRun);
@@ -2347,7 +2349,7 @@ mod tests {
         let (status, forge) = case.reconcile(&dry_run).await;
         assert_eq!(status.phase, Some(Phase::Proposing));
         assert!(case.proposal().spec.dry_run);
-        let gate = Gate { checks: Vec::new(), changed: Files::new(), diff: None, notes: Vec::new() };
+        let gate = Gate { checks: Vec::new(), changed: Files::new(), diff: None, notes: Vec::new(), hostnames: false };
         let mut opened = ProposalStatus { observed_generation: in_flight.metadata.generation, ..ProposalStatus::default() };
         submit(&in_flight.spec, &gate, "c0ffee", 5, forge.as_ref(), &mut opened).await.unwrap();
         assert_eq!(forge.proposed.lock().unwrap().len(), 1);
@@ -4161,6 +4163,97 @@ mod tests {
             assert_eq!(case.remediation().status, before);
             assert_eq!(case.cluster.writes(), writes);
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_change_refused_for_hostnames_of_the_cluster_is_not_rejected() {
+        let reason = "public-text: the title has the internal hostname web.shop";
+        for (dry_run, blocked_by_hostnames) in [(false, true), (true, true), (false, false), (true, false)] {
+            let case = Case::hardening();
+            case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+            case.propose(dry_run, 2, ProposalStatus { phase: ProposalPhase::Blocked, message: Some(reason.into()), blocked_by_hostnames, ..ProposalStatus::default() });
+            let allowed = policy(dry_run, |_| {});
+            let (status, _) = case.reconcile(&allowed).await;
+            if blocked_by_hostnames {
+                assert_eq!((status.phase, status.message), (Some(Phase::Waiting), Some(format!("No pull request: {reason}"))));
+                assert!(status.rejected.is_empty() && status.next_evaluation.is_some(), "{:?}", status.rejected);
+                let writes = case.cluster.writes();
+                case.reconcile(&allowed).await;
+                assert_eq!(case.cluster.writes(), writes);
+            } else {
+                assert_eq!((status.phase, status.rejected), (Some(Phase::Pending), vec![HARDENING.to_string()]));
+            }
+            let (ctx, _root) = case.connect(&allowed, Arc::new(Repository::default())).await;
+            Orchestrator::new(&ctx, &case.remediation()).clear_stale_proposal(&case.name).await.unwrap();
+            assert_eq!(case.cluster.has::<Proposal>(&case.name), !blocked_by_hostnames, "dry run {dry_run}");
+        }
+    }
+
+    async fn evaluate_again(case: &Case, ctx: &Context, options: Vec<RemediationOption>) {
+        case.change_status(|status| status.next_evaluation = Some("2026-12-01T10:00:00Z".into()));
+        case.step(ctx).await;
+        assert_eq!(case.remediation().status.unwrap_or_default().phase, Some(Phase::Researching));
+        case.researched(completed(false, options, EVIDENCE));
+        case.step(ctx).await;
+        assert_eq!(case.remediation().status.unwrap_or_default().phase, Some(Phase::Analyzing));
+        case.step(ctx).await;
+    }
+
+    #[tokio::test]
+    async fn a_change_refused_for_a_hostname_is_proposed_once_the_cluster_no_longer_has_it() {
+        let template = Case::hardening();
+        let target = Target::workload(WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "shop".into(), name: "web.shop".into(), container: None });
+        let mut case = Case::new(target, template.option(), template.decision.clone(), Evidence::default());
+        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+        case.settle(Phase::Analyzing, "Weighing 1 options");
+        let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
+        let (ctx, _root) = case.connect(&analysed(), forge.clone()).await;
+        let asked: Analysis = case.cluster.get(&case.name);
+        with_hosts(&ctx, Some(["web.shop"].into_iter().collect())).await;
+        case.step(&ctx).await;
+        for round in 0..2 {
+            proposal::step(&ctx, &case.proposal()).await.unwrap();
+            case.step(&ctx).await;
+            let status = case.remediation().status.unwrap_or_default();
+            assert_eq!(status.phase, Some(Phase::Waiting), "{round}: {:?}", status.message);
+            assert!(status.message.as_deref().is_some_and(|message| message.starts_with(NO_PULL) && message.contains("the internal hostname web.shop")), "{:?}", status.message);
+            assert!(status.rejected.is_empty() && forge.proposed.lock().unwrap().is_empty());
+            if round == 1 {
+                with_hosts(&ctx, Some(["web.other"].into_iter().collect())).await;
+            }
+            evaluate_again(&case, &ctx, vec![template.option()]).await;
+            assert!(case.proposal().status.is_none(), "{:?}", case.proposal().status);
+        }
+        proposal::step(&ctx, &case.proposal()).await.unwrap();
+        case.step(&ctx).await;
+        let status = case.remediation().status.unwrap_or_default();
+        assert_eq!((status.phase, status.pull_request), (Some(Phase::Proposed), Some(7)), "{:?}", status.message);
+        assert_eq!(forge.proposed.lock().unwrap().len(), 1);
+        let kept: Analysis = case.cluster.get(&case.name);
+        assert_eq!((kept.metadata.generation, kept.status), (asked.metadata.generation, asked.status));
+    }
+
+    #[tokio::test]
+    async fn a_patch_refused_for_a_hostname_is_not_built_again() {
+        let case = Case::patched();
+        let mut allowed = analysed();
+        allowed.spec.actions.image_patch = Mode::Propose;
+        allowed.spec.patching = Some(serde_json::from_value(json!({"registryPrefix": PATCHED})).unwrap());
+        case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+        let reason = "public-files: the added lines have the internal hostname web.shop".to_string();
+        case.propose(false, 1, ProposalStatus { phase: ProposalPhase::Blocked, message: Some(reason), blocked_by_hostnames: true, ..ProposalStatus::default() });
+        let built: Patch = case.cluster.get(&case.name);
+        let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
+        let (ctx, _root) = case.connect(&allowed, forge.clone()).await;
+        case.step(&ctx).await;
+        evaluate_again(&case, &ctx, vec![case.option()]).await;
+        assert_eq!(case.remediation().status.unwrap_or_default().phase, Some(Phase::Patching));
+        let kept: Patch = case.cluster.get(&case.name);
+        assert_eq!((kept.metadata.generation, kept.status), (built.metadata.generation, built.status));
+        case.step(&ctx).await;
+        proposal::step(&ctx, &case.proposal()).await.unwrap();
+        let status = case.proposal().status.unwrap_or_default();
+        assert_eq!(status.phase, ProposalPhase::Draft, "{:?}", status.message);
     }
 
     fn verified(case: &Case, phase: VerificationPhase, message: &str) -> Verification {
