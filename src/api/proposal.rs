@@ -36,6 +36,8 @@ pub struct ProposalSpec {
     pub changes: Vec<ValueChange>,
     #[serde(default)]
     pub files: Vec<FileChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
     #[serde(default)]
     pub labels: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

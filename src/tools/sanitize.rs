@@ -3,6 +3,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::LazyLock;
 
 use regex::{Match, Regex};
+use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
 const SEVERITIES: &str = "critical|high|medium|moderate|low|negligible|serious|important|severe";
@@ -134,7 +135,7 @@ pub struct Hosts {
 impl<T: AsRef<str>> FromIterator<T> for Hosts {
     fn from_iter<I: IntoIterator<Item = T>>(names: I) -> Hosts {
         let covered = |name: T| ["*", "*."].map(|wildcard| name.as_ref().trim_start_matches(wildcard).to_ascii_lowercase());
-        Hosts { names: names.into_iter().flat_map(covered).filter(|name| name.contains('.')).collect(), published: HashSet::new() }
+        Hosts { names: names.into_iter().flat_map(covered).filter(|name| name.trim_start_matches('.').contains('.')).collect(), published: HashSet::new() }
     }
 }
 
@@ -154,6 +155,37 @@ impl Hosts {
 
 fn endings(host: &str) -> impl Iterator<Item = &str> {
     std::iter::once(0).chain(host.match_indices('.').flat_map(|(dot, _)| [dot, dot + 1])).map(|start| &host[start..])
+}
+
+pub fn qualifiers(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for document in serde_saphyr::from_multiple::<Value>(text).unwrap_or_default() {
+        collect_qualifiers(&document, &mut found);
+    }
+    unique(found)
+}
+
+fn collect_qualifiers(value: &Value, found: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                found.extend(qualifier(key));
+                match (key.as_str(), child) {
+                    ("apiVersion", Value::String(version)) => found.extend(qualifier(version)),
+                    ("patch", Value::String(patch)) => found.extend(qualifiers(patch)),
+                    ("matchExpressions", Value::Array(rules)) => found.extend(rules.iter().filter_map(|rule| qualifier(rule.get("key")?.as_str()?))),
+                    _ => collect_qualifiers(child, found),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| collect_qualifiers(item, found)),
+        _ => {}
+    }
+}
+
+fn qualifier(text: &str) -> Option<String> {
+    let (prefix, rest) = text.split_once('/')?;
+    (name(prefix) && !rest.contains('/')).then(|| prefix.to_string())
 }
 
 pub fn public_text(text: &str, hosts: &Hosts) -> Vec<String> {
@@ -321,6 +353,8 @@ fn unique(items: Vec<String>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     fn public_text(text: &str) -> Vec<String> {
@@ -444,7 +478,7 @@ mod tests {
 
     #[test]
     fn names_of_the_cluster_are_internal_hostnames() {
-        let hosts: Hosts = ["web.shop", "data.Shop", "shop.example.org", "*.apps.example.net", "*.shopnet"].into_iter().collect();
+        let hosts: Hosts = ["web.shop", "data.Shop", "shop.example.org", "*.apps.example.net", "cart.shopnet"].into_iter().collect();
         let cases = [
             ("talks to web.shop", "web.shop"),
             ("talks to web.shop.", "web.shop"),
@@ -476,7 +510,7 @@ mod tests {
 
     #[test]
     fn text_next_to_the_names_of_the_cluster_passes() {
-        let hosts: Hosts = ["web.shop", "shop.example.org", "*.apps.example.net", "*.shopnet", "web", "*"].into_iter().collect();
+        let hosts: Hosts = ["web.shop", "shop.example.org", "*.apps.example.net", "web", "*"].into_iter().collect();
         for text in [
             "Update web to 1.2.3",
             "the web shop",
@@ -487,11 +521,73 @@ mod tests {
             "example.org and www.example.org",
             "myshop.example.org",
             "myapps.example.net and example.net",
-            "one.myshopnet",
             "next=https%3A%2F%2Fmyweb.shop%2Fcart",
             r"\nmyweb.shop",
         ] {
             assert_eq!(super::public_text(text, &hosts), Vec::<String>::new(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_wildcard_over_a_bare_top_level_domain_covers_nothing() {
+        let hosts: Hosts = ["*.io", "*.shopnet", "*.", "*", "io", ""].into_iter().collect();
+        assert_eq!(hosts, Hosts::default());
+        for text in ["networking.k8s.io/v1", "docker.io/library/alpine", "cart.shopnet"] {
+            assert_eq!(super::public_text(text, &hosts), Vec::<String>::new(), "{text}");
+        }
+        let hosts: Hosts = ["*.k8s.io"].into_iter().collect();
+        assert_eq!(super::public_text("registry.k8s.io/pause:3.10", &hosts), vec!["the internal hostname registry.k8s.io"]);
+    }
+
+    #[test]
+    fn only_api_groups_and_key_prefixes_count_as_qualifiers() {
+        let policy = concat!(
+            "apiVersion: networking.k8s.io/v1\n",
+            "kind: NetworkPolicy\n",
+            "metadata:\n",
+            "  name: web.shop\n",
+            "  labels:\n",
+            "    example.org/team: shop.example.org\n",
+            "    app: web.shop/front\n",
+            "  annotations:\n",
+            "    docs.example.net/home: https://wiki.example.org/web.shop\n",
+            "    links: wiki.example.org/web\n",
+            "spec:\n",
+            "  podSelector:\n",
+            "    matchLabels:\n",
+            "      tier.example.com/cart.shop: front\n",
+            "    matchExpressions:\n",
+            "      - {key: zone.example.com/name, operator: In, values: [data.shop/a]}\n",
+            "      - {key: plain, operator: Exists}\n",
+            "  other: {key: queue.shop/a, apiVersion: [list.shop/v1]}\n",
+            "  items:\n",
+            "    - key: queue.shop/b\n",
+        );
+        let sorted = |text: &str| qualifiers(text).into_iter().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+        assert_eq!(sorted(policy), ["docs.example.net", "example.org", "networking.k8s.io", "tier.example.com", "zone.example.com"]);
+        let patch = r#"{"kustomize":{"patches":[{"target":{"kind":"Widget","name":"web.shop"},"patch":"{\"apiVersion\":\"operator.example/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"web.shop/a\"}}"}]}}"#;
+        assert_eq!(qualifiers(patch), ["operator.example"]);
+        assert_eq!(sorted("apiVersion: batch.example/v1\n---\napiVersion: apps.example/v1\n"), ["apps.example", "batch.example"]);
+        for none in ["", "web.shop/a", "- web.shop/a\n", "apiVersion: v1\n", "a.shop/b/c: 1\n", "https://web.shop/a: 1\n", "web.shop:80/a: 1\n", "Web.shop/a: 1\n", "web.shop/a: [unclosed\n", "patch: web.shop/a\n"] {
+            assert_eq!(qualifiers(none), Vec::<String>::new(), "{none}");
+        }
+    }
+
+    #[test]
+    fn names_that_belong_in_the_change_may_be_published() {
+        let hosts: Hosts = ["images.example.org", "web.shop", "*.apps.example.net", "nas.local"].into_iter().collect();
+        let published = hosts.published_in(["images.example.org:5000/team/one.apps.example.net", "nas.local"]);
+        for text in ["images.example.org/team/web:1.2", "https://Images.example.org", "one.apps.example.net"] {
+            assert_eq!(super::public_text(text, &published), Vec::<String>::new(), "{text}");
+            assert!(!super::public_text(text, &hosts).is_empty(), "{text}");
+        }
+        for (text, host) in [
+            ("web.shop", "web.shop"),
+            ("cdn.images.example.org", "cdn.images.example.org"),
+            ("two.apps.example.net", "two.apps.example.net"),
+            ("nas.local", "nas.local"),
+        ] {
+            assert_eq!(super::public_text(text, &published), vec![format!("the internal hostname {host}")], "{text}");
         }
     }
 

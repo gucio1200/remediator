@@ -933,6 +933,7 @@ impl<'a> Orchestrator<'a> {
                 replacements: rendered.replacements,
                 changes: rendered.changes,
                 files: rendered.files,
+                names: actions::names(&option),
                 labels: Vec::new(),
                 revert_of: None,
                 dry_run,
@@ -1216,6 +1217,7 @@ impl<'a> Orchestrator<'a> {
             replacements: rendered.replacements,
             changes: rendered.changes,
             files: rendered.files,
+            names: actions::names(&option),
             candidate: rendered.candidate,
             fallbacks: rendered.fallbacks,
             ..spec.clone()
@@ -2314,6 +2316,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_patch_in_a_registry_that_the_cluster_serves_opens_its_pull_request() {
+        let case = Case::patched();
+        let target = format!("registry.example/patched/{IMAGE}");
+        let mut patch: Patch = case.cluster.get(&case.name);
+        patch.status = Some(PatchStatus { observed_generation: Some(1), patched: Some(ImageTarget { name: target.clone(), ..built().patched.unwrap_or_default() }), ..built() });
+        case.cluster.put(&patch);
+        case.settle(Phase::Patching, "Building the patched image");
+        let mut allowed = policy(false, |actions| actions.image_patch = Mode::Propose);
+        allowed.spec.patching = Some(serde_json::from_value(json!({"registryPrefix": "registry.example/patched"})).unwrap());
+        let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
+        let (ctx, _root) = case.connect(&allowed, forge.clone()).await;
+        with_hosts(&ctx, Some(["registry.example", "ghcr.io", "web.shop"].into_iter().collect())).await;
+        case.step(&ctx).await;
+        assert_eq!(case.proposal().spec.names, [IMAGE, target.as_str()]);
+        proposal::step(&ctx, &case.proposal()).await.unwrap();
+        let status = case.proposal().status.unwrap_or_default();
+        assert_eq!(status.phase, ProposalPhase::Draft, "{:?}", status.message);
+        let drafts = forge.proposed.lock().unwrap().clone();
+        assert!(drafts.len() == 1 && drafts[0].body.contains(&target), "{drafts:?}");
+    }
+
+    #[tokio::test]
     async fn a_pull_request_opened_while_the_policy_withdrew_it_is_followed() {
         let case = Case::hardening();
         case.settle(Phase::Proposing, "Waiting for a free pull request slot");
@@ -2864,6 +2888,9 @@ mod tests {
         let mut case = Case::hardening();
         case.files = [(SONARR.to_string(), UNHARDENED.to_string())].into();
         case.analysed(Decision { changes: vec![change("capabilities.drop", "[ALL]"), change("allowPrivilegeEscalation", "false")], ..case.decision.clone() });
+        let mut research: Research = case.cluster.get(&case.name);
+        research.status.get_or_insert_default().options[0].base = Some(ImageTarget { name: "registry.example/team/web".into(), ..ImageTarget::default() });
+        case.cluster.put(&research);
         case.settle(Phase::Proposed, "PR #7 waits for checks");
         let failed = TrialResult { candidate: DEFAULT_CANDIDATE.into(), phase: TrialPhase::Failed, reason: Some("the candidate never became ready".into()), ..TrialResult::default() };
         case.propose(false, 2, ProposalStatus { phase: ProposalPhase::Open, pull_request: Some(opened()), trials: vec![failed], ..ProposalStatus::default() });
@@ -2880,6 +2907,7 @@ mod tests {
         let milder = case.proposal().spec;
         assert!(!milder.candidate.is_empty() && !milder.fallbacks.is_empty(), "{milder:?}");
         assert_eq!(milder.failed_candidates, [DEFAULT_CANDIDATE]);
+        assert_eq!(milder.names, ["registry.example/team/web"]);
     }
 
     #[test]

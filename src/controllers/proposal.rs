@@ -878,7 +878,8 @@ pub async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec
     let empty = if changed.is_empty() { vec!["the change does not modify any file".to_string()] } else { Vec::new() };
     checks.push(verdict("yaml", yaml_problems(base, &changed), "every changed YAML file parses".into()));
     checks.push(verdict("not-empty", empty, count(changed.len(), "file changes", "files change")));
-    let hosts = &hosts.published_in(changed.keys().filter_map(|path| base.get(path)).map(String::as_str));
+    let written: Vec<String> = spec.files.iter().filter_map(|file| file.content.as_deref()).flat_map(sanitize::qualifiers).collect();
+    let hosts = &hosts.published_in(changed.keys().filter_map(|path| base.get(path)).chain(&spec.names).chain(&written).map(String::as_str));
     checks.push(screen(spec, hosts));
     checks.push(verdict("public-files", findings(&added, |text| sanitize::public_text(text, hosts)), "the added lines are safe to publish".into()));
     checks.push(verdict("secrets", secrets, "no secret-like text is added".into()));
@@ -1416,8 +1417,11 @@ pub(super) mod tests {
 
     use super::trials::Rendering;
     use super::*;
-    use crate::api::{ActionKind, ActionsSpec, Candidate};
+    use crate::api::{ActionKind, ActionsSpec, Candidate, ImageTarget, RemediationOption};
+    use crate::modules::actions;
     use crate::modules::forges::PullRequestState;
+    use crate::tools::engine;
+    use crate::tools::image::ImageRef;
 
     pub async fn submit(spec: &ProposalSpec, gate: &Gate, base: &str, limit: u32, forge: &dyn Forge, status: &mut ProposalStatus) -> Result<Option<Duration>> {
         match admit(spec, gate, base, limit, forge, status).await? {
@@ -1568,6 +1572,10 @@ pub(super) mod tests {
 
     async fn run_gate(spec: &ProposalSpec) -> Gate {
         gate(spec, &base(), &repository("k8s/"), &FakeRender::default()).await.unwrap()
+    }
+
+    async fn gate_with(hosts: &[&str], spec: &ProposalSpec) -> Gate {
+        super::gate(spec, &base(), &repository("k8s/"), &FakeRender::default(), &hosts.iter().collect()).await.unwrap()
     }
 
     fn check<'a>(gate: &'a Gate, name: &str) -> &'a GateCheck {
@@ -1944,6 +1952,137 @@ pub(super) mod tests {
         files.insert(release, format!("{used}# nas.local\n"));
         spec.body = "Solution:\n- See nas.local".into();
         assert_eq!(check(&run(&spec, &files).await, "public-text").message, "the body has the internal hostname nas.local");
+    }
+
+    #[tokio::test]
+    async fn only_a_host_that_a_changed_file_names_itself_may_be_named() {
+        let cases = [
+            ("web.shop", "url: http://web.shop.svc.cluster.local", "web.shop", false),
+            ("web.shop", "url: http://data.web.shop", "web.shop", false),
+            ("web.shop", "url: http://web.shop-old", "web.shop", false),
+            ("web.shop", "key: my_web.shop", "web.shop", false),
+            ("web.shop", "host: nas.lan", "nas.lan", false),
+            ("*.example.org", "host: \"*.example.org\"", "api.example.org", false),
+            ("*.example.org", "host: web.example.org", "api.example.org", false),
+            ("auth.example.org", "host: other.example.com", "auth.example.org", false),
+            ("web.shop", "glob: web.shop-*", "web.shop", true),
+            ("*.example.org", "host: \"*.example.org\"", "example.org", true),
+            ("example.org", "mail: me@example.org", "example.org", true),
+            ("auth.example.org", "host: Auth.Example.ORG", "auth.example.org", true),
+            ("auth.example.org", "# see https://auth.example.org/admin", "auth.example.org", true),
+        ];
+        for (host, line, text, named) in cases {
+            let mut files = base();
+            files.insert(format!("{APP}/helmrelease.yaml"), format!("{HELMRELEASE}    {line}\n"));
+            let spec = ProposalSpec { body: format!("Solution:\n- See {text}"), ..bump() };
+            let gate = super::gate(&spec, &files, &repository("k8s/"), &FakeRender::default(), &[host].iter().collect()).await.unwrap();
+            let problems = if named { String::new() } else { format!("public-text: the body has the internal hostname {text}") };
+            assert_eq!(gate.problems(), problems, "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_registries_of_the_images_a_change_is_about_are_no_news() {
+        let release = format!("{APP}/helmrelease.yaml");
+        let (running, patched, worker) = ("ghcr.io/home-operations/sonarr", "registry.example/patched/ghcr.io/home-operations/sonarr", "registry.example/team/worker");
+        let moved = |find: &str, replace: &str| replacement(&release, find, replace, 1);
+        let patch = ProposalSpec {
+            body: format!("Solution:\n- Move {running} to {patched}:4.0.11-patched"),
+            replacements: vec![moved(&format!("repository: {running}"), &format!("repository: {patched}")), moved("tag: 4.0.11", "tag: 4.0.11-patched")],
+            ..bump()
+        };
+        let default = ProposalSpec { body: format!("Solution:\n- Override {worker} from 4.0.11 to 4.0.12 in the HelmRelease values"), ..bump() };
+        for host in ["ghcr.io", "*.io"] {
+            let named = gate_with(&[host], &ProposalSpec { body: format!("Solution:\n- Update {running} from 4.0.11 to 4.0.12"), ..bump() }).await;
+            assert!(named.passed(), "{host}: {}", named.problems());
+        }
+        let image = |name: &str| Some(ImageTarget { name: name.into(), ..ImageTarget::default() });
+        for (spec, base, target) in [(patch, running, patched), (default, worker, worker)] {
+            for hosts in [["registry.example", "web.shop"], ["*.registry.example", "web.shop"]] {
+                let refused = gate_with(&hosts, &spec).await;
+                assert_eq!(check(&refused, "public-text").message, "the body has the internal hostname registry.example");
+                let option = RemediationOption { base: image(base), target: image(target), ..RemediationOption::default() };
+                let about = ProposalSpec { names: actions::names(&option), ..spec.clone() };
+                let passed = gate_with(&hosts, &about).await;
+                assert!(passed.passed(), "{}", passed.problems());
+                let strayed = ProposalSpec { body: format!("{} next to cdn.registry.example and web.shop", spec.body), ..about };
+                let problems = gate_with(&hosts, &strayed).await.problems();
+                assert_eq!(problems, "public-text: the body has the internal hostname cdn.registry.example, the internal hostname web.shop");
+            }
+        }
+        let short = engine::image_target(&ImageRef::parse("redis:7.2").unwrap());
+        let mut elsewhere = base();
+        elsewhere.insert(release.clone(), HELMRELEASE.replace(&format!("      repository: {running}\n"), ""));
+        elsewhere.insert(format!("{APP}/values.yaml"), format!("image:\n  repository: {worker}\n"));
+        let other = ImageTarget { name: worker.into(), ..short.clone() };
+        for (files, host, image) in [(base(), "docker.io", short), (elsewhere, "registry.example", other)] {
+            let hosts: Hosts = [host].into_iter().collect();
+            let spec = ProposalSpec { body: format!("Solution:\n- Update {} to the newer build", image.name), ..bump() };
+            let refused = super::gate(&spec, &files, &repository("k8s/"), &FakeRender::default(), &hosts).await.unwrap();
+            assert_eq!(check(&refused, "public-text").message, format!("the body has the internal hostname {host}"));
+            let option = RemediationOption { base: Some(image.clone()), target: Some(image), ..RemediationOption::default() };
+            let about = ProposalSpec { names: actions::names(&option), ..spec };
+            let passed = super::gate(&about, &files, &repository("k8s/"), &FakeRender::default(), &hosts).await.unwrap();
+            assert!(passed.passed(), "{host}: {}", passed.problems());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hostname_is_not_allowed_because_an_analyst_put_it_into_a_change() {
+        let hosts = ["registry.example", "web.shop"];
+        let image = |name: &str| Some(ImageTarget { name: name.into(), ..ImageTarget::default() });
+        let option = RemediationOption { base: image("ghcr.io/home-operations/sonarr"), target: image("ghcr.io/home-operations/sonarr"), ..RemediationOption::default() };
+        let about = ProposalSpec { names: actions::names(&option), ..bump() };
+        assert!(gate_with(&hosts, &about).await.passed());
+        let summary = ProposalSpec { body: "Solution:\n- Update sonarr as registry.example asks".into(), ..about.clone() };
+        assert_eq!(gate_with(&hosts, &summary).await.problems(), "public-text: the body has the internal hostname registry.example");
+        let release = format!("{APP}/helmrelease.yaml");
+        let value = |value: &str| ValueChange { file: release.clone(), document: Some("HelmRelease/sonarr".into()), key: "spec.values.url".into(), value: value.into(), reason: String::new() };
+        for (value, host) in [(value("registry.example/team/web"), "registry.example"), (value("{apiVersion: web.shop/v1}"), "web.shop"), (value("{web.shop/team: media}"), "web.shop")] {
+            let changed = ProposalSpec { replacements: Vec::new(), changes: vec![value], ..about.clone() };
+            assert_eq!(gate_with(&hosts, &changed).await.problems(), format!("public-files: {release} adds the internal hostname {host}"));
+        }
+    }
+
+    const POLICY: &str = concat!(
+        "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: web\n  labels:\n    example.org/team: media\n",
+        "spec:\n  podSelector:\n    matchLabels:\n      app.kubernetes.io/name: web\n    matchExpressions:\n      - key: example.net/tier\n        operator: Exists\n  policyTypes:\n    - Egress\n"
+    );
+
+    fn network_policy(content: &str) -> ProposalSpec {
+        ProposalSpec {
+            title: "Add a network policy for web".into(),
+            body: "Solution:\n- Add a network policy for web from its observed traffic".into(),
+            replacements: vec![replacement(&format!("{APP}/kustomization.yaml"), "  - ./helmrelease.yaml", "  - ./helmrelease.yaml\n  - ./networkpolicy.yaml", 1)],
+            files: vec![FileChange { path: format!("{APP}/networkpolicy.yaml"), content: Some(content.into()) }],
+            ..bump()
+        }
+    }
+
+    #[tokio::test]
+    async fn api_groups_and_key_prefixes_of_a_new_file_are_no_news() {
+        for host in ["shop.example.org", "*.io", "k8s.io", "*.k8s.io", "networking.k8s.io", "kubernetes.io", "example.org", "*.example.org", "example.net"] {
+            let gate = gate_with(&[host], &network_policy(POLICY)).await;
+            assert!(gate.passed(), "{host}: {}", gate.problems());
+        }
+    }
+
+    #[tokio::test]
+    async fn names_that_a_new_file_took_from_the_cluster_stay_refused() {
+        let hosts = ["web.shop", "example.org"];
+        let cases = [
+            ("example.org/team: media", "example.org/team: web.shop", "web.shop"),
+            ("  labels:\n", "  annotations:\n    example.org/docs: https://wiki.example.org/web\n  labels:\n", "wiki.example.org"),
+            ("example.org/team: media", "example.org/web.shop: media", "web.shop"),
+            ("key: example.net/tier", "key: web.shop", "web.shop"),
+            ("operator: Exists", "operator: In\n        values: [web.shop/a]", "web.shop"),
+            ("spec:\n", "spec:\n  # talks to web.shop\n", "web.shop"),
+        ];
+        for (from, to, host) in cases {
+            assert_eq!(POLICY.matches(from).count(), 1, "{from}");
+            let gate = gate_with(&hosts, &network_policy(&POLICY.replace(from, to))).await;
+            assert_eq!(gate.problems(), format!("public-files: {APP}/networkpolicy.yaml adds the internal hostname {host}"), "{to}");
+        }
     }
 
     #[tokio::test]

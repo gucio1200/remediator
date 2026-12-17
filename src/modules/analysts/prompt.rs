@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use super::Request;
 use crate::api::{ActionKind, Advisory, AllowedKey, Decision, Evidence, KeyScope, Location, RemediationOption, RemediationPolicy, Research, Risk, RuntimeFacts, ValueChange};
+use crate::modules::actions;
 use crate::tools::sanitize::{self, Hosts};
 use crate::tools::workload::POD_PATHS;
 
@@ -131,6 +132,7 @@ fn check_changes(decision: &Decision, option: &RemediationOption, research: &Res
 
 pub fn check_change(change: &ValueChange, option: &RemediationOption, hosts: &Hosts) -> anyhow::Result<()> {
     let key = clip(&change.key, NAME_LIMIT);
+    let hosts = &hosts.published_in(actions::names(option).iter().map(String::as_str));
     ensure!(sanitize::key(&change.key), "{key} is not a valid YAML path");
     ensure!(change.value.chars().count() <= MAX_VALUE, "the value for {key} is longer than {MAX_VALUE} characters");
     let found = key_findings(&change.key, hosts);
@@ -1218,6 +1220,26 @@ pub mod tests {
             assert!(check_change(&change, &offering).is_ok(), "{key}");
             assert_eq!(super::check_change(&change, &offering, &hosts).unwrap_err().to_string(), refusal);
         }
+    }
+
+    #[test]
+    fn a_change_may_name_the_images_and_api_groups_its_option_is_about() {
+        let hosts: Hosts = ["registry.example", "operator.example", "web.shop"].into_iter().collect();
+        let set = |key: &str, value: &str| ValueChange { value: value.into(), ..change(key) };
+        let patch = r#"{kustomize: {patches: [{target: {kind: Widget, name: web}, patch: '{"apiVersion":"operator.example/v1","kind":"Widget"}'}]}}"#;
+        let own = vec![set("spec.values.image.registry", "registry.example"), set("spec.postRenderers[+]", patch)];
+        let image = |name: &str| Some(ImageTarget { name: name.into(), ..ImageTarget::default() });
+        let offering = RemediationOption { target: image("registry.example/team/web"), changes: own.clone(), ..option("override-1.2.3", ActionKind::ValuesImageOverride, true, 2) };
+        for change in &own {
+            assert!(super::check_change(change, &offering, &hosts).is_ok(), "{}", change.value);
+        }
+        let refused = |change: &ValueChange, offering: &RemediationOption| super::check_change(change, offering, &hosts).unwrap_err().to_string();
+        let other = RemediationOption { target: image("ghcr.io/example/web"), ..offering.clone() };
+        assert_eq!(refused(&own[0], &other), "the value for spec.values.image.registry is not safe to publish: it has the internal hostname registry.example");
+        let named = set("spec.values.image.registry", "web.shop/registry.example");
+        assert_eq!(refused(&named, &offering), "the value for spec.values.image.registry is not safe to publish: it has the internal hostname web.shop");
+        let borrowed = ValueChange { value: patch.replace("operator.example", "web.shop"), ..own[1].clone() };
+        assert!(refused(&borrowed, &offering).ends_with("it has the internal hostname web.shop"));
     }
 
     #[test]
