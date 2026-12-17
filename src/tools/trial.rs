@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::api::{LABEL_TRIAL, LABEL_TRIAL_ROLE, PodOutcome, TrialPhase, TrialPod, TrialPort};
 use crate::modules::analysts::prompt;
-use crate::tools::posture::normalize_capability;
+use crate::tools::posture::{DEFAULT_CAPABILITIES, normalize_capability};
 use crate::tools::{process, schema};
 
 pub mod copies;
@@ -20,7 +20,6 @@ pub mod seal;
 pub mod volumes;
 
 pub const STARTUP_CAPABILITIES: [&str; 5] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"];
-pub const ALLOWED_ADDITIONS: [&str; 6] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID", "NET_BIND_SERVICE"];
 const DEADLINE_MARGIN: u32 = 120;
 const LIFETIME_LIMIT: u32 = 7_200;
 const GRACE_SECONDS: i64 = 5;
@@ -109,7 +108,7 @@ pub fn untrialable(spec: &PodSpec) -> Option<String> {
             return Some(format!("{} runs privileged", container.name));
         }
         let added = context.and_then(|context| context.capabilities.as_ref()).and_then(|capabilities| capabilities.add.as_ref());
-        if let Some(extra) = added.into_iter().flatten().map(|capability| normalize_capability(capability)).find(|capability| !ALLOWED_ADDITIONS.contains(&capability.as_str())) {
+        if let Some(extra) = added.into_iter().flatten().map(|capability| normalize_capability(capability)).find(|capability| !DEFAULT_CAPABILITIES.contains(&capability.as_str())) {
             return Some(format!("{} adds the capability {extra}", container.name));
         }
         let resources = container.resources.as_ref();
@@ -533,8 +532,17 @@ mod tests {
         for (value, reason) in cases {
             assert_eq!(untrialable(&spec(value)).as_deref(), Some(reason));
         }
-        let allowed = json!({"containers": [{"name": "app", "securityContext": {"capabilities": {"drop": ["ALL"], "add": ["cap_chown", "SETUID", "NET_BIND_SERVICE"]}}, "resources": {"limits": {"hugepages-2Mi": "2Mi", "memory": "1Gi"}}}]});
+        let allowed = json!({"containers": [{"name": "app", "securityContext": {"capabilities": {"drop": ["ALL"], "add": ["cap_chown", "SETUID", "NET_BIND_SERVICE", "NET_RAW"]}}, "resources": {"limits": {"hugepages-2Mi": "2Mi", "memory": "1Gi"}}}]});
         assert_eq!(untrialable(&spec(allowed)), None);
+    }
+
+    #[test]
+    fn the_admission_policy_of_the_chart_allows_the_same_capabilities() {
+        let policy = include_str!("../../chart/templates/trials.yaml");
+        let line = policy.lines().find(|line| line.contains("'CHOWN'")).unwrap();
+        let listed: Vec<&str> = line.split('\'').skip(1).step_by(2).collect();
+        let expected = DEFAULT_CAPABILITIES.iter().map(|name| name.to_string()).chain(DEFAULT_CAPABILITIES.iter().map(|name| format!("CAP_{name}")));
+        assert_eq!(listed, expected.collect::<Vec<_>>());
     }
 
     fn status(phase: &str, conditions: Value, containers: Value) -> Pod {

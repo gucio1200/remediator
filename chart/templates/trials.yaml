@@ -34,7 +34,7 @@ spec:
     - name: native
       expression: "['cpu', 'memory', 'ephemeral-storage']"
     - name: added
-      expression: "['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'SETGID', 'SETUID', 'NET_BIND_SERVICE', 'CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_FOWNER', 'CAP_SETGID', 'CAP_SETUID', 'CAP_NET_BIND_SERVICE']"
+      expression: "['AUDIT_WRITE', 'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'MKNOD', 'NET_BIND_SERVICE', 'NET_RAW', 'SETFCAP', 'SETGID', 'SETPCAP', 'SETUID', 'SYS_CHROOT', 'CAP_AUDIT_WRITE', 'CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_FOWNER', 'CAP_FSETID', 'CAP_KILL', 'CAP_MKNOD', 'CAP_NET_BIND_SERVICE', 'CAP_NET_RAW', 'CAP_SETFCAP', 'CAP_SETGID', 'CAP_SETPCAP', 'CAP_SETUID', 'CAP_SYS_CHROOT']"
   validations:
     - expression: "'{{ $trial }}' in variables.labels && '{{ $role }}' in variables.labels && variables.labels['{{ $role }}'] in ['control', 'candidate']"
       message: The remediator only creates trial pods with the trial and role labels
@@ -55,7 +55,7 @@ spec:
     - expression: "variables.containers.all(container, !has(container.securityContext) || !has(container.securityContext.privileged) || !container.securityContext.privileged)"
       message: Trial pods must not run privileged containers
     - expression: "variables.containers.all(container, !has(container.securityContext) || !has(container.securityContext.capabilities) || !has(container.securityContext.capabilities.add) || container.securityContext.capabilities.add.all(capability, capability in variables.added))"
-      message: Trial pods only add the capabilities a container needs to start
+      message: Trial pods only add capabilities that a container has by default
     - expression: "variables.containers.all(container, !has(container.ports) || container.ports.all(port, !has(port.hostPort) || port.hostPort == 0))"
       message: Trial pods must not bind host ports
     - expression: "variables.containers.all(container, !has(container.volumeDevices) && (!has(container.resources) || ((!has(container.resources.limits) || container.resources.limits.all(name, name in variables.native || name.startsWith('hugepages-'))) && (!has(container.resources.requests) || container.resources.requests.all(name, name in variables.native || name.startsWith('hugepages-'))))))"
