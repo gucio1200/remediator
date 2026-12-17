@@ -2722,7 +2722,51 @@ spec:
                     type: array
                   rendered:
                     type: string
+                  survey:
+                    nullable: true
+                    properties:
+                      accounts:
+                        items:
+                          type: string
+                        type: array
+                      kinds:
+                        items:
+                          properties:
+                            foreign:
+                              items:
+                                type: string
+                              type: array
+                            group:
+                              type: string
+                            home:
+                              type: string
+                            kind:
+                              type: string
+                            namespace:
+                              nullable: true
+                              type: string
+                            plural:
+                              type: string
+                          required:
+                          - group
+                          - home
+                          - kind
+                          - plural
+                          type: object
+                        type: array
+                      notes:
+                        items:
+                          type: string
+                        type: array
+                      renewAt:
+                        nullable: true
+                        type: string
+                    type: object
                   templates:
+                    items:
+                      type: string
+                    type: array
+                  unread:
                     items:
                       type: string
                     type: array

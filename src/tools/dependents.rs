@@ -1,9 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use anyhow::Context as _;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use k8s_openapi::api::authorization::v1::{ResourceAttributes, ResourceRule, SelfSubjectRulesReview, SelfSubjectRulesReviewSpec, SubjectAccessReview, SubjectAccessReviewSpec};
 use k8s_openapi::api::core::v1::Pod;
@@ -14,8 +13,10 @@ use kube::{Client, ResourceExt};
 use serde_json::Value;
 use tracing::warn;
 
-const KEPT: Duration = Duration::from_secs(24 * 3600);
-const RETRIED: Duration = Duration::from_secs(600);
+use crate::api::{CustomKind, Survey};
+
+const KEPT: TimeDelta = TimeDelta::hours(24);
+const RETRIED: TimeDelta = TimeDelta::minutes(10);
 const FOLLOWED: usize = 1_000;
 const PAGE: u32 = 250;
 const PAGES: usize = 4;
@@ -59,6 +60,12 @@ pub struct Operator {
     account: String,
 }
 
+impl fmt::Display for Operator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{} as {}", self.namespace, self.name, self.account)
+    }
+}
+
 impl Operator {
     pub fn of(namespace: &str, name: &str, pod: &Value) -> Option<Operator> {
         let volumes = pod.get("volumes").and_then(Value::as_array).into_iter().flatten();
@@ -97,15 +104,16 @@ impl Operator {
         Ok(false)
     }
 
-    async fn watches(&self, client: &Client, kind: &Kind, bounded: bool) -> anyhow::Result<Option<Watched>> {
-        let (group, plural) = (kind.resource.group.as_str(), kind.resource.plural.as_str());
-        let here = (bounded && kind.namespaced).then_some(self.namespace.as_str());
+    async fn watches(&self, client: &Client, served: &Served, bounded: bool) -> anyhow::Result<Option<CustomKind>> {
+        let (group, plural) = (served.resource.group.as_str(), served.resource.plural.as_str());
+        let here = (bounded && served.namespaced).then_some(self.namespace.as_str());
         if here.is_some() && !self.writes(client, group, plural, here).await? {
             return Ok(None);
         }
         let everywhere = self.writes(client, group, plural, None).await?;
         let namespace = here.filter(|_| !everywhere).map(String::from);
-        Ok((everywhere || here.is_some()).then(|| Watched { resource: kind.resource.clone(), namespace, home: self.namespace.clone(), foreign: BTreeSet::new() }))
+        let kind = CustomKind { group: group.into(), plural: plural.into(), kind: served.resource.kind.clone(), home: self.namespace.clone(), namespace, foreign: Vec::new() };
+        Ok((everywhere || here.is_some()).then_some(kind))
     }
 
     async fn neighbours(&self, client: &Client) -> anyhow::Result<Vec<Operator>> {
@@ -135,18 +143,18 @@ fn signs(writer: &str, name: &str) -> bool {
 }
 
 #[derive(Debug)]
-struct Kind {
+struct Served {
     resource: ApiResource,
     namespaced: bool,
 }
 
-async fn custom_kinds(client: &Client) -> anyhow::Result<Vec<Kind>> {
+async fn custom_kinds(client: &Client) -> anyhow::Result<Vec<Served>> {
     let discovery = Discovery::new(client.clone()).exclude(&BUILT_IN).run_aggregated().await.context("reading the served kinds")?;
-    let mut kinds: Vec<Kind> = discovery
+    let mut kinds: Vec<Served> = discovery
         .groups()
         .flat_map(|group| group.resources_by_stability())
         .filter(|(_, capabilities)| capabilities.supports_operation(verbs::LIST) && capabilities.subresources.iter().any(|(part, _)| part.plural == STATUS))
-        .map(|(resource, capabilities)| Kind { resource, namespaced: capabilities.scope == Scope::Namespaced })
+        .map(|(resource, capabilities)| Served { resource, namespaced: capabilities.scope == Scope::Namespaced })
         .collect();
     kinds.sort_by(|left, right| (&left.resource.group, &left.resource.plural).cmp(&(&right.resource.group, &right.resource.plural)));
     Ok(kinds)
@@ -168,6 +176,88 @@ fn may_list(rules: &[ResourceRule], resource: &ApiResource) -> bool {
     })
 }
 
+#[derive(Debug, Default)]
+struct Draft {
+    kinds: Vec<CustomKind>,
+    hidden: BTreeMap<String, BTreeSet<String>>,
+    unbounded: BTreeSet<String>,
+    unread: BTreeSet<String>,
+}
+
+impl Draft {
+    async fn add(&mut self, client: &Client, operator: &Operator, served: &[Served]) -> anyhow::Result<()> {
+        if operator.writes(client, ANY, ANY, None).await? {
+            self.unbounded.insert(format!("{}/{}", operator.namespace, operator.name));
+            return Ok(());
+        }
+        let bounded = !operator.writes(client, ANY, ANY, Some(&operator.namespace)).await?;
+        let rules = own_rules(client, &operator.namespace).await?;
+        let reviews: Vec<_> = served.iter().map(|served| operator.watches(client, served, bounded)).collect();
+        let owned: Vec<Option<CustomKind>> = stream::iter(reviews).buffered(PARALLEL).try_collect().await?;
+        let owned = served.iter().zip(owned).filter_map(|(served, kind)| Some((served, kind?)));
+        let (listed, hidden): (Vec<_>, Vec<_>) = owned.partition(|(served, _)| may_list(&rules, &served.resource));
+        hidden.into_iter().for_each(|(_, kind)| self.hide(kind));
+        let neighbours = if listed.is_empty() { Vec::new() } else { operator.neighbours(client).await? };
+        for (served, kind) in listed {
+            self.attribute(client, operator, &neighbours, served, kind).await?;
+        }
+        Ok(())
+    }
+
+    async fn attribute(&mut self, client: &Client, operator: &Operator, neighbours: &[Operator], served: &Served, mut kind: CustomKind) -> anyhow::Result<()> {
+        let watched = Watched { resource: &served.resource, kind: &kind };
+        let objects = match watched.page(client, None).await {
+            Ok(page) => page.items,
+            Err(kube::Error::Api(status)) if status.is_forbidden() => {
+                self.hide(kind);
+                return Ok(());
+            }
+            Err(error) => {
+                self.unread.insert(watched.unread(&error));
+                return Ok(());
+            }
+        };
+        let writers: BTreeSet<&str> = objects.iter().filter(|object| readiness(&object.data).is_some()).flat_map(|object| status_writers(object.managed_fields())).collect();
+        for writer in &writers {
+            if let Some(other) = operator.namesake(writer, neighbours)
+                && other.writes(client, &kind.group, &kind.plural, kind.namespace.as_deref()).await?
+            {
+                kind.foreign.push(writer.to_string());
+            }
+        }
+        if !foreign(&kind, &writers) && !self.kinds.contains(&kind) {
+            self.kinds.push(kind);
+        }
+        Ok(())
+    }
+
+    fn hide(&mut self, kind: CustomKind) {
+        self.hidden.entry(kind.group).or_default().insert(kind.plural);
+    }
+
+    fn notes(&self) -> Vec<String> {
+        let plurals = |plurals: &BTreeSet<String>| if plurals.len() > NAMED { format!("{} kinds", plurals.len()) } else { plurals.iter().cloned().collect::<Vec<_>>().join(", ") };
+        let hidden = self.hidden.iter().map(|(group, found)| format!("{} of {group}", plurals(found))).collect::<Vec<_>>().join("; ");
+        let hidden = (!hidden.is_empty()).then(|| format!("not checked, because they may not be listed: {hidden}"));
+        let unbounded = self.unbounded.iter().map(|name| format!("{name} may write every custom resource, so none is known to be its own"));
+        hidden.into_iter().chain(unbounded).chain(self.unread.iter().cloned()).collect()
+    }
+}
+
+pub async fn survey(client: &Client, operators: &[Operator], now: DateTime<Utc>) -> anyhow::Result<Survey> {
+    let served = custom_kinds(client).await?;
+    let mut draft = Draft::default();
+    for operator in operators {
+        draft.add(client, operator, &served).await?;
+    }
+    let renewal = now + if draft.unread.is_empty() { KEPT } else { RETRIED };
+    Ok(Survey { renew_at: Some(renewal.to_rfc3339_opts(SecondsFormat::Secs, true)), accounts: accounts(operators), notes: draft.notes(), kinds: draft.kinds })
+}
+
+pub fn accounts(operators: &[Operator]) -> Vec<String> {
+    operators.iter().map(Operator::to_string).collect()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dependent {
     pub label: String,
@@ -177,19 +267,17 @@ pub struct Dependent {
     pub changed: Option<(String, DateTime<Utc>)>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct Watched {
-    resource: ApiResource,
-    namespace: Option<String>,
-    home: String,
-    foreign: BTreeSet<String>,
+#[derive(Clone, Copy, Debug)]
+struct Watched<'a> {
+    resource: &'a ApiResource,
+    kind: &'a CustomKind,
 }
 
-impl Watched {
+impl Watched<'_> {
     async fn page(&self, client: &Client, token: Option<String>) -> kube::Result<ObjectList<DynamicObject>> {
-        let api: Api<DynamicObject> = match &self.namespace {
-            Some(namespace) => Api::namespaced_with(client.clone(), namespace, &self.resource),
-            None => Api::all_with(client.clone(), &self.resource),
+        let api: Api<DynamicObject> = match &self.kind.namespace {
+            Some(namespace) => Api::namespaced_with(client.clone(), namespace, self.resource),
+            None => Api::all_with(client.clone(), self.resource),
         };
         api.list(&ListParams { limit: Some(PAGE), continue_token: token, ..ListParams::default() }).await
     }
@@ -218,21 +306,17 @@ impl Watched {
             _ => return None,
         };
         let writers = status_writers(object.managed_fields());
-        if object.metadata.deletion_timestamp.is_some() || self.written_next_door(&writers) {
+        if object.metadata.deletion_timestamp.is_some() || foreign(self.kind, &writers) {
             return None;
         }
         let place = object.namespace().map(|namespace| format!("{namespace}/")).unwrap_or_default();
         Some(Dependent {
-            label: format!("{} {place}{}", self.resource.kind, object.name_any()),
+            label: format!("{} {place}{}", self.kind.kind, object.name_any()),
             ready,
-            message: format!("{}: {}", field("reason"), field("message")),
+            message: [field("reason"), field("message")].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(": "),
             turned: DateTime::parse_from_rfc3339(field("lastTransitionTime")).ok().map(|at| at.with_timezone(&Utc)),
-            changed: last_change(object.managed_fields(), &writers).filter(|_| object.namespace().as_ref() != Some(&self.home)),
+            changed: last_change(object.managed_fields(), &writers).filter(|_| object.namespace().as_ref() != Some(&self.kind.home)),
         })
-    }
-
-    fn written_next_door(&self, writers: &BTreeSet<&str>) -> bool {
-        !writers.is_empty() && writers.iter().all(|writer| self.foreign.contains(*writer))
     }
 
     fn unread(&self, error: &kube::Error) -> String {
@@ -240,9 +324,13 @@ impl Watched {
             kube::Error::Api(status) => status.message.clone(),
             error => error.to_string(),
         };
-        warn!(kind = %self.resource.plural, group = %self.resource.group, error = %cause, "the custom resources could not be listed");
-        format!("{}.{} could not be listed: {cause}", self.resource.plural, self.resource.group)
+        warn!(kind = %self.kind.plural, group = %self.kind.group, error = %cause, "the custom resources could not be listed");
+        format!("{}.{} could not be listed: {cause}", self.kind.plural, self.kind.group)
     }
+}
+
+fn foreign(kind: &CustomKind, writers: &BTreeSet<&str>) -> bool {
+    !writers.is_empty() && writers.iter().all(|writer| kind.foreign.iter().any(|known| known == writer))
 }
 
 fn readiness(object: &Value) -> Option<&Value> {
@@ -268,139 +356,46 @@ pub struct Look {
     pub notes: Vec<String>,
 }
 
-#[derive(Debug, Default)]
-struct Selection {
-    watched: Vec<Watched>,
-    hidden: BTreeMap<String, BTreeSet<String>>,
-    unbounded: BTreeSet<String>,
-    unread: Vec<String>,
-}
-
-impl Selection {
-    async fn of(client: &Client, operators: &[Operator], ready: Option<&[String]>) -> anyhow::Result<Selection> {
-        let mut selection = Selection::default();
-        let kinds = if operators.is_empty() { Vec::new() } else { custom_kinds(client).await? };
-        for operator in operators {
-            selection.add(client, operator, &kinds, ready).await?;
-        }
-        Ok(selection)
+pub async fn look(client: &Client, kinds: &[CustomKind]) -> Look {
+    if kinds.is_empty() {
+        return Look::default();
     }
-
-    async fn add(&mut self, client: &Client, operator: &Operator, kinds: &[Kind], ready: Option<&[String]>) -> anyhow::Result<()> {
-        if operator.writes(client, ANY, ANY, None).await? {
-            self.unbounded.insert(format!("{}/{}", operator.namespace, operator.name));
-            return Ok(());
+    let served = match custom_kinds(client).await {
+        Ok(served) => served,
+        Err(error) => {
+            let error = format!("{error:#}");
+            warn!(%error, "the custom resources could not be checked");
+            return Look { notes: vec![format!("they could not be checked: {error}")], ..Look::default() };
         }
-        let bounded = !operator.writes(client, ANY, ANY, Some(&operator.namespace)).await?;
-        let rules = own_rules(client, &operator.namespace).await?;
-        let followed = |kind: &Kind| ready.is_none_or(|labels| labels.iter().any(|label| label.split(' ').next() == Some(kind.resource.kind.as_str())));
-        let asked = kinds.iter().filter(|kind| if may_list(&rules, &kind.resource) { followed(kind) } else { ready.is_some() });
-        let reviews: Vec<_> = asked.map(|kind| operator.watches(client, kind, bounded)).collect();
-        let owned: Vec<Option<Watched>> = stream::iter(reviews).buffered(PARALLEL).try_collect().await?;
-        let (listed, hidden): (Vec<Watched>, Vec<Watched>) = owned.into_iter().flatten().partition(|watched| may_list(&rules, &watched.resource));
-        hidden.iter().for_each(|watched| self.hide(&watched.resource));
-        let neighbours = if listed.is_empty() { Vec::new() } else { operator.neighbours(client).await? };
-        for watched in listed {
-            self.attribute(client, operator, &neighbours, watched).await?;
-        }
-        Ok(())
-    }
-
-    async fn attribute(&mut self, client: &Client, operator: &Operator, neighbours: &[Operator], mut watched: Watched) -> anyhow::Result<()> {
-        let page = match watched.page(client, None).await {
-            Ok(page) => page,
-            Err(kube::Error::Api(status)) if status.is_forbidden() => {
-                self.hide(&watched.resource);
-                return Ok(());
+    };
+    let found = |kind: &CustomKind| served.iter().map(|served| &served.resource).find(|resource| resource.group == kind.group && resource.plural == kind.plural);
+    let mut notes: Vec<String> = kinds.iter().filter(|kind| found(kind).is_none()).map(|kind| format!("{}.{} is no longer served", kind.plural, kind.group)).collect();
+    let watched: Vec<Watched> = kinds.iter().filter_map(|kind| Some(Watched { resource: found(kind)?, kind })).collect();
+    let reads: Vec<_> = watched.iter().map(|watched| watched.read(client)).collect();
+    let read: Vec<kube::Result<(Vec<Dependent>, bool)>> = stream::iter(reads).buffered(PARALLEL).collect().await;
+    let mut cut = false;
+    let mut ranked: Vec<(usize, Dependent)> = Vec::new();
+    for (watched, answer) in watched.iter().zip(read) {
+        match answer {
+            Ok((items, more)) => {
+                cut |= more;
+                ranked.extend(items.into_iter().enumerate());
             }
-            Err(error) => {
-                self.unread.push(watched.unread(&error));
-                return Ok(());
-            }
-        };
-        let writers: BTreeSet<&str> = page.items.iter().filter(|item| readiness(&item.data).is_some()).flat_map(|item| status_writers(item.managed_fields())).collect();
-        for writer in &writers {
-            if let Some(other) = operator.namesake(writer, neighbours)
-                && other.writes(client, &watched.resource.group, &watched.resource.plural, watched.namespace.as_deref()).await?
-            {
-                watched.foreign.insert(writer.to_string());
-            }
-        }
-        if !watched.written_next_door(&writers) {
-            self.watched.push(watched);
-        }
-        Ok(())
-    }
-
-    fn hide(&mut self, resource: &ApiResource) {
-        self.hidden.entry(resource.group.clone()).or_default().insert(resource.plural.clone());
-    }
-
-    async fn look(&self, client: &Client) -> Look {
-        let reads: Vec<_> = self.watched.iter().map(|watched| watched.read(client)).collect();
-        let read: Vec<kube::Result<(Vec<Dependent>, bool)>> = stream::iter(reads).buffered(PARALLEL).collect().await;
-        let mut unread = self.unread.clone();
-        let mut cut = false;
-        let mut ranked: Vec<(usize, Dependent)> = Vec::new();
-        for (watched, answer) in self.watched.iter().zip(read) {
-            match answer {
-                Ok((items, more)) => {
-                    cut |= more;
-                    ranked.extend(items.into_iter().enumerate());
-                }
-                Err(error) => unread.push(watched.unread(&error)),
-            }
-        }
-        let mut known = BTreeSet::new();
-        ranked.retain(|(_, item)| known.insert(item.label.clone()));
-        ranked.sort_by_key(|(rank, _)| *rank);
-        cut |= ranked.len() > FOLLOWED;
-        let cut = cut.then(|| format!("only the first {FOLLOWED} custom resources are followed"));
-        Look { states: ranked.into_iter().take(FOLLOWED).map(|(_, item)| item).collect(), notes: self.notes().into_iter().chain(unread).chain(cut).collect() }
-    }
-
-    fn notes(&self) -> Vec<String> {
-        let plurals = |plurals: &BTreeSet<String>| if plurals.len() > NAMED { format!("{} kinds", plurals.len()) } else { plurals.iter().cloned().collect::<Vec<_>>().join(", ") };
-        let hidden = self.hidden.iter().map(|(group, found)| format!("{} of {group}", plurals(found))).collect::<Vec<_>>().join("; ");
-        let hidden = (!hidden.is_empty()).then(|| format!("not checked, because they may not be listed: {hidden}"));
-        hidden.into_iter().chain(self.unbounded.iter().map(|name| format!("{name} may write every custom resource, so none is known to be its own"))).collect()
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct Selections(Mutex<HashMap<String, (Instant, Arc<Selection>)>>);
-
-impl Selections {
-    pub async fn look(&self, client: &Client, key: &str, operators: &[Operator], ready: Option<&[String]>) -> Look {
-        match self.select(client, key, operators, ready).await {
-            Ok(selection) => selection.look(client).await,
-            Err(error) => {
-                let error = format!("{error:#}");
-                warn!(%error, "the custom resources could not be checked");
-                Look { notes: vec![format!("they could not be checked: {error}")], ..Look::default() }
-            }
+            Err(error) => notes.push(watched.unread(&error)),
         }
     }
-
-    async fn select(&self, client: &Client, key: &str, operators: &[Operator], ready: Option<&[String]>) -> anyhow::Result<Arc<Selection>> {
-        let accounts = operators.iter().map(|operator| format!("{}/{}/{}", operator.namespace, operator.name, operator.account)).collect::<Vec<_>>().join(",");
-        let key = format!("{key} {} {accounts}", ready.is_some());
-        let known = self.0.lock().unwrap_or_else(PoisonError::into_inner).get(&key).filter(|(until, _)| Instant::now() < *until).map(|(_, selection)| selection.clone());
-        if let Some(known) = known {
-            return Ok(known);
-        }
-        let selection = Arc::new(Selection::of(client, operators, ready).await?);
-        let until = Instant::now() + if selection.unread.is_empty() { KEPT } else { RETRIED };
-        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.retain(|_, (until, _)| Instant::now() < *until);
-        kept.insert(key, (until, selection.clone()));
-        Ok(selection)
-    }
+    let mut known = BTreeSet::new();
+    ranked.retain(|(_, item)| known.insert(item.label.clone()));
+    ranked.sort_by_key(|(rank, _)| *rank);
+    cut |= ranked.len() > FOLLOWED;
+    notes.extend(cut.then(|| format!("only the first {FOLLOWED} custom resources are followed")));
+    Look { states: ranked.into_iter().take(FOLLOWED).map(|(_, item)| item).collect(), notes }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use std::net::Ipv4Addr;
+    use std::sync::{Arc, Mutex};
 
     use axum::Router;
     use axum::body::Bytes;
@@ -416,7 +411,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct State {
         groups: BTreeMap<String, Vec<Value>>,
-        rights: Vec<(String, Option<String>, ResourceRule)>,
+        pub(crate) rights: Vec<(String, Option<String>, ResourceRule)>,
         pub(crate) objects: BTreeMap<String, Vec<Value>>,
         pub(crate) fixed: BTreeMap<String, Value>,
         requests: Vec<String>,
@@ -558,8 +553,15 @@ pub(crate) mod tests {
         Operator::of("shop", "operator", &json!({"serviceAccountName": "operator"})).unwrap()
     }
 
-    async fn looked(cluster: &Cluster, ready: Option<&[String]>) -> Look {
-        Selections::default().look(&cluster.client().await, "change", &[operator()], ready).await
+    fn now() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_765_666_200, 0).unwrap()
+    }
+
+    async fn looked(cluster: &Cluster) -> (Survey, Look) {
+        let client = cluster.client().await;
+        let survey = survey(&client, &[operator()], now()).await.unwrap();
+        let look = look(&client, &survey.kinds).await;
+        (survey, look)
     }
 
     fn labels(look: &Look) -> Vec<&str> {
@@ -591,11 +593,13 @@ pub(crate) mod tests {
         cluster.grant(&account, None, SHOP, "stores/status", ANY);
         cluster.grant(&account, None, "apps", ANY, ANY);
 
-        let look = looked(&cluster, None).await;
+        let (survey, look) = looked(&cluster).await;
+        let kinds: Vec<(&str, Option<&str>)> = survey.kinds.iter().map(|kind| (kind.plural.as_str(), kind.namespace.as_deref())).collect();
+        assert_eq!(kinds, [("queues", Some("shop")), ("stores", None), ("workers", None)]);
         assert_eq!(labels(&look), ["Queue shop/api", "Store main", "Worker shop/api", "Worker web/web"]);
         let broken: Vec<&Dependent> = look.states.iter().filter(|item| !item.ready).collect();
         assert_eq!((broken.len(), broken[0].label.as_str(), broken[0].message.as_str()), (1, "Worker web/web", "Checked: the last check"));
-        assert!(look.notes.is_empty(), "{:?}", look.notes);
+        assert!(survey.notes.is_empty() && look.notes.is_empty(), "{:?} {:?}", survey.notes, look.notes);
         let lists = cluster.asked("list");
         assert!(lists.iter().all(|list| !list.contains("deployments") && !list.contains("tables") && !list.contains("reports")), "{lists:?}");
         assert!(lists.contains(&"list queues shop limit=250".to_string()) && lists.contains(&"list workers everywhere limit=250".to_string()), "{lists:?}");
@@ -612,15 +616,15 @@ pub(crate) mod tests {
         }
         cluster.readable(SHOP);
         cluster.grant(&account, Some("shop"), ANY, ANY, ANY);
-        assert!(looked(&cluster, None).await.states.is_empty());
+        assert!(looked(&cluster).await.1.states.is_empty());
         cluster.grant(&account, None, SHOP, "workers/status", "update");
-        assert_eq!(labels(&looked(&cluster, None).await), ["Worker shop/api", "Worker web/web"]);
+        assert_eq!(labels(&looked(&cluster).await.1), ["Worker shop/api", "Worker web/web"]);
 
         cluster.asked("");
         cluster.grant(&account, None, ANY, "*/status", "update");
-        let look = looked(&cluster, None).await;
-        assert!(look.states.is_empty());
-        assert_eq!(look.notes, ["shop/operator may write every custom resource, so none is known to be its own"]);
+        let (survey, look) = looked(&cluster).await;
+        assert!(survey.kinds.is_empty() && look.states.is_empty());
+        assert_eq!(survey.notes, ["shop/operator may write every custom resource, so none is known to be its own"]);
         assert!(cluster.asked("list").is_empty());
     }
 
@@ -640,7 +644,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn kinds_that_may_not_be_listed_are_named_once_the_change_is_live() {
+    async fn kinds_that_may_not_be_listed_are_named() {
         let cluster = Cluster::default();
         let account = account("shop", "operator");
         for kind in ["Worker", "Queue", "Table"] {
@@ -650,18 +654,17 @@ pub(crate) mod tests {
         for kind in ["Account", "Address", "Invoice", "Order"] {
             cluster.kind(DATA, kind, "Namespaced", "status");
         }
+        cluster.kind("web.example.io", "Page", "Namespaced", "status");
         cluster.grant(SELF, None, SHOP, "workers", "list");
         cluster.grant(SELF, None, SHOP, "tables", "get");
+        let one = ResourceRule { api_groups: Some(vec![SHOP.into()]), resources: Some(vec!["queues".into()]), verbs: vec!["list".into()], resource_names: Some(vec!["api".into()]) };
+        cluster.state().rights.push((SELF.into(), None, one));
         for group in [SHOP, DATA] {
             cluster.grant(&account, None, group, "*/status", "patch");
         }
-        let before = looked(&cluster, None).await;
-        assert_eq!((labels(&before), before.notes.len()), (vec!["Worker shop/api"], 0));
-        assert!(cluster.asked("review").iter().all(|review| review.contains("workers/status") || review.contains(" * ")));
-
-        let after = looked(&cluster, Some(&["Worker shop/api".into()])).await;
-        assert_eq!(labels(&after), ["Worker shop/api"]);
-        assert_eq!(after.notes, [format!("not checked, because they may not be listed: 4 kinds of {DATA}; queues, tables of {SHOP}")]);
+        let (survey, look) = looked(&cluster).await;
+        assert_eq!(labels(&look), ["Worker shop/api"]);
+        assert_eq!(survey.notes, [format!("not checked, because they may not be listed: 4 kinds of {DATA}; queues, tables of {SHOP}")]);
         assert!(cluster.asked("list").iter().all(|list| list.starts_with("list workers ")));
     }
 
@@ -675,64 +678,65 @@ pub(crate) mod tests {
         cluster.grant(SELF, Some("shop"), SHOP, "workers", "list");
         cluster.grant(SELF, None, SHOP, "queues", "list");
         cluster.grant(&account("shop", "operator"), None, SHOP, ANY, "update");
-        let look = looked(&cluster, Some(&["Worker shop/api".into(), "Queue shop/api".into()])).await;
-        assert_eq!((labels(&look), look.notes.clone()), (vec!["Queue shop/api"], vec![format!("not checked, because they may not be listed: workers of {SHOP}")]));
+        let (survey, look) = looked(&cluster).await;
+        assert_eq!((labels(&look), look.notes.len()), (vec!["Queue shop/api"], 0));
+        assert_eq!(survey.notes, [format!("not checked, because they may not be listed: workers of {SHOP}")]);
     }
 
     #[tokio::test]
-    async fn the_rights_are_reviewed_once_before_and_once_after_the_change() {
+    async fn workloads_that_share_an_account_are_looked_at_once() {
         let cluster = Cluster::default();
-        for kind in ["Worker", "Queue"] {
-            cluster.kind(SHOP, kind, "Namespaced", "status");
-            cluster.put(kind, vec![object("shop", "api", "True")]);
-        }
+        cluster.kind(SHOP, "Worker", "Namespaced", "status");
+        cluster.put("Worker", vec![written(object("shop", "api", "True"), &[("manager", "status", "2026-12-13T22:50:00Z")])]);
         cluster.readable(SHOP);
         cluster.grant(&account("shop", "operator"), None, SHOP, "workers/status", "patch");
-        let (client, selections) = (cluster.client().await, Selections::default());
-        let ready = ["Worker shop/api".to_string()];
-        let mut reviews = Vec::new();
-        for (key, ready) in [("first", None), ("first", None), ("first", Some(ready.as_slice())), ("first", Some(ready.as_slice())), ("second", None)] {
-            assert_eq!(labels(&selections.look(&client, key, &[operator()], ready).await), ["Worker shop/api"]);
-            reviews.push((cluster.asked("discovery").len(), cluster.asked("rules").len(), cluster.asked("review").len()));
-        }
-        assert_eq!(reviews, [(1, 1, 8), (0, 0, 0), (1, 1, 6), (0, 0, 0), (1, 1, 8)]);
-        assert!(selections.look(&client, "third", &[], None).await.states.is_empty());
-        assert!(cluster.asked("").iter().all(|request| request.starts_with("list ")));
-    }
-
-    #[tokio::test]
-    async fn rights_that_cannot_be_reviewed_are_asked_for_again() {
-        let cluster = Cluster::default();
-        let (client, selections) = (cluster.client().await, Selections::default());
-        cluster.state().fixed.insert("/apis".into(), json!({"items": "unreadable"}));
-        let look = selections.look(&client, "change", &[operator()], None).await;
-        assert!(look.states.is_empty() && look.notes.len() == 1 && look.notes[0].starts_with("they could not be checked: reading the served kinds: "), "{:?}", look.notes);
-        cluster.state().fixed.clear();
-        assert!(selections.look(&client, "change", &[operator()], None).await.notes.is_empty());
+        let client = cluster.client().await;
+        let found = survey(&client, &[operator(), Operator { name: "webhook".into(), ..operator() }], now()).await.unwrap();
+        cluster.asked("");
+        assert_eq!(labels(&look(&client, &found.kinds).await), ["Worker shop/api"]);
+        assert_eq!(cluster.asked(""), ["discovery", "list workers everywhere limit=250"]);
     }
 
     #[tokio::test]
     async fn a_kind_that_cannot_be_read_does_not_hide_the_others() {
         let cluster = Cluster::default();
-        for kind in ["Worker", "Queue"] {
+        for kind in ["Worker", "Queue", "Table"] {
             cluster.kind(SHOP, kind, "Namespaced", "status");
             cluster.put(kind, vec![object("shop", "api", "True")]);
         }
         cluster.readable(SHOP);
         cluster.grant(&account("shop", "operator"), None, SHOP, ANY, "update");
-        cluster.state().fixed.insert(format!("/apis/{SHOP}/v1/queues"), json!("unreadable"));
-        let look = looked(&cluster, None).await;
-        assert_eq!(labels(&look), ["Worker shop/api"]);
-        assert!(look.notes.len() == 1 && look.notes[0].starts_with(&format!("queues.{SHOP} could not be listed: ")), "{:?}", look.notes);
+        let unreadable = |cluster: &Cluster| cluster.state().fixed.insert(format!("/apis/{SHOP}/v1/queues"), json!("unreadable"));
+        let untold = |notes: &[String]| notes.len() == 1 && notes[0].starts_with(&format!("queues.{SHOP} could not be listed: "));
+        let (complete, whole) = looked(&cluster).await;
+        assert_eq!((labels(&whole), complete.notes.len()), (vec!["Queue shop/api", "Table shop/api", "Worker shop/api"], 0));
+        unreadable(&cluster);
+        let part = look(&cluster.client().await, &complete.kinds).await;
+        assert!(labels(&part) == ["Table shop/api", "Worker shop/api"] && untold(&part.notes), "{part:?}");
+
+        let (survey, rest) = looked(&cluster).await;
+        assert!(labels(&rest) == ["Table shop/api", "Worker shop/api"] && rest.notes.is_empty() && untold(&survey.notes), "{:?} {rest:?}", survey.notes);
+        let renewals = [&complete, &survey].map(|survey| DateTime::parse_from_rfc3339(survey.renew_at.as_deref().unwrap()).unwrap().with_timezone(&Utc) - now());
+        assert_eq!(renewals, [TimeDelta::hours(24), TimeDelta::minutes(10)]);
+
+        cluster.state().fixed.clear();
+        cluster.state().groups.get_mut(SHOP).unwrap().retain(|kind| kind["resource"] != "tables");
+        let after = look(&cluster.client().await, &complete.kinds).await;
+        assert_eq!((labels(&after), after.notes.clone()), (vec!["Queue shop/api", "Worker shop/api"], vec![format!("tables.{SHOP} is no longer served")]));
+
+        cluster.state().fixed.insert("/apis".into(), json!({"items": "unreadable"}));
+        let failed = look(&cluster.client().await, &survey.kinds).await;
+        assert!(failed.states.is_empty() && failed.notes.len() == 1 && failed.notes[0].starts_with("they could not be checked: reading the served kinds: "), "{:?}", failed.notes);
     }
 
     #[test]
     fn an_object_is_judged_by_its_ready_or_else_its_available_condition() {
-        let watched = |kind: &str| Watched { resource: ApiResource { group: SHOP.into(), version: "v1".into(), api_version: format!("{SHOP}/v1"), kind: kind.into(), plural: plural(kind) }, namespace: None, home: "shop".into(), foreign: BTreeSet::new() };
-        let state = |conditions: Value| {
-            let object = serde_json::from_value(json!({"metadata": {"name": "api", "namespace": "web"}, "status": {"conditions": conditions}})).unwrap();
-            watched("Worker").dependent(&object).map(|item| item.ready)
+        let judged = |kind: &str, object: Value| {
+            let resource = ApiResource { group: SHOP.into(), version: "v1".into(), api_version: format!("{SHOP}/v1"), kind: kind.into(), plural: plural(kind) };
+            let kind = CustomKind { group: SHOP.into(), plural: plural(kind), kind: kind.into(), home: "shop".into(), ..CustomKind::default() };
+            Watched { resource: &resource, kind: &kind }.dependent(&serde_json::from_value(object).unwrap())
         };
+        let state = |conditions: &Value| judged("Worker", json!({"metadata": {"name": "api", "namespace": "web"}, "status": {"conditions": conditions}})).map(|item| item.ready);
         let condition = |name: &str, status: &str| json!({"type": name, "status": status});
         let cases = [
             (json!([condition("Ready", "True")]), Some(true)),
@@ -746,10 +750,10 @@ pub(crate) mod tests {
             (Value::Null, None),
         ];
         for (conditions, ready) in cases {
-            assert_eq!(state(conditions.clone()), ready, "{conditions}");
+            assert_eq!(state(&conditions), ready, "{conditions}");
         }
-        let placed = |metadata: Value| watched("Store").dependent(&serde_json::from_value(json!({"metadata": metadata, "status": {"conditions": [condition("Ready", "False")]}})).unwrap()).map(|item| item.label);
-        assert_eq!(placed(json!({"name": "main"})).as_deref(), Some("Store main"));
+        let placed = |metadata: Value| judged("Store", json!({"metadata": metadata, "status": {"conditions": [condition("Ready", "False")]}})).map(|item| format!("{}|{}", item.label, item.message));
+        assert_eq!(placed(json!({"name": "main"})).as_deref(), Some("Store main|"));
         assert_eq!(placed(json!({"name": "main", "deletionTimestamp": "2026-12-13T22:50:00Z"})), None);
     }
 
@@ -763,19 +767,29 @@ pub(crate) mod tests {
         }
         cluster.readable(SHOP);
         cluster.grant(&account("shop", "operator"), None, SHOP, ANY, "patch");
-        let (client, selections) = (cluster.client().await, Selections::default());
-        let look = selections.look(&client, "change", &[operator()], None).await;
-        assert_eq!((look.states.len(), look.notes.len()), (603, 0));
+        let client = cluster.client().await;
+        let kinds = survey(&client, &[operator()], now()).await.unwrap().kinds;
         cluster.asked("");
-        selections.look(&client, "change", &[operator()], None).await;
-        let mut lists = cluster.asked("list");
-        lists.sort_unstable();
-        assert_eq!(lists, ["list queues everywhere limit=250", "list tables everywhere limit=250", "list workers everywhere limit=250", "list workers everywhere limit=250&continue=250", "list workers everywhere limit=250&continue=500"]);
+        let found = look(&client, &kinds).await;
+        assert_eq!((found.states.len(), found.notes.len()), (603, 0));
+        let mut asked = cluster.asked("");
+        asked.sort_unstable();
+        assert_eq!(
+            asked,
+            [
+                "discovery",
+                "list queues everywhere limit=250",
+                "list tables everywhere limit=250",
+                "list workers everywhere limit=250",
+                "list workers everywhere limit=250&continue=250",
+                "list workers everywhere limit=250&continue=500"
+            ]
+        );
 
         cluster.put("Worker", many(1_200, "True"));
-        let look = selections.look(&client, "change", &[operator()], None).await;
-        assert_eq!((look.states.len(), look.notes), (FOLLOWED, vec!["only the first 1000 custom resources are followed".to_string()]));
-        assert_eq!(look.states.iter().filter(|item| item.label.starts_with("Queue ")).count(), 3);
+        let found = look(&client, &kinds).await;
+        assert_eq!((found.states.len(), found.notes.as_slice()), (1_000, ["only the first 1000 custom resources are followed".to_string()].as_slice()));
+        assert_eq!(found.states.iter().filter(|item| item.label.starts_with("Queue ")).count(), 3);
     }
 
     #[tokio::test]
@@ -799,11 +813,15 @@ pub(crate) mod tests {
             cluster.grant(&account("shop", name), None, SHOP, "workers/status", "patch");
         }
         let operator = Operator { name: "shop-operator".into(), account: "shop-operator".into(), ..operator() };
-        let looked = async |cluster: &Cluster| Selections::default().look(&cluster.client().await, "change", std::slice::from_ref(&operator), None).await;
+        let seen = async || {
+            let client = cluster.client().await;
+            let kinds = survey(&client, std::slice::from_ref(&operator), now()).await.unwrap().kinds;
+            labels(&look(&client, &kinds).await).join(", ")
+        };
         let owned = async |writers: &[&str]| {
             let fields: Vec<(&str, &str, &str)> = writers.iter().map(|writer| (*writer, "status", "2026-12-13T22:50:00Z")).chain([("worker-controller", "", "2026-12-13T22:50:00Z")]).collect();
             cluster.put("Worker", vec![written(object("web", "web", "True"), &fields)]);
-            !looked(&cluster).await.states.is_empty()
+            seen().await == "Worker web/web"
         };
         for writer in ["shop-operator", "the-shop-operator", "manager", "api", "shop-operator-api", "shop", "shop-manager"] {
             assert!(owned(&[writer]).await, "{writer}");
@@ -812,8 +830,9 @@ pub(crate) mod tests {
             assert!(!owned(&[writer]).await, "{writer}");
         }
         assert!(owned(&[]).await && owned(&["worker-controller", "shop-operator"]).await);
-        cluster.put("Worker", vec![written(object("web", "web", "True"), &[("worker-controller", "status", "2026-12-13T22:50:00Z")]), written(object("web", "api", "True"), &[("shop-operator", "status", "2026-12-13T22:50:00Z")])]);
-        assert_eq!(labels(&looked(&cluster).await), ["Worker web/api"]);
+        let by = |name: &str, writer: &str| written(object("web", name, "True"), &[(writer, "status", "2026-12-13T22:50:00Z")]);
+        cluster.put("Worker", vec![by("web", "worker-controller"), by("api", "shop-operator")]);
+        assert_eq!(seen().await, "Worker web/api");
     }
 
     #[tokio::test]
@@ -824,7 +843,7 @@ pub(crate) mod tests {
         cluster.grant(&account("shop", "operator"), None, SHOP, "workers/status", "patch");
         let fields = [("operator", "status", "2026-12-13T22:59:00Z"), ("operator", "", "2026-12-13T22:58:00Z"), ("delivery", "", "2026-12-13T22:53:00Z"), ("person", "", "2026-12-13T22:40:00Z"), ("scaler", "scale", "2026-12-13T22:57:00Z")];
         cluster.put("Worker", vec![written(object("web", "web", "False"), &fields), written(object("shop", "api", "False"), &fields), object("web", "api", "False")]);
-        let look = looked(&cluster, None).await;
+        let (_, look) = looked(&cluster).await;
         let changed: BTreeMap<&str, Option<&str>> = look.states.iter().map(|item| (item.label.as_str(), item.changed.as_ref().map(|(manager, _)| manager.as_str()))).collect();
         assert_eq!(changed, BTreeMap::from([("Worker shop/api", None), ("Worker web/api", None), ("Worker web/web", Some("delivery"))]));
     }

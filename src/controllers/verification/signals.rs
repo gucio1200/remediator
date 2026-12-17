@@ -6,10 +6,10 @@ use k8s_openapi::api::events::v1::Event;
 use serde_json::Value;
 
 use super::{BEGAN_EARLIER, LAG, SETTLED, parse_time, stamp};
-use crate::api::{Baseline, ExpectedField, WorkloadRef};
+use crate::api::{Baseline, ExpectedField};
 use crate::controllers::proposal::trials::{ANNOTATIONS, LABELS};
 use crate::flow;
-use crate::tools::dependents::{Dependent, Operator};
+use crate::tools::dependents::Dependent;
 use crate::tools::{quantity, trial};
 
 pub const FIELD_LIMIT: usize = 40;
@@ -171,7 +171,8 @@ pub fn broken(item: &Dependent, baseline: &Baseline, applied_at: Option<DateTime
     let unsteady = baseline.unsteady.get(&item.label).map(|at| format!("it was not ready at {at} either, before the change"));
     let early = item.turned.filter(|turned| *turned >= recorded && applied_at.is_some_and(|at| *turned < at - LAG * 2)).map(|_| BEGAN_EARLIER.to_string());
     let changed = item.changed.as_ref().filter(|(_, at)| *at > recorded).map(|(manager, at)| format!("{manager} changed it at {}", stamp(*at)));
-    let message = format!("{} is no longer ready: {}", item.label, flow::text(&item.message, NOTE_LIMIT));
+    let told = flow::text(&item.message, NOTE_LIMIT);
+    let message = if told.is_empty() { format!("{} is no longer ready", item.label) } else { format!("{} is no longer ready: {told}", item.label) };
     Some(Broken { label: item.label.clone(), message, doubt: unsteady.or(early).or(changed) })
 }
 
@@ -179,13 +180,6 @@ pub fn broken(item: &Dependent, baseline: &Baseline, applied_at: Option<DateTime
 pub struct Consumer {
     pub namespace: String,
     pub labels: BTreeMap<String, String>,
-    pub operator: Option<Operator>,
-}
-
-impl Consumer {
-    pub fn new(workload: &WorkloadRef, labels: &BTreeMap<String, String>, pod: &Value) -> Consumer {
-        Consumer { namespace: workload.namespace.clone(), labels: labels.clone(), operator: Operator::of(&workload.namespace, &workload.name, pod) }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -645,6 +639,8 @@ mod tests {
 
         let found = broken(&item(None, None), &baseline, None).unwrap();
         assert_eq!((found.label.as_str(), found.message.as_str()), (WEB, "Worker shop/web is no longer ready: Failed: no answer"));
+        let silent = broken(&Dependent { message: String::new(), ..item(None, None) }, &baseline, None).unwrap();
+        assert_eq!(silent.message, "Worker shop/web is no longer ready");
         assert_eq!(broken(&Dependent { ready: true, ..item(None, None) }, &baseline, None), None);
         assert_eq!(broken(&Dependent { label: "Worker shop/api".into(), ..item(None, None) }, &baseline, None), None);
     }
