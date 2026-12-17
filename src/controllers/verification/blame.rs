@@ -382,6 +382,14 @@ mod tests {
     }
 
     #[test]
+    fn an_object_missing_from_the_baseline_is_neither_blamed_nor_explains_its_users() {
+        let found = watch(baseline(&[WEB]), 14, |_| vec![object(STORE, false), using(WEB, false, &[STORE])]);
+        assert_eq!(doubts(&found), [(WEB, None)]);
+        let unseen = watch(baseline(&[WEB, API]), 14, |minute| vec![object(STORE, false), using(WEB, minute < 9, &[STORE]), object(API, true)]);
+        assert_eq!(doubts(&unseen), [(WEB, Some("it stayed ready for 8 minutes after the change went live"))]);
+    }
+
+    #[test]
     fn objects_that_break_together_share_a_doubt_unless_it_concerns_only_one_object_of_their_kind() {
         let ready = [STORE, WEB, API, "Report shop/web", "Report shop/api"];
         let edited = Dependent { changed: Some(("person".into(), at(2))), ..object(STORE, false) };
