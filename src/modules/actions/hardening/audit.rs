@@ -2780,6 +2780,16 @@ mod tests {
     }
 
     #[test]
+    fn privilege_escalation_stays_for_a_program_that_gains_privileges() {
+        let refused = |program: &str| {
+            let found = ContainerEvidence { execs: ["/bin/sh".to_string(), program.to_string()].into(), ..profile() };
+            verdict(Check::PrivilegeEscalation, "app", &Posture::default(), Some(&found)).err().map(|refusal| (refusal.waiting, refusal.reason))
+        };
+        assert_eq!(refused("/usr/bin/sudo"), Some((false, "app runs sudo, which needs to gain privileges".to_string())));
+        assert_eq!(refused("/usr/bin/sum"), None);
+    }
+
+    #[test]
     fn the_token_goes_only_without_any_sign_of_api_use() {
         let pod = json!({"containers": [{"name": "app"}, {"name": "sidecar"}]});
         let workload = Workload::from_document(&json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web"}, "spec": {"template": {"spec": pod}}})).unwrap();
