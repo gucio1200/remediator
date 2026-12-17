@@ -44,7 +44,7 @@ pub fn of(pod: &Pod) -> Vec<Copied> {
     pod.spec.iter().flat_map(|spec| spec.volumes.iter().flatten()).filter_map(copied).collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Trial,
     Claim,
@@ -211,27 +211,42 @@ pub fn mounting(copied: &Copied, claim: &PersistentVolumeClaim, made: i64, event
     State::Copying
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Subject {
+    Network,
+    Trial(String),
+    Claim(String),
+    Class(String),
+}
+
 #[derive(Default)]
-pub struct Refusals(Mutex<BTreeMap<(Scope, String), String>>);
+pub struct Refusals(Mutex<BTreeMap<Subject, String>>);
 
 impl Refusals {
-    fn known(&self) -> MutexGuard<'_, BTreeMap<(Scope, String), String>> {
+    fn known(&self) -> MutexGuard<'_, BTreeMap<Subject, String>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn note(&self, subject: Subject, reason: String) {
+        self.known().entry(subject).or_insert(reason);
+    }
+
+    pub fn noted(&self, subjects: &[Subject]) -> Option<String> {
+        let known = self.known();
+        subjects.iter().find_map(|subject| known.get(subject).cloned())
     }
 
     pub fn remember(&self, namespace: &str, copied: &Copied, refusal: &Refusal) {
         let Copied { source, class, .. } = copied;
-        let (name, reason) = match refusal.scope {
-            Scope::Trial => return,
-            Scope::Claim => (format!("{namespace}/{source}"), refusal.reason.clone()),
-            Scope::Class => (class.clone(), format!("an earlier copy from the storage class {class} failed: {}", refusal.reason)),
-        };
-        self.known().entry((refusal.scope, name)).or_insert(reason);
+        match refusal.scope {
+            Scope::Trial => {}
+            Scope::Claim => self.note(Subject::Claim(format!("{namespace}/{source}")), refusal.reason.clone()),
+            Scope::Class => self.note(Subject::Class(class.clone()), format!("an earlier copy from the storage class {class} failed: {}", refusal.reason)),
+        }
     }
 
     pub fn recall(&self, namespace: &str, claim: &str, class: &str) -> Option<String> {
-        let known = self.known();
-        [(Scope::Class, class.to_string()), (Scope::Claim, format!("{namespace}/{claim}"))].iter().find_map(|key| known.get(key).cloned())
+        self.noted(&[Subject::Class(class.to_string()), Subject::Claim(format!("{namespace}/{claim}"))])
     }
 }
 

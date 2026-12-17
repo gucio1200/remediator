@@ -16,6 +16,7 @@ use crate::tools::{process, schema};
 pub mod copies;
 pub mod network;
 pub mod ports;
+pub mod seal;
 pub mod volumes;
 
 pub const STARTUP_CAPABILITIES: [&str; 5] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"];
@@ -166,9 +167,9 @@ fn labels(trial: &str, role: Role) -> BTreeMap<String, String> {
     BTreeMap::from([(LABEL_TRIAL.to_string(), trial.to_string()), (LABEL_TRIAL_ROLE.to_string(), role.label().to_string())])
 }
 
-pub fn lifetime(timeout_seconds: u32, copies: bool) -> u32 {
+pub fn lifetime(timeout_seconds: u32, waits: bool) -> u32 {
     let plain = timeout_seconds.saturating_add(DEADLINE_MARGIN);
-    if copies { plain.saturating_add(copies::LIMIT_SECONDS).min(LIFETIME_LIMIT).max(plain) } else { plain }
+    if waits { plain.saturating_add(copies::LIMIT_SECONDS).min(LIFETIME_LIMIT).max(plain) } else { plain }
 }
 
 pub fn trial_pod(mut spec: PodSpec, trial: &str, role: Role, namespace: &str, deadline_seconds: u32, real: &BTreeMap<String, Volume>) -> Pod {
@@ -252,7 +253,7 @@ pub fn observe(name: &str, pod: Option<&Pod>, clock: &Clock, checks: &[TrialPort
     if let (Some(begun), Some(since)) = (created.max(clock.copied), ready_since) {
         seen.seconds_to_ready = u32::try_from(since - begun).ok();
     }
-    let init = status.init_container_statuses.iter().flatten();
+    let init = status.init_container_statuses.iter().flatten().filter(|container| container.name != seal::NAME);
     let main: Vec<_> = status.container_statuses.iter().flatten().collect();
     let started: Vec<_> = init.clone().chain(main.iter().copied()).collect();
     seen.ports = ports::opened(checks, &started);

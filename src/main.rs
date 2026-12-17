@@ -32,8 +32,9 @@ async fn main() -> Result<()> {
         Some("plan") => plan(&args[1..]).await,
         Some("audit") => audit(&args[1..]).await,
         Some("patch-image") => tools::copa::run(&args[1..]).await,
+        Some(tools::trial::seal::COMMAND) => tools::trial::seal::run(&args[1..]).await,
         _ => bail!(
-            "usage: remediator <run | crds | plan --image REF --repo DIR [--prefix k8s/] [--patched-prefix PREFIX] | audit --repo DIR --release NAMESPACE/NAME... [--prefix k8s/] [--cluster] [--seccomp-default] [--github OWNER/NAME [--branch-prefix remediation/]] | patch-image --image REF@DIGEST --target REF:TAG [--platform OS/ARCH] [--source URL] [--key FILE]>"
+            "usage: remediator <run | crds | plan --image REF --repo DIR [--prefix k8s/] [--patched-prefix PREFIX] | audit --repo DIR --release NAMESPACE/NAME... [--prefix k8s/] [--cluster] [--seccomp-default] [--github OWNER/NAME [--branch-prefix remediation/]] | patch-image --image REF@DIGEST --target REF:TAG [--platform OS/ARCH] [--source URL] [--key FILE] | await-isolation ADDRESS:PORT>"
         ),
     }
 }

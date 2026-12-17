@@ -19,6 +19,13 @@ spec:
       {{- with .Values.networkPolicy.metricsFrom }}
       from:
         {{- toYaml . | nindent 8 }}
+        {{- if and (include "remediator.trialPolicies" $) $.Values.trials.networkPolicy.enforced }}
+        - namespaceSelector: {}
+          podSelector:
+            matchExpressions:
+              - key: remediation.gucio1200.github.io/trial
+                operator: Exists
+        {{- end }}
       {{- end }}
   egress:
     - ports:

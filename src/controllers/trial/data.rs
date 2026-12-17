@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use crate::api::{TrialSpec, TrialVolume, VolumeData};
 use crate::context::Context;
 use crate::tools::trial::copies::{self, Copied, Refusal, Scope, State, Watch};
+use crate::tools::trial::seal;
 use crate::tools::trial::volumes::{self, Plan, Source};
 
 pub struct Prepared {
@@ -90,6 +91,7 @@ pub struct Progress {
     pub copying: BTreeSet<String>,
     pub ready: Option<i64>,
     pub refused: Vec<(Copied, Refusal)>,
+    pub seal: seal::State,
 }
 
 pub async fn follow(ctx: &Context, pod: Option<&Pod>, now: i64) -> Result<Progress> {
@@ -108,6 +110,8 @@ pub async fn follow(ctx: &Context, pod: Option<&Pod>, now: i64) -> Result<Progre
             State::Refused(refusal) => progress.refused.push((copied, refusal)),
         }
     }
+    progress.seal = seal::State::of(pod);
+    progress.ready = progress.ready.max(progress.seal.since());
     Ok(progress)
 }
 

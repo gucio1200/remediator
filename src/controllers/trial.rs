@@ -22,8 +22,9 @@ use crate::metrics::TrialLabels;
 use crate::modules::analysts::prompt;
 use crate::research::exposure;
 use crate::tools::process;
-use crate::tools::trial::copies::{Copied, Refusal};
+use crate::tools::trial::copies::{Copied, Refusal, Subject};
 use crate::tools::trial::network::Isolation;
+use crate::tools::trial::seal;
 use crate::tools::trial::volumes::{self, Exposure};
 use crate::tools::trial::{self, Clock, Role};
 use crate::tools::work;
@@ -125,8 +126,9 @@ async fn start(ctx: &Context, trial: &Trial, mut status: TrialStatus) -> Result<
         }
         Isolation::Fresh => return Ok(Action::requeue(CLEANUP_WAIT)),
         Isolation::Open(policy) => Some(format!("the network policy {policy} lets traffic through to trial pods")),
-        Isolation::Closed => None,
+        Isolation::Closed => ctx.refusals.noted(&[Subject::Network, unsealed(trial)]),
     };
+    let seal = ctx.settings.seal.as_ref().filter(|_| open.is_none());
     let denied = if spec.copy_volumes && ctx.settings.volume_copies { open.as_deref() } else { Some(volumes::COPIES_OFF) };
     let namespace = &spec.workload.namespace;
     let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), namespace);
@@ -135,8 +137,11 @@ async fn start(ctx: &Context, trial: &Trial, mut status: TrialStatus) -> Result<
     let control_pod = watched(Role::Control, trial::ports::add(&mut control, &services));
     let candidate_pod = watched(Role::Candidate, trial::ports::add(&mut candidate, &services));
     let data = data::prepare(ctx, spec, [&control, &candidate], denied, &status.volumes).await?;
-    let lifetime = trial::lifetime(spec.timeout_seconds, data.copies());
-    for (role, pod_spec, real) in [(Role::Control, control, &data.control), (Role::Candidate, candidate, &data.candidate)] {
+    let lifetime = trial::lifetime(spec.timeout_seconds, data.copies() || seal.is_some());
+    for (role, mut pod_spec, real) in [(Role::Control, control, &data.control), (Role::Candidate, candidate, &data.candidate)] {
+        if let Some(seal) = seal {
+            seal.add(&mut pod_spec);
+        }
         let pod = trial::trial_pod(pod_spec, &name, role, namespace, lifetime, real);
         match pods.create(&PostParams::default(), &pod).await {
             Ok(_) => {}
@@ -163,6 +168,10 @@ async fn start(ctx: &Context, trial: &Trial, mut status: TrialStatus) -> Result<
     let note = format!("Trying candidate {} on {} {}/{}", spec.candidate, spec.workload.kind, spec.workload.namespace, spec.workload.name);
     ctx.event(trial, false, "Started", &note).await;
     Ok(Action::requeue(POLL))
+}
+
+fn unsealed(trial: &Trial) -> Subject {
+    Subject::Trial(trial.uid().unwrap_or_else(|| trial.name_any()))
 }
 
 fn stuck(pod: &Pod) -> bool {
@@ -198,11 +207,19 @@ async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<Acti
     let candidate_data = data::follow(ctx, candidate_pod.as_ref(), current).await?;
     let refused = [control_data.refused.as_slice(), &candidate_data.refused].concat();
     if !refused.is_empty() {
-        return restart(ctx, trial, status, &refused).await;
+        return refuse(ctx, trial, status, &refused).await;
+    }
+    let [control_clock, candidate_clock] = [&control_data, &candidate_data].map(|data| clock(spec, started, current, data));
+    for (seal, clock) in [(&control_data.seal, &control_clock), (&candidate_data.seal, &candidate_clock)] {
+        if let Some(problem) = seal.problem(clock.now >= clock.deadline) {
+            let how = format!("without data: {problem}");
+            ctx.refusals.note(if *seal == seal::State::Open { Subject::Network } else { unsealed(trial) }, problem);
+            return restart(ctx, trial, Vec::new(), &how).await;
+        }
     }
     let checks = |pod: Option<&TrialPod>| pod.map(|pod| pod.ports.clone()).unwrap_or_default();
-    let (control, control_settled) = trial::observe(&control_name, control_pod.as_ref(), &clock(spec, started, current, &control_data), &checks(status.control.as_ref()));
-    let (candidate, candidate_settled) = trial::observe(&candidate_name, candidate_pod.as_ref(), &clock(spec, started, current, &candidate_data), &checks(status.candidate.as_ref()));
+    let (control, control_settled) = trial::observe(&control_name, control_pod.as_ref(), &control_clock, &checks(status.control.as_ref()));
+    let (candidate, candidate_settled) = trial::observe(&candidate_name, candidate_pod.as_ref(), &candidate_clock, &checks(status.candidate.as_ref()));
     let hopeless = control_settled && !matches!(control.outcome, PodOutcome::Healthy | PodOutcome::Running | PodOutcome::Completed);
     if !(control_settled && candidate_settled) && !hopeless {
         let copying: Vec<String> = control_data.copying.union(&candidate_data.copying).cloned().collect();
@@ -245,7 +262,7 @@ async fn exposed(ctx: &Context, trial: &Trial, status: &TrialStatus) -> Result<O
     })
 }
 
-async fn restart(ctx: &Context, trial: &Trial, status: TrialStatus, refused: &[(Copied, Refusal)]) -> Result<Action> {
+async fn refuse(ctx: &Context, trial: &Trial, status: TrialStatus, refused: &[(Copied, Refusal)]) -> Result<Action> {
     let mut volumes = status.volumes;
     for (copied, refusal) in refused {
         ctx.refusals.remember(&trial.spec.workload.namespace, copied, refusal);
@@ -253,7 +270,11 @@ async fn restart(ctx: &Context, trial: &Trial, status: TrialStatus, refused: &[(
         volumes.push(TrialVolume { name: copied.volume.clone(), claim: Some(copied.source.clone()), data: VolumeData::Empty, reason: Some(refusal.reason.clone()) });
     }
     let reasons: BTreeSet<&str> = refused.iter().map(|(_, refusal)| refusal.reason.as_str()).collect();
-    let reason = prompt::clip(&format!("Starting again with empty volumes: {}", reasons.into_iter().collect::<Vec<_>>().join("; ")), REASON_LIMIT);
+    restart(ctx, trial, volumes, &format!("with empty volumes: {}", reasons.into_iter().collect::<Vec<_>>().join("; "))).await
+}
+
+async fn restart(ctx: &Context, trial: &Trial, volumes: Vec<TrialVolume>, how: &str) -> Result<Action> {
+    let reason = prompt::clip(&format!("Starting again {how}"), REASON_LIMIT);
     let status = TrialStatus { observed_generation: trial.metadata.generation, reason: Some(reason.clone()), volumes, ..TrialStatus::default() };
     ctx.apply_status::<Trial, _>(&trial.name_any(), &status).await?;
     remove_pods(ctx, trial).await?;
@@ -396,6 +417,7 @@ mod tests {
     use crate::context::Settings;
     use crate::context::tests::context;
     use crate::controllers::proposal::trials::{Outcome, combine, notes, result_of};
+    use crate::tools::trial::seal::Seal;
     use crate::tools::trial::ports::tests::service;
     use crate::tools::trial::volumes::tests::{claim, music_server, without_capabilities};
 
@@ -576,7 +598,26 @@ mod tests {
         async fn guarded() -> Case {
             let mut case = Case::new(DRIVER, strict()).await;
             case.ctx.settings.trial_policies = true;
+            case.ctx.settings.seal = Some(Seal { image: "operator".into(), peer: (Ipv4Addr::LOCALHOST, 8080).into() });
             case
+        }
+
+        async fn begun() -> Case {
+            let case = Case::guarded().await;
+            case.step().await;
+            assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+            case
+        }
+
+        fn sealed(&self) -> bool {
+            let first = |role: &Role| self.cluster.object(&self.pod(*role))["spec"]["initContainers"][0].clone();
+            [Role::Control, Role::Candidate].iter().all(|role| first(role)["args"] == json!([seal::COMMAND, "127.0.0.1:8080"]))
+        }
+
+        fn check(&self, role: Role, state: Value) {
+            let mut objects = self.cluster.objects.lock().unwrap();
+            let status = json!({"name": seal::NAME, "image": "operator", "imageID": "", "ready": false, "restartCount": 0, "state": state});
+            objects.get_mut(&self.pod(role)).unwrap()["status"]["initContainerStatuses"] = json!([status]);
         }
 
         async fn step(&self) -> Trial {
@@ -953,7 +994,7 @@ mod tests {
         let status = case.step().await.status.unwrap();
         let open = "the network policy shared-dns lets traffic through to trial pods";
         assert_eq!(status.volumes.iter().map(|volume| (volume.data, volume.reason.as_deref())).collect::<Vec<_>>(), [(VolumeData::Empty, Some(open)); 2]);
-        assert!(case.mounts("emptyDir"));
+        assert!(case.mounts("emptyDir") && !case.sealed());
 
         let stopped = |status: TrialStatus| (status.phase, status.reason.unwrap());
         let case = Case::guarded().await;
@@ -969,6 +1010,71 @@ mod tests {
         case.cluster.delete(&path::<NetworkPolicy>("media", TRIAL));
         let reason = "the trial was stopped, because the network policy that cuts its pods off was removed or changed";
         assert_eq!((stopped(case.step().await.status.unwrap()), case.left()), ((TrialPhase::Inconclusive, reason.into()), source()));
+    }
+
+    #[tokio::test]
+    async fn every_trial_pod_waits_until_it_is_cut_off_and_its_time_starts_then() {
+        let case = Case::guarded().await;
+        case.change("copyVolumes", json!(false));
+        case.step().await;
+        assert_eq!((case.step().await.status.unwrap().phase, case.sealed()), (TrialPhase::Running, true));
+
+        let case = Case::begun().await;
+        assert!(case.sealed() && case.mounts("ephemeral"));
+        assert_eq!(case.cluster.object(&case.pod(Role::Control))["spec"]["activeDeadlineSeconds"], 4_020);
+        for role in [Role::Control, Role::Candidate] {
+            case.report(role, false);
+            case.check(role, json!({"running": {"startedAt": ago(299)}}));
+        }
+        case.expire();
+        assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+        for role in [Role::Control, Role::Candidate] {
+            case.run(role, true);
+            case.check(role, json!({"terminated": {"exitCode": 0, "reason": "Completed", "finishedAt": ago(65)}}));
+        }
+        let status = case.step().await.status.unwrap();
+        let control = status.control.unwrap();
+        assert_eq!((status.phase, control.seconds_to_ready, control.terminated, control.exit_code), (TrialPhase::Passed, Some(5), None, None));
+    }
+
+    #[tokio::test]
+    async fn a_network_that_stays_open_takes_the_data_from_this_trial_and_later_ones() {
+        let case = Case::begun().await;
+        let first = case.cluster.trial();
+        case.check(Role::Candidate, json!({"terminated": {"exitCode": 1, "reason": "Error"}}));
+        let status = case.step().await.status.unwrap();
+        let open = "trial pods could still reach the operator 60 s after they started";
+        assert_eq!((status.phase, status.reason.unwrap(), status.volumes.len()), (TrialPhase::Pending, format!("Starting again without data: {open}"), 0));
+        assert_eq!((case.left(), case.cluster.names("networkpolicies").len()), (source(), 1));
+        for uid in ["uid-first", "uid-later"] {
+            let mut trial = Trial { status: None, ..first.clone() };
+            trial.metadata.uid = Some(uid.into());
+            case.cluster.put(path::<Trial>("remediator", TRIAL), &trial);
+            let status = case.step().await.status.unwrap();
+            assert_eq!((status.phase, case.mounts("emptyDir"), case.sealed()), (TrialPhase::Running, true, false), "{uid}");
+            assert!(status.volumes.iter().all(|volume| volume.data == VolumeData::Empty && volume.reason.as_deref() == Some(open)), "{uid}");
+            case.cluster.delete(&case.pod(Role::Control));
+            case.cluster.delete(&case.pod(Role::Candidate));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_that_cannot_run_takes_the_data_from_its_own_trial_only() {
+        let case = Case::begun().await;
+        let first = case.cluster.trial();
+        case.check(Role::Control, json!({"waiting": {"reason": "ErrImagePull"}}));
+        assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+        case.expire();
+        let status = case.step().await.status.unwrap();
+        let blocked = "Starting again without data: the check that trial pods are cut off could not start (ErrImagePull)";
+        assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Pending, Some(blocked)));
+        assert_eq!((case.step().await.status.unwrap().phase, case.mounts("emptyDir"), case.sealed()), (TrialPhase::Running, true, false));
+        case.cluster.delete(&case.pod(Role::Control));
+        case.cluster.delete(&case.pod(Role::Candidate));
+        let mut later = Trial { status: None, ..first };
+        later.metadata.uid = Some("uid-later".into());
+        case.cluster.put(path::<Trial>("remediator", TRIAL), &later);
+        assert_eq!((case.step().await.status.unwrap().phase, case.mounts("ephemeral"), case.sealed()), (TrialPhase::Running, true, true));
     }
 
     #[tokio::test]
