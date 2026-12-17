@@ -15,17 +15,17 @@ use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::events::v1::Event;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use kube::ResourceExt;
-use kube::api::{Api, ListParams, LogParams};
+use kube::api::{Api, DeleteParams, ListParams, LogParams, Patch, PatchParams, Preconditions};
 use kube::core::Selector;
 use kube::runtime::controller::{Action, Config as ControllerConfig, Controller};
 use kube::runtime::watcher;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use self::signals::{Consumer, Cron, FailedCalls, JobState, Line, Seen};
 use crate::api::{
-    Baseline, CustomKind, ExpectedField, GateCheck, ImageTarget, Proposal, ProposalPhase, ProposalSpec, RemediationPolicy, Survey, TemplateLeaves, Verification, VerificationPhase, VerificationSpec,
-    VerificationStatus, WorkloadRef,
+    Baseline, CustomKind, ExpectedField, GateCheck, ImageTarget, MANAGER, Proposal, ProposalPhase, ProposalSpec, RemediationPolicy, Survey, TemplateLeaves, Verification, VerificationPhase,
+    VerificationSpec, VerificationStatus, WorkloadRef,
 };
 use crate::context::{Context, Error, current};
 use crate::controllers::proposal::trials::{self as rendering, Comparison, Templates};
@@ -46,6 +46,7 @@ const LAG: TimeDelta = TimeDelta::seconds(60);
 const SETTLED: TimeDelta = TimeDelta::minutes(3);
 const REPEATED_CALLS: i32 = 3;
 const RESTART_WINDOW: TimeDelta = TimeDelta::hours(1);
+const HANDOVER: TimeDelta = TimeDelta::minutes(5);
 const DEFAULT_DEADLINE_MINUTES: u32 = 30;
 const DEFAULT_SOAK_MINUTES: u32 = 10;
 const CONTAINERS: &str = " containers";
@@ -98,13 +99,22 @@ async fn verify(ctx: &Context, verification: &Verification) -> anyhow::Result<Ac
     let policy = ctx.policy().await?;
     let spec = &verification.spec;
     let (status, wait) = if spec.merged_sha.is_empty() {
-        match closed(ctx, spec).await {
-            Some(reason) => (VerificationStatus { message: Some(reason), ..previous }, None),
-            None => {
+        match step_for(fate(ctx, spec).await, spec, now) {
+            Step::Record => {
                 let baseline = record(ctx, &policy, verification, previous.baseline.as_ref(), now).await;
                 let message = format!("waiting for the merge, baseline recorded at {}", baseline.at);
                 (VerificationStatus { phase: VerificationPhase::Pending, message: Some(message), baseline: Some(baseline), ..previous }, Some(BASELINE_POLL))
             }
+            Step::Forget(reason) => {
+                forget(ctx, verification, reason).await?;
+                return Ok(Action::await_change());
+            }
+            Step::Wait(wait) => return Ok(Action::requeue(wait)),
+            Step::Take(sha) => {
+                take(ctx, verification, &sha).await?;
+                return Ok(Action::await_change());
+            }
+            Step::Settle(reason) => (VerificationStatus { phase: VerificationPhase::Inconclusive, message: Some(reason), completed_at: Some(stamp(now)), ..previous }, None),
         }
     } else {
         let delivered = delivered(ctx, &policy, &spec.proposal).await;
@@ -175,22 +185,81 @@ fn resume(verification: &Verification, now: DateTime<Utc>) -> Option<Verificatio
     }
 }
 
-async fn closed(ctx: &Context, spec: &VerificationSpec) -> Option<String> {
+#[derive(Debug, PartialEq)]
+enum Fate {
+    Open,
+    Ended(&'static str),
+    Merged(Option<String>, Option<DateTime<Utc>>),
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Record,
+    Forget(&'static str),
+    Wait(Duration),
+    Take(String),
+    Settle(String),
+}
+
+async fn fate(ctx: &Context, spec: &VerificationSpec) -> Fate {
     let proposal = match ctx.api::<Proposal>().get_opt(&spec.proposal).await {
         Ok(found) => found,
         Err(error) => {
             warn!(proposal = %spec.proposal, error = %format!("{error:#}"), "the proposal could not be read");
-            return None;
+            return Fate::Open;
         }
     };
     let Some(proposal) = proposal else {
-        return Some("the proposal is gone, no baseline is recorded".into());
+        return Fate::Ended("the proposal is gone");
     };
     let status = proposal.status.unwrap_or_default();
-    if spec.pull_request.is_some() && status.pull_request.as_ref().map(|pull| pull.number) != spec.pull_request {
-        return Some("the proposal no longer follows this pull request, no baseline is recorded".into());
+    let pull = status.pull_request.as_ref();
+    if spec.pull_request.is_some() && pull.map(|pull| pull.number) != spec.pull_request {
+        return Fate::Ended("the proposal no longer follows this pull request");
     }
-    (status.phase == ProposalPhase::Closed).then(|| "the pull request was closed, no baseline is recorded".into())
+    match status.phase {
+        ProposalPhase::Closed => Fate::Ended("the pull request was closed"),
+        ProposalPhase::Merged => Fate::Merged(pull.and_then(|pull| pull.merged_sha.clone()).filter(|sha| !sha.is_empty()), status.updated_at.as_deref().and_then(parse_time)),
+        _ => Fate::Open,
+    }
+}
+
+fn step_for(fate: Fate, spec: &VerificationSpec, now: DateTime<Utc>) -> Step {
+    let judged = TimeDelta::minutes(i64::from(deadline(spec.deadline_minutes)));
+    match fate {
+        Fate::Open => Step::Record,
+        Fate::Ended(reason) => Step::Forget(reason),
+        Fate::Merged(_, Some(seen)) if now - seen < HANDOVER => Step::Wait((HANDOVER - (now - seen).max(TimeDelta::zero())).to_std().unwrap_or(BASELINE_POLL)),
+        Fate::Merged(None, _) => Step::Settle(format!("the pull request was merged, but its merge commit is not known, {UNCHECKED}")),
+        Fate::Merged(Some(sha), Some(seen)) if now - seen < judged => Step::Take(sha),
+        Fate::Merged(Some(_), seen) => {
+            let noticed = seen.map_or_else(|| "at an unknown time".to_string(), |seen| format!("at {}", stamp(seen)));
+            Step::Settle(format!("the merge of the pull request was noticed {noticed} and reached this check only at {}, too late to judge its rollout", stamp(now)))
+        }
+    }
+}
+
+async fn forget(ctx: &Context, verification: &Verification, reason: &str) -> anyhow::Result<()> {
+    let name = verification.name_any();
+    let preconditions = Preconditions { uid: verification.uid(), resource_version: verification.resource_version() };
+    match ctx.api::<Verification>().delete(&name, &DeleteParams::default().preconditions(preconditions)).await {
+        Ok(_) => info!(verification = %name, %reason, "the pending verification is removed"),
+        Err(kube::Error::Api(status)) if matches!(status.code, 404 | 409) => {}
+        Err(error) => return Err(error).context("remove the pending verification"),
+    }
+    Ok(())
+}
+
+async fn take(ctx: &Context, verification: &Verification, sha: &str) -> anyhow::Result<()> {
+    let name = verification.name_any();
+    let patch = json!({"metadata": {"resourceVersion": verification.resource_version()}, "spec": {"mergedSha": sha}});
+    let params = PatchParams { field_manager: Some(MANAGER.into()), ..PatchParams::default() };
+    match ctx.api::<Verification>().patch(&name, &params, &Patch::Merge(&patch)).await {
+        Ok(_) => info!(verification = %name, %sha, "the merge is taken from the proposal"),
+        Err(kube::Error::Api(status)) if matches!(status.code, 404 | 409) => {}
+        Err(error) => return Err(error).context("take the merge from the proposal"),
+    }
+    Ok(())
 }
 
 struct Workload {
@@ -2025,24 +2094,179 @@ mod tests {
 
     #[tokio::test]
     async fn a_baseline_is_recorded_only_while_the_proposal_follows_the_pull_request() {
-        let pull = |number: u64| Some(PullRequestRef { number, ..PullRequestRef::default() });
+        let pull = |number: u64, sha: Option<&str>| Some(PullRequestRef { number, merged_sha: sha.map(String::from), ..PullRequestRef::default() });
+        let unfollowed = || Fate::Ended("the proposal no longer follows this pull request");
         let followed = [
-            (ProposalPhase::Open, pull(5050), true),
-            (ProposalPhase::Trialing, pull(5050), true),
-            (ProposalPhase::Merged, pull(5050), true),
-            (ProposalPhase::Closed, pull(5050), false),
-            (ProposalPhase::Draft, pull(5051), false),
-            (ProposalPhase::Unneeded, None, false),
+            (ProposalPhase::Open, pull(5050, None), Fate::Open),
+            (ProposalPhase::Trialing, pull(5050, None), Fate::Open),
+            (ProposalPhase::Merged, pull(5050, Some("feed")), Fate::Merged(Some("feed".into()), Some(minutes(3)))),
+            (ProposalPhase::Merged, pull(5050, Some("")), Fate::Merged(None, Some(minutes(3)))),
+            (ProposalPhase::Closed, pull(5050, None), Fate::Ended("the pull request was closed")),
+            (ProposalPhase::Draft, pull(5051, None), unfollowed()),
+            (ProposalPhase::Unneeded, None, unfollowed()),
+            (ProposalPhase::DryRun, None, unfollowed()),
         ];
         let path = format!("{}/searxng", Proposal::url_path(&(), Some("remediator")));
-        for (phase, pull_request, recorded) in followed {
+        for (phase, pull_request, expected) in followed {
             let mut proposal = Proposal::new("searxng", ProposalSpec::default());
-            proposal.status = Some(ProposalStatus { phase, pull_request, ..ProposalStatus::default() });
+            proposal.status = Some(ProposalStatus { phase, pull_request, updated_at: Some(stamp(minutes(3))), ..ProposalStatus::default() });
             let (ctx, _policy, _root) = stage(vec![(path.clone(), serde_json::to_value(&proposal).unwrap())], None).await;
-            assert_eq!(closed(&ctx, &pending().spec).await.is_none(), recorded, "{phase:?}");
+            assert_eq!(fate(&ctx, &pending().spec).await, expected, "{phase:?}");
         }
         let (ctx, _policy, _root) = stage(Vec::new(), None).await;
-        assert!(closed(&ctx, &pending().spec).await.is_some());
+        assert_eq!(fate(&ctx, &pending().spec).await, Fate::Ended("the proposal is gone"));
+        let unreadable = stage(vec![(path.clone(), json!({"status": "not a proposal"}))], None).await;
+        assert_eq!(fate(&unreadable.0, &pending().spec).await, Fate::Open);
+    }
+
+    #[test]
+    fn a_pending_check_follows_what_became_of_its_pull_request() {
+        let spec = pending().spec;
+        let now = minutes(60);
+        let merged = |sha: Option<&str>, seen: Option<i64>| Fate::Merged(sha.map(String::from), seen.map(minutes));
+        let late = |seen: &str| Step::Settle(format!("the merge of the pull request was noticed {seen} and reached this check only at 2026-12-13T23:50:00Z, too late to judge its rollout"));
+        let cases = [
+            (Fate::Open, Step::Record),
+            (Fate::Ended("the pull request was closed"), Step::Forget("the pull request was closed")),
+            (merged(Some("feed"), Some(59)), Step::Wait(Duration::from_secs(240))),
+            (merged(Some("feed"), Some(62)), Step::Wait(Duration::from_secs(300))),
+            (merged(None, Some(58)), Step::Wait(Duration::from_secs(180))),
+            (merged(Some("feed"), Some(55)), Step::Take("feed".into())),
+            (merged(Some("feed"), Some(31)), Step::Take("feed".into())),
+            (merged(Some("feed"), Some(30)), late("at 2026-12-13T23:20:00Z")),
+            (merged(Some("feed"), Some(-2880)), late("at 2026-12-11T22:50:00Z")),
+            (merged(Some("feed"), None), late("at an unknown time")),
+            (merged(None, Some(40)), Step::Settle("the pull request was merged, but its merge commit is not known, so its rollout was not checked".into())),
+            (merged(None, None), Step::Settle("the pull request was merged, but its merge commit is not known, so its rollout was not checked".into())),
+        ];
+        for (fate, expected) in cases {
+            assert_eq!(step_for(fate, &spec, now), expected);
+        }
+        let longer = VerificationSpec { deadline_minutes: 90, ..spec };
+        assert_eq!(step_for(merged(Some("feed"), Some(0)), &longer, now), Step::Take("feed".into()));
+    }
+
+    type Write = (String, String, String, Value);
+
+    #[derive(Clone, Default)]
+    struct Served {
+        objects: Arc<std::sync::Mutex<BTreeMap<String, Value>>>,
+        reads: Arc<std::sync::Mutex<Vec<String>>>,
+        writes: Arc<std::sync::Mutex<Vec<Write>>>,
+        refused: Option<StatusCode>,
+    }
+
+    impl Served {
+        fn put(&self, path: &str, object: Value) {
+            self.objects.lock().unwrap().insert(path.into(), object);
+        }
+
+        async fn client(&self) -> kube::Client {
+            let served = self.clone();
+            let app = axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri, headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let served = served.clone();
+                async move {
+                    let path = uri.path().to_string();
+                    let found = served.objects.lock().unwrap().get(&path).cloned();
+                    let reading = method == axum::http::Method::GET;
+                    if reading {
+                        served.reads.lock().unwrap().push(path.clone());
+                    } else {
+                        let kind = headers.get(axum::http::header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or_default().to_string();
+                        served.writes.lock().unwrap().push((method.to_string(), path, kind, serde_json::from_slice(&body).unwrap_or_default()));
+                    }
+                    let failure = |code: StatusCode| (code, json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure", "message": "refused", "code": code.as_u16()}));
+                    let (code, answer) = match (found, served.refused) {
+                        (None, _) => failure(StatusCode::NOT_FOUND),
+                        (Some(_), Some(code)) if !reading => failure(code),
+                        (Some(found), _) => (StatusCode::OK, found),
+                    };
+                    (code, [(axum::http::header::CONTENT_TYPE, "application/json")], answer.to_string())
+                }
+            });
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            kube::Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap()
+        }
+    }
+
+    fn leftover() -> Verification {
+        let mut verification = Verification::new("web", VerificationSpec { remediation: "web".into(), proposal: "web".into(), ..pending().spec });
+        verification.metadata.uid = Some("c0ffee-uid".into());
+        verification.metadata.resource_version = Some("41".into());
+        verification.metadata.generation = Some(1);
+        let baseline = Baseline { pull_request: Some(5050), ..baseline() };
+        let message = "the pull request was closed, no baseline is recorded".to_string();
+        verification.status = Some(VerificationStatus { observed_generation: Some(1), message: Some(message), baseline: Some(baseline), ..VerificationStatus::default() });
+        verification
+    }
+
+    async fn settled_leftover(proposal: Option<Proposal>, refused: Option<StatusCode>) -> (Action, Vec<String>, Vec<Write>) {
+        let root = tempfile::tempdir().unwrap();
+        let policy = RemediationPolicy::new("default", RemediationPolicySpec { platform: PlatformKind::Flux, ..RemediationPolicySpec::default() });
+        let served = Served { refused, ..Served::default() };
+        let place = |kind: String, name: &str| format!("{kind}/{name}");
+        let checked = place(Verification::url_path(&(), Some("remediator")), "web");
+        served.put(&place(RemediationPolicy::url_path(&(), Some("remediator")), "default"), serde_json::to_value(&policy).unwrap());
+        served.put(&checked, serde_json::to_value(leftover()).unwrap());
+        served.put(&format!("{checked}/status"), serde_json::to_value(leftover()).unwrap());
+        if let Some(proposal) = proposal {
+            served.put(&place(Proposal::url_path(&(), Some("remediator")), "web"), serde_json::to_value(&proposal).unwrap());
+        }
+        let mut ctx = context(root.path(), "exit 0");
+        ctx.client = served.client().await;
+        with_forge(&ctx, &policy, Arc::new(Pull(Some(PullState::Merged)))).await;
+        let action = verify(&ctx, &leftover()).await.unwrap();
+        let reads = served.reads.lock().unwrap().clone();
+        let writes = served.writes.lock().unwrap().clone();
+        (action, reads, writes)
+    }
+
+    #[tokio::test]
+    async fn leftovers_are_removed_taken_over_or_settled_without_a_new_baseline() {
+        let now = Utc::now();
+        let pull = |sha: Option<&str>| Some(PullRequestRef { number: 5050, merged_sha: sha.map(String::from), ..PullRequestRef::default() });
+        let proposal = |phase: ProposalPhase, pull_request: Option<PullRequestRef>, ago: TimeDelta| {
+            let mut proposal = Proposal::new("web", ProposalSpec::default());
+            proposal.status = Some(ProposalStatus { phase, pull_request, updated_at: Some(stamp(now - ago)), ..ProposalStatus::default() });
+            Some(proposal)
+        };
+        let checked = format!("{}/web", Verification::url_path(&(), Some("remediator")));
+        let removed = vec![("DELETE".to_string(), checked.clone(), json!({"resourceVersion": "41", "uid": "c0ffee-uid"}))];
+        let taken = vec![("PATCH".to_string(), checked.clone(), json!({"metadata": {"resourceVersion": "41"}, "spec": {"mergedSha": "feed"}}))];
+        let shown = |writes: Vec<Write>| -> Vec<(String, String, Value)> {
+            writes.into_iter().map(|(method, path, kind, body)| (format!("{method} {kind}"), path, body.get("preconditions").cloned().unwrap_or(body))).collect()
+        };
+        let removed = removed.into_iter().map(|(method, path, body)| (format!("{method} application/json"), path, body)).collect::<Vec<_>>();
+        let taken = taken.into_iter().map(|(method, path, body)| (format!("{method} application/merge-patch+json"), path, body)).collect::<Vec<_>>();
+        let hour = TimeDelta::hours(1);
+        let cases = [
+            ("closed", proposal(ProposalPhase::Closed, pull(None), hour), None, removed.clone()),
+            ("unneeded", proposal(ProposalPhase::Unneeded, None, hour), None, removed.clone()),
+            ("dry run", proposal(ProposalPhase::DryRun, None, hour), None, removed.clone()),
+            ("gone", None, None, removed.clone()),
+            ("changed meanwhile", proposal(ProposalPhase::Closed, pull(None), hour), Some(StatusCode::CONFLICT), removed.clone()),
+            ("recent merge", proposal(ProposalPhase::Merged, pull(Some("feed")), TimeDelta::minutes(10)), None, taken.clone()),
+            ("taken meanwhile", proposal(ProposalPhase::Merged, pull(Some("feed")), TimeDelta::minutes(10)), Some(StatusCode::CONFLICT), taken),
+            ("fresh merge", proposal(ProposalPhase::Merged, pull(Some("feed")), TimeDelta::minutes(1)), None, Vec::new()),
+        ];
+        for (name, proposal, refused, expected) in cases {
+            let (action, reads, writes) = settled_leftover(proposal, refused).await;
+            assert_eq!(shown(writes), expected, "{name}");
+            assert!(reads.iter().all(|read| read.contains("/remediationpolicies/") || read.contains("/proposals/")), "{name}: {reads:?}");
+            let waits = name == "fresh merge";
+            assert_eq!(action == Action::await_change(), !waits, "{name}: {action:?}");
+        }
+
+        let (action, reads, writes) = settled_leftover(proposal(ProposalPhase::Merged, pull(Some("feed")), TimeDelta::days(2)), None).await;
+        assert_eq!(action, Action::await_change());
+        assert!(reads.iter().all(|read| !read.contains("/deployments/") && !read.contains("/pods")), "{reads:?}");
+        let [(method, path, _, body)] = writes.as_slice() else { panic!("{writes:?}") };
+        assert_eq!((method.as_str(), path.as_str(), &body["status"]["phase"]), ("PATCH", format!("{checked}/status").as_str(), &json!("Inconclusive")));
+        let told = body["status"]["message"].as_str().unwrap();
+        assert!(told.starts_with("the merge of the pull request was noticed at ") && told.ends_with(", too late to judge its rollout"), "{told}");
+        assert_eq!(body["status"]["baseline"]["pullRequest"], json!(5050));
     }
 
     #[tokio::test]
