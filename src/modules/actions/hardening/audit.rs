@@ -156,6 +156,7 @@ pub struct HelmChart {
     namespace: String,
     defaults: Value,
     schema: Option<Value>,
+    skip_schema: bool,
 }
 
 impl HelmChart {
@@ -167,7 +168,11 @@ impl HelmChart {
             (local, defaults, schema)
         });
         let (local, defaults, schema) = read.await.context("read the chart values")?;
-        Ok(HelmChart { local, release: release.to_string(), namespace: namespace.to_string(), defaults, schema })
+        Ok(HelmChart { local, release: release.to_string(), namespace: namespace.to_string(), defaults, schema, skip_schema: false })
+    }
+
+    pub fn skipping_schema(self, skip_schema: bool) -> HelmChart {
+        HelmChart { skip_schema, ..self }
     }
 }
 
@@ -175,7 +180,7 @@ impl HelmChart {
 impl Chart for HelmChart {
     async fn render(&self, values: &Value) -> Result<String> {
         let text = serde_json::to_string(values).context("writing the values for helm")?;
-        self.local.template(&text, &self.release, &self.namespace).await
+        self.local.template(&text, &self.release, &self.namespace, self.skip_schema).await
     }
 
     async fn post_render(&self, manifests: String, renderers: &[Value]) -> Result<String> {

@@ -59,7 +59,7 @@ impl LocalChart {
         std::fs::read_to_string(self.directory.join(name)).ok()
     }
 
-    pub async fn template(&self, values: &str, release: &str, namespace: &str) -> Result<String> {
+    pub async fn template(&self, values: &str, release: &str, namespace: &str, skip_schema: bool) -> Result<String> {
         let release = option_value(release, "release name")?;
         let namespace = option_value(namespace, "namespace")?;
         if release.is_empty() || namespace.is_empty() {
@@ -68,14 +68,15 @@ impl LocalChart {
         let home = tempfile::tempdir().context("creating a temporary directory for helm")?;
         let values_file = home.path().join("values.yaml");
         tokio::fs::write(&values_file, values).await.context("writing the values file for helm")?;
-        let args = local_template_args(&release, &self.directory, &namespace, &values_file);
+        let args = local_template_args(&release, &self.directory, &namespace, &values_file, skip_schema);
         run(&binary("HELM_PATH", "helm"), &args, &helm_env(home.path()), HELM_TIMEOUT, "helm template").await
     }
 }
 
-fn local_template_args(release: &str, directory: &Path, namespace: &str, values: &Path) -> Vec<String> {
+fn local_template_args(release: &str, directory: &Path, namespace: &str, values: &Path, skip_schema: bool) -> Vec<String> {
     let mut args: Vec<String> = vec!["template".into(), release.into(), directory.to_string_lossy().into_owned()];
     args.extend(["--namespace".into(), namespace.into(), "--values".into(), values.to_string_lossy().into_owned(), "--skip-tests".into()]);
+    args.extend(skip_schema.then(|| "--skip-schema-validation".to_string()));
     args
 }
 
@@ -502,8 +503,9 @@ data:
 
     #[test]
     fn builds_local_chart_arguments_and_post_render_kustomizations() {
-        let args = local_template_args("loki", Path::new("/tmp/chart/loki"), "monitoring", Path::new("/tmp/values.yaml"));
-        assert_eq!(args, ["template", "loki", "/tmp/chart/loki", "--namespace", "monitoring", "--values", "/tmp/values.yaml", "--skip-tests"]);
+        let args = |skip_schema: bool| local_template_args("loki", Path::new("/tmp/chart/loki"), "monitoring", Path::new("/tmp/values.yaml"), skip_schema);
+        assert_eq!(args(false), ["template", "loki", "/tmp/chart/loki", "--namespace", "monitoring", "--values", "/tmp/values.yaml", "--skip-tests"]);
+        assert_eq!(args(true).last().map(String::as_str), Some("--skip-schema-validation"));
         let kustomize = json!({"patches": [{"target": {"kind": "Deployment", "name": "web"}, "patch": "{}"}], "images": null, "unknown": 1});
         let written: Value = serde_json::from_str(&post_render_kustomization(&kustomize).unwrap()).unwrap();
         assert_eq!(written["resources"], json!(["resources.yaml"]));

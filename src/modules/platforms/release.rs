@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Map, Value};
+use serde_saphyr::Options;
 use tracing::warn;
 
-use crate::api::{ChartRef, Location, LocationForm, ObjectRef, WorkloadRef};
+use crate::api::{ChartRef, Location, LocationForm, ObjectRef, RepositorySpec, WorkloadRef};
 use crate::tools::chart::ChartDefaults;
 use crate::tools::image::ImageRef;
 use crate::tools::render::{self, ValuesPath};
@@ -12,6 +13,7 @@ use crate::tools::workload::Builtin;
 use crate::tools::yamledit;
 
 const IMAGE_FIELDS: [&str; 4] = ["/digest", "/tag", "/repository", ""];
+const BRANCHES: &str = "refs/heads/";
 
 pub type Defaults = HashMap<ChartRef, Option<ChartDefaults>>;
 type Reread = Box<dyn Fn(&Files) -> Option<Release> + Send + Sync>;
@@ -60,20 +62,18 @@ pub struct Release {
     pub chart: Option<ChartRef>,
     pub sources: Vec<Source>,
     pub overrides: Place,
+    pub own: Option<Place>,
+    pub skip_schema: bool,
     pub renderers: Vec<Value>,
 }
 
 impl Release {
     pub fn merged(&self) -> Value {
-        let mut merged = Value::Object(Map::new());
-        for source in &self.sources {
-            merge(&mut merged, &source.values);
-        }
-        merged
+        layered(&self.sources)
     }
 
     pub fn defining(&self, pointer: &str) -> Option<&Place> {
-        self.sources.iter().rev().find(|source| source.values.pointer(pointer).is_some_and(|value| !value.is_null())).map(|source| &source.place)
+        defining(&self.sources, pointer)
     }
 
     pub fn fallback(&self) -> &Place {
@@ -86,7 +86,7 @@ impl Release {
 
     pub fn source_locations(&self) -> Vec<Location> {
         let mut locations = Vec::new();
-        let places = self.sources.iter().map(|source| &source.place).chain([&self.overrides]);
+        let places = self.sources.iter().map(|source| &source.place).chain([&self.overrides]).chain(&self.own);
         extend_unique(&mut locations, places.map(|place| self.location(LocationForm::HelmValues, place, None)).collect());
         locations
     }
@@ -117,7 +117,7 @@ impl Release {
         let Some(loaded) = defaults.get(chart).and_then(Option::as_ref) else {
             return Vec::new();
         };
-        self.defaulted(loaded.image_paths(&self.merged(), &self.name, &self.namespace, image).await)
+        self.defaulted(loaded.image_paths(&self.merged(), &self.name, &self.namespace, image, self.skip_schema).await)
     }
 
     fn configured(&self, image: &ImageRef) -> Vec<Location> {
@@ -173,7 +173,7 @@ pub fn is_a(reference: &ObjectRef, api_version: &str, kind: &str) -> bool {
     reference.kind == kind && group_of(&reference.api_version) == group_of(api_version)
 }
 
-fn group_of(api_version: &str) -> &str {
+pub fn group_of(api_version: &str) -> &str {
     api_version.rsplit_once('/').map_or("", |(group, _)| group)
 }
 
@@ -181,6 +181,27 @@ pub fn known_workload(group: &str, version: &str, kind: &str, namespace: &str, n
     let api_version = if group.is_empty() { version.to_string() } else { format!("{group}/{version}") };
     let known = Builtin::named(kind).is_some_and(|known| known.group() == group);
     (known && !namespace.is_empty() && !name.is_empty()).then(|| WorkloadRef { api_version, kind: kind.into(), namespace: namespace.into(), name: name.into(), container: None })
+}
+
+pub fn defining<'s>(sources: &'s [Source], pointer: &str) -> Option<&'s Place> {
+    sources.iter().rev().find(|source| source.values.pointer(pointer).is_some_and(|value| !value.is_null())).map(|source| &source.place)
+}
+
+pub fn leaves(value: &Value, at: &str, found: &mut BTreeSet<String>) {
+    match value.as_object().filter(|object| !object.is_empty()) {
+        Some(object) => object.iter().for_each(|(key, value)| leaves(value, &format!("{at}/{}", key.replace('~', "~0").replace('/', "~1")), found)),
+        None => {
+            found.insert(at.to_string());
+        }
+    }
+}
+
+pub fn layered<'s>(sources: impl IntoIterator<Item = &'s Source>) -> Value {
+    let mut merged = Value::Object(Map::new());
+    for source in sources {
+        merge(&mut merged, &source.values);
+    }
+    merged
 }
 
 fn merge(base: &mut Value, overlay: &Value) {
@@ -191,6 +212,52 @@ fn merge(base: &mut Value, overlay: &Value) {
         return;
     }
     *base = overlay.clone();
+}
+
+pub fn alike(left: Option<&Value>, right: Option<&Value>) -> bool {
+    match (left.unwrap_or(&Value::Null), right.unwrap_or(&Value::Null)) {
+        (Value::Object(left), Value::Object(right)) => left.keys().chain(right.keys()).all(|key| alike(left.get(key), right.get(key))),
+        (Value::Array(left), Value::Array(right)) => left.len() == right.len() && left.iter().zip(right).all(|(left, right)| alike(Some(left), Some(right))),
+        (Value::Number(left), Value::Number(right)) if left.is_f64() || right.is_f64() => left.as_f64() == right.as_f64(),
+        (left, right) => left == right,
+    }
+}
+
+pub fn follow(live: Option<&Value>, before: Option<&Value>, after: Option<&Value>) -> Option<Value> {
+    if before == after {
+        return live.cloned();
+    }
+    match (live, before, after) {
+        (Some(Value::Object(live)), Some(Value::Object(before)), Some(Value::Object(after))) => {
+            let keys: BTreeSet<&String> = live.keys().chain(after.keys()).collect();
+            let followed = keys.into_iter().filter_map(|key| Some((key.clone(), follow(live.get(key), before.get(key), after.get(key))?)));
+            Some(Value::Object(followed.collect()))
+        }
+        (Some(Value::Array(live)), Some(Value::Array(before)), Some(Value::Array(after))) if live.len() == before.len() && live.len() == after.len() => {
+            Some(live.iter().zip(before).zip(after).filter_map(|((live, before), after)| follow(Some(live), Some(before), Some(after))).collect())
+        }
+        _ if alike(live, before) => after.cloned(),
+        _ => live.cloned(),
+    }
+}
+
+pub fn names_branch(reference: &str, branch: &str) -> bool {
+    let short = |name: &str| name.strip_prefix(BRANCHES).unwrap_or(name).to_string();
+    short(reference) == short(branch)
+}
+
+fn repository_id(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let parts: Vec<&str> = trimmed.split(['/', ':']).filter(|part| !part.is_empty()).collect();
+    let [.., owner, name] = parts.as_slice() else {
+        return None;
+    };
+    Some(format!("{owner}/{name}").to_ascii_lowercase())
+}
+
+pub fn same_repository(url: &str, repository: &RepositorySpec) -> bool {
+    url.contains('/') && repository_id(url) == Some(format!("{}/{}", repository.owner, repository.name).to_ascii_lowercase())
 }
 
 pub fn extend_unique(locations: &mut Vec<Location>, found: Vec<Location>) {
@@ -205,7 +272,7 @@ pub fn text<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
     value.pointer(pointer).and_then(Value::as_str)
 }
 
-fn is_object(document: &Value, kind: &str, name: &str) -> bool {
+pub fn is_object(document: &Value, kind: &str, name: &str) -> bool {
     text(document, "/kind").is_some_and(|found| found.eq_ignore_ascii_case(kind)) && text(document, "/metadata/name") == Some(name)
 }
 
@@ -224,8 +291,24 @@ pub fn normalize(path: &str) -> Option<String> {
 }
 
 pub fn documents(text: &str) -> Vec<Value> {
-    serde_saphyr::from_multiple::<Value>(text)
-        .unwrap_or_else(|_| yamledit::documents(text).into_iter().filter_map(|document| serde_saphyr::from_str(document).ok()).collect())
+    objects(text, Options::default())
+}
+
+pub fn documents_with_octals(text: &str) -> Vec<Value> {
+    objects(text, octals())
+}
+
+pub fn value_with_octals(text: &str) -> Option<Value> {
+    serde_saphyr::from_str_with_options(text, octals()).ok()
+}
+
+fn octals() -> Options {
+    serde_saphyr::options! { legacy_octal_numbers: true }
+}
+
+fn objects(text: &str, options: Options) -> Vec<Value> {
+    serde_saphyr::from_multiple_with_options::<Value>(text, options.clone())
+        .unwrap_or_else(|_| yamledit::documents(text).into_iter().filter_map(|document| serde_saphyr::from_str_with_options(document, options.clone()).ok()).collect())
         .into_iter()
         .filter(Value::is_object)
         .collect()
@@ -321,6 +404,8 @@ mod tests {
             chart: None,
             sources: values.iter().map(|(path, values)| Source { place: Place::whole(path), values: values.clone() }).collect(),
             overrides: Place { file: "release.yaml".into(), object: Some("Release/web".into()), root: "spec.values".into() },
+            own: None,
+            skip_schema: false,
             renderers: Vec::new(),
         }
     }

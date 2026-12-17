@@ -26,9 +26,7 @@ pub trait ImageTemplates: Sync {
 #[async_trait]
 impl ImageTemplates for LocalChart {
     async fn images(&self, values: &Value, release: &str, namespace: &str) -> Result<Vec<String>> {
-        let text = serde_json::to_string(values).context("writing the values for helm")?;
-        let manifests = self.template(&text, release, namespace).await?;
-        work::heavy(move || render::images(&manifests)).await.context("read the images of the rendered manifests")
+        Templated { chart: self, skip_schema: false }.images(values, release, namespace).await
     }
 }
 
@@ -54,8 +52,22 @@ impl ChartDefaults {
         &self.values
     }
 
-    pub async fn image_paths(&self, values: &Value, release: &str, namespace: &str, image: &ImageRef) -> Vec<ValuesPath> {
-        image_paths(&self.values, &self.chart, values, release, namespace, image).await
+    pub async fn image_paths(&self, values: &Value, release: &str, namespace: &str, image: &ImageRef, skip_schema: bool) -> Vec<ValuesPath> {
+        image_paths(&self.values, &Templated { chart: &self.chart, skip_schema }, values, release, namespace, image).await
+    }
+}
+
+struct Templated<'c> {
+    chart: &'c LocalChart,
+    skip_schema: bool,
+}
+
+#[async_trait]
+impl ImageTemplates for Templated<'_> {
+    async fn images(&self, values: &Value, release: &str, namespace: &str) -> Result<Vec<String>> {
+        let text = serde_json::to_string(values).context("writing the values for helm")?;
+        let manifests = self.chart.template(&text, release, namespace, self.skip_schema).await?;
+        work::heavy(move || render::images(&manifests)).await.context("read the images of the rendered manifests")
     }
 }
 

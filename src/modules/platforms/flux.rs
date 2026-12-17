@@ -468,11 +468,12 @@ fn flux_release(files: &Files, directory: Option<&str>, live: &Value) -> Option<
     });
     let mut sources = values_from(files, &path, &document);
     let overrides = Place { file: path, object: Some(format!("{HELM_RELEASE}/{name}")), root: VALUES.into() };
+    let own = Some(overrides.clone());
     if let Some(values) = document.pointer("/spec/values").filter(|values| values.is_object()) {
         sources.push(Source { place: overrides.clone(), values: values.clone() });
     }
     let owner = Key::new(namespace, name).reference(HELM_RELEASE_API, HELM_RELEASE);
-    let release = Release { platform: PLATFORM, owner, name: release_name, namespace: release_namespace(live), chart, sources, overrides, renderers: renderers(&document) };
+    let release = Release { platform: PLATFORM, owner, name: release_name, namespace: release_namespace(live), chart, sources, overrides, own, skip_schema: false, renderers: renderers(&document) };
     Some(FluxRelease { release, chart_source })
 }
 
@@ -617,6 +618,13 @@ impl Wanted {
             }
         };
         self.checked.insert(sha, contains);
+    }
+
+    pub async fn reached(&self, sha: &str) -> bool {
+        let Some(forge) = self.forge.as_ref().filter(|_| !same_sha(sha, &self.merged)) else {
+            return same_sha(sha, &self.merged);
+        };
+        forge.contains(sha, &self.merged).await.inspect_err(|error| warn!(error = %format!("{error:#}"), "the base branch could not be compared with the merged commit")).unwrap_or_default()
     }
 
     pub fn merged(&self) -> &str {

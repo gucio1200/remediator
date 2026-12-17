@@ -224,7 +224,7 @@ pub async fn audit_release(
 ) -> anyhow::Result<audit::Audit> {
     let release = &deployed.release;
     let chart = release.chart.as_ref().with_context(|| format!("the chart of {} {} is not known", release.owner.kind, release.owner.name))?;
-    let helm = audit::HelmChart::pull(chart, &release.name, &release.namespace).await?;
+    let helm = audit::HelmChart::pull(chart, &release.name, &release.namespace).await?.skipping_schema(release.skip_schema);
     let images = audit::RegistryImages::new();
     let owned = provenance::owned(release, merged);
     let subject = audit::Subject {
@@ -1441,7 +1441,7 @@ spec:
     #[tokio::test]
     async fn a_release_without_a_render_gets_the_reason_instead_of_an_option() {
         let root = tempfile::tempdir().unwrap();
-        let application = |name: &str, values: &str| json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {"name": name, "namespace": "shop"}, "spec": {"source": {"repoURL": "s3://charts", "chart": "generic", "helm": {"values": values}}}});
+        let application = |name: &str, values: &str| json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {"name": name, "namespace": "shop"}, "spec": {"destination": {"server": "https://kubernetes.default.svc"}, "source": {"repoURL": "s3://charts", "chart": "generic", "helm": {"values": values}}}});
         let release = |name: &str| json!({"apiVersion": "helm.toolkit.fluxcd.io/v2", "kind": "HelmRelease", "metadata": {"name": name, "namespace": "shop"}});
         let files = Files::from([
             ("web.yaml".to_string(), "kind: HelmRelease\nmetadata:\n  name: web\n".to_string()),

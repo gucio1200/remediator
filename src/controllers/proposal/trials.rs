@@ -13,7 +13,7 @@ use crate::api::{ChartRef, ObjectRef, Proposal, Remediation, RepositorySpec, Res
 use crate::context::{Context, child_meta};
 use crate::controllers::trial::FINALIZER;
 use crate::modules::actions::hardening::audit::{Chart, HelmChart};
-use crate::modules::platforms::{self, release::{charted, unreadable}};
+use crate::modules::platforms::{self, release::{Release, charted, unreadable}};
 use crate::tools::posture::{self, Workload};
 use crate::tools::repo::Files;
 use crate::tools::sanitize::{self, Hosts};
@@ -314,8 +314,8 @@ impl Cluster {
     }
 }
 
-async fn helm(chart: &ChartRef, release: &str, namespace: &str, values: &Value, renderers: &[Value]) -> Result<String> {
-    let pulled = HelmChart::pull(chart, release, namespace).await?;
+async fn helm(chart: &ChartRef, release: &Release, namespace: &str, values: &Value, renderers: &[Value]) -> Result<String> {
+    let pulled = HelmChart::pull(chart, &release.name, namespace).await?.skipping_schema(release.skip_schema);
     let manifests = pulled.render(values).await?;
     if renderers.is_empty() { Ok(manifests) } else { pulled.post_render(manifests, renderers).await }
 }
@@ -347,8 +347,8 @@ impl Templates for Cluster {
             let unknown = || format!("the chart of {} {} is not known", owner.kind, owner.name);
             let control_chart = before.chart.as_ref().with_context(unknown)?;
             let candidate_chart = after.chart.as_ref().with_context(unknown)?;
-            let control = helm(control_chart, &before.name, &before.namespace, &control_values, &before.renderers).await?;
-            let candidate = helm(candidate_chart, &after.name, &before.namespace, &candidate_values, &after.renderers).await?;
+            let control = helm(control_chart, &before, &before.namespace, &control_values, &before.renderers).await?;
+            let candidate = helm(candidate_chart, &after, &before.namespace, &candidate_values, &after.renderers).await?;
             let source = format!("{} {}/{}", owner.kind, before.namespace, owner.name);
             renderings.push(Rendering { source, namespace: Some(before.namespace.clone()), control, candidate });
         }
@@ -418,7 +418,7 @@ mod tests {
         let release = json!({"apiVersion": "helm.toolkit.fluxcd.io/v2", "kind": "HelmRelease", "metadata": {"name": "web", "namespace": "shop"}});
         let application = |values: &str| {
             let chart = json!({"repoURL": "s3://charts", "chart": "generic", "helm": {"valueFiles": ["$values/values.yaml"], "values": values}});
-            json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {"name": "web", "namespace": "shop"}, "spec": {"sources": [chart, {"repoURL": "https://example.com/example/gitops", "ref": "values"}]}})
+            json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {"name": "web", "namespace": "shop"}, "spec": {"destination": {"server": "https://kubernetes.default.svc"}, "sources": [chart, {"repoURL": "https://example.com/example/gitops", "ref": "values"}]}})
         };
         let cases = [
             ("HelmRelease", release.clone(), 1, None),
