@@ -125,6 +125,9 @@ pub trait Forge: Send + Sync {
     async fn closed(&self, _branch: &str, number: u64, _withdrawals: &[&str]) -> anyhow::Result<Option<Closed>> {
         Err(Refused(format!("this repository provider cannot read what closed PR #{number} changed")).into())
     }
+    async fn changes(&self, number: u64) -> anyhow::Result<Vec<MergedFile>> {
+        Err(Refused(format!("this repository provider cannot read what PR #{number} changes")).into())
+    }
 }
 
 pub async fn build(ctx: &Context, policy: &RemediationPolicy) -> anyhow::Result<Arc<dyn Forge>> {

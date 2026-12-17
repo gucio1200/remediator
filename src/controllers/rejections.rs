@@ -10,7 +10,7 @@ use tracing::warn;
 use super::{proposal, remediation};
 use crate::api::{RejectedChange, Rejection, Remediation, RemediationStatus, Transition};
 use crate::context::Context;
-use crate::modules::forges::{Forge, Refused};
+use crate::modules::forges::{Forge, MergedFile, Refused};
 use crate::modules::platforms::flux;
 use crate::tools::repo::Files;
 
@@ -59,8 +59,17 @@ pub async fn read(forge: &dyn Forge, branch: &str, number: u64) -> Result<Closin
     if !closed.declined {
         return Ok(Closing::Withdrawn);
     }
-    let changes = closed.files.iter().flat_map(|file| changes(&file.path, file.before.as_deref().unwrap_or_default(), file.after.as_deref().unwrap_or_default())).collect();
-    Ok(Closing::Rejected(Rejection { pull_request: number, changes }))
+    Ok(Closing::Rejected(Rejection { pull_request: number, changes: made_in(&closed.files) }))
+}
+
+fn made_in(files: &[MergedFile]) -> Vec<RejectedChange> {
+    files.iter().flat_map(|file| changes(&file.path, file.before.as_deref().unwrap_or_default(), file.after.as_deref().unwrap_or_default())).collect()
+}
+
+pub fn applied(files: &[MergedFile], base: &Files) -> bool {
+    let changes = made_in(files);
+    let now = changes.iter().map(|change| (&change.file, base.get(&change.file).map(|text| settings(text)).unwrap_or_default())).collect();
+    !changes.is_empty() && changes.iter().all(|change| holds(&now, change))
 }
 
 pub async fn look_up(forge: &dyn Forge, branch: &str) -> Result<BTreeMap<u64, Closing>> {
@@ -334,6 +343,27 @@ mod tests {
         let narrower = patch("{\"capabilities\":{\"drop\":[\"NET_RAW\"]},\"privileged\":false}");
         assert_eq!(matching(&closed, &files(bare), &files(&release(&narrower))), None);
         assert_eq!(matching(&closed, &files(&release(&narrower)), &files(&release(&format!("{narrower}{wider}")))), Some(5));
+    }
+
+    #[test]
+    fn a_change_is_applied_once_the_base_branch_has_all_of_it() {
+        let bare = release("allowPrivilegeEscalation: false");
+        let dropped = release("allowPrivilegeEscalation: false\ncapabilities:\n  drop:\n    - ALL");
+        let by_hand = release("allowPrivilegeEscalation: false\ncapabilities: {drop: ALL, add: [NET_RAW]}");
+        let partly = release("allowPrivilegeEscalation: false\ncapabilities:\n  drop: [NET_RAW]");
+        let file = |before: Option<&str>, after: Option<&str>| MergedFile { path: FILE.into(), before: before.map(Into::into), after: after.map(Into::into) };
+        let change = [file(Some(&bare), Some(&dropped))];
+        assert!(applied(&change, &files(&dropped)));
+        assert!(applied(&change, &files(&by_hand)));
+        for base in [files(&bare), files(&partly), Files::new()] {
+            assert!(!applied(&change, &base), "{base:?}");
+        }
+        let policy = MergedFile { path: "networkpolicy.yaml".into(), before: None, after: Some("kind: NetworkPolicy\nmetadata:\n  name: sonarr\n".into()) };
+        assert!(!applied(&[change[0].clone(), policy], &files(&dropped)));
+        assert!(applied(&[file(Some(&bare), None)], &Files::new()));
+        assert!(!applied(&[file(Some(&bare), None)], &files(&bare)));
+        assert!(!applied(&[file(Some(&bare), Some(&format!("{bare}# a note\n")))], &files(&bare)));
+        assert!(!applied(&[], &files(&bare)));
     }
 
     #[test]

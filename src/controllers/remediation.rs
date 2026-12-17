@@ -1723,8 +1723,10 @@ mod tests {
         proposed: Mutex<Vec<Draft>>,
         closed: Mutex<Vec<(u64, String)>>,
         unmerged: BTreeMap<u64, Closed>,
+        changes: Vec<MergedFile>,
         unreadable: Option<fn(Option<u64>) -> Option<anyhow::Error>>,
         unclosable: bool,
+        taken_over: bool,
         reads: Mutex<Vec<(String, u64)>>,
     }
 
@@ -1749,6 +1751,9 @@ mod tests {
         }
 
         async fn propose(&self, draft: &Draft) -> anyhow::Result<PullRequestRef> {
+            if self.taken_over {
+                return Err(Refused("someone else committed to the branch of PR #7, so the operator no longer changes it".into()).into());
+            }
             self.proposed.lock().unwrap().push(draft.clone());
             Ok(PullRequestRef { number: 7, url: "https://github.com/example/gitops/pull/7".into(), ..PullRequestRef::default() })
         }
@@ -1795,6 +1800,13 @@ mod tests {
             match self.unreadable.and_then(|error| error(Some(number))) {
                 Some(error) => Err(error),
                 None => Ok(self.unmerged.get(&number).cloned()),
+            }
+        }
+
+        async fn changes(&self, number: u64) -> anyhow::Result<Vec<MergedFile>> {
+            match self.unreadable.and_then(|error| error(Some(number))) {
+                Some(error) => Err(error),
+                None => Ok(self.changes.clone()),
             }
         }
     }
@@ -2362,11 +2374,18 @@ mod tests {
                 ProposalPhase::DryRun,
                 "PR #7 keeps the previous change: Dry run: the policy does not allow Hardening pull requests",
             ),
+            (
+                [(SONARR.to_string(), SONARR_RELEASE.to_string())].into(),
+                policy(false, |_| {}),
+                ProposalPhase::Failed,
+                "PR #7 keeps the previous change: someone else committed to the branch of PR #7",
+            ),
         ];
         for (files, policy, phase, kept) in cases {
             let mut case = Case::hardening();
             case.files = files;
             let forge = superseded(&case, followed(ProposalPhase::Draft, false));
+            let forge = Arc::new(Repository { files: forge.files.clone(), own: forge.own.clone(), taken_over: phase == ProposalPhase::Failed, ..Repository::default() });
             case.evaluate(&policy, forge.clone()).await;
             let status = case.proposal().status.unwrap_or_default();
             assert_eq!((status.observed_generation, status.phase), (Some(3), phase));
@@ -2390,6 +2409,49 @@ mod tests {
             Orchestrator::new(&ctx, &case.remediation()).clear_stale_proposal(&case.name).await.unwrap();
             assert_eq!(case.proposal().status.and_then(|status| status.pull_request).map(|pull| pull.number), Some(7));
             assert!(forge.proposed.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_earlier_change_the_repository_already_has_closes_its_pull_request() {
+        let allowed = policy(false, |_| {});
+        let bare = SONARR_RELEASE.replace("              readOnlyRootFilesystem: true\n", "              privileged: false\n");
+        let changes = vec![MergedFile { path: SONARR.into(), before: Some(bare.clone()), after: Some(SONARR_RELEASE.into()) }];
+        let failing: fn(Option<u64>) -> Option<anyhow::Error> = |_| Some(anyhow::anyhow!("the forge answered 502"));
+        let cases = [
+            (SONARR_RELEASE, true, PullState::Open, None, true),
+            (bare.as_str(), true, PullState::Open, None, false),
+            (SONARR_RELEASE, false, PullState::Open, None, false),
+            (SONARR_RELEASE, true, PullState::Open, Some(failing), false),
+            (SONARR_RELEASE, true, PullState::Closed, None, false),
+        ];
+        for (base, earlier, state, unreadable, closes) in cases {
+            let case = Case::hardening();
+            case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+            let message = "PR #7 keeps the previous change: Candidate strict could not be tried in the cluster: the pod uses the host network";
+            let kept = ProposalStatus { observed_generation: Some(3), message: Some(message.into()), ..followed(ProposalPhase::Inconclusive, earlier) };
+            case.propose(false, 3, kept);
+            let files = [(SONARR.to_string(), base.to_string())].into();
+            let forge = Arc::new(Repository { files, own: Some(opened()), changes: changes.clone(), unreadable, state: Some(state), ..Repository::default() });
+            case.evaluate(&allowed, forge.clone()).await;
+            let status = case.proposal().status.unwrap_or_default();
+            let closed = forge.closed.lock().unwrap().clone();
+            if state == PullState::Closed {
+                assert_eq!((status.phase, closed.len()), (ProposalPhase::Closed, 0));
+                continue;
+            }
+            assert_eq!((status.phase, status.pull_request.is_none()), (ProposalPhase::Inconclusive, closes), "{base} {earlier}");
+            if !closes {
+                assert_eq!((status.message.as_deref(), status.earlier_change, closed.len()), (Some(message), earlier, 0));
+                continue;
+            }
+            assert!(!status.earlier_change);
+            let reason = "Candidate strict could not be tried in the cluster: the pod uses the host network; PR #7 was closed, the repository already has its change";
+            assert_eq!(status.message.as_deref(), Some(reason));
+            assert_eq!(closed, [(7, format!("{}.", proposal::APPLIED))]);
+            let (remediation, _) = case.reconcile(&allowed).await;
+            assert_eq!((remediation.phase, remediation.pull_request), (Some(Phase::Waiting), None), "{:?}", remediation.message);
+            assert!(remediation.rejected.is_empty(), "{:?}", remediation.rejected);
         }
     }
 
