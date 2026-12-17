@@ -24,6 +24,8 @@ const PARALLEL: usize = 8;
 const NAMED: usize = 3;
 const ANY: &str = "*";
 const STATUS: &str = "status";
+const CONDITION_LIST: &str = "conditions";
+const SAME_WRITE: TimeDelta = TimeDelta::minutes(1);
 const WRITES: [&str; 2] = ["patch", "update"];
 const CONDITIONS: [&str; 2] = ["Ready", "Available"];
 const BUILT_IN: [&str; 24] = [
@@ -258,13 +260,30 @@ pub fn accounts(operators: &[Operator]) -> Vec<String> {
     operators.iter().map(Operator::to_string).collect()
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Dependent {
     pub label: String,
     pub ready: bool,
     pub message: String,
     pub turned: Option<DateTime<Utc>>,
     pub changed: Option<(String, DateTime<Utc>)>,
+    pub written: Option<DateTime<Utc>>,
+    pub dated: bool,
+    pub uses: BTreeSet<String>,
+}
+
+impl Dependent {
+    pub fn kind(&self) -> &str {
+        kind_of(&self.label)
+    }
+
+    pub fn records_checks(&self) -> bool {
+        self.ready && self.dated && self.written.zip(self.turned).is_some_and(|(written, turned)| written - turned > SAME_WRITE)
+    }
+}
+
+pub fn kind_of(label: &str) -> &str {
+    label.split(' ').next().unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -310,12 +329,16 @@ impl Watched<'_> {
             return None;
         }
         let place = object.namespace().map(|namespace| format!("{namespace}/")).unwrap_or_default();
+        let written = last_report(object.managed_fields(), &self.kind.foreign);
         Some(Dependent {
             label: format!("{} {place}{}", self.kind.kind, object.name_any()),
             ready,
             message: [field("reason"), field("message")].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(": "),
-            turned: DateTime::parse_from_rfc3339(field("lastTransitionTime")).ok().map(|at| at.with_timezone(&Utc)),
+            turned: time_in(field("lastTransitionTime")),
             changed: last_change(object.managed_fields(), &writers).filter(|_| object.namespace().as_ref() != Some(&self.kind.home)),
+            written,
+            dated: written.is_some_and(|at| object.data.get(STATUS).is_some_and(|status| dated(status, at))),
+            uses: names(object),
         })
     }
 
@@ -345,9 +368,70 @@ fn status_writers(fields: &[ManagedFieldsEntry]) -> BTreeSet<&str> {
 fn last_change(fields: &[ManagedFieldsEntry], writers: &BTreeSet<&str>) -> Option<(String, DateTime<Utc>)> {
     let changes = fields.iter().filter(|entry| entry.subresource.as_deref().unwrap_or_default().is_empty()).filter_map(|entry| {
         let manager = entry.manager.as_deref().filter(|manager| !writers.contains(manager))?;
-        Some((manager.to_string(), DateTime::from_timestamp(entry.time.as_ref()?.0.as_second(), 0)?))
+        Some((manager.to_string(), entry_time(entry)?))
     });
     changes.max_by_key(|(_, at)| *at)
+}
+
+fn last_report(fields: &[ManagedFieldsEntry], foreign: &[String]) -> Option<DateTime<Utc>> {
+    let own = |entry: &&ManagedFieldsEntry| entry.subresource.as_deref() == Some(STATUS) && entry.manager.as_ref().is_some_and(|manager| !foreign.contains(manager));
+    fields.iter().filter(own).filter_map(entry_time).max()
+}
+
+fn entry_time(entry: &ManagedFieldsEntry) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp(entry.time.as_ref()?.0.as_second(), 0)
+}
+
+fn time_in(text: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text).ok().map(|at| at.with_timezone(&Utc))
+}
+
+fn dated(value: &Value, written: DateTime<Utc>) -> bool {
+    match value {
+        Value::String(text) => time_in(text).is_some_and(|at| (at - written).abs() <= SAME_WRITE),
+        Value::Array(items) => items.iter().any(|item| dated(item, written)),
+        Value::Object(fields) => fields.iter().any(|(name, field)| name != CONDITION_LIST && dated(field, written)),
+        _ => false,
+    }
+}
+
+fn names(object: &DynamicObject) -> BTreeSet<String> {
+    let home = object.namespace();
+    let mut found = BTreeSet::new();
+    let mut add = |kind: Option<&str>, namespace: Option<&str>, name: &str| {
+        let place = namespace.or(home.as_deref()).map_or_else(|| name.to_string(), |namespace| format!("{namespace}/{name}"));
+        match kind {
+            Some(kind) => found.extend([format!("{kind} {place}"), format!("{kind} {name}")]),
+            None => found.extend([place]),
+        }
+    };
+    object.owner_references().iter().for_each(|owner| add(Some(&owner.kind), None, &owner.name));
+    let mut open: Vec<&Value> = object.data.as_object().into_iter().flatten().filter(|(field, _)| *field != STATUS).map(|(_, value)| value).collect();
+    while let Some(value) = open.pop() {
+        let text = |field: &str| value.get(field).and_then(Value::as_str).filter(|text| !text.is_empty());
+        if let Some(name) = text("name") {
+            add(text("kind"), text("namespace"), name);
+        }
+        match value {
+            Value::Array(items) => open.extend(items),
+            Value::Object(fields) => open.extend(fields.values()),
+            _ => {}
+        }
+    }
+    found
+}
+
+fn connect(states: &mut [Dependent]) {
+    let mut known: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for item in states.iter() {
+        let place = item.label.split_once(' ').map_or("", |(_, place)| place);
+        for name in [&item.label, place] {
+            known.entry(name.to_string()).or_default().insert(item.label.clone());
+        }
+    }
+    for item in states {
+        item.uses = item.uses.iter().filter_map(|name| known.get(name)).flatten().filter(|label| **label != item.label).cloned().collect();
+    }
 }
 
 #[derive(Debug, Default)]
@@ -389,7 +473,9 @@ pub async fn look(client: &Client, kinds: &[CustomKind]) -> Look {
     ranked.sort_by_key(|(rank, _)| *rank);
     cut |= ranked.len() > FOLLOWED;
     notes.extend(cut.then(|| format!("only the first {FOLLOWED} custom resources are followed")));
-    Look { states: ranked.into_iter().take(FOLLOWED).map(|(_, item)| item).collect(), notes }
+    let mut states: Vec<Dependent> = ranked.into_iter().take(FOLLOWED).map(|(_, item)| item).collect();
+    connect(&mut states);
+    Look { states, notes }
 }
 
 #[cfg(test)]
@@ -847,5 +933,51 @@ pub(crate) mod tests {
         let (_, look) = looked(&cluster).await;
         let changed: BTreeMap<&str, Option<&str>> = look.states.iter().map(|item| (item.label.as_str(), item.changed.as_ref().map(|(manager, _)| manager.as_str()))).collect();
         assert_eq!(changed, BTreeMap::from([("Worker shop/api", None), ("Worker web/api", None), ("Worker web/web", Some("delivery"))]));
+    }
+
+    fn judged_worker(object: Value) -> Dependent {
+        let resource = ApiResource { group: SHOP.into(), version: "v1".into(), api_version: format!("{SHOP}/v1"), kind: "Worker".into(), plural: "workers".into() };
+        let kind = CustomKind { group: SHOP.into(), plural: "workers".into(), kind: "Worker".into(), home: "shop".into(), foreign: vec!["helper".into()], ..CustomKind::default() };
+        Watched { resource: &resource, kind: &kind }.dependent(&serde_json::from_value(object).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn an_object_tells_when_its_own_workload_reported_on_it_and_whether_the_report_names_the_time_of_a_check() {
+        let reported = |checked: &str, turned: &str, writes: &[(&str, &str, &str)]| {
+            let condition = json!({"type": "Ready", "status": "True", "lastTransitionTime": turned, "lastHeartbeatTime": "2026-12-13T22:59:30Z"});
+            let status = json!({"refresh": {"lastChecked": checked}, "conditions": [condition]});
+            let mut object = written(json!({"metadata": {"name": "web", "namespace": "web"}, "status": status}), writes);
+            object["metadata"]["managedFields"].as_array_mut().unwrap().iter_mut().filter(|entry| entry["time"] == "").for_each(|entry| entry["time"] = Value::Null);
+            judged_worker(object)
+        };
+        let own = [("operator", "status", "2026-12-13T22:59:00Z"), ("helper", "status", "2026-12-13T23:10:00Z"), ("delivery", "", "2026-12-13T23:20:00Z")];
+        let facts = |item: Dependent| (item.written, item.dated, item.records_checks());
+        let written_at = time_in("2026-12-13T22:59:00Z");
+        assert_eq!(facts(reported("2026-12-13T22:58:05Z", "2026-12-13T20:00:00Z", &own)), (written_at, true, true));
+        assert_eq!(facts(reported("2026-12-13T22:57:59Z", "2026-12-13T20:00:00Z", &own)), (written_at, false, false));
+        assert_eq!(facts(reported("2026-12-13T22:58:05Z", "2026-12-13T22:58:30Z", &own)), (written_at, true, false));
+        assert_eq!(facts(reported("never", "2026-12-13T20:00:00Z", &own)), (written_at, false, false));
+        let untimed = [("operator", "status", ""), ("helper", "status", "2026-12-13T23:10:00Z")];
+        assert_eq!(facts(reported("2026-12-13T23:10:00Z", "2026-12-13T20:00:00Z", &untimed)), (None, false, false));
+        let unready = Dependent { ready: false, ..reported("2026-12-13T22:58:05Z", "2026-12-13T20:00:00Z", &own) };
+        assert!(!unready.records_checks());
+        assert_eq!(unready.kind(), "Worker");
+    }
+
+    #[test]
+    fn an_object_uses_the_followed_objects_it_names_outside_its_status() {
+        let item = |name: &str, spec: Value| {
+            let owners = json!([{"apiVersion": "v1", "kind": "Queue", "name": "jobs", "uid": "1"}]);
+            let status = json!({"storeRef": {"kind": "Store", "name": "reported"}, "conditions": [{"type": "Ready", "status": "True"}]});
+            judged_worker(json!({"metadata": {"name": name, "namespace": "web", "ownerReferences": owners}, "spec": spec, "status": status}))
+        };
+        let other = |label: &str| Dependent { label: label.into(), ..Dependent::default() };
+        let spec = json!({"storeRef": {"kind": "Store", "name": "main"}, "sources": [{"name": "api"}, {"name": ""}], "copy": {"name": "elsewhere", "namespace": "data"}, "self": {"name": "web"}});
+        let mut states = vec![item("web", spec), item("api", json!({})), other("Store main"), other("Store reported"), other("Queue web/jobs"), other("Worker data/elsewhere"), other("Store web")];
+        connect(&mut states);
+        let uses = |index: usize| states[index].uses.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(uses(0), ["Queue web/jobs", "Store main", "Worker data/elsewhere", "Worker web/api"]);
+        assert_eq!(uses(1), ["Queue web/jobs"]);
+        assert!(uses(2).is_empty());
     }
 }

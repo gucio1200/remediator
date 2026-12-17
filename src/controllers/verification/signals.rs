@@ -5,11 +5,10 @@ use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::events::v1::Event;
 use serde_json::Value;
 
-use super::{BEGAN_EARLIER, LAG, SETTLED, parse_time, stamp};
-use crate::api::{Baseline, ExpectedField};
+use super::{SETTLED, parse_time};
+use crate::api::ExpectedField;
 use crate::controllers::proposal::trials::{ANNOTATIONS, LABELS};
 use crate::flow;
-use crate::tools::dependents::Dependent;
 use crate::tools::{quantity, trial};
 
 pub const FIELD_LIMIT: usize = 40;
@@ -21,7 +20,7 @@ const REFUSED: &str = "FailedCreate";
 const FAILURE_REASONS: [&str; 10] =
     ["BackOff", "CrashLoopBackOff", "Failed", "FailedAttachVolume", "FailedCreatePodSandBox", "FailedMount", "OOMKilling", "Unhealthy", "FailedScheduling", REFUSED];
 const TRANSIENT_NOTES: [&str; 3] = ["waiting for ephemeral volume controller", "unbound immediate persistentvolumeclaims", "failed calling webhook"];
-const NOTE_LIMIT: usize = 160;
+pub const NOTE_LIMIT: usize = 160;
 const OMITTED_AT_ZERO: [&str; 9] = ["hostIPC", "hostNetwork", "hostPID", "hostPort", "initialDelaySeconds", "readOnly", "stdin", "stdinOnce", "tty"];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -155,26 +154,6 @@ pub fn fresh<'a>(known: &[String], lines: &'a [Line]) -> Vec<(&'a Line, bool)> {
         }
     }
     found.into_iter().map(|(_, same)| (same[0], repeats(&same))).collect()
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Broken {
-    pub label: String,
-    pub message: String,
-    pub doubt: Option<String>,
-}
-
-pub fn broken(item: &Dependent, baseline: &Baseline, applied_at: Option<DateTime<Utc>>) -> Option<Broken> {
-    if item.ready || !baseline.ready.contains(&item.label) {
-        return None;
-    }
-    let recorded = parse_time(&baseline.at)?;
-    let unsteady = baseline.unsteady.get(&item.label).map(|at| format!("it was not ready at {at} either, before the change"));
-    let early = item.turned.filter(|turned| *turned >= recorded && applied_at.is_some_and(|at| *turned < at - LAG * 2)).map(|_| BEGAN_EARLIER.to_string());
-    let changed = item.changed.as_ref().filter(|(_, at)| *at > recorded).map(|(manager, at)| format!("{manager} changed it at {}", stamp(*at)));
-    let told = flow::text(&item.message, NOTE_LIMIT);
-    let message = if told.is_empty() { format!("{} is no longer ready", item.label) } else { format!("{} is no longer ready: {told}", item.label) };
-    Some(Broken { label: item.label.clone(), message, doubt: unsteady.or(early).or(changed) })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -631,35 +610,6 @@ mod tests {
         assert!(!reaches_back("2026-12-14T10:00:00Z ready", started));
         assert!(!reaches_back("2026-12-13T22:50:02.5Z started", None));
         assert!(!reaches_back("failed to try resolving symlinks in path", started));
-    }
-
-    #[test]
-    fn an_object_that_broke_for_another_possible_reason_is_doubted() {
-        const WEB: &str = "Worker shop/web";
-        let baseline = Baseline { at: "2026-12-13T22:50:00Z".into(), ready: vec![WEB.into()], ..Baseline::default() };
-        let unsteady = Baseline { unsteady: BTreeMap::from([(WEB.into(), "2026-12-13T22:20:00Z".into())]), ..baseline.clone() };
-        let item = |turned: Option<&str>, changed: Option<&str>| Dependent {
-            label: WEB.into(),
-            ready: false,
-            message: "Failed: no answer".into(),
-            turned: turned.map(at),
-            changed: changed.map(|time| ("delivery".into(), at(time))),
-        };
-        let doubt = |baseline: &Baseline, item: Dependent| broken(&item, baseline, Some(at("2026-12-13T22:56:00Z"))).unwrap().doubt;
-        assert_eq!(doubt(&baseline, item(None, None)), None);
-        assert_eq!(doubt(&unsteady, item(None, None)).as_deref(), Some("it was not ready at 2026-12-13T22:20:00Z either, before the change"));
-        for (turned, early) in [("2026-12-13T22:49:00Z", false), ("2026-12-13T22:50:00Z", true), ("2026-12-13T22:53:59Z", true), ("2026-12-13T22:54:00Z", false), ("2026-12-13T23:10:00Z", false)] {
-            assert_eq!(doubt(&baseline, item(Some(turned), None)).as_deref(), early.then_some(BEGAN_EARLIER), "{turned}");
-        }
-        assert_eq!(doubt(&baseline, item(None, Some("2026-12-13T22:50:00Z"))), None);
-        assert_eq!(doubt(&baseline, item(None, Some("2026-12-13T22:55:00Z"))).as_deref(), Some("delivery changed it at 2026-12-13T22:55:00Z"));
-
-        let found = broken(&item(None, None), &baseline, None).unwrap();
-        assert_eq!((found.label.as_str(), found.message.as_str()), (WEB, "Worker shop/web is no longer ready: Failed: no answer"));
-        let silent = broken(&Dependent { message: String::new(), ..item(None, None) }, &baseline, None).unwrap();
-        assert_eq!(silent.message, "Worker shop/web is no longer ready");
-        assert_eq!(broken(&Dependent { ready: true, ..item(None, None) }, &baseline, None), None);
-        assert_eq!(broken(&Dependent { label: "Worker shop/api".into(), ..item(None, None) }, &baseline, None), None);
     }
 
     #[test]

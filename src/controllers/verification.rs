@@ -1,3 +1,4 @@
+mod blame;
 mod signals;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +22,7 @@ use kube::runtime::watcher;
 use serde_json::Value;
 use tracing::{info, warn};
 
-use self::signals::{Broken, Consumer, Cron, FailedCalls, JobState, Line, Seen};
+use self::signals::{Consumer, Cron, FailedCalls, JobState, Line, Seen};
 use crate::api::{
     Baseline, CustomKind, ExpectedField, GateCheck, ImageTarget, Proposal, ProposalPhase, ProposalSpec, RemediationPolicy, Survey, TemplateLeaves, Verification, VerificationPhase, VerificationSpec,
     VerificationStatus, WorkloadRef,
@@ -33,7 +34,7 @@ use crate::flow;
 use crate::metrics::ResultLabel;
 use crate::modules::forges::PullState;
 use crate::modules::platforms::{self, Rollout};
-use crate::tools::dependents::{self, Look, Operator};
+use crate::tools::dependents::{self, Dependent, Look, Operator};
 use crate::tools::image::ImageRef;
 use crate::tools::workload::{self, Live, Progress, Schedule, View};
 use crate::tools::{posture, trial, work};
@@ -727,12 +728,14 @@ fn remember(baseline: &mut Baseline, earlier: Option<&Baseline>, look: Look, now
     let recent = earlier.into_iter().flat_map(|earlier| earlier.unsteady.clone()).filter(|(_, at)| parse_time(at).is_some_and(|at| now - at <= RESTART_WINDOW));
     let unready = look.states.iter().filter(|item| !item.ready).map(|item| (item.label.clone(), stamp(now)));
     baseline.unsteady = recent.chain(unready).collect();
+    let recording: BTreeSet<&str> = look.states.iter().filter(|item| item.records_checks()).map(Dependent::kind).collect();
+    baseline.records_checks = recording.into_iter().map(String::from).collect();
     baseline.ready = look.states.into_iter().filter(|item| item.ready).map(|item| item.label).collect();
     baseline.unread = look.notes;
 }
 
-fn kinds_of(survey: &Survey, ready: &[String]) -> Vec<CustomKind> {
-    let named: BTreeSet<&str> = ready.iter().filter_map(|label| label.split(' ').next()).collect();
+fn kinds_of(survey: &Survey, baseline: &Baseline) -> Vec<CustomKind> {
+    let named: BTreeSet<&str> = baseline.ready.iter().chain(baseline.unsteady.keys()).map(|label| dependents::kind_of(label)).collect();
     survey.kinds.iter().filter(|kind| named.contains(kind.kind.as_str())).cloned().collect()
 }
 
@@ -792,7 +795,7 @@ struct Facts {
     owners: Vec<(String, Rollout)>,
     involved: Option<(String, String)>,
     workloads: Vec<WorkloadFacts>,
-    dependents: Vec<Broken>,
+    dependents: Vec<Dependent>,
     webhooks: Vec<String>,
     calls: BTreeMap<String, FailedCalls>,
     logs: Option<Logs>,
@@ -896,8 +899,8 @@ async fn observe(ctx: &Context, policy: &RemediationPolicy, verification: &Verif
     if live_since.is_some()
         && let Some(survey) = &baseline.survey
     {
-        let look = dependents::look(&ctx.client, &kinds_of(survey, &baseline.ready)).await;
-        facts.dependents = look.states.iter().filter_map(|item| signals::broken(item, &baseline, applied_at)).collect();
+        let look = dependents::look(&ctx.client, &kinds_of(survey, &baseline)).await;
+        facts.dependents = look.states;
         let notes: BTreeSet<&str> = survey.notes.iter().chain(&baseline.unread).chain(&look.notes).map(String::as_str).collect();
         facts.notes.extend((!notes.is_empty()).then(|| format!("custom resources: {}", notes.into_iter().collect::<Vec<_>>().join("; "))));
     }
@@ -1252,12 +1255,10 @@ fn judge(previous: &VerificationStatus, facts: Facts, spec: &VerificationSpec, n
         }
     }
     if live.is_some() {
-        let since = |item: &Broken| previous.unready.get(&item.label).and_then(|at| parse_time(at)).unwrap_or(now);
-        status.unready = facts.dependents.iter().map(|item| (item.label.clone(), stamp(since(item)))).collect();
-        let mut broken: Vec<&Broken> = facts.dependents.iter().collect();
-        broken.sort_by_key(|item| (item.doubt.is_some(), since(item)));
-        let problem = named(&broken.iter().map(|item| item.message.clone()).collect::<Vec<_>>());
-        let lead = broken.first().map(|item| (since(item), item.doubt.clone()));
+        let found = blame::weigh(&facts.dependents, &status, now);
+        (status.unready, status.reported) = (found.unready, found.reported);
+        let problem = named(&found.broken.iter().map(|item| item.message.clone()).collect::<Vec<_>>());
+        let lead = found.broken.into_iter().next().map(|item| (item.since, item.doubt));
         troubles.push(Trouble { name: DEPENDENTS_CHECK.into(), problem, last: now, workload: None, lead });
     }
     if live.is_some() && !baseline.webhooks.is_empty() {
@@ -2442,14 +2443,16 @@ mod tests {
     const TLS: &str = "Certificate selfhosted/searxng-tls";
 
     fn watched() -> Baseline {
-        Baseline { ready: vec![TLS.into()], webhooks: vec![WEBHOOK.into()], ..baseline() }
+        Baseline { ready: vec![TLS.into(), "Worker shop/api".into(), "Worker shop/web".into()], webhooks: vec![WEBHOOK.into()], ..baseline() }
+    }
+
+    fn unready(label: &str) -> Dependent {
+        Dependent { label: label.into(), message: "Issuing certificate as Secret does not exist".into(), ..Dependent::default() }
     }
 
     fn dependents(broken: &[&str]) -> Facts {
-        let mut found = applied(vec![live()]);
-        let message = |name: &str| format!("{name} is no longer ready: Issuing certificate as Secret does not exist");
-        found.dependents = broken.iter().map(|name| Broken { label: name.to_string(), message: message(name), doubt: None }).collect();
-        found
+        let state = |label: &String| if broken.contains(&label.as_str()) { unready(label) } else { Dependent { ready: true, ..unready(label) } };
+        Facts { dependents: watched().ready.iter().map(state).collect(), ..applied(vec![live()]) }
     }
 
     fn calls(count: i32, last: i64) -> Facts {
@@ -2501,7 +2504,9 @@ mod tests {
         assert_eq!(late.phase, VerificationPhase::Running);
         assert!(message(&late).starts_with(&format!("watching whether this lasts: dependents: {TLS} is no longer ready")), "{}", message(&late));
         assert_eq!(judge(&late, logged(dependents(&[])), &spec(), minutes(13)).phase, VerificationPhase::Passed);
-        assert_eq!(judge(&late, logged(dependents(&[TLS])), &spec(), minutes(15)).phase, VerificationPhase::Failed);
+        let lasted = judge(&late, logged(dependents(&[TLS])), &spec(), minutes(15));
+        assert_eq!(lasted.phase, VerificationPhase::Inconclusive);
+        assert!(message(&lasted).ends_with(", but it stayed ready for 10 minutes after the change went live"), "{}", message(&lasted));
     }
 
     #[tokio::test]
@@ -2919,7 +2924,7 @@ mod tests {
         let fields = signals::changed_fields(SEARXNG, &searxng_pod(977, "searxng:1"), changed);
         let mut status = started(Baseline { survey, ready, unsteady, unread, ..recorded(fields) });
         for minute in 1..=30 {
-            if minute == 5 {
+            if minute == 3 {
                 cluster.put("Worker", vec![object("shop", "web", "False"), object("data", "api", "True"), object("data", "worker", "False")]);
             }
             let facts = observe(&ctx, &policy, &verification, None, &status, minutes(minute)).await;
@@ -2943,9 +2948,134 @@ mod tests {
             let cluster = operator_cluster();
             let verdict = operated(&cluster, &changed).await;
             assert_eq!((verdict.phase, since_minute(&verdict)), (VerificationPhase::Failed, 14), "{name}: {}", message(&verdict));
-            assert_eq!(message(&verdict), "after the change: dependents: Worker shop/web is no longer ready: Checked: the last check (since 2026-12-13T22:55:00Z)", "{name}");
-            assert_eq!(verdict.unready, BTreeMap::from([("Worker shop/web".to_string(), stamp(minutes(5)))]), "{name}");
-            assert!(["review", "rules", "list queues"].iter().all(|request| cluster.asked(request).is_empty()), "{name}");
+            assert_eq!(message(&verdict), "after the change: dependents: Worker shop/web is no longer ready: Checked: the last check (since 2026-12-13T22:53:00Z)", "{name}");
+            assert_eq!(verdict.unready, BTreeMap::from([("Worker shop/web".to_string(), stamp(minutes(3)))]), "{name}");
+            assert!(["review", "rules"].iter().all(|request| cluster.asked(request).is_empty()), "{name}");
+        }
+    }
+
+    fn reported_at(mut found: Value, status_minute: i64, edited: Option<i64>) -> Value {
+        let mut fields = vec![json!({"manager": "operator", "operation": "Update", "apiVersion": format!("{SHOP}/v1"), "subresource": "status", "time": stamp(minutes(status_minute))})];
+        fields.extend(edited.map(|minute| json!({"manager": "delivery", "operation": "Apply", "apiVersion": format!("{SHOP}/v1"), "time": stamp(minutes(minute))})));
+        found["metadata"]["managedFields"] = json!(fields);
+        found
+    }
+
+    fn worker(namespace: &str, name: &str, ready: &str, queue: Option<&str>) -> Value {
+        let mut found = object(namespace, name, ready);
+        if let Some(queue) = queue {
+            found["spec"] = json!({"queueRef": {"kind": "Queue", "name": queue, "namespace": "shop"}});
+        }
+        found
+    }
+
+    async fn soaked_with(cluster: &Cluster, until: i64, change: impl Fn(&Cluster, i64)) -> VerificationStatus {
+        let (mut ctx, policy, _root) = stage(Vec::new(), Some(PullState::Open)).await;
+        (ctx.client, ctx.started) = (cluster.client().await, DateTime::default());
+        let Baseline { survey, ready, unsteady, records_checks, unread, .. } = record(&ctx, &policy, &pending(), None, at(-300)).await;
+        cluster.state().fixed.extend(cluster_with(&hardened(), Some(PodState::running(NEW_POD, at(30))), Vec::new(), "started"));
+        let verification = Verification::new("searxng", VerificationSpec { merged_sha: "0748786".into(), ..pending().spec });
+        let fields = signals::changed_fields(SEARXNG, &searxng_pod(977, "searxng:1"), &hardened());
+        let mut status = started(Baseline { survey, ready, unsteady, records_checks, unread, ..recorded(fields) });
+        for minute in 1..=until {
+            change(cluster, minute);
+            status = polled_on(&ctx, &policy, &verification, status, minute).await;
+            if status.phase.finished() {
+                break;
+            }
+        }
+        status
+    }
+
+    async fn polled_on(ctx: &Context, policy: &RemediationPolicy, verification: &Verification, status: VerificationStatus, minute: i64) -> VerificationStatus {
+        let facts = observe(ctx, policy, verification, None, &status, minutes(minute)).await;
+        let judged = judge(&status, facts, &verification.spec, minutes(minute));
+        scheduled(Some(&status), judged, Some(POLL), minutes(minute)).unwrap_or(status)
+    }
+
+    #[tokio::test]
+    async fn objects_broken_through_something_else_are_not_blamed_on_the_change() {
+        let cases = [
+            ("another writer breaks the store only", Some((Some(4), "False")), "True"),
+            ("another writer breaks the store and its users stop working", Some((Some(4), "False")), "False"),
+            ("the server behind the store is down", Some((None, "False")), "False"),
+            ("the server behind the objects is down for ten minutes", None, "False"),
+        ];
+        for references in [false, true] {
+            for (name, store, state) in cases {
+                let cluster = operator_cluster();
+                let queue = references.then_some("store");
+                cluster.put("Queue", vec![reported_at(object("shop", "store", "True"), 5, None)]);
+                cluster.put("Worker", vec![reported_at(worker("media", "web", "True", queue), 5, None)]);
+                let verdict = soaked_with(&cluster, 60, |cluster, minute| {
+                    if minute == 5 {
+                        if let Some((edited, ready)) = store {
+                            cluster.put("Queue", vec![reported_at(object("shop", "store", ready), 5, edited)]);
+                        }
+                        cluster.put("Worker", vec![reported_at(worker("media", "web", state, queue), 5, None)]);
+                    }
+                    if minute == 15 {
+                        cluster.put("Queue", vec![reported_at(object("shop", "store", "True"), 5, None)]);
+                        cluster.put("Worker", vec![reported_at(worker("media", "web", "True", queue), 5, None)]);
+                    }
+                })
+                .await;
+                assert_eq!((verdict.phase, since_minute(&verdict)), (VerificationPhase::Inconclusive, 14), "{name} {references}: {}", message(&verdict));
+                assert!(message(&verdict).starts_with("dependents: "), "{name}: {}", message(&verdict));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_object_broken_right_after_the_new_pods_took_over_is_blamed_unless_its_store_was_edited() {
+        let cases = [
+            ("the store was edited", Some((Some(2), "False")), "False", VerificationPhase::Inconclusive),
+            ("the store broke without an edit", Some((None, "False")), "False", VerificationPhase::Failed),
+            ("only the users broke", None, "False", VerificationPhase::Failed),
+        ];
+        for references in [false, true] {
+            for (name, store, state, phase) in cases {
+                let cluster = operator_cluster();
+                let queue = references.then_some("store");
+                cluster.put("Queue", vec![object("shop", "store", "True")]);
+                cluster.put("Worker", vec![worker("media", "web", "True", queue)]);
+                let verdict = soaked_with(&cluster, 60, |cluster, minute| {
+                    if minute == 2 {
+                        if let Some((edited, ready)) = store {
+                            cluster.put("Queue", vec![reported_at(object("shop", "store", ready), 2, edited)]);
+                        }
+                        cluster.put("Worker", vec![worker("media", "web", state, queue)]);
+                    }
+                })
+                .await;
+                assert_eq!((verdict.phase, since_minute(&verdict)), (phase, 14), "{name} {references}: {}", message(&verdict));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_version_that_cannot_do_its_work_fails_with_few_and_many_objects() {
+        for count in [3, 300] {
+            let workers = |ready: &str, store: Option<&str>| (0..count).map(|index| worker("media", &format!("web-{index:03}"), ready, store)).collect::<Vec<Value>>();
+            for (name, store) in [("unreachable provider", Some("store")), ("crash on one kind", None)] {
+                let cluster = operator_cluster();
+                let queues = |ready: &str| if store.is_some() { vec![object("shop", "store", ready)] } else { vec![object("shop", "store", "True"), object("shop", "other", "True")] };
+                cluster.put("Queue", queues("True"));
+                cluster.put("Worker", workers("True", store));
+                let verdict = soaked_with(&cluster, 60, |cluster, minute| {
+                    if minute == 2 {
+                        cluster.put("Queue", queues("False").into_iter().map(|queue| reported_at(queue, 2, None)).collect());
+                        cluster.put("Worker", workers("False", store));
+                    }
+                })
+                .await;
+                assert_eq!((verdict.phase, since_minute(&verdict)), (VerificationPhase::Failed, 14), "{name} {count}: {}", message(&verdict));
+            }
+            let cluster = operator_cluster();
+            cluster.put("Worker", workers("True", Some("store")));
+            cluster.put("Queue", vec![object("shop", "store", "True")]);
+            let unwritten = soaked_with(&cluster, 60, |_, _| {}).await;
+            assert_eq!(unwritten.phase, VerificationPhase::Passed, "{count}: {}", message(&unwritten));
         }
     }
 
@@ -3047,17 +3177,17 @@ mod tests {
 
     #[test]
     fn an_object_with_another_possible_cause_never_fails_the_change_but_does_not_hide_one_without() {
-        let broken = |name: &str, doubt: Option<&str>| Broken { label: name.into(), message: format!("{name} is no longer ready"), doubt: doubt.map(String::from) };
-        let found = |items: Vec<Broken>| Facts { dependents: items, ..applied(vec![live()]) };
-        let doubted = || broken("Worker shop/api", Some("somebody changed it"));
+        let broken = |name: &str| Dependent { label: name.into(), ..Dependent::default() };
+        let found = |items: Vec<Dependent>| Facts { dependents: items, ..applied(vec![live()]) };
+        let doubted = || Dependent { changed: Some(("delivery".into(), at(30))), ..broken("Worker shop/api") };
         let alone = follow(watched(), |_| found(vec![doubted()]));
-        let reason = "dependents: Worker shop/api is no longer ready (since 2026-12-13T22:51:00Z), but somebody changed it";
+        let reason = "dependents: Worker shop/api is no longer ready (since 2026-12-13T22:51:00Z), but delivery changed it at 2026-12-13T22:50:30Z";
         assert_eq!((alone.phase, message(&alone), since_minute(&alone)), (VerificationPhase::Inconclusive, reason, 14));
-        let both = follow(watched(), |minute| found(if minute < 6 { vec![doubted()] } else { vec![doubted(), broken("Worker shop/web", None)] }));
-        let reason = "after the change: dependents: Worker shop/web is no longer ready, Worker shop/api is no longer ready (since 2026-12-13T22:56:00Z)";
+        let both = follow(watched(), |minute| found(if minute < 3 { vec![doubted()] } else { vec![doubted(), broken("Worker shop/web")] }));
+        let reason = "after the change: dependents: Worker shop/web is no longer ready, Worker shop/api is no longer ready (since 2026-12-13T22:53:00Z)";
         assert_eq!((both.phase, message(&both), since_minute(&both)), (VerificationPhase::Failed, reason, 14));
-        let healed = follow(watched(), |minute| found(if minute == 14 { vec![doubted(), broken("Worker shop/web", None)] } else { vec![doubted()] }));
-        assert_eq!((healed.phase, since_minute(&healed)), (VerificationPhase::Inconclusive, 15), "{}", message(&healed));
+        let healed = follow(watched(), |minute| found(if minute == 14 { vec![doubted(), broken("Worker shop/web")] } else { vec![doubted()] }));
+        assert_eq!((healed.phase, since_minute(&healed)), (VerificationPhase::Inconclusive, 14), "{}", message(&healed));
     }
 
     #[tokio::test]
