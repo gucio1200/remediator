@@ -120,6 +120,7 @@ async fn audit(args: &[String]) -> Result<()> {
     let option = |name: &str| args.iter().position(|arg| arg == name).and_then(|index| args.get(index + 1)).cloned();
     let root = PathBuf::from(option("--repo").context("--repo is required")?);
     let prefix = option("--prefix").unwrap_or_else(|| "k8s/".into());
+    let base_branch = option("--base-branch").unwrap_or_else(|| "main".into());
     let releases: Vec<&String> = args.windows(2).filter(|pair| pair[0] == "--release").map(|pair| &pair[1]).collect();
     if releases.is_empty() {
         bail!("--release NAMESPACE/NAME is required");
@@ -134,12 +135,12 @@ async fn audit(args: &[String]) -> Result<()> {
         Some(repository) => {
             let (owner, name) = repository.split_once('/').context("--github takes OWNER/NAME")?;
             let branch_prefix = option("--branch-prefix").unwrap_or_else(|| "remediation/".into());
-            let spec = api::RepositorySpec { provider: "github".into(), owner: owner.into(), name: name.into(), branch_prefix, ..api::RepositorySpec::default() };
+            let spec = api::RepositorySpec { provider: "github".into(), owner: owner.into(), name: name.into(), base_branch, branch_prefix, ..api::RepositorySpec::default() };
             let token = std::env::var("GITHUB_TOKEN").ok().filter(|token| !token.trim().is_empty()).map(|token| secrecy::SecretString::from(token.trim()));
             let forge = modules::forges::reading(&spec, token)?;
             (spec, Some(forge))
         }
-        None => (api::RepositorySpec::default(), None),
+        None => (api::RepositorySpec { base_branch, ..api::RepositorySpec::default() }, None),
     };
     for release in releases {
         let (namespace, name) = release.split_once('/').context("--release takes NAMESPACE/NAME")?;

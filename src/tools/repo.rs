@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
@@ -72,8 +72,10 @@ pub fn from_tarball(bytes: &[u8], prefix: &str) -> Result<Files> {
 }
 
 pub fn from_directory(root: &Path, prefix: &str) -> Result<Files> {
+    let start = root.join(prefix);
+    ensure!(start.is_dir(), "{} is not a directory: --prefix names the directory of the checkout that holds the manifests", start.display());
     let mut files = Files::new();
-    let mut pending = vec![root.join(prefix)];
+    let mut pending = vec![start];
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(&directory).with_context(|| format!("read {}", directory.display()))? {
             let entry = entry?;
@@ -319,5 +321,16 @@ mod tests {
         assert!(locate(&repo, &image).is_empty());
         let image = ImageRef::parse("ghcr.io/home-operations/prowlarr:3.1.0.5799").unwrap();
         assert_eq!(locate(&repo, &image).len(), 1);
+    }
+
+    #[test]
+    fn a_checkout_is_read_below_its_prefix() {
+        let checkout = tempfile::tempdir().expect("a directory for the checkout");
+        std::fs::create_dir_all(checkout.path().join("deploy/web")).expect("the manifest directory");
+        std::fs::write(checkout.path().join("deploy/web/values.yaml"), "replicas: 1\n").expect("a manifest");
+        let files = from_directory(checkout.path(), "deploy/").expect("the prefix exists");
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["deploy/web/values.yaml"]);
+        let error = from_directory(checkout.path(), "k8s/").expect_err("the default prefix is missing");
+        assert_eq!(format!("{error:#}"), format!("{}/k8s/ is not a directory: --prefix names the directory of the checkout that holds the manifests", checkout.path().display()));
     }
 }
