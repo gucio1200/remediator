@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use super::provenance::Owned;
-use super::{DEFAULT_CAPABILITIES, Node, SETUID_TOOLS, SYSTEM_PATHS, parse_documents, reaches_api, under};
+use super::{DEFAULT_CAPABILITIES, Node, SYSTEM_PATHS, parse_documents, setuid_tool, under};
 use crate::api::{AllowedKey, ChartRef, KeyScope, ValueChange};
 use crate::modules::platforms::release::{clip, dotted, pointer};
 use crate::modules::platforms::{Deployed, Patching, Place, Release};
@@ -245,7 +245,6 @@ pub struct Subject<'a> {
     pub files: &'a Files,
     pub deployed: &'a Deployed,
     pub evidence: &'a RuntimeEvidence,
-    pub api_addresses: Option<&'a [String]>,
     pub scope: Option<&'a str>,
     pub seccomp_default: bool,
     pub trial: bool,
@@ -516,7 +515,7 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
         }
         return Ok(audit);
     }
-    let mut plan = decide(&baseline, subject.evidence, subject.api_addresses, subject.seccomp_default, subject.trial);
+    let mut plan = decide(&baseline, subject.evidence, subject.seccomp_default, subject.trial);
     let ids = derive_ids(&baseline, subject.images).await;
     for workload in baseline.workloads.iter().filter(|workload| in_scope(&workload.key())) {
         for container in workload.containers() {
@@ -790,7 +789,7 @@ fn missing_id(ids: &BTreeMap<Slot, Ids>, slots: &BTreeSet<Slot>) -> String {
     "the containers it reaches have different ids".into()
 }
 
-fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, api: Option<&[String]>, seccomp_default: bool, tried: bool) -> Plan {
+fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, seccomp_default: bool, tried: bool) -> Plan {
     let mut plan = Plan::default();
     for workload in &rendered.workloads {
         let key = workload.key();
@@ -830,7 +829,7 @@ fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, api: Option<&[String]
         }
         if workload.automount(&rendered.accounts) {
             let slot = (key.clone(), None);
-            match token_verdict(workload, &seen, api) {
+            match token_verdict(workload, &seen) {
                 Ok(()) => {
                     plan.safe.entry(Check::ServiceAccountToken).or_default().insert(slot);
                 }
@@ -891,7 +890,7 @@ fn verdict(check: Check, who: &str, posture: &Posture, evidence: Option<&Contain
                 return Err(Refusal::because(format!("{who} adds SYS_ADMIN")));
             }
             let found = complete(who, evidence)?;
-            if let Some(tool) = setuid_tool(found) {
+            if let Some(tool) = setuid_tool(&found.execs) {
                 return Err(Refusal::because(format!("{who} runs {tool}, which needs to gain privileges")));
             }
             let non_root = posture.run_as_user.is_some_and(|user| user > 0) || posture.run_as_non_root == Some(true);
@@ -939,18 +938,17 @@ fn verdict(check: Check, who: &str, posture: &Posture, evidence: Option<&Contain
     }
 }
 
-fn token_verdict(workload: &Workload, containers: &[(String, Option<&ContainerEvidence>)], api: Option<&[String]>) -> Result<(), Refusal> {
+fn token_verdict(workload: &Workload, containers: &[(String, Option<&ContainerEvidence>)]) -> Result<(), Refusal> {
     let key = workload.key();
-    let Some(addresses) = api else {
-        return Err(Refusal::because("the Kubernetes API addresses could not be read".into()));
-    };
     for (name, evidence) in containers {
         let found = complete(&format!("{name} in {key}"), *evidence)?;
         if found.token {
             return Err(Refusal::because(format!("{name} in {key} reads its service account token")));
         }
-        if reaches_api(&found.egress, addresses) {
-            return Err(Refusal::because(format!("{name} in {key} talks to the Kubernetes API")));
+        match found.calls_api {
+            Some(false) => {}
+            Some(true) => return Err(Refusal::because(format!("{name} in {key} talks to the Kubernetes API"))),
+            None => return Err(Refusal::because("the Kubernetes API addresses could not be read".into())),
         }
     }
     Ok(())
@@ -1053,14 +1051,6 @@ fn leaf_container(leaf: &str) -> Option<&str> {
 
 fn inert(posture: &Posture) -> bool {
     posture.run_as_user.is_some_and(|user| user > 0) && posture.allow_privilege_escalation == Some(false) && !posture.privileged
-}
-
-fn setuid_tool(evidence: &ContainerEvidence) -> Option<&str> {
-    evidence.execs.iter().find_map(|exec| {
-        let program = exec.split_whitespace().next()?;
-        let name = program.rsplit('/').next()?;
-        SETUID_TOOLS.contains(&name).then_some(name)
-    })
 }
 
 fn on_volume(path: &str, mounts: &[String]) -> bool {
@@ -1967,7 +1957,7 @@ fn flatten_leaves(prefix: &str, value: Option<&Value>, leaves: &mut BTreeMap<Str
 mod tests {
     use super::*;
     use crate::api::RemediationOption;
-    use crate::modules::analysts::prompt;
+    use crate::modules::analysts::prompt::tests as prompt;
     use crate::modules::forges::{Merged, MergedFile};
     use crate::modules::platforms::flux;
 
@@ -2057,7 +2047,8 @@ mod tests {
     }
 
     fn profile() -> ContainerEvidence {
-        ContainerEvidence { complete: true, syscalls: ["read", "write", "openat", "epoll_wait"].into_iter().map(String::from).collect(), ..ContainerEvidence::default() }
+        let syscalls = ["read", "write", "openat", "epoll_wait"].into_iter().map(String::from).collect();
+        ContainerEvidence { complete: true, syscalls, calls_api: Some(false), ..ContainerEvidence::default() }
     }
 
     fn evidence(entries: Vec<(&str, &str, ContainerEvidence)>) -> RuntimeEvidence {
@@ -2128,12 +2119,10 @@ mod tests {
     }
 
     async fn examine(chart: &Fake, files: &Files, deployed: &Deployed, setup: Setup<'_>) -> Audit {
-        let addresses = vec!["api-address".to_string()];
         let subject = Subject {
             files,
             deployed,
             evidence: setup.evidence,
-            api_addresses: Some(&addresses),
             scope: None,
             seccomp_default: setup.seccomp_default,
             trial: true,
@@ -2630,7 +2619,7 @@ mod tests {
         let option = super::super::audit_options("cert-manager", &found).into_iter().find(|option| !option.requires_analyst).expect("a deterministic option");
         assert_eq!(option.id, "harden:corrected-ids");
         assert!(option.notes.contains(&"Sets webhook.containerSecurityContext.runAsGroup from 1000 to 65532, the id its evidence gives, as a correction of PR #5077".to_string()), "{:?}", option.notes);
-        let (title, body) = super::super::preview("cert-manager", &option).expect("the correction renders");
+        let (title, body) = super::super::preview("cert-manager", &option, &Default::default()).expect("the correction renders");
         assert_eq!(title, "Correct the run-as ids of cert-manager");
         assert!(body.starts_with("Issue:\n- PR #5077 set run-as ids for cert-manager that differ from the ids its evidence gives\n\nSolution:\n- Set `"), "{body}");
         assert!(body.ends_with("to `65532` as a correction of PR #5077"), "{body}");
@@ -2748,9 +2737,38 @@ mod tests {
         assert_eq!(common_id(&ids, &BTreeSet::new()), None);
     }
 
+    #[test]
+    fn privilege_escalation_stays_for_a_program_that_gains_privileges() {
+        let refused = |program: &str| {
+            let found = ContainerEvidence { execs: ["/bin/sh".to_string(), program.to_string()].into(), ..profile() };
+            verdict(Check::PrivilegeEscalation, "app", &Posture::default(), Some(&found)).err().map(|refusal| (refusal.waiting, refusal.reason))
+        };
+        assert_eq!(refused("/usr/bin/sudo"), Some((false, "app runs sudo, which needs to gain privileges".to_string())));
+        assert_eq!(refused("/usr/bin/sum"), None);
+    }
+
+    #[test]
+    fn the_token_goes_only_without_any_sign_of_api_use() {
+        let pod = json!({"containers": [{"name": "app"}, {"name": "sidecar"}]});
+        let workload = Workload::from_document(&json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web"}, "spec": {"template": {"spec": pod}}})).unwrap();
+        let cases = [
+            (Some(profile()), None),
+            (None, Some((true, "no runtime profile of sidecar in Deployment/web exists yet"))),
+            (Some(ContainerEvidence { complete: false, ..profile() }), Some((true, "the runtime profile of sidecar in Deployment/web is not complete yet"))),
+            (Some(ContainerEvidence { token: true, ..profile() }), Some((false, "sidecar in Deployment/web reads its service account token"))),
+            (Some(ContainerEvidence { calls_api: Some(true), ..profile() }), Some((false, "sidecar in Deployment/web talks to the Kubernetes API"))),
+            (Some(ContainerEvidence { calls_api: None, ..profile() }), Some((false, "the Kubernetes API addresses could not be read"))),
+        ];
+        let app = profile();
+        for (sidecar, expected) in cases {
+            let refused = token_verdict(&workload, &[("app".to_string(), Some(&app)), ("sidecar".to_string(), sidecar.as_ref())]).err();
+            assert_eq!(refused.as_ref().map(|refusal| (refusal.waiting, refusal.reason.as_str())), expected);
+        }
+    }
+
     #[tokio::test]
     async fn component_and_top_level_layouts_prefer_pod_keys() {
-        let backend = ContainerEvidence { egress: vec!["api-address:443".into()], ..profile() };
+        let backend = ContainerEvidence { calls_api: Some(true), ..profile() };
         let runtime = evidence(vec![("Deployment/loki-read", "loki", profile()), ("StatefulSet/loki-backend", "loki", backend), ("Deployment/loki-gateway", "nginx", profile())]);
         let found = run(&loki(), &release_file("loki", "    deploymentMode: SimpleScalable\n"), "loki", &runtime, Patching::Refused("patches are off".into())).await;
         let expected: BTreeSet<(String, String)> = ["spec.values.loki.podSecurityContext.seccompProfile.type", "spec.values.gateway.podSecurityContext.seccompProfile.type"]
@@ -2779,7 +2797,7 @@ mod tests {
             prompt::check_change(&proposed(key, RUNTIME_DEFAULT), &option).unwrap_or_else(|error| panic!("{key}: {error:#}"));
         }
 
-        let runtime = evidence(vec![("DaemonSet/promtail", "promtail", ContainerEvidence { egress: vec!["api-address:443".into()], ..profile() })]);
+        let runtime = evidence(vec![("DaemonSet/promtail", "promtail", ContainerEvidence { calls_api: Some(true), ..profile() })]);
         let found = run(&promtail(), &release_file("promtail", "    config:\n      clients: []\n"), "promtail", &runtime, Patching::Refused("patches are off".into())).await;
         let expected: BTreeSet<(String, String)> = [("spec.values.podSecurityContext.seccompProfile.type".to_string(), RUNTIME_DEFAULT.to_string())].into();
         assert_eq!(changes(&found), expected);
@@ -2845,7 +2863,7 @@ mod tests {
     async fn node_seccomp_default_leaves_seccomp_alone() {
         let runtime = evidence(vec![
             ("Deployment/loki-read", "loki", profile()),
-            ("StatefulSet/loki-backend", "loki", ContainerEvidence { egress: vec!["api-address:443".into()], ..profile() }),
+            ("StatefulSet/loki-backend", "loki", ContainerEvidence { calls_api: Some(true), ..profile() }),
             ("Deployment/loki-gateway", "nginx", profile()),
         ]);
         let files = release_file("loki", "    deploymentMode: SimpleScalable\n");
@@ -2891,7 +2909,7 @@ mod tests {
         let patch = document.pointer("/spec/postRenderers/0/kustomize/patches/0/patch").and_then(Value::as_str).expect("the patch is a string");
         assert!(serde_json::from_str::<Value>(patch).is_ok(), "{patch}");
         let option = super::super::audit_options("plain", &found).into_iter().find(|option| !option.requires_analyst).expect("a deterministic option");
-        let (title, body) = super::super::preview("plain", &option).expect("the proposal renders");
+        let (title, body) = super::super::preview("plain", &option, &Default::default()).expect("the proposal renders");
         assert_eq!(title, "Harden the Helm values of plain");
         assert!(body.contains("- Patch Deployment `plain` with a post-renderer that sets"), "{body}");
         assert!(!body.contains("postRenderers"), "{body}");

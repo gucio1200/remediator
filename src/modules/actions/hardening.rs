@@ -2,9 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, anyhow, ensure};
 use async_trait::async_trait;
-use k8s_openapi::api::core::v1::Service;
-use k8s_openapi::api::discovery::v1::EndpointSlice;
-use kube::api::{Api, ListParams};
 use serde_json::Value;
 use serde_saphyr::granit_parser::{Event, Parser};
 use tracing::info;
@@ -18,11 +15,12 @@ use crate::modules::analysts::prompt;
 use crate::modules::forges::Merged;
 use crate::modules::platforms::{self, Deployed, Release, release::charted};
 use crate::research::runtime;
-use crate::tools::posture::{Check, DEFAULT_CAPABILITIES};
+use crate::tools::posture::{Check, ContainerEvidence, DEFAULT_CAPABILITIES};
 use crate::tools::repo::Files;
+use crate::tools::sanitize::{self, Hosts};
 use crate::tools::trial::volumes::listed;
+use crate::tools::trial;
 use crate::tools::workload::{self, View};
-use crate::tools::{sanitize, trial};
 
 pub mod audit;
 pub mod ladder;
@@ -36,9 +34,33 @@ const PLACEHOLDER: &str = "YOUR_VALUE";
 const RUNTIME_DEFAULT: &str = "RuntimeDefault";
 const CONTAINER_LISTS: [&str; 3] = ["containers", "initContainers", "ephemeralContainers"];
 const SYSTEM_PATHS: [&str; 3] = ["/dev", "/proc", "/sys"];
-const SETUID_TOOLS: [&str; 6] = ["sudo", "su", "doas", "s6-overlay-suexec", "fusermount", "fusermount3"];
-const API_MARKERS: [&str; 5] = ["kubernetes.default", "default/kubernetes", "kube-apiserver", ":6443", "tcp-6443"];
-const API_ENTITIES: [&str; 2] = ["host", "remote-node"];
+const SETUID_TOOLS: [&str; 25] = [
+    "bbsuid",
+    "chage",
+    "chfn",
+    "chsh",
+    "dbus-daemon-launch-helper",
+    "doas",
+    "expiry",
+    "fusermount",
+    "fusermount3",
+    "gpasswd",
+    "ksu",
+    "newgidmap",
+    "newgrp",
+    "newuidmap",
+    "pam_extrausers_chkpwd",
+    "pam_timestamp_check",
+    "passwd",
+    "ping",
+    "pkexec",
+    "s6-overlay-suexec",
+    "su",
+    "sudo",
+    "unix2_chkpwd",
+    "unix_chkpwd",
+    "userhelper",
+];
 const EVIDENCE_LIMIT: usize = 30;
 const MAX_BULLETS: usize = 3;
 const NOTE_LIMIT: usize = 12;
@@ -79,9 +101,9 @@ impl ActionModule for Hardening {
         if needs_container_names(&controls) {
             live = workload::readable(&input.ctx.client, workload).await;
         }
-        let mut api_addresses = None;
-        if touches_service_account(&controls) {
-            api_addresses = api_server_addresses(&input.ctx.client).await.ok();
+        let mut containers = audit::RuntimeEvidence::new();
+        if needs_containers(&controls) {
+            containers = collect_evidence(&input.ctx.client, std::iter::once(workload)).await;
         }
         let facts = Facts {
             workload,
@@ -89,7 +111,7 @@ impl ActionModule for Hardening {
             files: &input.snapshot.files,
             evidence: input.evidence,
             live: live.as_ref(),
-            api_addresses: api_addresses.as_deref(),
+            containers: &containers,
         };
         Ok(plan(&controls, &facts))
     }
@@ -100,7 +122,8 @@ impl ActionModule for Hardening {
             (None, Some(workload)) => (workload.name.as_str(), helm_owner(input.locations).is_some()),
             (None, None) => return Err(anyhow!("the remediation has no workload target")),
         };
-        let strict = if release { release_rendered(name, option, decision)? } else { rendered(name, option, decision)? };
+        let hosts = input.ctx.hosts().await?;
+        let strict = if release { release_rendered(name, option, decision, &hosts)? } else { rendered(name, option, decision, &hosts)? };
         let describe = |changes: &[ValueChange]| if release { release_body(name, changes, &option.changes) } else { body(name, changes) };
         Ok(laddered(strict, &input.snapshot.files, describe))
     }
@@ -142,10 +165,9 @@ async fn audited(input: &Input<'_>, owner: &ObjectRef, workload: Option<&Workloa
         None => input.findings.iter().flat_map(|finding| finding.spec.workloads.iter().cloned()).collect(),
     };
     let evidence = collect_evidence(client, workloads.iter()).await;
-    let addresses = api_server_addresses(client).await.ok();
     let scope = workload.map(|workload| format!("{}/{}", workload.kind, workload.name));
     let (merged, unread) = merged_pulls(input, &deployed.release).await;
-    let mut found = audit_release(&deployed, files, &evidence, addresses.as_deref(), scope.as_deref(), mode(input), &merged).await?;
+    let mut found = audit_release(&deployed, files, &evidence, scope.as_deref(), mode(input), &merged).await?;
     if let Some(scope) = scope {
         ensure!(!found.workloads.is_empty(), "the chart renders no {scope}");
     }
@@ -175,10 +197,11 @@ async fn merged_pulls(input: &Input<'_>, release: &Release) -> (Vec<Merged>, Opt
 }
 
 pub async fn collect_evidence<'w>(client: &kube::Client, workloads: impl Iterator<Item = &'w WorkloadRef>) -> audit::RuntimeEvidence {
+    let api = runtime::ApiServer::read(client).await.ok();
     let mut evidence = audit::RuntimeEvidence::new();
     for workload in workloads {
         let reference = WorkloadRef { container: None, ..workload.clone() };
-        if let Ok(found) = runtime::container_evidence(client, &reference).await {
+        if let Ok(found) = runtime::container_evidence(client, &reference, api.as_ref()).await {
             evidence.entry(format!("{}/{}", reference.kind, reference.name)).or_default().extend(found);
         }
     }
@@ -195,7 +218,6 @@ pub async fn audit_release(
     deployed: &Deployed,
     files: &Files,
     evidence: &audit::RuntimeEvidence,
-    addresses: Option<&[String]>,
     scope: Option<&str>,
     mode: Mode,
     merged: &[Merged],
@@ -209,7 +231,6 @@ pub async fn audit_release(
         files,
         deployed,
         evidence,
-        api_addresses: addresses,
         scope,
         seccomp_default: mode.seccomp_default,
         trial: mode.trial,
@@ -295,12 +316,12 @@ pub fn audit_options(name: &str, found: &audit::Audit) -> Vec<RemediationOption>
     options
 }
 
-pub fn preview(name: &str, option: &RemediationOption) -> anyhow::Result<(String, String)> {
-    let rendered = release_rendered(name, option, None)?;
+pub fn preview(name: &str, option: &RemediationOption, hosts: &Hosts) -> anyhow::Result<(String, String)> {
+    let rendered = release_rendered(name, option, None, hosts)?;
     Ok((rendered.title, rendered.body))
 }
 
-fn release_rendered(name: &str, option: &RemediationOption, decision: Option<&Decision>) -> anyhow::Result<Rendered> {
+fn release_rendered(name: &str, option: &RemediationOption, decision: Option<&Decision>, hosts: &Hosts) -> anyhow::Result<Rendered> {
     let changes = if option.requires_analyst {
         decision.ok_or_else(|| anyhow!("option {} needs an analyst decision", option.id))?.changes.clone()
     } else {
@@ -311,7 +332,7 @@ fn release_rendered(name: &str, option: &RemediationOption, decision: Option<&De
         anyhow::bail!("the value for {} is a placeholder", change.key);
     }
     for change in &changes {
-        prompt::check_change(change, option)?;
+        prompt::check_change(change, option, hosts)?;
     }
     ensure!(sanitize::name(name), "the name {} cannot be published", prompt::clip(name, 80));
     let title = if changes.iter().all(|change| correction(change, &option.changes).is_some()) {
@@ -381,19 +402,7 @@ fn release_body(name: &str, changes: &[ValueChange], offered: &[ValueChange]) ->
     Ok(format!("Issue:\n{}\n\nSolution:\n{}", issues.join("\n"), bullets.join("\n")))
 }
 
-pub async fn api_server_addresses(client: &kube::Client) -> anyhow::Result<Vec<String>> {
-    let services: Api<Service> = Api::namespaced(client.clone(), "default");
-    let service = services.get("kubernetes").await.context("reading the kubernetes service")?;
-    let mut addresses: Vec<String> = service.spec.and_then(|spec| spec.cluster_ips).unwrap_or_default();
-    let slices: Api<EndpointSlice> = Api::namespaced(client.clone(), "default");
-    let params = ListParams::default().labels("kubernetes.io/service-name=kubernetes");
-    for slice in slices.list(&params).await.context("listing the kubernetes endpoints")? {
-        addresses.extend(slice.endpoints.into_iter().flatten().flat_map(|endpoint| endpoint.addresses));
-    }
-    Ok(addresses)
-}
-
-fn rendered(workload: &str, option: &RemediationOption, decision: Option<&Decision>) -> anyhow::Result<Rendered> {
+fn rendered(workload: &str, option: &RemediationOption, decision: Option<&Decision>, hosts: &Hosts) -> anyhow::Result<Rendered> {
     let changes = if option.requires_analyst {
         decision.ok_or_else(|| anyhow!("option {} needs an analyst decision", option.id))?.changes.clone()
     } else {
@@ -404,7 +413,7 @@ fn rendered(workload: &str, option: &RemediationOption, decision: Option<&Decisi
         anyhow::bail!("the value for {} is a placeholder", change.key);
     }
     for change in &changes {
-        prompt::check_change(change, option)?;
+        prompt::check_change(change, option, hosts)?;
     }
     ensure!(sanitize::name(workload), "the workload name {} cannot be published", prompt::clip(workload, 80));
     Ok(Rendered { title: format!("{WORKLOAD_TITLE}{workload}"), body: body(workload, &changes)?, changes, ..Rendered::default() })
@@ -447,7 +456,7 @@ struct Facts<'a> {
     files: &'a Files,
     evidence: &'a Evidence,
     live: Option<&'a Value>,
-    api_addresses: Option<&'a [String]>,
+    containers: &'a audit::RuntimeEvidence,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -487,8 +496,8 @@ fn needs_container_names(controls: &[Control]) -> bool {
     controls.iter().any(|entry| entry.control.container.is_none() && entry.fixes.iter().any(|fix| fix.container.is_some()))
 }
 
-fn touches_service_account(controls: &[Control]) -> bool {
-    controls.iter().flat_map(|entry| &entry.fixes).any(|fix| fix.setting == Setting::NoServiceAccountToken)
+fn needs_containers(controls: &[Control]) -> bool {
+    controls.iter().flat_map(|entry| &entry.fixes).any(|fix| matches!(fix.setting, Setting::NoServiceAccountToken | Setting::NoPrivilegeEscalation))
 }
 
 fn classify(fix: &FixPath) -> Option<Fix> {
@@ -625,7 +634,7 @@ fn plan(controls: &[Control], facts: &Facts) -> Vec<RemediationOption> {
         runtime: facts.evidence.runtime.as_ref().filter(|runtime| runtime.profile_complete),
         privileged: facts.evidence.workload.as_ref().is_some_and(|workload| workload.privileged),
         live: facts.live,
-        api_addresses: facts.api_addresses,
+        containers: facts.containers,
     };
     let reviews: Vec<Review> = controls.iter().map(|entry| reviewer.review(entry)).collect();
     options(&facts.workload.name, &reviews, reviewer.site.guidance())
@@ -783,7 +792,7 @@ struct Reviewer<'a> {
     runtime: Option<&'a RuntimeFacts>,
     privileged: bool,
     live: Option<&'a Value>,
-    api_addresses: Option<&'a [String]>,
+    containers: &'a audit::RuntimeEvidence,
 }
 
 impl Reviewer<'_> {
@@ -858,7 +867,8 @@ impl Reviewer<'_> {
         if self.capabilities(container, "add").iter().any(|capability| capability == "SYS_ADMIN") {
             return Outcome::Analyst(format!("{} adds SYS_ADMIN, which needs privilege escalation", container.name));
         }
-        if let Some(tool) = self.runtime.and_then(setuid_tool) {
+        let recorded = self.containers.values().filter_map(|found| found.get(&container.name)).flat_map(|found| &found.execs);
+        if let Some(tool) = setuid_tool(self.runtime.iter().flat_map(|runtime| &runtime.execs).chain(recorded)) {
             return Outcome::Analyst(format!("{} runs {tool}, which needs privilege escalation", container.name));
         }
         Outcome::Changes(vec![self.site.change(key, "false", reason)])
@@ -936,16 +946,19 @@ impl Reviewer<'_> {
             Some(true) => return Outcome::Analyst("automountServiceAccountToken is set to true".into()),
             None => {}
         }
-        let Some(runtime) = self.runtime.filter(|runtime| runtime.egress.len() < EVIDENCE_LIMIT) else {
-            return Outcome::Analyst("no complete list of runtime connections shows whether the workload calls the Kubernetes API".into());
-        };
-        let Some(addresses) = self.api_addresses else {
-            return Outcome::Analyst("the Kubernetes API addresses could not be read".into());
-        };
-        if reaches_api(&runtime.egress, addresses) {
-            return Outcome::Analyst("the workload talks to the Kubernetes API".into());
+        let containers: Vec<&ContainerEvidence> = self.containers.values().flat_map(BTreeMap::values).collect();
+        let any = |wanted: fn(&ContainerEvidence) -> bool| containers.iter().any(|found| wanted(found));
+        if containers.is_empty() || any(|found| !found.complete) {
+            Outcome::Analyst("no complete list of runtime connections shows whether the workload calls the Kubernetes API".into())
+        } else if any(|found| found.calls_api.is_none()) {
+            Outcome::Analyst("the Kubernetes API addresses could not be read".into())
+        } else if any(|found| found.calls_api == Some(true)) {
+            Outcome::Analyst("the workload talks to the Kubernetes API".into())
+        } else if any(|found| found.token) {
+            Outcome::Analyst("the workload reads its service account token".into())
+        } else {
+            Outcome::Changes(vec![self.site.change(key, "false", reason)])
         }
-        Outcome::Changes(vec![self.site.change(key, "false", reason)])
     }
 }
 
@@ -963,20 +976,11 @@ fn add_back(runtime: &RuntimeFacts, added: &[String], dropped: &[String]) -> Vec
     added.iter().cloned().chain(used).collect()
 }
 
-fn setuid_tool(runtime: &RuntimeFacts) -> Option<&str> {
-    runtime.execs.iter().find_map(|exec| {
+fn setuid_tool<'e>(execs: impl IntoIterator<Item = &'e String>) -> Option<&'e str> {
+    execs.into_iter().find_map(|exec| {
         let program = exec.split_whitespace().next()?;
         let name = program.rsplit('/').next()?;
         SETUID_TOOLS.contains(&name).then_some(name)
-    })
-}
-
-fn reaches_api(egress: &[String], addresses: &[String]) -> bool {
-    egress.iter().map(|entry| entry.to_ascii_lowercase()).any(|entry| {
-        let target = entry.split_whitespace().next().unwrap_or_default();
-        API_ENTITIES.contains(&target)
-            || API_MARKERS.iter().any(|marker| entry.contains(marker))
-            || addresses.iter().any(|address| !address.is_empty() && entry.contains(&address.to_ascii_lowercase()))
     })
 }
 
@@ -1202,6 +1206,10 @@ mod tests {
     use crate::api::{FindingSpec, ObjectRef, WorkloadFacts};
     use crate::tools::yamledit;
 
+    fn rendered(workload: &str, option: &RemediationOption, decision: Option<&Decision>) -> anyhow::Result<Rendered> {
+        super::rendered(workload, option, decision, &Hosts::default())
+    }
+
     const RELEASE_PATH: &str = "k8s/apps/default/web/app/helmrelease.yaml";
     const MANIFEST_PATH: &str = "k8s/apps/default/web/app/deployment.yaml";
     const WEB: &str = r#"---
@@ -1336,12 +1344,12 @@ spec:
         locations: Vec<Location>,
         evidence: Evidence,
         live: Option<Value>,
-        addresses: Option<Vec<String>>,
+        containers: audit::RuntimeEvidence,
     }
 
     impl Case {
         fn manifest(text: &str, evidence: Evidence) -> Case {
-            Case { files: Files::from([(MANIFEST_PATH.to_string(), text.to_string())]), locations: vec![manifest_location()], evidence, live: None, addresses: None }
+            Case { files: Files::from([(MANIFEST_PATH.to_string(), text.to_string())]), locations: vec![manifest_location()], evidence, live: None, containers: audit::RuntimeEvidence::new() }
         }
 
         fn options(&self, controls: Vec<FailedControl>) -> Vec<RemediationOption> {
@@ -1353,7 +1361,7 @@ spec:
                 files: &self.files,
                 evidence: &self.evidence,
                 live: self.live.as_ref(),
-                api_addresses: self.addresses.as_deref(),
+                containers: &self.containers,
             };
             plan(&relevant_controls(&findings), &facts)
         }
@@ -1586,24 +1594,67 @@ spec:
     }
 
     #[test]
-    fn service_account_token_follows_runtime_egress() {
-        let mut case = Case::manifest(MANIFEST, runtime(&[], &[], &["updates.example.com TCP-443", "pods app=db in database TCP-5432"]));
-        assert!(case.options(vec![token()])[0].requires_analyst);
-        case.addresses = Some(vec!["api-address".into()]);
-        let options = case.options(vec![token()]);
+    fn programs_that_gain_privileges_are_known_by_their_file_name() {
+        let cases = [
+            ("/usr/bin/sudo", Some("sudo")),
+            ("/bin/bbsuid", Some("bbsuid")),
+            ("/usr/sbin/unix_chkpwd", Some("unix_chkpwd")),
+            ("/usr/bin/newuidmap 15 0 1000 1", Some("newuidmap")),
+            ("passwd", Some("passwd")),
+            ("/bin/ping -c 1 192.0.2.1", Some("ping")),
+            ("/usr/bin/mount", None),
+            ("/usr/bin/umount", None),
+            ("/usr/bin/sum", None),
+            ("/opt/sudo/run", None),
+            ("", None),
+        ];
+        for (exec, expected) in cases {
+            assert_eq!(setuid_tool(&["/bin/sh".to_string(), exec.to_string()]), expected, "{exec:?}");
+        }
+    }
+
+    #[test]
+    fn privilege_escalation_stays_where_the_full_record_of_the_container_shows_such_a_program() {
+        let recorded = |container: &str, program: &str| {
+            let execs = (0..EVIDENCE_LIMIT).map(|index| format!("/usr/bin/a{index:02}")).chain([program.to_string()]).collect();
+            let found = BTreeMap::from([(container.to_string(), ContainerEvidence { execs, ..ContainerEvidence::default() })]);
+            Case { containers: audit::RuntimeEvidence::from([("Deployment/web".to_string(), found)]), ..Case::manifest(MANIFEST, Evidence::default()) }
+        };
+        let kept = recorded("web", "/usr/bin/su").options(vec![escalation("web", 0)]);
+        assert!(kept[0].requires_analyst && kept[0].notes.iter().any(|note| note.contains("web runs su, which needs privilege escalation")), "{:?}", kept[0].notes);
+        for harmless in [recorded("web", "/usr/bin/sum"), recorded("sidecar", "/usr/bin/su")] {
+            assert!(!harmless.options(vec![escalation("web", 0)])[0].requires_analyst);
+        }
+        let wanted = |fix| needs_containers(&relevant_controls(&findings(vec![fix])));
+        assert!(wanted(escalation("web", 0)) && wanted(token()) && !wanted(immutable("web", 0)));
+    }
+
+    #[test]
+    fn service_account_token_follows_the_recorded_api_use() {
+        let quiet = ContainerEvidence { complete: true, calls_api: Some(false), ..ContainerEvidence::default() };
+        let observed = |second: &ContainerEvidence| {
+            let containers = BTreeMap::from([("app".to_string(), quiet.clone()), ("sidecar".to_string(), second.clone())]);
+            audit::RuntimeEvidence::from([("Deployment/web".to_string(), containers)])
+        };
+        let cases = [
+            (audit::RuntimeEvidence::new(), "no complete list of runtime connections shows whether the workload calls the Kubernetes API"),
+            (observed(&ContainerEvidence { complete: false, ..quiet.clone() }), "no complete list of runtime connections shows whether the workload calls the Kubernetes API"),
+            (observed(&ContainerEvidence { calls_api: None, ..quiet.clone() }), "the Kubernetes API addresses could not be read"),
+            (observed(&ContainerEvidence { calls_api: Some(true), token: true, ..quiet.clone() }), "the workload talks to the Kubernetes API"),
+            (observed(&ContainerEvidence { token: true, ..quiet.clone() }), "the workload reads its service account token"),
+        ];
+        for (containers, concern) in cases {
+            let case = Case { containers, ..Case::manifest(MANIFEST, Evidence::default()) };
+            let options = case.options(vec![token()]);
+            assert!(options[0].requires_analyst && options[0].notes.iter().any(|note| note.contains(concern)), "{concern}: {:?}", options[0].notes);
+        }
+        let options = Case { containers: observed(&quiet), ..Case::manifest(MANIFEST, Evidence::default()) }.options(vec![token()]);
         assert!(!options[0].requires_analyst);
         assert_eq!(options[0].changes[0].key, "spec.template.spec.automountServiceAccountToken");
         assert_eq!(options[0].changes[0].value, "false");
         assert_eq!(options[0].changes[0].document.as_deref(), Some("Deployment/web"));
-        for egress in ["service default/kubernetes TCP-443", "kubernetes.default.svc TCP-443", "api-address TCP-443", "host"] {
-            let mut case = Case::manifest(MANIFEST, runtime(&[], &[], &[egress]));
-            case.addresses = Some(vec!["api-address".into()]);
-            assert!(case.options(vec![token()])[0].requires_analyst, "{egress}");
-        }
         let explicit = MANIFEST.replacen("    spec:\n", "    spec:\n      automountServiceAccountToken: true\n", 1);
-        let mut case = Case::manifest(&explicit, runtime(&[], &[], &[]));
-        case.addresses = Some(Vec::new());
-        assert!(case.options(vec![token()])[0].requires_analyst);
+        assert!(Case { containers: observed(&quiet), ..Case::manifest(&explicit, Evidence::default()) }.options(vec![token()])[0].requires_analyst);
     }
 
     #[test]
@@ -1635,7 +1686,7 @@ spec:
                 files: &Files::from([(MANIFEST_PATH.to_string(), text)]),
                 evidence: &Evidence::default(),
                 live: None,
-                api_addresses: None,
+                containers: &audit::RuntimeEvidence::new(),
             };
             let options = plan(&relevant_controls(&findings), &facts);
             let changes: Vec<_> = options.iter().map(values).collect();
@@ -1703,7 +1754,7 @@ spec:
             text,
             "Issue:\n- web has security context settings to update\n\nSolution:\n- Set `allowPrivilegeEscalation` to `false` and set `readOnlyRootFilesystem` to `true`\n- Add `NET_RAW` to `capabilities.drop` and set `runAsUser` to `568`\n- Set `automountServiceAccountToken` to `false`"
         );
-        assert!(sanitize::public_text(&text).is_empty(), "{:?}", sanitize::public_text(&text));
+        assert_eq!(sanitize::public_text(&text, &Hosts::default()), Vec::<String>::new());
         assert!(body("web", &[change(&container_key("app", "runAsUser"), "1`2")]).is_err());
     }
 
@@ -1732,10 +1783,10 @@ spec:
             "Issue:\n- cert-manager leaves pod and container settings unset that its chart can tighten\n\nSolution:\n- Set `containerSecurityContext.runAsGroup` to `65532`\n- Set `webhook.containerSecurityContext.runAsGroup` to `1000`"
         );
         let option = RemediationOption { id: "harden:corrected-ids".into(), action: ActionKind::Hardening, changes: vec![webhook.clone(), cainjector.clone()], ..RemediationOption::default() };
-        let (title, _) = preview("cert-manager", &option).unwrap();
+        let (title, _) = preview("cert-manager", &option, &Hosts::default()).unwrap();
         assert_eq!(title, "Correct the run-as ids of cert-manager");
         let option = RemediationOption { changes: offered, ..option };
-        let (title, _) = preview("cert-manager", &option).unwrap();
+        let (title, _) = preview("cert-manager", &option, &Hosts::default()).unwrap();
         assert_eq!(title, "Harden the Helm values of cert-manager");
         assert_eq!(option_ids([Check::ReadOnlyRoot], true), "read-only-root+corrected-ids");
         assert_eq!(option_ids([], true), "corrected-ids");
@@ -1766,15 +1817,5 @@ spec:
         assert!(parse_documents("a: [unclosed").is_err());
         let expected = vec![Segment::Key("a".into()), Segment::Index(0), Segment::Key("b".into()), Segment::Match("name".into(), "x".into()), Segment::Append];
         assert_eq!(segments("a[0].b[name=x][+]"), expected);
-    }
-
-    #[test]
-    fn api_traffic_is_recognised() {
-        let addresses = vec!["api-address".to_string()];
-        assert!(reaches_api(&["service default/kubernetes TCP-443".into()], &[]));
-        assert!(reaches_api(&["kubernetes.default.svc.cluster.local TCP-443".into()], &[]));
-        assert!(reaches_api(&["api-address TCP-443".into()], &addresses));
-        assert!(reaches_api(&["remote-node TCP-6443".into()], &[]));
-        assert!(!reaches_api(&["updates.example.com TCP-443".into(), "service downloads/qbittorrent TCP-8080".into()], &addresses));
     }
 }

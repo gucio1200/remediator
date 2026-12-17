@@ -617,7 +617,7 @@ mod tests {
             let status = trial.status.clone().unwrap();
             assert_eq!(status.phase, phase, "{control} {candidate}: {:?}", status.reason);
             assert_eq!([status.control, status.candidate].map(|pod| pod.unwrap().ports[0].opened), [control, candidate]);
-            assert_eq!(notes(&[result_of(&trial)], "strict"), expected.into_iter().collect::<Vec<_>>());
+            assert_eq!(notes(&[result_of(&trial)], "strict", &Default::default()), expected.into_iter().collect::<Vec<_>>());
             assert_eq!(case.left(), source());
         }
     }

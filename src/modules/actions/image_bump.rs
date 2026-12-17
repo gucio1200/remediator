@@ -12,7 +12,7 @@ use crate::tools::image::ImageRef;
 use crate::tools::plan::{self, Scanned};
 use crate::tools::registry::Registry;
 use crate::tools::repo::{self, Files, Form, Occurrence};
-use crate::tools::sanitize;
+use crate::tools::sanitize::{self, Hosts};
 
 static KEY_VALUE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^\s*(?:-\s+)?(?:registry|repository|tag|digest):\s*(?P<quote>["']?)(?P<value>[^"'\s#]+)"#).unwrap());
@@ -48,7 +48,8 @@ impl ActionModule for ImageBump {
         }
         let replacements = replacements(&input.snapshot.files, &occurrences, &base, &target)?;
         let current = Current::new(base, patched_prefix(input.policy));
-        let (title, body) = bump_text(&current, &target, &input.evidence.releases)?;
+        let hosts = input.ctx.hosts().await?;
+        let (title, body) = bump_text(&current, &target, &input.evidence.releases, &hosts)?;
         Ok(Rendered { title, body, replacements, ..Rendered::default() })
     }
 }
@@ -82,7 +83,7 @@ pub(super) fn notes(current: &Current, candidate: &Scanned) -> Vec<String> {
     notes
 }
 
-fn bump_text(current: &Current, target: &ImageRef, releases: &[ReleaseNote]) -> Result<(String, String)> {
+fn bump_text(current: &Current, target: &ImageRef, releases: &[ReleaseNote], hosts: &Hosts) -> Result<(String, String)> {
     let old = current.image.tag.as_deref().unwrap_or_default();
     let new = target.tag.as_deref().unwrap_or_default();
     let short = target.short();
@@ -96,7 +97,7 @@ fn bump_text(current: &Current, target: &ImageRef, releases: &[ReleaseNote]) -> 
         (format!("Update {short} to {new}"), format!("Issue:\n- {} is out of date\n\nSolution:\n- Update {name}{} to {new}", tagged(&short, old), from(old)))
     };
     if current.upstream.tag.as_deref() != Some(new)
-        && let Some(url) = release_notes(releases, new)
+        && let Some(url) = release_notes(releases, new, hosts)
     {
         body.push_str(&format!("\n- Release notes: {url}"));
     }
@@ -121,7 +122,7 @@ pub(super) fn from(tag: &str) -> String {
     if tag.is_empty() { String::new() } else { format!(" from {tag}") }
 }
 
-pub(super) fn release_notes<'a>(releases: &'a [ReleaseNote], tag: &str) -> Option<&'a str> {
+pub(super) fn release_notes<'a>(releases: &'a [ReleaseNote], tag: &str, hosts: &Hosts) -> Option<&'a str> {
     let version = version_part(tag);
     releases
         .iter()
@@ -130,7 +131,7 @@ pub(super) fn release_notes<'a>(releases: &'a [ReleaseNote], tag: &str) -> Optio
             !released.is_empty() && version.strip_prefix(released).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '+', '_']))
         })
         .map(|note| note.url.as_str())
-        .filter(|url| sanitize::url(url) && !ADVISORY.is_match(url) && sanitize::public_text(url).is_empty())
+        .filter(|url| sanitize::url(url) && !ADVISORY.is_match(url) && sanitize::public_text(url, hosts).is_empty())
 }
 
 fn version_part(tag: &str) -> &str {
@@ -429,6 +430,14 @@ pub(super) mod tests {
     static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(cve-|ghsa-|\b(critical|high|medium|low|severity|vulnerabilit\w*|exploit\w*)\b|\d+\s+(serious|findings?|issues?|fix(es|able)?)\b)").unwrap()
     });
+
+    fn bump_text(current: &Current, target: &ImageRef, releases: &[ReleaseNote]) -> Result<(String, String)> {
+        super::bump_text(current, target, releases, &Hosts::default())
+    }
+
+    fn release_notes<'a>(releases: &'a [ReleaseNote], tag: &str) -> Option<&'a str> {
+        super::release_notes(releases, tag, &Hosts::default())
+    }
 
     pub fn assert_public(text: &str) {
         assert!(!PRIVATE.is_match(text), "pull request text leaks scan details: {text}");
@@ -730,6 +739,8 @@ pub(super) mod tests {
         assert_eq!(release_notes(&releases, "1.2"), Some("https://example.org/release-1.2"));
         assert_eq!(release_notes(&releases, "1.2.3"), None);
         assert_eq!(release_notes(&releases, "1.27.30"), None);
+        let hosts: Hosts = ["example.org"].into_iter().collect();
+        assert_eq!(super::release_notes(&releases, "2.0.0", &hosts), None);
         let unsafe_notes = vec![
             ReleaseNote { tag: "v3.0.0".into(), url: "https://example.org/v3.0.0?ref=@octocat".into(), ..ReleaseNote::default() },
             ReleaseNote { tag: "v3.1.0".into(), url: "https://git.home/app/v3.1.0".into(), ..ReleaseNote::default() },

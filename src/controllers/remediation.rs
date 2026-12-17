@@ -854,6 +854,7 @@ impl<'a> Orchestrator<'a> {
             self.settle(policy, Phase::Failed, format!("No module handles {:?}", option.action));
             return Ok(());
         };
+        self.ctx.ready_to_publish().await?;
         let mut withdrawn = None;
         if let Some(number) = self.status.pull_request.filter(|_| self.status.refreshing) {
             let state = self.ctx.forge(policy).await?.pull_request(number).await?.state;
@@ -1169,6 +1170,7 @@ impl<'a> Orchestrator<'a> {
             Choice::Analyst(decision, _) => Some(*decision),
             Choice::Fallback(_) => None,
         };
+        self.ctx.ready_to_publish().await?;
         let snapshot = self.ctx.snapshot(policy).await?;
         let status = research.status.clone().unwrap_or_default();
         let input = Input {
@@ -1520,7 +1522,7 @@ mod tests {
     use super::*;
     use crate::api::AllowedKey;
     use crate::context::Settings;
-    use crate::context::tests::{context, with_forge};
+    use crate::context::tests::{context, with_forge, with_hosts};
     use crate::controllers::proposal::{self, Gate, tests::submit};
     use crate::flow::tests::{captured, named};
     use crate::modules::forges::{Checks, Closed, Draft, Forge, MergedFile, PullRequestState};
@@ -2007,6 +2009,7 @@ mod tests {
             let settings = Settings { build: self.build.clone(), kustomize: self.kustomize.clone(), ..base.settings.clone() };
             let ctx = Context::new(serve(self.cluster.clone()).await, settings, base.metrics.clone());
             with_forge(&ctx, policy, forge).await;
+            with_hosts(&ctx, Some(Default::default())).await;
             (ctx, root)
         }
 
@@ -2789,6 +2792,63 @@ mod tests {
         assert_eq!(drafts[0].body, "Issue:\n- sonarr has security context settings to update\n\nSolution:\n- Set `allowPrivilegeEscalation` to `false`");
         let (remediation, _) = case.reconcile(&nodes).await;
         assert_eq!((remediation.phase, remediation.pull_request), (Some(Phase::Proposed), Some(7)));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_published_before_the_hostnames_of_the_cluster_are_known() {
+        let mut case = Case::hardening();
+        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+        case.settle(Phase::DryRun, "Would open: Set the security context of web");
+        case.propose(true, 1, ProposalStatus { phase: ProposalPhase::DryRun, ..ProposalStatus::default() });
+        let allowed = policy(false, |_| {});
+        let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
+        let (ctx, _root) = case.connect(&allowed, forge.clone()).await;
+        with_hosts(&ctx, None).await;
+        let before = case.remediation();
+        let error = Orchestrator::new(&ctx, &before).step().await.unwrap_err();
+        assert!(format!("{error:#}").starts_with("nothing can be published before the hostnames of the cluster are known: list Services"), "{error:#}");
+        assert!(case.proposal().spec.dry_run && case.remediation().status == before.status);
+
+        with_hosts(&ctx, Some(Default::default())).await;
+        case.step(&ctx).await;
+        assert!(!case.proposal().spec.dry_run);
+        with_hosts(&ctx, None).await;
+        proposal::step(&ctx, &case.proposal()).await.unwrap();
+        let held = case.proposal().status.unwrap_or_default();
+        assert_eq!(held.phase, ProposalPhase::Pending);
+        assert!(held.message.as_deref().is_some_and(|message| message.starts_with("Retrying in 5 minutes: nothing can be published before the hostnames of the cluster are known")), "{held:?}");
+        assert!(forge.proposed.lock().unwrap().is_empty());
+
+        with_hosts(&ctx, Some(["web.shop"].into_iter().collect())).await;
+        case.report(ProposalStatus { retry_at: None, ..held });
+        proposal::step(&ctx, &case.proposal()).await.unwrap();
+        assert_eq!(case.proposal().status.unwrap_or_default().phase, ProposalPhase::Draft);
+        assert_eq!(forge.proposed.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_milder_change_is_written_before_the_hostnames_of_the_cluster_are_known() {
+        use crate::api::{DEFAULT_CANDIDATE, TrialPhase, TrialResult};
+        let mut case = Case::hardening();
+        case.files = [(SONARR.to_string(), UNHARDENED.to_string())].into();
+        case.analysed(Decision { changes: vec![change("capabilities.drop", "[ALL]"), change("allowPrivilegeEscalation", "false")], ..case.decision.clone() });
+        case.settle(Phase::Proposed, "PR #7 waits for checks");
+        let failed = TrialResult { candidate: DEFAULT_CANDIDATE.into(), phase: TrialPhase::Failed, reason: Some("the candidate never became ready".into()), ..TrialResult::default() };
+        case.propose(false, 2, ProposalStatus { phase: ProposalPhase::Open, pull_request: Some(opened()), trials: vec![failed], ..ProposalStatus::default() });
+        let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
+        let (ctx, _root) = case.connect(&policy(false, |_| {}), forge).await;
+        with_hosts(&ctx, None).await;
+        let remediation = case.remediation();
+        let error = Orchestrator::new(&ctx, &remediation).step().await.unwrap_err();
+        assert!(format!("{error:#}").starts_with("nothing can be published before the hostnames of the cluster are known: list Services"), "{error:#}");
+        let kept = case.proposal();
+        assert!(kept.metadata.generation == Some(2) && kept.spec.candidate.is_empty() && kept.spec.failed_candidates.is_empty(), "{kept:?}");
+
+        with_hosts(&ctx, Some(Default::default())).await;
+        case.step(&ctx).await;
+        let milder = case.proposal().spec;
+        assert!(!milder.candidate.is_empty() && !milder.fallbacks.is_empty(), "{milder:?}");
+        assert_eq!(milder.failed_candidates, [DEFAULT_CANDIDATE]);
     }
 
     #[tokio::test]

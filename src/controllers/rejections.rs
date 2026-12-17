@@ -10,6 +10,7 @@ use tracing::warn;
 use super::{proposal, remediation};
 use crate::api::{RejectedChange, Rejection, Remediation, RemediationStatus, Transition};
 use crate::context::Context;
+use crate::modules::actions::network_policy::policies;
 use crate::modules::forges::{Forge, MergedFile, Refused};
 use crate::modules::platforms::release;
 use crate::tools::repo::Files;
@@ -17,7 +18,6 @@ use crate::tools::repo::Files;
 const VALUE_LIMIT: usize = 200;
 const WITHDRAWALS: [&str; 6] = [proposal::WITHDRAWN, proposal::INVALID, proposal::UNNEEDED, proposal::APPLIED, proposal::DROPPED, remediation::REFRESHED];
 const CLOSED: (&str, &str) = (" was closed, option ", " will not be proposed again");
-const NETWORK_POLICIES: [&str; 2] = ["NetworkPolicy/", "CiliumNetworkPolicy/"];
 const DIGEST: &str = "sha256:";
 
 type Place = (Option<String>, String);
@@ -107,7 +107,7 @@ fn made(option: &str, changes: &[RejectedChange]) -> bool {
     let mut values = changes.iter().flat_map(|change| &change.values);
     match kind {
         _ if changes.is_empty() => true,
-        "netpol" => documents.any(|document| NETWORK_POLICIES.iter().any(|kind| document.starts_with(kind))),
+        "netpol" => documents.any(|document| document.split_once('/').is_some_and(|(kind, _)| policies::known(kind))),
         "bump" | "patch" | "override" | "chart" => values.any(|value| value.contains(version) || value.contains(DIGEST)),
         _ => true,
     }

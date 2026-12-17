@@ -1,7 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::iter::once;
+use std::net::IpAddr;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use futures::{AsyncRead, AsyncReadExt};
+use k8s_openapi::api::core::v1::Service;
+use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::api::{Api, ApiResource, DynamicObject, GetParams, GroupVersionKind, ListParams};
 use serde::Deserialize;
 
@@ -20,6 +24,11 @@ const WRITE_FLAGS: [&str; 5] = ["O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_A
 const NAMESPACE_NAME_LABEL: &str = "kubernetes.io/metadata.name";
 const MAX_PROFILE_BYTES: usize = 5 << 20;
 const TOKEN_PATHS: [&str; 2] = ["/var/run/secrets/kubernetes.io/serviceaccount", "/run/secrets/kubernetes.io/serviceaccount"];
+const API_NAMESPACE: &str = "default";
+const API_SERVICE: &str = "kubernetes";
+const API_NAMES: [&str; 2] = ["kubernetes.default", "kube-apiserver"];
+const API_PORT: i32 = 6443;
+const ANY_LABEL: [&str; 2] = ["*", "\u{22EF}"];
 
 pub struct Profile {
     complete: bool,
@@ -70,6 +79,7 @@ struct Neighbor {
     ip_addresses: Option<Vec<String>>,
     service_ref_namespace: String,
     service_ref_name: String,
+    service_selector: Option<Selector>,
     entity: String,
 }
 
@@ -85,6 +95,39 @@ struct Port {
     name: String,
     protocol: String,
     port: Option<i32>,
+}
+
+pub struct ApiServer {
+    addresses: Vec<IpAddr>,
+    labels: BTreeMap<String, String>,
+}
+
+impl ApiServer {
+    pub async fn read(client: &kube::Client) -> Result<ApiServer> {
+        let services = Api::<Service>::namespaced(client.clone(), API_NAMESPACE);
+        let service = services.get(API_SERVICE).await.with_context(|| format!("read the Service {API_NAMESPACE}/{API_SERVICE}"))?;
+        let slices = Api::<EndpointSlice>::namespaced(client.clone(), API_NAMESPACE);
+        let params = ListParams::default().labels(&format!("kubernetes.io/service-name={API_SERVICE}"));
+        let slices = slices.list(&params).await.with_context(|| format!("list the endpoints of {API_NAMESPACE}/{API_SERVICE}"))?;
+        let endpoints = slices.into_iter().flat_map(|slice| slice.endpoints.into_iter().flatten()).flat_map(|endpoint| endpoint.addresses);
+        let own = service.spec.and_then(|spec| spec.cluster_ips).unwrap_or_default();
+        let addresses: Vec<IpAddr> = own.into_iter().chain(endpoints).filter_map(|address| address.parse().ok()).collect();
+        ensure!(!addresses.is_empty(), "the Service {API_NAMESPACE}/{API_SERVICE} has no address");
+        Ok(ApiServer { addresses, labels: service.metadata.labels.unwrap_or_default() })
+    }
+
+    fn reached_by(&self, neighbor: &Neighbor) -> bool {
+        let [pods, namespaces, services] = [&neighbor.pod_selector, &neighbor.namespace_selector, &neighbor.service_selector].map(|selector| labels(selector.as_ref()));
+        let texts = [pods, namespaces, services].into_iter().flatten().flatten().flat_map(|(key, value)| [key, value]);
+        let mut names = dns_names(neighbor).chain(once(&neighbor.service_ref_name)).chain(texts);
+        let own = |wanted: &BTreeMap<String, String>| wanted.iter().all(|(key, value)| self.labels.get(key) == Some(value));
+        !neighbor.entity.is_empty()
+            || (neighbor.service_ref_namespace == API_NAMESPACE && neighbor.service_ref_name == API_SERVICE)
+            || names.any(|name| names_api(name))
+            || neighbor.ports.iter().flatten().any(|port| number(port) == Some(API_PORT))
+            || [pods, services].into_iter().flatten().any(own)
+            || addresses(neighbor).any(|block| self.addresses.iter().any(|address| holds(block, *address)))
+    }
 }
 
 fn container_profiles() -> ApiResource {
@@ -111,11 +154,11 @@ pub async fn profiles_with(client: &kube::Client, workload: &WorkloadRef, contai
     Ok(found)
 }
 
-pub async fn container_evidence(client: &kube::Client, workload: &WorkloadRef) -> Result<BTreeMap<String, ContainerEvidence>> {
-    Ok(evidence(&profiles_with(client, workload, None).await?))
+pub async fn container_evidence(client: &kube::Client, workload: &WorkloadRef, api: Option<&ApiServer>) -> Result<BTreeMap<String, ContainerEvidence>> {
+    Ok(evidence(&profiles_with(client, workload, None).await?, api))
 }
 
-pub fn evidence(profiles: &[Profile]) -> BTreeMap<String, ContainerEvidence> {
+pub fn evidence(profiles: &[Profile], api: Option<&ApiServer>) -> BTreeMap<String, ContainerEvidence> {
     profiles
         .iter()
         .filter(|profile| !profile.container.is_empty())
@@ -128,7 +171,7 @@ pub fn evidence(profiles: &[Profile]) -> BTreeMap<String, ContainerEvidence> {
                 execs: spec.execs.iter().flatten().map(|exec| exec.path.clone()).filter(|path| !path.is_empty()).collect(),
                 writes: opens().filter(|open| writes(open)).map(|open| open.path.clone()).collect(),
                 syscalls: spec.syscalls.iter().flatten().cloned().collect(),
-                egress: spec.egress.iter().flatten().map(peer).collect(),
+                calls_api: api.map(|api| spec.egress.iter().flatten().any(|neighbor| api.reached_by(neighbor))),
                 token: opens().any(|open| TOKEN_PATHS.iter().any(|token| open.path.starts_with(token))),
             };
             (profile.container.clone(), found)
@@ -221,9 +264,48 @@ fn library(path: &str) -> Option<String> {
     (file.ends_with(".so") || file.contains(".so.")).then(|| file.to_string())
 }
 
+fn labels(selector: Option<&Selector>) -> Option<&BTreeMap<String, String>> {
+    selector?.match_labels.as_ref().filter(|labels| !labels.is_empty())
+}
+
+fn names_api(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let mut labels = name.split('.');
+    let mut next = |wanted: &str| labels.next().is_some_and(|label| label == wanted || ANY_LABEL.contains(&label));
+    API_NAMES.iter().any(|known| name.contains(known)) || (next(API_SERVICE) && next(API_NAMESPACE))
+}
+
+fn dns_names(neighbor: &Neighbor) -> impl Iterator<Item = &String> {
+    neighbor.dns_names.iter().flatten().chain(once(&neighbor.dns))
+}
+
+fn addresses(neighbor: &Neighbor) -> impl Iterator<Item = &String> {
+    neighbor.ip_addresses.iter().flatten().chain(once(&neighbor.ip_address)).filter(|address| !address.is_empty())
+}
+
+fn number(port: &Port) -> Option<i32> {
+    port.port.or_else(|| port.name.rsplit('-').next()?.parse().ok())
+}
+
+fn holds(block: &str, address: IpAddr) -> bool {
+    let (start, length) = block.split_once('/').unwrap_or((block, ""));
+    let Ok(start) = start.parse() else {
+        return true;
+    };
+    let ((start, width), (address, family)) = (aligned(start), aligned(address));
+    let length = if length.is_empty() { Some(width) } else { length.parse().ok().filter(|length| *length <= width) };
+    width == family && length.is_none_or(|length| (start ^ address).checked_shr(u128::BITS - length).unwrap_or_default() == 0)
+}
+
+fn aligned(address: IpAddr) -> (u128, u32) {
+    match address.to_canonical() {
+        IpAddr::V4(address) => (u128::from(u32::from(address)) << 96, 32),
+        IpAddr::V6(address) => (u128::from(address), 128),
+    }
+}
+
 fn selector(selector: Option<&Selector>) -> Option<String> {
-    let labels = selector.and_then(|selector| selector.match_labels.as_ref()).filter(|labels| !labels.is_empty())?;
-    let parts: Vec<String> = labels
+    let parts: Vec<String> = labels(selector)?
         .iter()
         .map(|(key, value)| if key == NAMESPACE_NAME_LABEL { value.clone() } else { format!("{key}={value}") })
         .collect();
@@ -231,8 +313,7 @@ fn selector(selector: Option<&Selector>) -> Option<String> {
 }
 
 fn peer_target(neighbor: &Neighbor) -> String {
-    let names = neighbor.dns_names.iter().flatten().chain(std::iter::once(&neighbor.dns));
-    if let Some(name) = names.map(|name| name.trim_end_matches('.')).find(|name| !name.is_empty()) {
+    if let Some(name) = dns_names(neighbor).map(|name| name.trim_end_matches('.')).find(|name| !name.is_empty()) {
         return name.to_string();
     }
     if !neighbor.service_ref_name.is_empty() {
@@ -247,8 +328,7 @@ fn peer_target(neighbor: &Neighbor) -> String {
     if !neighbor.entity.is_empty() {
         return neighbor.entity.clone();
     }
-    let addresses = neighbor.ip_addresses.iter().flatten().chain(std::iter::once(&neighbor.ip_address));
-    addresses.map(String::as_str).find(|address| !address.is_empty()).unwrap_or(&neighbor.identifier).to_string()
+    addresses(neighbor).next().unwrap_or(&neighbor.identifier).to_string()
 }
 
 fn peer(neighbor: &Neighbor) -> String {
@@ -355,17 +435,123 @@ mod tests {
             Profile::from(&profile("replicaset-sonarr-bbb-app-2222", "sonarr", "app", "2026-12-01T10:00:00Z", "complete", spec)),
             Profile::from(&profile("replicaset-sonarr-bbb-exporter-3333", "sonarr", "exporter", "2026-12-01T10:00:00Z", "partial", json!({"capabilities": ["cap_net_raw"]}))),
         ];
-        let found = evidence(&profiles);
+        let found = evidence(&profiles, None);
         let app = &found["app"];
         assert!(app.complete && app.token);
         assert_eq!(app.syscalls.len(), 40);
         assert_eq!(app.capabilities, BTreeSet::from(["CHOWN".to_string(), "NET_BIND_SERVICE".to_string()]));
         assert_eq!(app.writes, BTreeSet::from(["/config/sonarr.db".to_string()]));
         assert!(app.execs.contains("/app/bin/Sonarr"));
-        assert_eq!(app.egress.len(), 3);
+        assert_eq!(app.calls_api, None);
         let exporter = &found["exporter"];
         assert!(!exporter.complete && !exporter.token);
         assert_eq!(exporter.capabilities, BTreeSet::from(["NET_RAW".to_string()]));
+    }
+
+    fn api_server() -> ApiServer {
+        let labels = BTreeMap::from([("component".to_string(), "apiserver".to_string()), ("provider".to_string(), "kubernetes".to_string())]);
+        ApiServer { addresses: ["10.96.0.1", "192.0.2.10", "fd00::10"].iter().map(|address| address.parse().unwrap()).collect(), labels }
+    }
+
+    #[test]
+    fn peers_that_are_the_api_server_are_recognised() {
+        let peer = |fields: serde_json::Value| serde_json::from_value::<Neighbor>(fields).unwrap();
+        let web = json!([{"name": "TCP-443", "protocol": "TCP", "port": 443}]);
+        let pods = |labels: serde_json::Value, namespace: &str| json!({"podSelector": {"matchLabels": labels}, "namespaceSelector": {"matchLabels": {NAMESPACE_NAME_LABEL: namespace}}, "ports": web});
+        let api = [
+            json!({"ipAddress": "10.96.0.1", "ports": web}),
+            json!({"ipAddress": "192.0.2.10", "ports": [{"name": "TCP-9100", "protocol": "TCP", "port": 9100}]}),
+            json!({"ipAddresses": ["198.51.100.7", "::ffff:192.0.2.10"]}),
+            json!({"ipAddress": "fd00:0:0::10", "ports": web}),
+            json!({"ipAddress": "192.0.2.10", "dns": "api.example.com.", "dnsNames": ["api.example.com."], "ports": web}),
+            json!({"ipAddresses": ["192.0.2.0/24"], "ports": web}),
+            json!({"ipAddresses": ["192.0.2.10/32"]}),
+            json!({"ipAddresses": ["0.0.0.0/0"]}),
+            json!({"ipAddresses": ["fd00::/64"]}),
+            json!({"ipAddresses": ["*"]}),
+            json!({"ipAddresses": ["198.51.100.0/33"]}),
+            json!({"ipAddresses": ["unreadable"]}),
+            json!({"ipAddress": "198.51.100.7", "ports": [{"name": "TCP-6443", "protocol": "TCP", "port": 6443}]}),
+            json!({"ipAddress": "198.51.100.7", "ports": [{"name": "TCP-6443", "protocol": "TCP", "port": null}]}),
+            json!({"dnsNames": ["cache.example.com.", "Kubernetes.default.svc.cluster.local."]}),
+            json!({"dns": "_https._tcp.kubernetes.default.svc"}),
+            json!({"dnsNames": ["*.default.svc.cluster.local."]}),
+            json!({"dnsNames": ["kubernetes.*"]}),
+            json!({"dnsNames": ["kubernetes.\u{22EF}.svc.cluster.local."]}),
+            json!({"serviceRefNamespace": "default", "serviceRefName": "kubernetes", "ports": web}),
+            json!({"serviceSelector": {"matchLabels": {"component": "apiserver"}}}),
+            json!({"entity": "host"}),
+            pods(json!({"component": "apiserver", "provider": "kubernetes"}), "default"),
+            pods(json!({"component": "kube-apiserver", "tier": "control-plane"}), "kube-system"),
+            pods(json!({"apiserver": "true"}), "platform-kube-apiserver"),
+        ];
+        for fields in api {
+            assert!(api_server().reached_by(&peer(fields.clone())), "{fields}");
+        }
+        let other = [
+            json!({"ipAddress": "192.0.2.100", "ports": web}),
+            json!({"ipAddress": "192.0.2.1", "ports": web}),
+            json!({"ipAddress": "10.96.0.10", "ports": [{"name": "UDP-53", "protocol": "UDP", "port": 53}]}),
+            json!({"ipAddress": "198.51.100.7", "ports": [{"name": "TCP-16443", "protocol": "TCP", "port": null}]}),
+            json!({"ipAddresses": ["192.0.2.12/30", "198.51.100.0/24", "fd00:1::/64", "a60:1::/32"], "ports": web}),
+            json!({"dnsNames": ["updates.example.com."], "ipAddress": "198.51.100.7", "ports": web}),
+            json!({"dnsNames": ["*.example.com.", "kubernetes.example.com.", "default.*", "*.svc.cluster.local."], "ports": web}),
+            json!({"serviceRefNamespace": "default", "serviceRefName": "kubernetes-web"}),
+            json!({"serviceRefNamespace": "shop", "serviceRefName": "kubernetes"}),
+            json!({"podSelector": {}, "namespaceSelector": {"matchLabels": {NAMESPACE_NAME_LABEL: "default"}}, "ports": web}),
+            pods(json!({}), "default"),
+            pods(json!({"component": "web", "provider": "kubernetes"}), "default"),
+            pods(json!({"component": "apiserver", "app": "shop"}), "shop"),
+        ];
+        for fields in other {
+            assert!(!api_server().reached_by(&peer(fields.clone())), "{fields}");
+        }
+    }
+
+    #[test]
+    fn api_use_is_a_fact_per_container_and_unknown_without_the_api_server() {
+        let (mut talks, mut silent) = (app_spec(), app_spec());
+        talks["egress"][2] = json!({"ipAddress": "192.0.2.10"});
+        silent["egress"][2] = json!({"ipAddress": "198.51.100.7"});
+        let profiles = [
+            Profile::from(&profile("replicaset-web-bbb-app-2222", "web", "app", "2026-12-01T10:00:00Z", "complete", talks)),
+            Profile::from(&profile("replicaset-web-bbb-sidecar-3333", "web", "sidecar", "2026-12-01T10:00:00Z", "complete", silent)),
+            Profile::from(&profile("replicaset-web-bbb-idle-4444", "web", "idle", "2026-12-01T10:00:00Z", "complete", json!({}))),
+        ];
+        let calls = |api: Option<&ApiServer>| evidence(&profiles, api).into_iter().map(|(container, found)| (container, found.calls_api)).collect::<Vec<_>>();
+        assert_eq!(calls(Some(&api_server())), [("app".to_string(), Some(true)), ("idle".to_string(), Some(false)), ("sidecar".to_string(), Some(false))]);
+        assert!(calls(None).iter().all(|(_, calls)| calls.is_none()));
+    }
+
+    #[tokio::test]
+    async fn the_api_server_is_described_by_its_service_and_endpoints() {
+        use axum::http::StatusCode;
+
+        use crate::modules::sources::kubescape::tests::storage;
+
+        const SERVICE: &str = "/api/v1/namespaces/default/services/kubernetes";
+        const SLICES: &str = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices";
+        let service = |addresses: serde_json::Value| {
+            json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "kubernetes", "labels": {"component": "apiserver"}}, "spec": {"clusterIPs": addresses}})
+        };
+        let slices = |addresses: serde_json::Value| {
+            let slice = json!({"metadata": {"name": "kubernetes"}, "addressType": "IPv4", "endpoints": [{"addresses": addresses}], "ports": []});
+            json!({"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSliceList", "metadata": {}, "items": [slice]})
+        };
+        let refused = || json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure", "reason": "Forbidden", "message": "no", "code": 403});
+        let read = |objects: Vec<(&'static str, StatusCode, serde_json::Value)>| async { ApiServer::read(&storage(objects).await.0).await };
+
+        let found = read(vec![(SERVICE, StatusCode::OK, service(json!(["10.96.0.1"]))), (SLICES, StatusCode::OK, slices(json!(["192.0.2.10", "192.0.2.11"])))]).await.unwrap();
+        assert_eq!(found.addresses.iter().map(ToString::to_string).collect::<Vec<_>>(), ["10.96.0.1", "192.0.2.10", "192.0.2.11"]);
+        assert_eq!(found.labels, BTreeMap::from([("component".to_string(), "apiserver".to_string())]));
+        let cases = [
+            (vec![(SLICES, StatusCode::OK, slices(json!(["192.0.2.10"])))], "read the Service default/kubernetes"),
+            (vec![(SERVICE, StatusCode::OK, service(json!(["10.96.0.1"]))), (SLICES, StatusCode::FORBIDDEN, refused())], "list the endpoints of default/kubernetes"),
+            (vec![(SERVICE, StatusCode::OK, service(json!(["None"]))), (SLICES, StatusCode::OK, slices(json!([])))], "the Service default/kubernetes has no address"),
+        ];
+        for (objects, expected) in cases {
+            assert_eq!(read(objects).await.err().map(|error| error.to_string()).as_deref(), Some(expected));
+        }
     }
 
     #[test]

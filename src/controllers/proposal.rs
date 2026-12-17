@@ -27,7 +27,8 @@ use crate::metrics::{CheckLabels, TransitionLabels};
 use crate::modules::actions::hardening::node_defaults;
 use crate::modules::forges::{Checks, Draft, Forge, PullState, Refused};
 use crate::tools::repo::Files;
-use crate::tools::{render, sanitize, work, yamledit};
+use crate::tools::sanitize::{self, Hosts};
+use crate::tools::{render, work, yamledit};
 
 pub mod trials;
 
@@ -322,8 +323,9 @@ async fn attempt(ctx: &Context, proposal: &Proposal, followed: Option<&Followed>
     let spec = &proposal.spec;
     let policy = ctx.policy().await?;
     let forge = ctx.forge(&policy).await?;
+    let hosts = ctx.hosts().await?;
     if let Some(number) = spec.revert_of {
-        return revert(spec, number, forge.as_ref(), status).await;
+        return revert(spec, number, forge.as_ref(), &hosts, status).await;
     }
     if misconfigured(&spec.branch, &policy.spec.repository, status) {
         return Ok(None);
@@ -383,7 +385,7 @@ async fn attempt(ctx: &Context, proposal: &Proposal, followed: Option<&Followed>
         };
         match outcome {
             Outcome::NotNeeded | Outcome::Passed => {
-                gate.notes.extend(trials::notes(&status.trials, &candidate.name));
+                gate.notes.extend(trials::notes(&status.trials, &candidate.name, &hosts));
                 return opening.submit(&content, &gate, &snapshot.sha, status).await;
             }
             Outcome::Running => {
@@ -475,7 +477,8 @@ fn tried(spec: &ProposalSpec, policy: &RemediationPolicy) -> bool {
 }
 
 async fn checked(ctx: &Context, spec: &ProposalSpec, base: &Files, policy: &RemediationPolicy, renderer: &dyn Render) -> Result<Gate> {
-    let gate = gate(spec, base, &policy.spec.repository, renderer).await?;
+    let hosts = ctx.hosts().await?;
+    let gate = gate(spec, base, &policy.spec.repository, renderer, &hosts).await?;
     for check in &gate.checks {
         counted(ctx, check);
     }
@@ -639,7 +642,8 @@ async fn review(ctx: &Context, proposal: &Proposal, pull: &PullRequestRef, statu
         Outcome::NotNeeded => {
             let snapshot = ctx.snapshot(&policy).await?;
             let renderer = Kustomize::new(ctx);
-            let gate = gate(&spec.with_candidate(&candidate), &snapshot.files, &policy.spec.repository, &renderer).await?;
+            let hosts = ctx.hosts().await?;
+            let gate = gate(&spec.with_candidate(&candidate), &snapshot.files, &policy.spec.repository, &renderer, &hosts).await?;
             if !gate.passed() {
                 return Ok(None);
             }
@@ -658,6 +662,7 @@ async fn review(ctx: &Context, proposal: &Proposal, pull: &PullRequestRef, statu
             trial.run(pairs, &mut status.trials).await?
         }
     };
+    let hosts = ctx.hosts().await?;
     match outcome {
         Outcome::Running => Ok(Some(TRIAL_POLL)),
         Outcome::Failed(reason) => {
@@ -668,7 +673,7 @@ async fn review(ctx: &Context, proposal: &Proposal, pull: &PullRequestRef, statu
             status.message = Some(short(&format!("Candidate {name} in PR #{number} could not be tested: {reason}")));
             Ok(Some(POLL))
         }
-        Outcome::Passed if !trials::notes(&status.trials, &name).is_empty() => Ok(evaluate(ctx, proposal, status).await),
+        Outcome::Passed if !trials::notes(&status.trials, &name, &hosts).is_empty() => Ok(evaluate(ctx, proposal, status).await),
         _ => Ok(None),
     }
 }
@@ -753,8 +758,8 @@ async fn open(spec: &ProposalSpec, gate: &Gate, base: &str, forge: &dyn Forge, s
     Ok(Some(POLL))
 }
 
-pub async fn revert(spec: &ProposalSpec, number: u64, forge: &dyn Forge, status: &mut ProposalStatus) -> Result<Option<Duration>> {
-    let screened = screen(spec);
+pub async fn revert(spec: &ProposalSpec, number: u64, forge: &dyn Forge, hosts: &Hosts, status: &mut ProposalStatus) -> Result<Option<Duration>> {
+    let screened = screen(spec, hosts);
     status.gate = vec![screened.clone()];
     status.diff = None;
     if !screened.passed {
@@ -857,13 +862,13 @@ pub trait Render: Send + Sync {
     async fn render(&self, files: &Files, directories: &[String]) -> Result<Vec<Broken>>;
 }
 
-pub async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec, renderer: &dyn Render) -> Result<Gate> {
+pub async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec, renderer: &dyn Render, hosts: &Hosts) -> Result<Gate> {
     let mut files = base.clone();
     let mut overrides = Vec::new();
     let mut checks = vec![
         verdict("paths", path_problems(spec, &repository.path_prefix), within(&repository.path_prefix)),
         verdict("replacements", replace(&mut files, &spec.replacements), count(spec.replacements.len(), "replacement matched", "replacements matched")),
-        verdict("values", set_values(&mut files, &spec.changes, &mut overrides), set_message(spec.changes.len(), &overrides)),
+        verdict("values", set_values(&mut files, &spec.changes, &mut overrides), set_message(spec.changes.len(), &overrides, hosts)),
         verdict("new-files", create(&mut files, &spec.files), count(spec.files.len(), "new file", "new files")),
     ];
     let changed: Files = files.iter().filter(|(path, content)| base.get(*path) != Some(*content)).map(|(path, content)| (path.clone(), content.clone())).collect();
@@ -873,14 +878,15 @@ pub async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec
     let empty = if changed.is_empty() { vec!["the change does not modify any file".to_string()] } else { Vec::new() };
     checks.push(verdict("yaml", yaml_problems(base, &changed), "every changed YAML file parses".into()));
     checks.push(verdict("not-empty", empty, count(changed.len(), "file changes", "files change")));
-    checks.push(screen(spec));
-    checks.push(verdict("public-files", findings(&added, sanitize::public_text), "the added lines are safe to publish".into()));
+    let hosts = &hosts.published_in(changed.keys().filter_map(|path| base.get(path)).map(String::as_str));
+    checks.push(screen(spec, hosts));
+    checks.push(verdict("public-files", findings(&added, |text| sanitize::public_text(text, hosts)), "the added lines are safe to publish".into()));
     checks.push(verdict("secrets", secrets, "no secret-like text is added".into()));
     if checks.iter().all(|check| check.passed) {
         checks.push(render_check(renderer, base, &files, &changed).await?);
     }
     let diff = (!leaks).then(|| diff(base, &changed));
-    Ok(Gate { checks, changed, diff, notes: shared_note(&overrides).into_iter().collect() })
+    Ok(Gate { checks, changed, diff, notes: shared_note(&overrides, hosts).into_iter().collect() })
 }
 
 fn applied(spec: &ProposalSpec, base: &Files) -> bool {
@@ -906,11 +912,11 @@ pub fn changed_files(spec: &ProposalSpec, base: &Files) -> Files {
     files.into_iter().filter(|(path, content)| base.get(path) != Some(content)).collect()
 }
 
-pub fn screen(spec: &ProposalSpec) -> GateCheck {
+pub fn screen(spec: &ProposalSpec, hosts: &Hosts) -> GateCheck {
     let problems = [("title", &spec.title), ("body", &spec.body), ("branch", &spec.branch)]
         .into_iter()
         .filter_map(|(field, text)| {
-            let found = sanitize::public_text(text);
+            let found = sanitize::public_text(text, hosts);
             (!found.is_empty()).then(|| format!("the {field} has {}", found.join(", ")))
         })
         .collect();
@@ -1028,15 +1034,15 @@ fn set_values(files: &mut Files, changes: &[ValueChange], overrides: &mut Vec<St
     problems
 }
 
-fn set_message(changes: usize, overrides: &[String]) -> String {
+fn set_message(changes: usize, overrides: &[String], hosts: &Hosts) -> String {
     let set = count(changes, "value set", "values set");
-    match shared_note(overrides) {
+    match shared_note(overrides, hosts) {
         Some(note) => format!("{set}; {note}"),
         None => set,
     }
 }
 
-fn shared_note(paths: &[String]) -> Option<String> {
+fn shared_note(paths: &[String], hosts: &Hosts) -> Option<String> {
     let named: Vec<String> = paths.iter().take(NOTED_PATHS).map(|path| sanitize::code(path)).collect();
     let subject = match (named.as_slice(), paths.len().saturating_sub(NOTED_PATHS)) {
         ([], _) => return None,
@@ -1049,7 +1055,7 @@ fn shared_note(paths: &[String]) -> Option<String> {
     } else {
         format!("{subject} were shared through a YAML anchor and are now overridden locally")
     };
-    if paths.iter().all(|path| sanitize::key(path)) && sanitize::public_text(&note).is_empty() {
+    if paths.iter().all(|path| sanitize::key(path)) && sanitize::public_text(&note, hosts).is_empty() {
         return Some(note);
     }
     Some(if paths.len() == 1 { "a value shared through a YAML anchor is now overridden locally" } else { "values shared through a YAML anchor are now overridden locally" }.into())
@@ -1097,7 +1103,7 @@ fn added_text(base: &Files, changed: &Files) -> Vec<(String, String)> {
     changed.iter().map(|(path, content)| (path.clone(), added_lines(base.get(path).map(String::as_str).unwrap_or_default(), content))).collect()
 }
 
-fn findings(added: &[(String, String)], scan: fn(&str) -> Vec<String>) -> Vec<String> {
+fn findings(added: &[(String, String)], scan: impl Fn(&str) -> Vec<String>) -> Vec<String> {
     added
         .iter()
         .filter_map(|(path, lines)| {
@@ -1506,6 +1512,18 @@ pub(super) mod tests {
         }
     }
 
+    async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec, renderer: &dyn Render) -> Result<Gate> {
+        super::gate(spec, base, repository, renderer, &Hosts::default()).await
+    }
+
+    async fn revert(spec: &ProposalSpec, number: u64, forge: &dyn Forge, status: &mut ProposalStatus) -> Result<Option<Duration>> {
+        super::revert(spec, number, forge, &Hosts::default(), status).await
+    }
+
+    fn shared_note(paths: &[String]) -> Option<String> {
+        super::shared_note(paths, &Hosts::default())
+    }
+
     fn repository(prefix: &str) -> RepositorySpec {
         RepositorySpec {
             provider: "github".into(),
@@ -1833,7 +1851,7 @@ pub(super) mod tests {
         submit(&spec, &gate, "base", 5, &forge, &mut status).await.unwrap();
         let body = forge.proposed.lock().unwrap()[0].body.clone();
         assert_eq!(body, format!("Issue:\n- The image is out of date\n\nSolution:\n- Use the newer release\n- {note}\n"));
-        assert!(sanitize::public_text(&body).is_empty());
+        assert!(sanitize::public_text(&body, &Hosts::default()).is_empty());
 
         let plain = run_gate(&bump()).await;
         assert_eq!(check(&plain, "values").message, "0 values set");
@@ -1852,6 +1870,8 @@ pub(super) mod tests {
         );
         assert_eq!(shared_note(&paths(&["spec.values.app.internal"])).as_deref(), Some("a value shared through a YAML anchor is now overridden locally"));
         assert_eq!(shared_note(&paths(&["a", "\"b.c/d\""])).as_deref(), Some("values shared through a YAML anchor are now overridden locally"));
+        let hosts: Hosts = ["web.shop"].into_iter().collect();
+        assert_eq!(super::shared_note(&paths(&["web.shop"]), &hosts).as_deref(), Some("a value shared through a YAML anchor is now overridden locally"));
         assert_eq!(noted("Solution:\n- Set it", "a value shared through a YAML anchor is now overridden locally"), "Solution:\n- Set it\n- A value shared through a YAML anchor is now overridden locally");
         assert_eq!(noted("Solution:\n- Set it\n", "a second line"), "Solution:\n- Set it\n- A second line\n");
     }
@@ -1878,6 +1898,52 @@ pub(super) mod tests {
         let empty = check(&gate, "not-empty");
         assert!(!empty.passed);
         assert_eq!(empty.message, "the change does not modify any file");
+    }
+
+    #[tokio::test]
+    async fn hostnames_of_the_cluster_are_checked_in_the_texts_and_the_added_lines() {
+        let hosts: Hosts = ["web.shop", "shop.example.org"].into_iter().collect();
+        let mut spec = bump();
+        let passed = super::gate(&spec, &base(), &repository("k8s/"), &FakeRender::default(), &hosts).await.unwrap();
+        assert!(passed.passed(), "{}", passed.problems());
+        spec.title = "Move web.shop to 4.0.12".into();
+        spec.body = "Solution:\n- See https://shop.example.org/status".into();
+        spec.replacements[0].replace = "tag: 4.0.12 # http://web.shop:80".into();
+        let refused = super::gate(&spec, &base(), &repository("k8s/"), &FakeRender::default(), &hosts).await.unwrap();
+        assert_eq!(check(&refused, "public-text").message, "the title has the internal hostname web.shop; the body has the internal hostname shop.example.org");
+        assert_eq!(check(&refused, "public-files").message, format!("{APP}/helmrelease.yaml adds the internal hostname web.shop"));
+        assert!(!check(&refused, "public-text").passed && !check(&refused, "public-files").passed);
+    }
+
+    #[tokio::test]
+    async fn a_hostname_that_the_changed_files_already_contain_is_no_news() {
+        let hosts: Hosts = ["images.example.org", "web.shop"].into_iter().collect();
+        let mut files = base();
+        let release = format!("{APP}/helmrelease.yaml");
+        let used = files[&release].replace("ghcr.io/home-operations/", "images.example.org/");
+        assert_ne!(used, files[&release]);
+        let mut spec = bump();
+        spec.body = "Solution:\n- Update images.example.org/sonarr to 4.0.12".into();
+        spec.replacements[0].replace = "tag: 4.0.12 # images.example.org/sonarr".into();
+        let run = async |spec: &ProposalSpec, files: &Files| super::gate(spec, files, &repository("k8s/"), &FakeRender::default(), &hosts).await.unwrap();
+        let refused = run(&spec, &files).await;
+        assert_eq!(check(&refused, "public-text").message, "the body has the internal hostname images.example.org");
+        assert!(!check(&refused, "public-files").passed);
+
+        files.insert("k8s/apps/other.yaml".into(), "image: images.example.org/other:1".into());
+        assert!(!check(&run(&spec, &files).await, "public-text").passed);
+
+        files.insert(release.clone(), used.clone());
+        let named = run(&spec, &files).await;
+        assert!(named.passed(), "{}", named.problems());
+
+        spec.body = "Solution:\n- Update images.example.org/sonarr for data.images.example.org and http://web.shop".into();
+        let problems = check(&run(&spec, &files).await, "public-text").message.clone();
+        assert_eq!(problems, "the body has the internal hostname data.images.example.org, the internal hostname web.shop");
+
+        files.insert(release, format!("{used}# nas.local\n"));
+        spec.body = "Solution:\n- See nas.local".into();
+        assert_eq!(check(&run(&spec, &files).await, "public-text").message, "the body has the internal hostname nas.local");
     }
 
     #[tokio::test]

@@ -23,7 +23,9 @@ use crate::api::{LABEL_REMEDIATION, MANAGER, RemediationPolicy};
 use crate::metrics::Metrics;
 use crate::modules::Snapshot;
 use crate::modules::forges::{self, Forge};
+use crate::research::exposure;
 use crate::tools::image::ImageRef;
+use crate::tools::sanitize::Hosts;
 use crate::tools::scan::{self, Database, Report, Scanner, Unavailable};
 
 #[derive(Debug)]
@@ -128,6 +130,8 @@ const DATABASE_REFRESH: Duration = Duration::from_secs(6 * 3600);
 const DATABASE_RETRY: Duration = Duration::from_secs(600);
 const DATABASE_MISSING_RETRY: Duration = Duration::from_secs(60);
 const DATABASE_TIMEOUT: Duration = Duration::from_secs(1800);
+const HOSTS_REFRESH: Duration = Duration::from_secs(300);
+const HOSTS_RETRY: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Freshness {
@@ -154,6 +158,7 @@ pub struct Context {
     scans: Mutex<HashMap<String, (Instant, Arc<Report>)>>,
     scan_slots: Semaphore,
     database: RwLock<Freshness>,
+    hosts: Mutex<Option<(Instant, Arc<Hosts>)>>,
 }
 
 impl Context {
@@ -171,6 +176,7 @@ impl Context {
             scans: Mutex::new(HashMap::new()),
             scan_slots: Semaphore::new(2),
             database: RwLock::new(Freshness::default()),
+            hosts: Mutex::new(None),
         }
     }
 
@@ -248,6 +254,29 @@ impl Context {
             Some(cause) => Err(Unavailable(cause.clone()).into()),
             None => Ok(state),
         }
+    }
+
+    pub async fn ready_to_publish(&self) -> anyhow::Result<()> {
+        self.hosts().await.map(drop)
+    }
+
+    pub async fn hosts(&self) -> anyhow::Result<Arc<Hosts>> {
+        let mut known = self.hosts.lock().await;
+        if let Some((due, hosts)) = known.as_ref()
+            && Instant::now() < *due
+        {
+            return Ok(hosts.clone());
+        }
+        let (wait, hosts) = match (exposure::hosts(&self.client).await, known.take()) {
+            (Ok(hosts), _) => (HOSTS_REFRESH, Arc::new(hosts)),
+            (Err(error), Some((_, hosts))) => {
+                warn!(error = %format!("{error:#}"), "the hostnames of the cluster could not be read again, the last ones stay");
+                (HOSTS_RETRY, hosts)
+            }
+            (Err(error), None) => return Err(error.context("nothing can be published before the hostnames of the cluster are known")),
+        };
+        *known = Some((Instant::now() + wait, hosts.clone()));
+        Ok(hosts)
     }
 
     pub fn api<K>(&self) -> Api<K>
@@ -389,10 +418,12 @@ pub mod tests {
 
     use std::collections::BTreeMap;
 
+    use axum::http::StatusCode;
     use k8s_openapi::ByteString;
     use secrecy::ExposeSecret;
 
     use super::*;
+    use crate::modules::sources::kubescape::tests::storage;
     use crate::tools::scan::tests::tool;
     use crate::tools::scan::unavailable;
 
@@ -419,7 +450,8 @@ exit 1"#;
             volume_copies: false,
         };
         let client = Client::try_from(kube::Config::new("http://127.0.0.1:9".parse().unwrap())).unwrap();
-        Context { started: DateTime::default(), ..Context::new(client, settings, Arc::new(Metrics::new())) }
+        let hosts = Mutex::new(Some((Instant::now() + HOSTS_REFRESH, Arc::default())));
+        Context { started: DateTime::default(), hosts, ..Context::new(client, settings, Arc::new(Metrics::new())) }
     }
 
     pub fn calls(root: &Path) -> Vec<String> {
@@ -430,6 +462,41 @@ exit 1"#;
         assert!(policy.spec.repository.credentials_secret.is_empty(), "a test forge stands in only for a policy without credentials");
         let key = format!("{}/{}/", policy.metadata.uid.clone().unwrap_or_default(), policy.metadata.generation.unwrap_or_default());
         *ctx.forge.lock().await = Some((key, forge));
+    }
+
+    pub async fn with_hosts(ctx: &Context, hosts: Option<Hosts>) {
+        *ctx.hosts.lock().await = hosts.map(|hosts| (Instant::now() + HOSTS_REFRESH, Arc::new(hosts)));
+    }
+
+    async fn expire_hosts(ctx: &Context) {
+        ctx.hosts.lock().await.as_mut().unwrap().0 = Instant::now();
+    }
+
+    #[tokio::test]
+    async fn the_hostnames_of_the_cluster_stay_known_after_the_first_read() {
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = context(root.path(), OFFLINE);
+        with_hosts(&ctx, None).await;
+        let error = format!("{:#}", ctx.hosts().await.unwrap_err());
+        assert!(error.starts_with("nothing can be published before the hostnames of the cluster are known: list Services: "), "{error}");
+        assert!(ctx.ready_to_publish().await.is_err());
+
+        let listed = |items: serde_json::Value| (StatusCode::OK, json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": items}));
+        let (found, body) = listed(json!([{"metadata": {"name": "web", "namespace": "shop"}}]));
+        let (client, requests) = storage(vec![("/api/v1/services", found, body), ("/apis/networking.k8s.io/v1/ingresses", StatusCode::OK, listed(json!([])).1)]).await;
+        let offline = std::mem::replace(&mut ctx.client, client);
+        let known: Hosts = ["web.shop"].into_iter().collect();
+        assert_eq!(*ctx.hosts().await.unwrap(), known);
+        ctx.ready_to_publish().await.unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        expire_hosts(&ctx).await;
+        assert_eq!(*ctx.hosts().await.unwrap(), known);
+        assert_eq!(requests.lock().unwrap().len(), 6);
+
+        ctx.client = offline;
+        expire_hosts(&ctx).await;
+        assert_eq!(*ctx.hosts().await.unwrap(), known);
+        ctx.ready_to_publish().await.unwrap();
     }
 
     #[tokio::test]

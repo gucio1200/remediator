@@ -12,6 +12,7 @@ use crate::tools::engine::{self, Candidate, Current};
 use crate::tools::image::ImageRef;
 use crate::tools::plan::{self, Scanned};
 use crate::tools::repo::Files;
+use crate::tools::sanitize::Hosts;
 use crate::tools::version::Jump;
 use crate::tools::yamledit;
 
@@ -53,7 +54,8 @@ impl ActionModule for ValuesImageOverride {
         if option.changes.is_empty() {
             bail!("the option carries no values change");
         }
-        let (title, body) = override_text(&base, &target, &input.evidence.releases)?;
+        let hosts = input.ctx.hosts().await?;
+        let (title, body) = override_text(&base, &target, &input.evidence.releases, &hosts)?;
         Ok(Rendered { title, body, changes: option.changes.clone(), ..Rendered::default() })
     }
 }
@@ -220,7 +222,7 @@ fn changes(site: &Site, target: &ImageTarget, shape: &Shape) -> Vec<ValueChange>
     changes
 }
 
-fn override_text(base: &ImageRef, target: &ImageRef, releases: &[ReleaseNote]) -> Result<(String, String)> {
+fn override_text(base: &ImageRef, target: &ImageRef, releases: &[ReleaseNote], hosts: &Hosts) -> Result<(String, String)> {
     let old = base.tag.as_deref().unwrap_or_default();
     let new = target.tag.as_deref().unwrap_or_default();
     let name = target.name();
@@ -231,7 +233,7 @@ fn override_text(base: &ImageRef, target: &ImageRef, releases: &[ReleaseNote]) -
         tagged(&base.short(), old),
         from(old)
     );
-    if let Some(url) = release_notes(releases, new) {
+    if let Some(url) = release_notes(releases, new, hosts) {
         body.push_str(&format!("\n- Release notes: {url}"));
     }
     Ok((title, body))
@@ -516,7 +518,7 @@ mod tests {
     fn pull_request_text_is_public() {
         let base = current().image;
         let target = ImageRef::parse(&format!("ghcr.io/emqx/emqx-operator:2.2.30@{NEW}")).unwrap();
-        let (title, body) = override_text(&base, &target, &[]).unwrap();
+        let (title, body) = override_text(&base, &target, &[], &Hosts::default()).unwrap();
         assert_eq!(title, "Override emqx-operator image to 2.2.30");
         assert_eq!(
             body,

@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::header::{ACCEPT, WWW_AUTHENTICATE};
-use reqwest::redirect::{Attempt, Policy};
 use reqwest::{Method, Response, StatusCode, Url};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -13,10 +12,11 @@ use sha2::{Digest, Sha256};
 use crate::tools::endpoint::read_limited;
 use crate::tools::image::{self, ImageRef};
 
+mod reach;
+
 const PAGE: usize = 1000;
 const MAX_TAGS: usize = 20000;
 const MAX_PAGES: usize = 40;
-const REDIRECTS: usize = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -27,13 +27,6 @@ const MAX_TAG_PAGE: usize = 32 << 20;
 const MAX_TOKEN: usize = 256 << 10;
 const MAX_ERROR: usize = 64 << 10;
 const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
-const TOKEN_HOSTS: [(&str, &str); 5] = [
-    ("docker.io", "auth.docker.io"),
-    ("lscr.io", "ghcr.io"),
-    ("registry.gitlab.com", "gitlab.com"),
-    ("docker.elastic.co", "docker-auth.elastic.co"),
-    ("registry.developers.crunchydata.com", "registry-auth.developers.crunchydata.com"),
-];
 const ERROR_CODES: [&str; 14] = [
     "BLOB_UNKNOWN",
     "BLOB_UPLOAD_INVALID",
@@ -51,8 +44,9 @@ const ERROR_CODES: [&str; 14] = [
     "UNSUPPORTED",
 ];
 
+#[derive(Default)]
 pub struct Registry {
-    http: reqwest::Client,
+    clients: Mutex<HashMap<String, reqwest::Client>>,
     tokens: Mutex<HashMap<String, String>>,
 }
 
@@ -93,27 +87,22 @@ struct Platform {
     os: String,
 }
 
-fn follow(attempt: Attempt) -> reqwest::redirect::Action {
-    if attempt.previous().len() >= REDIRECTS {
-        attempt.error("too many redirects")
-    } else if attempt.url().scheme() == "https" {
-        attempt.follow()
-    } else {
-        attempt.error("redirect to an address that is not https")
-    }
-}
-
 impl Registry {
     pub fn new() -> Registry {
-        let http = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .https_only(true)
-            .redirect(Policy::custom(follow))
-            .build()
-            .unwrap_or_default();
-        Registry { http, tokens: Mutex::new(HashMap::new()) }
+        Registry::default()
+    }
+
+    fn client(&self, registry: &str) -> Result<reqwest::Client> {
+        let known = self.clients.lock().ok().and_then(|clients| clients.get(registry).cloned());
+        if let Some(client) = known {
+            return Ok(client);
+        }
+        let builder = reach::client(registry).connect_timeout(CONNECT_TIMEOUT).read_timeout(READ_TIMEOUT).timeout(REQUEST_TIMEOUT);
+        let client = builder.build().with_context(|| format!("no client for {registry} could be set up"))?;
+        if let Ok(mut clients) = self.clients.lock() {
+            clients.insert(registry.to_string(), client.clone());
+        }
+        Ok(client)
     }
 
     fn pinned(image: &ImageRef) -> Result<&str> {
@@ -124,8 +113,8 @@ impl Registry {
         }
     }
 
-    async fn request(&self, method: &Method, url: &Url, accept: Option<&str>, token: Option<&str>) -> Result<Response> {
-        let mut builder = self.http.request(method.clone(), url.clone());
+    async fn request(&self, registry: &str, method: &Method, url: &Url, accept: Option<&str>, token: Option<&str>) -> Result<Response> {
+        let mut builder = self.client(registry)?.request(method.clone(), url.clone());
         if let Some(accept) = accept {
             builder = builder.header(ACCEPT, accept);
         }
@@ -138,7 +127,7 @@ impl Registry {
     async fn send(&self, image: &ImageRef, method: Method, url: Url, accept: Option<&str>) -> Result<Response> {
         let key = format!("{}/{}", image.registry, image.repository);
         let cached = self.tokens.lock().ok().and_then(|tokens| tokens.get(&key).cloned());
-        let response = self.request(&method, &url, accept, cached.as_deref()).await?;
+        let response = self.request(&image.registry, &method, &url, accept, cached.as_deref()).await?;
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
@@ -148,7 +137,7 @@ impl Registry {
         if let Ok(mut tokens) = self.tokens.lock() {
             tokens.insert(key, token.clone());
         }
-        let response = self.request(&method, &url, accept, Some(&token)).await?;
+        let response = self.request(&image.registry, &method, &url, accept, Some(&token)).await?;
         if response.status() == StatusCode::UNAUTHORIZED {
             bail!("{} refused anonymous access to {}", image.registry, image.repository);
         }
@@ -157,7 +146,7 @@ impl Registry {
 
     async fn token(&self, image: &ImageRef, realm: &str, service: Option<&str>) -> Result<String> {
         let url = token_url(&image.registry, realm, service, &image.repository)?;
-        let response = self.request(&Method::GET, &url, None, None).await?;
+        let response = self.request(&image.registry, &Method::GET, &url, None, None).await?;
         let status = response.status();
         if !status.is_success() {
             bail!("the token service of {} answered HTTP {status}", image.registry);
@@ -277,13 +266,6 @@ fn api_host(registry: &str) -> &str {
     if registry == "docker.io" { "registry-1.docker.io" } else { registry }
 }
 
-fn host(registry: &str) -> &str {
-    match registry.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().unwrap_or_default(),
-        None => registry.split(':').next().unwrap_or_default(),
-    }
-}
-
 fn address(image: &ImageRef, path: &str) -> Result<Url> {
     if !image::valid_registry(&image.registry) || !image::valid_repository(&image.repository) {
         bail!("the image name is not a valid registry address");
@@ -324,12 +306,9 @@ fn challenge(header: &str) -> Option<(String, Option<String>)> {
 }
 
 fn token_url(registry: &str, realm: &str, service: Option<&str>, repository: &str) -> Result<Url> {
-    let mut url = Url::parse(realm).ok().filter(|url| url.scheme() == "https").ok_or_else(|| anyhow!("the token service of {registry} is not https"))?;
-    let realm_host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    let own = [host(registry), host(api_host(registry))].iter().any(|name| name.eq_ignore_ascii_case(&realm_host));
-    let listed = TOKEN_HOSTS.iter().any(|(from, to)| *from == registry && *to == realm_host);
-    if !(own || listed) || !url.username().is_empty() || url.password().is_some() {
-        bail!("the token service of {registry} is not on the registry host");
+    let mut url = Url::parse(realm).with_context(|| format!("the token service of {registry} has no valid address"))?;
+    if let Some(reason) = reach::refusal(registry, &url) {
+        bail!("the token service of {registry} {reason}");
     }
     if let Some(service) = service {
         url.query_pairs_mut().append_pair("service", service);
@@ -432,6 +411,16 @@ mod tests {
         assert!(address(&forged, "tags/list").is_err());
     }
 
+    #[tokio::test]
+    async fn requests_follow_the_address_rule_of_their_registry() {
+        let registry = Registry::new();
+        let url = Url::parse("https://localhost:1/token").unwrap();
+        for (name, refused) in [("localhost:1", false), ("registry.example", true)] {
+            let error = format!("{:#}", registry.request(name, &Method::GET, &url, None, None).await.unwrap_err());
+            assert_eq!(error.ends_with("localhost has an address that is not public"), refused, "{name}: {error}");
+        }
+    }
+
     #[test]
     fn challenges_name_the_realm_and_service() {
         let docker = r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io""#;
@@ -445,19 +434,37 @@ mod tests {
     }
 
     #[test]
-    fn token_realms_stay_on_https_and_known_hosts() {
+    fn token_services_are_https_without_a_user_and_never_a_private_address() {
         let url = token_url("docker.io", "https://auth.docker.io/token", Some("registry.docker.io"), "library/python").unwrap();
         assert_eq!(url.as_str(), "https://auth.docker.io/token?service=registry.docker.io&scope=repository%3Alibrary%2Fpython%3Apull");
-        assert!(token_url("ghcr.io", "https://ghcr.io/token", Some("ghcr.io"), "a/b").is_ok());
-        assert!(token_url("lscr.io", "https://ghcr.io/token", Some("ghcr.io"), "a/b").is_ok());
-        assert!(token_url("registry.example:5000", "https://registry.example:5001/auth", None, "a/b").is_ok());
-        let refused = |registry: &str, realm: &str| token_url(registry, realm, None, "a/b").unwrap_err().to_string();
-        assert_eq!(refused("ghcr.io", "http://ghcr.io/token"), "the token service of ghcr.io is not https");
-        assert_eq!(refused("evil.example", "https://192.0.2.1/latest"), "the token service of evil.example is not on the registry host");
-        assert_eq!(refused("evil.example", "https://kubernetes.default.svc/api"), "the token service of evil.example is not on the registry host");
-        assert_eq!(refused("evil.example", "https://auth.docker.io/token"), "the token service of evil.example is not on the registry host");
-        assert_eq!(refused("ghcr.io", "https://user:pass@ghcr.io/token"), "the token service of ghcr.io is not on the registry host");
-        assert_eq!(refused("ghcr.io", "file:///etc/passwd"), "the token service of ghcr.io is not https");
+        let allowed = [
+            ("ghcr.io", "https://ghcr.io/token"),
+            ("registry.example:5000", "https://registry.example:5001/auth"),
+            ("registry.example", "https://auth.example.net/token"),
+            ("registry.example", "https://1.0.0.1/token"),
+            ("10.0.0.5:5000", "https://10.0.0.5:5001/token"),
+            ("[fd00::5]:5000", "https://[fd00:0::5]/token"),
+        ];
+        for (registry, realm) in allowed {
+            assert!(token_url(registry, realm, None, "a/b").is_ok(), "{registry}: {realm}");
+        }
+        let refused = [
+            ("ghcr.io", "http://ghcr.io/token", "is not https"),
+            ("ghcr.io", "file:///etc/passwd", "is not https"),
+            ("ghcr.io", "/token", "has no valid address"),
+            ("ghcr.io", "https://user:pass@ghcr.io/token", "names a user"),
+            ("ghcr.io", "https://user@ghcr.io/token", "names a user"),
+            ("evil.example", "https://192.0.2.1/latest", "is not public"),
+            ("evil.example", "https://169.254.169.254/latest", "is not public"),
+            ("evil.example", "https://0x7f.1/token", "is not public"),
+            ("evil.example", "https://2130706433/token", "is not public"),
+            ("evil.example", "https://[::1]/token", "is not public"),
+            ("evil.example", "https://[::ffff:10.0.0.5]/token", "is not public"),
+            ("10.0.0.5:5000", "https://10.0.0.6:5000/token", "is not public"),
+        ];
+        for (registry, realm, reason) in refused {
+            assert_eq!(token_url(registry, realm, None, "a/b").unwrap_err().to_string(), format!("the token service of {registry} {reason}"), "{realm}");
+        }
     }
 
     #[test]
@@ -482,7 +489,5 @@ mod tests {
         assert_eq!(error_code(br#"{"errors":[{"code":"Bearer realm=http://evil"}]}"#), None);
         assert_eq!(error_code(b"<html>proxy error</html>"), None);
         assert_eq!(sha256(b""), "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-        assert_eq!(host("registry.example:5000"), "registry.example");
-        assert_eq!(host("[::1]:5000"), "::1");
     }
 }

@@ -16,9 +16,10 @@ use crate::modules::actions::hardening::audit::{Chart, HelmChart};
 use crate::modules::platforms::{self, release::{charted, unreadable}};
 use crate::tools::posture::{self, Workload};
 use crate::tools::repo::Files;
+use crate::tools::sanitize::{self, Hosts};
 use crate::tools::trial::{self, volumes};
 use crate::tools::workload::View;
-use crate::tools::{render, sanitize, schema, work};
+use crate::tools::{render, schema, work};
 
 pub const MAX_WORKLOADS: usize = 10;
 pub const LABELS: &str = "labels";
@@ -149,10 +150,10 @@ pub fn unproven(pairs: &[Pair]) -> Option<String> {
     })
 }
 
-pub fn notes(results: &[TrialResult], candidate: &str) -> Vec<String> {
+pub fn notes(results: &[TrialResult], candidate: &str, hosts: &Hosts) -> Vec<String> {
     let mut notes: Vec<String> = Vec::new();
     for change in results.iter().filter(|result| result.candidate == candidate).flat_map(|result| result.untested.iter().flatten()) {
-        let note = note(change);
+        let note = note(change, hosts);
         if !notes.contains(&note) {
             notes.push(note);
         }
@@ -162,16 +163,16 @@ pub fn notes(results: &[TrialResult], candidate: &str) -> Vec<String> {
         notes.truncate(NOTED_CHANGES);
         notes.push(format!("not tested: {more} more {} with data that the trial could not copy", if more == 1 { "container" } else { "containers" }));
     }
-    notes.extend(start_note(results, candidate));
+    notes.extend(start_note(results, candidate, hosts));
     notes
 }
 
-fn start_note(results: &[TrialResult], candidate: &str) -> Option<String> {
+fn start_note(results: &[TrialResult], candidate: &str, hosts: &Hosts) -> Option<String> {
     let names: BTreeSet<&String> = results.iter().filter(|result| result.candidate == candidate).flat_map(|result| result.start_only.iter().flatten()).collect();
     let ports = if names.len() == 1 { "its port" } else { "their ports" };
     let note = |who: &str| format!("the trial only covered the start of {who}, because the current version did not open {ports} there");
     let named = note(&volumes::listed(&names.iter().map(|name| sanitize::code(name)).collect::<Vec<_>>()));
-    let safe = names.len() <= NOTED_CHANGES && names.iter().all(|name| sanitize::name(name)) && sanitize::public_text(&named).is_empty();
+    let safe = names.len() <= NOTED_CHANGES && names.iter().all(|name| sanitize::name(name)) && sanitize::public_text(&named, hosts).is_empty();
     match names.len() {
         0 => None,
         _ if safe => Some(named),
@@ -180,11 +181,11 @@ fn start_note(results: &[TrialResult], candidate: &str) -> Option<String> {
     }
 }
 
-fn note(change: &UntestedChange) -> String {
+fn note(change: &UntestedChange, hosts: &Hosts) -> String {
     let code = |names: &[String]| volumes::listed(&names.iter().map(|name| sanitize::code(name)).collect::<Vec<_>>());
     let plural = if change.volumes.len() == 1 { "volume" } else { "volumes" };
     let named = format!("not tested: whether {} can still use its {plural} {} with the new {}", sanitize::code(&change.container), code(&change.volumes), code(&change.settings));
-    let safe = std::iter::once(&change.container).chain(&change.volumes).all(|name| sanitize::name(name)) && sanitize::public_text(&named).is_empty();
+    let safe = std::iter::once(&change.container).chain(&change.volumes).all(|name| sanitize::name(name)) && sanitize::public_text(&named, hosts).is_empty();
     if safe { named } else { format!("not tested: whether a container can still use its {plural} with the new {}", code(&change.settings)) }
 }
 
@@ -376,6 +377,10 @@ mod tests {
 
     const CONTROL: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: nginx:1\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: web\nspec:\n  ports:\n    - port: 80\n---\napiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: db\n  namespace: data\nspec:\n  template:\n    spec:\n      containers:\n        - name: db\n          image: postgres:17\n";
 
+    fn notes(results: &[TrialResult], candidate: &str) -> Vec<String> {
+        super::notes(results, candidate, &Hosts::default())
+    }
+
     fn result(workload: &str, phase: TrialPhase, reason: &str) -> TrialResult {
         TrialResult { candidate: "strict".into(), workload: workload.into(), trial: "t".into(), phase, reason: Some(reason.into()), untested: Some(Vec::new()), start_only: Some(Vec::new()) }
     }
@@ -504,8 +509,19 @@ mod tests {
         let shown = notes(&many, "strict");
         assert_eq!((shown.len(), shown[3].as_str()), (4, "not tested: 2 more containers with data that the trial could not copy"));
         for note in shown {
-            assert!(sanitize::public_text(&note).is_empty(), "{note}");
+            assert!(sanitize::public_text(&note, &Hosts::default()).is_empty(), "{note}");
         }
+    }
+
+    #[test]
+    fn notes_never_name_a_host_of_the_cluster() {
+        let hosts: Hosts = ["data.shop"].into_iter().collect();
+        let result = TrialResult { start_only: Some(vec!["data.shop".into()]), ..untested("app", &["fsGroup"], &["data.shop"]) };
+        let expected = [
+            "not tested: whether a container can still use its volume with the new `fsGroup`",
+            "the trial only covered the start of a container, because the current version did not open its port there",
+        ];
+        assert_eq!(super::notes(&[result], "strict", &hosts), expected);
     }
 
     #[test]
@@ -519,7 +535,7 @@ mod tests {
         ];
         for (results, expected) in cases {
             assert_eq!(notes(&results, "strict"), [expected]);
-            assert!(notes(&results, "minimal").is_empty() && sanitize::public_text(expected).is_empty(), "{expected}");
+            assert!(notes(&results, "minimal").is_empty() && sanitize::public_text(expected, &Hosts::default()).is_empty(), "{expected}");
         }
         let both = notes(&[started(&["app"]), untested("app", &["capabilities"], &["media"])], "strict");
         assert_eq!(both.iter().map(|note| note.split(' ').next().unwrap()).collect::<Vec<_>>(), ["not", "the"]);

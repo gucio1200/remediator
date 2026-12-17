@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::Request;
 use crate::api::{ActionKind, Advisory, AllowedKey, Decision, Evidence, KeyScope, Location, RemediationOption, RemediationPolicy, Research, Risk, RuntimeFacts, ValueChange};
-use crate::tools::sanitize;
+use crate::tools::sanitize::{self, Hosts};
 use crate::tools::workload::POD_PATHS;
 
 pub const PROMPT_LIMIT: usize = 24_000;
@@ -81,7 +81,7 @@ pub fn options(research: &Research) -> Vec<&RemediationOption> {
     options
 }
 
-pub fn validate(mut decision: Decision, research: &Research, policy: &RemediationPolicy) -> anyhow::Result<Decision> {
+pub fn validate(mut decision: Decision, research: &Research, policy: &RemediationPolicy, hosts: &Hosts) -> anyhow::Result<Decision> {
     let options = options(research);
     let Some(option) = options.iter().find(|option| option.id == decision.option) else {
         bail!("the answer chose {}, which is not one of the options", clip(&decision.option, NAME_LIMIT));
@@ -93,7 +93,7 @@ pub fn validate(mut decision: Decision, research: &Research, policy: &Remediatio
         option.id,
         option.action
     );
-    check_changes(&decision, option, research)?;
+    check_changes(&decision, option, research, hosts)?;
     if unprivileged(research) && !decision.changes.is_empty() {
         decision.changes.retain(|change| !keeps_unprivileged(change));
         ensure!(!decision.changes.is_empty(), "the answer only sets privileged to false, but nothing here runs privileged");
@@ -114,7 +114,7 @@ fn keeps_unprivileged(change: &ValueChange) -> bool {
     change.key.rsplit('.').next() == Some("privileged") && change.value.trim() == "false"
 }
 
-fn check_changes(decision: &Decision, option: &RemediationOption, research: &Research) -> anyhow::Result<()> {
+fn check_changes(decision: &Decision, option: &RemediationOption, research: &Research, hosts: &Hosts) -> anyhow::Result<()> {
     if decision.changes.is_empty() {
         return Ok(());
     }
@@ -124,18 +124,18 @@ fn check_changes(decision: &Decision, option: &RemediationOption, research: &Res
     for change in &decision.changes {
         let key = clip(&change.key, NAME_LIMIT);
         ensure!(files.contains(change.file.as_str()), "the change of {key} edits {}, which is not a location of the target", clip(&change.file, NAME_LIMIT));
-        check_change(change, option)?;
+        check_change(change, option, hosts)?;
     }
     Ok(())
 }
 
-pub fn check_change(change: &ValueChange, option: &RemediationOption) -> anyhow::Result<()> {
+pub fn check_change(change: &ValueChange, option: &RemediationOption, hosts: &Hosts) -> anyhow::Result<()> {
     let key = clip(&change.key, NAME_LIMIT);
     ensure!(sanitize::key(&change.key), "{key} is not a valid YAML path");
     ensure!(change.value.chars().count() <= MAX_VALUE, "the value for {key} is longer than {MAX_VALUE} characters");
-    let found = key_findings(&change.key);
+    let found = key_findings(&change.key, hosts);
     ensure!(found.is_empty(), "{key} is not safe to publish: it has {}", found.join(", "));
-    let found = sanitize::public_text(&change.value);
+    let found = sanitize::public_text(&change.value, hosts);
     ensure!(found.is_empty(), "the value for {key} is not safe to publish: it has {}", found.join(", "));
     if option.changes.iter().any(|own| same_place(own, change) && own.value.trim() == change.value.trim()) {
         return Ok(());
@@ -258,10 +258,10 @@ fn scoped(scope: KeyScope, rest: &str, run_as_id: Option<u32>) -> Option<Allowed
     }
 }
 
-fn key_findings(key: &str) -> Vec<String> {
+fn key_findings(key: &str, hosts: &Hosts) -> Vec<String> {
     let segments = key.split(['.', '[', ']', '=']).filter(|segment| !segment.is_empty() && *segment != "+");
     let mut found: Vec<String> = Vec::new();
-    for item in std::iter::once(key).chain(segments).flat_map(sanitize::public_text) {
+    for item in std::iter::once(key).chain(segments).flat_map(|text| sanitize::public_text(text, hosts)) {
         if !found.contains(&item) {
             found.push(item);
         }
@@ -627,13 +627,21 @@ fn blank(value: &Value) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::api::{
         ImageTarget, LocationForm, ReleaseNote, RemediationPolicySpec, ResearchSpec, ResearchStatus, ScanSummary, StepPhase, Target, ValueChange, WorkloadFacts,
     };
 
     const VALUES: &str = "k8s/apps/media/prowlarr/app/helmrelease.yaml";
+
+    pub fn check_change(change: &ValueChange, option: &RemediationOption) -> anyhow::Result<()> {
+        super::check_change(change, option, &Hosts::default())
+    }
+
+    fn validate(decision: Decision, research: &Research, policy: &RemediationPolicy) -> anyhow::Result<Decision> {
+        super::validate(decision, research, policy, &Hosts::default())
+    }
 
     fn option(id: &str, action: ActionKind, requires_analyst: bool, rank: u32) -> RemediationOption {
         RemediationOption { id: id.into(), action, requires_analyst, rank, ..RemediationOption::default() }
@@ -1174,6 +1182,21 @@ mod tests {
                 check(key, value),
                 Some(format!("{key} sets a field that only a container security context has, under a key not known to render into one; only keys a render of the chart proved may be changed"))
             );
+        }
+    }
+
+    #[test]
+    fn changes_that_name_a_host_of_the_cluster_are_refused() {
+        let hosts: Hosts = ["web.shop"].into_iter().collect();
+        let cases = [
+            ("spec.values.host", "web.shop:8080", "the value for spec.values.host is not safe to publish: it has the internal hostname web.shop"),
+            ("spec.values.web.shop", "true", "spec.values.web.shop is not safe to publish: it has the internal hostname spec.values.web.shop"),
+        ];
+        for (key, value, refusal) in cases {
+            let change = ValueChange { value: value.into(), ..change(key) };
+            let offering = RemediationOption { changes: vec![change.clone()], ..option("hardening", ActionKind::Hardening, true, 2) };
+            assert!(check_change(&change, &offering).is_ok(), "{key}");
+            assert_eq!(super::check_change(&change, &offering, &hosts).unwrap_err().to_string(), refusal);
         }
     }
 

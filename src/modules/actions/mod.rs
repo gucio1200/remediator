@@ -3,7 +3,7 @@ mod exception;
 pub mod hardening;
 mod image_bump;
 mod image_patch;
-mod network_policy;
+pub mod network_policy;
 mod values_image_override;
 mod wait;
 
