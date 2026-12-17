@@ -524,16 +524,16 @@ exit 1"#;
     fn volumes_are_copied_only_where_trial_pods_can_prove_that_they_are_cut_off() {
         let build = ("BUILD", "ghcr.io/example/remediator:abc1234");
         let (copies, policy, peer) = (("TRIAL_VOLUME_COPIES", "true"), ("TRIAL_NETWORK_POLICY", "true"), ("TRIAL_PEER_ADDRESS", "fd00::7"));
-        let cases: [(&[(&str, &str)], bool, bool); 6] = [
-            (&[copies, build], true, false),
-            (&[copies, build, peer], true, false),
-            (&[copies, build, policy], false, false),
-            (&[copies, policy, peer], false, false),
-            (&[policy, build, peer], false, true),
-            (&[copies, policy, build, peer], true, true),
+        let cases = [
+            (vec![copies, build], true, false),
+            (vec![copies, build, peer], true, false),
+            (vec![copies, build, policy], false, false),
+            (vec![copies, policy, peer], false, false),
+            (vec![policy, build, peer], false, true),
+            (vec![copies, policy, build, peer], true, true),
         ];
         for (pairs, copied, sealed) in cases {
-            let set = settings(pairs).unwrap();
+            let set = settings(&pairs).unwrap();
             assert_eq!((set.volume_copies, set.seal.is_some()), (copied, sealed), "{pairs:?}");
             assert!(set.seal.is_none_or(|seal| seal.image == build.1 && seal.peer.to_string() == "[fd00::7]:8080"), "{pairs:?}");
         }
