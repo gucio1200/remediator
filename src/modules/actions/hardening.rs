@@ -1854,15 +1854,15 @@ spec:
         let recorded = |container: &str, program: &str| {
             let execs = (0..EVIDENCE_LIMIT).map(|index| format!("/usr/bin/a{index:02}")).chain([program.to_string()]).collect();
             let found = BTreeMap::from([(container.to_string(), ContainerEvidence { execs, ..ContainerEvidence::default() })]);
-            Case { containers: audit::RuntimeEvidence::from([("Deployment/web".to_string(), found)]), ..Case::release(RELEASE, Evidence::default()) }
+            Case { containers: audit::RuntimeEvidence::from([("Deployment/web".to_string(), found)]), ..Case::manifest(MANIFEST, Evidence::default()) }
         };
-        let kept = recorded("app", "/usr/bin/su").options(vec![escalation("app", 0)]);
-        assert!(kept[0].requires_analyst && kept[0].notes.iter().any(|note| note.contains("app runs su, which needs privilege escalation")), "{:?}", kept[0].notes);
-        for harmless in [recorded("app", "/usr/bin/sum"), recorded("other", "/usr/bin/su")] {
-            assert!(!harmless.options(vec![escalation("app", 0)])[0].requires_analyst);
+        let kept = recorded("web", "/usr/bin/su").options(vec![escalation("web", 0)]);
+        assert!(kept[0].requires_analyst && kept[0].notes.iter().any(|note| note.contains("web runs su, which needs privilege escalation")), "{:?}", kept[0].notes);
+        for harmless in [recorded("web", "/usr/bin/sum"), recorded("sidecar", "/usr/bin/su")] {
+            assert!(!harmless.options(vec![escalation("web", 0)])[0].requires_analyst);
         }
         let wanted = |fix| needs_containers(&relevant_controls(&findings(vec![fix])));
-        assert!(wanted(escalation("app", 0)) && wanted(token()) && !wanted(immutable("app", 0)));
+        assert!(wanted(escalation("web", 0)) && wanted(token()) && !wanted(immutable("web", 0)));
     }
 
     #[test]
