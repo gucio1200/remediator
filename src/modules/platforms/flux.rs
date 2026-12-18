@@ -1032,22 +1032,22 @@ mod tests {
 
     use super::*;
 
-    const APP: &str = "k8s/apps/ai/kodi-mcp/app";
+    const APP: &str = "k8s/apps/ai/remote/app";
 
-    const KODI_RELEASE: &str = "---
+    const REMOTE_RELEASE: &str = "---
 # yaml-language-server: $schema=https://example.invalid/helmrelease.json
 apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
 metadata:
-  name: kodi-mcp
+  name: remote
 spec:
   chartRef:
     kind: OCIRepository
-    name: kodi-mcp
+    name: remote
   interval: 1h
   values:
     controllers:
-      kodi-mcp:
+      remote:
         initContainers:
           download:
             image:
@@ -1077,11 +1077,11 @@ spec:
             port: &port 5720
 ";
 
-    const KODI_SOURCE: &str = "---
+    const REMOTE_SOURCE: &str = "---
 apiVersion: source.toolkit.fluxcd.io/v1
 kind: OCIRepository
 metadata:
-  name: kodi-mcp
+  name: remote
 spec:
   interval: 15m
   layerSelector:
@@ -1089,19 +1089,19 @@ spec:
     operation: copy
   ref:
     tag: 5.3.0
-  url: oci://ghcr.io/bjw-s-labs/helm/app-template
+  url: oci://ghcr.io/example/helm/common
 ";
 
     fn files(entries: &[(&str, &str)]) -> Files {
         entries.iter().map(|(path, content)| (path.to_string(), content.to_string())).collect()
     }
 
-    fn kodi_files() -> Files {
+    fn remote_files() -> Files {
         files(&[
-            (&format!("{APP}/helmrelease.yaml"), KODI_RELEASE),
-            (&format!("{APP}/ocirepository.yaml"), KODI_SOURCE),
+            (&format!("{APP}/helmrelease.yaml"), REMOTE_RELEASE),
+            (&format!("{APP}/ocirepository.yaml"), REMOTE_SOURCE),
             (&format!("{APP}/kustomization.yaml"), "resources:\n  - ./helmrelease.yaml\n  - ./ocirepository.yaml\n"),
-            ("k8s/apps/other/app/helmrelease.yaml", "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: kodi-mcp\n"),
+            ("k8s/apps/other/app/helmrelease.yaml", "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: remote\n"),
         ])
     }
 
@@ -1126,8 +1126,8 @@ spec:
         ImageRef::parse(name).unwrap()
     }
 
-    fn kodi() -> Release {
-        flux_release(&kodi_files(), Some(APP), &live_release("ai", "kodi-mcp")).unwrap().release
+    fn remote() -> Release {
+        flux_release(&remote_files(), Some(APP), &live_release("ai", "remote")).unwrap().release
     }
 
     fn values_paths(locations: &[Location]) -> Vec<(&str, &str)> {
@@ -1136,24 +1136,24 @@ spec:
 
     #[test]
     fn reads_the_helm_release_and_its_chart_from_the_snapshot() {
-        let found = flux_release(&kodi_files(), Some(APP), &live_release("ai", "kodi-mcp")).unwrap();
+        let found = flux_release(&remote_files(), Some(APP), &live_release("ai", "remote")).unwrap();
         let release = found.release;
-        assert_eq!(release.name, "kodi-mcp");
-        assert_eq!(release.owner, Key::new("ai", "kodi-mcp").reference(HELM_RELEASE_API, "HelmRelease"));
+        assert_eq!(release.name, "remote");
+        assert_eq!(release.owner, Key::new("ai", "remote").reference(HELM_RELEASE_API, "HelmRelease"));
         assert_eq!(
             release.chart,
             Some(ChartRef {
-                name: "app-template".into(),
+                name: "common".into(),
                 version: "5.3.0".into(),
-                repository: "oci://ghcr.io/bjw-s-labs/helm/app-template".into(),
+                repository: "oci://ghcr.io/example/helm/common".into(),
                 source_path: Some(format!("{APP}/ocirepository.yaml")),
             })
         );
         assert_eq!(release.sources.len(), 1);
         assert_eq!(release.fallback().file, format!("{APP}/helmrelease.yaml"));
         assert_eq!(found.chart_source.unwrap().kind, "OCIRepository");
-        assert!(flux_release(&kodi_files(), Some("k8s/apps/media"), &live_release("ai", "missing")).is_none());
-        let elsewhere = flux_release(&kodi_files(), Some("k8s/apps/other/app"), &live_release("other", "kodi-mcp")).unwrap();
+        assert!(flux_release(&remote_files(), Some("k8s/apps/store"), &live_release("ai", "missing")).is_none());
+        let elsewhere = flux_release(&remote_files(), Some("k8s/apps/other/app"), &live_release("other", "remote")).unwrap();
         assert_eq!(elsewhere.release.fallback().file, "k8s/apps/other/app/helmrelease.yaml");
         assert!(elsewhere.release.chart.is_none() && elsewhere.chart_source.is_none());
     }
@@ -1323,7 +1323,7 @@ spec:
     fn artifact(origin: &str) -> Value {
         json!({
             "kind": "ExternalArtifact",
-            "metadata": {"name": "ai-kodi-mcp", "namespace": "flux-system"},
+            "metadata": {"name": "ai-remote", "namespace": "flux-system"},
             "status": {"artifact": {"revision": ARTIFACT, "metadata": {"org.opencontainers.image.revision": format!("refs/heads/main@sha1:{origin}")}}}
         })
     }
@@ -1331,8 +1331,8 @@ spec:
     fn kustomization(attempted: &str, applied: &str, origin: &str, ready: (&str, &str, &str)) -> Value {
         json!({
             "kind": "Kustomization",
-            "metadata": {"name": "kodi-mcp", "namespace": "flux-system", "generation": 3},
-            "spec": {"path": "./k8s/apps/ai/kodi-mcp/app", "sourceRef": {"kind": "ExternalArtifact", "name": "ai-kodi-mcp"}},
+            "metadata": {"name": "remote", "namespace": "flux-system", "generation": 3},
+            "spec": {"path": "./k8s/apps/ai/remote/app", "sourceRef": {"kind": "ExternalArtifact", "name": "ai-remote"}},
             "status": {
                 "observedGeneration": 3,
                 "lastAttemptedRevision": attempted,
@@ -1402,7 +1402,7 @@ spec:
         assert!(wanted.includes(BETWEEN) && wanted.includes(&BETWEEN[..7]) && wanted.includes(HEAD));
         assert!(!wanted.includes(OLDER));
         assert_eq!(*commits.compared.lock().unwrap(), ["4c4a620...2222222", "4c4a620...1111111"]);
-        let between = source_state("ExternalArtifact flux-system/ai-kodi-mcp".into(), &artifact(BETWEEN));
+        let between = source_state("ExternalArtifact flux-system/ai-remote".into(), &artifact(BETWEEN));
         let done = kustomization(ARTIFACT, ARTIFACT, BETWEEN, ("True", "ReconciliationSucceeded", "Applied revision"));
         assert_eq!(kustomization_state(&done, &between, &wanted), Rollout::Applied);
         assert!(matches!(kustomization_state(&done, &between, &Wanted::new(MERGED, Some(HEAD))), Rollout::Pending(_)));
@@ -1426,10 +1426,10 @@ spec:
 
     #[tokio::test]
     async fn owners_are_in_sync_once_they_applied_the_newest_artifact() {
-        let workload = WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "ai".into(), name: "kodi-mcp".into(), container: None };
+        let workload = WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "ai".into(), name: "remote".into(), container: None };
         let deployment = |owned: bool| {
-            let labels = if owned { json!({KUSTOMIZE_LABELS.0: "kodi-mcp", KUSTOMIZE_LABELS.1: "flux-system"}) } else { json!({}) };
-            json!({"apiVersion": "meta.k8s.io/v1", "kind": "PartialObjectMetadata", "metadata": {"name": "kodi-mcp", "namespace": "ai", "labels": labels}})
+            let labels = if owned { json!({KUSTOMIZE_LABELS.0: "remote", KUSTOMIZE_LABELS.1: "flux-system"}) } else { json!({}) };
+            json!({"apiVersion": "meta.k8s.io/v1", "kind": "PartialObjectMetadata", "metadata": {"name": "remote", "namespace": "ai", "labels": labels}})
         };
         let ready = ("True", "ReconciliationSucceeded", "Applied revision");
         let older = ARTIFACT.replace("095ead", "77aa00");
@@ -1437,7 +1437,7 @@ spec:
             (true, ARTIFACT, ready, true),
             (true, older.as_str(), ready, false),
             (true, ARTIFACT, ("Unknown", "Progressing", "Running health checks"), false),
-            (true, ARTIFACT, ("False", "HealthCheckFailed", "timeout waiting for: [Deployment/ai/kodi-mcp status: 'InProgress']"), false),
+            (true, ARTIFACT, ("False", "HealthCheckFailed", "timeout waiting for: [Deployment/ai/remote status: 'InProgress']"), false),
             (false, ARTIFACT, ready, false),
         ] {
             let mut reconciled = kustomization(ARTIFACT, applied, HEAD, ready);
@@ -1445,9 +1445,9 @@ spec:
             let mut source = artifact(HEAD);
             source["apiVersion"] = json!("source.toolkit.fluxcd.io/v1");
             let objects = vec![
-                ("/apis/apps/v1/namespaces/ai/deployments/kodi-mcp", axum::http::StatusCode::OK, deployment(owned)),
-                ("/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/flux-system/kustomizations/kodi-mcp", axum::http::StatusCode::OK, reconciled),
-                ("/apis/source.toolkit.fluxcd.io/v1/namespaces/flux-system/externalartifacts/ai-kodi-mcp", axum::http::StatusCode::OK, source),
+                ("/apis/apps/v1/namespaces/ai/deployments/remote", axum::http::StatusCode::OK, deployment(owned)),
+                ("/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/flux-system/kustomizations/remote", axum::http::StatusCode::OK, reconciled),
+                ("/apis/source.toolkit.fluxcd.io/v1/namespaces/flux-system/externalartifacts/ai-remote", axum::http::StatusCode::OK, source),
             ];
             let root = tempfile::tempdir().unwrap();
             let mut ctx = crate::context::tests::context(root.path(), "exit 0");
@@ -1478,7 +1478,7 @@ spec:
 
     #[tokio::test]
     async fn a_burst_of_merges_counts_each_app_applied_once_its_own_digest_is() {
-        let burst = [(MERGED, "searxng", "1a"), (BETWEEN, "ghostfolio", "2b"), (HEAD, "litellm-operator", "3c")];
+        let burst = [(MERGED, "search", "1a"), (BETWEEN, "ledger", "2b"), (HEAD, "proxy-operator", "3c")];
         for (index, (merged, app, digest)) in burst.into_iter().enumerate() {
             let later: Vec<&'static str> = burst[index + 1..].iter().map(|(sha, _, _)| *sha).collect();
             let mut wanted = Wanted { forge: Some(Arc::new(Commits { descendants: later, ..Commits::default() })), ..Wanted::new(merged, None) };
@@ -1501,27 +1501,27 @@ spec:
     #[test]
     fn kustomizations_follow_the_merged_commit() {
         let wanted = Wanted::new(MERGED, None);
-        let current = source_state("ExternalArtifact flux-system/ai-kodi-mcp".into(), &artifact(MERGED));
+        let current = source_state("ExternalArtifact flux-system/ai-remote".into(), &artifact(MERGED));
         assert_eq!(current.sha.as_deref(), Some(MERGED));
-        let behind = source_state("ExternalArtifact flux-system/ai-kodi-mcp".into(), &artifact(OLDER));
+        let behind = source_state("ExternalArtifact flux-system/ai-remote".into(), &artifact(OLDER));
         let ready = ("True", "ReconciliationSucceeded", "Applied revision");
         let done = kustomization(ARTIFACT, ARTIFACT, MERGED, ready);
         assert_eq!(kustomization_state(&done, &current, &wanted), Rollout::Applied);
         assert_eq!(
             kustomization_state(&done, &behind, &wanted),
-            Rollout::Pending("ExternalArtifact flux-system/ai-kodi-mcp is at 1111111, waiting for 4c4a620".into())
+            Rollout::Pending("ExternalArtifact flux-system/ai-remote is at 1111111, waiting for 4c4a620".into())
         );
         assert_eq!(kustomization_state(&done, &behind, &Wanted::new(MERGED, Some(OLDER))), Rollout::Applied);
         let stale = kustomization("latest@sha256:old", "latest@sha256:old", OLDER, ready);
-        assert_eq!(kustomization_state(&stale, &current, &wanted), Rollout::Pending("Kustomization flux-system/kodi-mcp has not reconciled 4c4a620 yet".into()));
+        assert_eq!(kustomization_state(&stale, &current, &wanted), Rollout::Pending("Kustomization flux-system/remote has not reconciled 4c4a620 yet".into()));
         let origin_behind = kustomization(ARTIFACT, ARTIFACT, OLDER, ready);
         assert_eq!(kustomization_state(&origin_behind, &current, &wanted), Rollout::Applied);
         let applying = kustomization(ARTIFACT, "latest@sha256:old", OLDER, ("Unknown", "Progressing", "Reconciliation in progress"));
-        assert_eq!(kustomization_state(&applying, &current, &wanted), Rollout::Pending("Kustomization flux-system/kodi-mcp is applying 4c4a620".into()));
-        let failed = kustomization(ARTIFACT, "latest@sha256:old", OLDER, ("False", "HealthCheckFailed", "Deployment/ai/kodi-mcp\n  status: 'InProgress'"));
+        assert_eq!(kustomization_state(&applying, &current, &wanted), Rollout::Pending("Kustomization flux-system/remote is applying 4c4a620".into()));
+        let failed = kustomization(ARTIFACT, "latest@sha256:old", OLDER, ("False", "HealthCheckFailed", "Deployment/ai/remote\n  status: 'InProgress'"));
         assert_eq!(
             kustomization_state(&failed, &current, &wanted),
-            Rollout::Failed("Kustomization flux-system/kodi-mcp: HealthCheckFailed: Deployment/ai/kodi-mcp status: 'InProgress'".into())
+            Rollout::Failed("Kustomization flux-system/remote: HealthCheckFailed: Deployment/ai/remote status: 'InProgress'".into())
         );
         let waiting = kustomization(ARTIFACT, "latest@sha256:old", OLDER, ("False", "DependencyNotReady", "dependency not ready"));
         assert!(matches!(kustomization_state(&waiting, &current, &wanted), Rollout::Pending(_)));
@@ -1542,8 +1542,8 @@ spec:
     fn helm_release(generation: i64, observed: i64, attempted: &str, ready: (&str, &str, i64)) -> Value {
         json!({
             "kind": "HelmRelease",
-            "metadata": {"name": "kodi-mcp", "namespace": "ai", "generation": generation},
-            "spec": {"chartRef": {"kind": "OCIRepository", "name": "kodi-mcp"}},
+            "metadata": {"name": "remote", "namespace": "ai", "generation": generation},
+            "spec": {"chartRef": {"kind": "OCIRepository", "name": "remote"}},
             "status": {
                 "observedGeneration": observed,
                 "lastAttemptedRevision": attempted,
@@ -1555,7 +1555,7 @@ spec:
     fn oci_source(revision: &str, generation: i64, observed: i64) -> Value {
         json!({
             "kind": "OCIRepository",
-            "metadata": {"name": "kodi-mcp", "namespace": "ai", "generation": generation},
+            "metadata": {"name": "remote", "namespace": "ai", "generation": generation},
             "status": {"observedGeneration": observed, "artifact": {"revision": revision}, "conditions": [{"type": "Ready", "status": "True"}]}
         })
     }
@@ -1568,37 +1568,37 @@ spec:
         assert_eq!(helm_release_state(&done, Some(&chart)), Rollout::Applied);
         assert_eq!(helm_release_state(&done, None), Rollout::Applied);
         let lagging = helm_release(6, 5, "5.3.0+0e13b1456564", ("True", "UpgradeSucceeded", 5));
-        assert_eq!(helm_release_state(&lagging, Some(&chart)), Rollout::Pending("HelmRelease ai/kodi-mcp has not reconciled its latest change yet".into()));
+        assert_eq!(helm_release_state(&lagging, Some(&chart)), Rollout::Pending("HelmRelease ai/remote has not reconciled its latest change yet".into()));
         let failed = helm_release(6, 6, "5.3.0+0e13b1456564", ("False", "UpgradeFailed", 6));
         assert_eq!(
             helm_release_state(&failed, Some(&chart)),
-            Rollout::Failed("HelmRelease ai/kodi-mcp: UpgradeFailed: Helm upgrade failed: timed out waiting for the condition".into())
+            Rollout::Failed("HelmRelease ai/remote: UpgradeFailed: Helm upgrade failed: timed out waiting for the condition".into())
         );
         let old_failure = helm_release(6, 6, "5.3.0+0e13b1456564", ("False", "UpgradeFailed", 5));
         assert!(matches!(helm_release_state(&old_failure, Some(&chart)), Rollout::Pending(_)));
         let new_chart = oci_source("5.4.0@sha256:1111111111111111111111111111111111111111111111111111111111111111", 3, 3);
-        assert_eq!(helm_release_state(&done, Some(&new_chart)), Rollout::Pending("HelmRelease ai/kodi-mcp has not installed chart 5.4.0 yet".into()));
-        assert_eq!(helm_release_state(&done, Some(&oci_source(revision, 3, 2))), Rollout::Pending("OCIRepository ai/kodi-mcp is fetching the chart".into()));
+        assert_eq!(helm_release_state(&done, Some(&new_chart)), Rollout::Pending("HelmRelease ai/remote has not installed chart 5.4.0 yet".into()));
+        assert_eq!(helm_release_state(&done, Some(&oci_source(revision, 3, 2))), Rollout::Pending("OCIRepository ai/remote is fetching the chart".into()));
         let progressing = helm_release(5, 5, "5.3.0+0e13b1456564", ("Unknown", "Progressing", 5));
-        assert_eq!(helm_release_state(&progressing, Some(&chart)), Rollout::Pending("HelmRelease ai/kodi-mcp is Progressing".into()));
+        assert_eq!(helm_release_state(&progressing, Some(&chart)), Rollout::Pending("HelmRelease ai/remote is Progressing".into()));
         let mut digest = done.clone();
         digest["status"]["lastAttemptedRevisionDigest"] = json!("sha256:0e13b145656490310ada364d8eb708e5f4f6384c7deb60d3f5f0fa56950ff63a");
         assert!(installed(&digest, revision) && !installed(&digest, "5.3.0@sha256:2222"));
         assert!(installed(&json!({"status": {"lastAttemptedRevision": "1.2.3"}}), "1.2.3"));
-        assert_eq!(release_chart_source(&done), Some(("OCIRepository".into(), Key::new("ai", "kodi-mcp"))));
+        assert_eq!(release_chart_source(&done), Some(("OCIRepository".into(), Key::new("ai", "remote"))));
         assert_eq!(release_chart_source(&json!({"status": {"helmChart": "flux-system/kube-system-cilium"}})), Some(("HelmChart".into(), Key::new("flux-system", "kube-system-cilium"))));
     }
 
     #[test]
     fn owners_come_from_flux_labels() {
         let workload_labels = labels(&[
-            ("helm.toolkit.fluxcd.io/name", "kodi-mcp"),
+            ("helm.toolkit.fluxcd.io/name", "remote"),
             ("helm.toolkit.fluxcd.io/namespace", "ai"),
             ("kustomize.toolkit.fluxcd.io/name", "apps"),
         ]);
-        assert_eq!(owner_key(&workload_labels, HELM_LABELS), Some(Key::new("ai", "kodi-mcp")));
+        assert_eq!(owner_key(&workload_labels, HELM_LABELS), Some(Key::new("ai", "remote")));
         assert_eq!(owner_key(&workload_labels, KUSTOMIZE_LABELS), None);
-        assert_eq!(labels_of(&live_release("ai", "kodi-mcp")).get(KUSTOMIZE_LABELS.0).map(String::as_str), Some("kodi-mcp"));
+        assert_eq!(labels_of(&live_release("ai", "remote")).get(KUSTOMIZE_LABELS.0).map(String::as_str), Some("remote"));
         let workloads = [workload("Deployment", "ai", "a", None), workload("deployment", "ai", "a", None), workload("Deployment", "ai", "a", Some("x"))];
         assert_eq!(unique(&workloads).len(), 2);
         assert_eq!(source_resource("ExternalArtifact").map(|resource| resource.plural), Some("externalartifacts".into()));
@@ -1608,8 +1608,8 @@ spec:
 
     #[test]
     fn helm_workloads_map_to_their_release_by_labels_or_annotations() {
-        let flux_labels = labels(&[("helm.toolkit.fluxcd.io/name", "loki"), ("helm.toolkit.fluxcd.io/namespace", "monitoring")]);
-        assert_eq!(helm_owner(&flux_labels, &Labels::new(), &[]), Some(Key::new("monitoring", "loki")));
+        let flux_labels = labels(&[("helm.toolkit.fluxcd.io/name", "logstore"), ("helm.toolkit.fluxcd.io/namespace", "monitoring")]);
+        assert_eq!(helm_owner(&flux_labels, &Labels::new(), &[]), Some(Key::new("monitoring", "logstore")));
         let annotated = labels(&[(HELM_ANNOTATIONS.0, "operator"), (HELM_ANNOTATIONS.1, "observability")]);
         assert!(helm_annotated(&annotated));
         assert!(!helm_annotated(&labels(&[(HELM_ANNOTATIONS.0, "operator")])));
@@ -1631,12 +1631,12 @@ spec:
 
     #[test]
     fn release_targets_name_their_values_files() {
-        let release = kodi();
+        let release = remote();
         let sources = release.source_locations();
         assert_eq!(values_paths(&sources), [(format!("{APP}/helmrelease.yaml").as_str(), "")]);
-        assert_eq!(sources[0].owner.as_ref().map(|owner| owner.name.as_str()), Some("kodi-mcp"));
-        assert_eq!(release_namespace(&live_release("ai", "kodi-mcp")), "ai");
-        assert_eq!(release_namespace(&json!({"metadata": {"namespace": "flux-apps"}, "spec": {"targetNamespace": "media"}})), "media");
+        assert_eq!(sources[0].owner.as_ref().map(|owner| owner.name.as_str()), Some("remote"));
+        assert_eq!(release_namespace(&live_release("ai", "remote")), "ai");
+        assert_eq!(release_namespace(&json!({"metadata": {"namespace": "flux-apps"}, "spec": {"targetNamespace": "store"}})), "store");
     }
 
     const SOURCE: &str = "apiVersion: source.toolkit.fluxcd.io/v1\nkind: OCIRepository\nmetadata:\n  name: web\nspec:\n  ref:\n    tag: 1.0.0\n  url: oci://registry.example.com/charts/generic\n";

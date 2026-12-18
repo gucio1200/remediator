@@ -328,35 +328,35 @@ mod tests {
 case "$1" in *broken*) echo "manifest unknown" >&2; exit 1;; esac
 echo '{"matches":[]}'"#;
 
-    const OCI_REPOSITORY: &str = "---\n# yaml-language-server: $schema=https://example.invalid/ocirepository_v1.json\napiVersion: source.toolkit.fluxcd.io/v1\nkind: OCIRepository\nmetadata:\n  name: prowlarr\nspec:\n  interval: 15m\n  ref:\n    tag: 5.3.0\n  url: oci://ghcr.io/bjw-s-labs/helm/app-template\n";
-    const OCI_RELEASE: &str = "---\napiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: &app prowlarr\nspec:\n  chartRef:\n    kind: OCIRepository\n    name: *app\n  values:\n    controllers:\n      prowlarr:\n        containers:\n          app:\n            env:\n              TZ: Europe/Warsaw\n";
-    const HTTP_RELEASE: &str = "---\napiVersion: source.toolkit.fluxcd.io/v1\nkind: HelmRepository\nmetadata:\n  name: emqx\nspec:\n  url: https://repos.emqx.io/charts\n---\napiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: emqx-operator\nspec:\n  targetNamespace: database\n  chart:\n    spec:\n      chart: emqx-operator\n      version: 2.2.29\n      sourceRef:\n        kind: HelmRepository\n        name: emqx\n";
+    const OCI_REPOSITORY: &str = "---\n# yaml-language-server: $schema=https://example.invalid/ocirepository_v1.json\napiVersion: source.toolkit.fluxcd.io/v1\nkind: OCIRepository\nmetadata:\n  name: catalog\nspec:\n  interval: 15m\n  ref:\n    tag: 5.3.0\n  url: oci://ghcr.io/example/helm/common\n";
+    const OCI_RELEASE: &str = "---\napiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: &app catalog\nspec:\n  chartRef:\n    kind: OCIRepository\n    name: *app\n  values:\n    controllers:\n      catalog:\n        containers:\n          app:\n            env:\n              TZ: Europe/Warsaw\n";
+    const HTTP_RELEASE: &str = "---\napiVersion: source.toolkit.fluxcd.io/v1\nkind: HelmRepository\nmetadata:\n  name: broker\nspec:\n  url: https://repos.broker.io/charts\n---\napiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: broker-operator\nspec:\n  targetNamespace: database\n  chart:\n    spec:\n      chart: broker-operator\n      version: 2.2.29\n      sourceRef:\n        kind: HelmRepository\n        name: broker\n";
 
     fn location(path: &str, owner: &str, chart: ChartRef) -> Location {
         Location {
             platform: "flux".into(),
             form: LocationForm::ChartDefault,
             path: path.into(),
-            owner: Some(ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: "HelmRelease".into(), namespace: Some("downloads".into()), name: owner.into() }),
+            owner: Some(ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: "HelmRelease".into(), namespace: Some("depot".into()), name: owner.into() }),
             values_path: Some("image".into()),
             chart: Some(chart),
         }
     }
 
-    fn app_template() -> ChartRef {
+    fn common_chart() -> ChartRef {
         ChartRef {
-            name: "app-template".into(),
+            name: "common".into(),
             version: "5.3.0".into(),
-            repository: "oci://ghcr.io/bjw-s-labs/helm/app-template".into(),
-            source_path: Some("k8s/apps/downloads/prowlarr/app/ocirepository.yaml".into()),
+            repository: "oci://ghcr.io/example/helm/common".into(),
+            source_path: Some("k8s/apps/depot/catalog/app/ocirepository.yaml".into()),
         }
     }
 
     fn repo() -> Files {
         files(&[
-            ("k8s/apps/downloads/prowlarr/app/ocirepository.yaml", OCI_REPOSITORY),
-            ("k8s/apps/downloads/prowlarr/app/helmrelease.yaml", OCI_RELEASE),
-            ("k8s/apps/database/emqx/operator/helmrelease.yaml", HTTP_RELEASE),
+            ("k8s/apps/depot/catalog/app/ocirepository.yaml", OCI_REPOSITORY),
+            ("k8s/apps/depot/catalog/app/helmrelease.yaml", OCI_RELEASE),
+            ("k8s/apps/database/broker/operator/helmrelease.yaml", HTTP_RELEASE),
         ])
     }
 
@@ -366,49 +366,49 @@ echo '{"matches":[]}'"#;
 
     #[test]
     fn oci_chart_version_lives_in_the_ocirepository() {
-        let site = chart_site(&[location("k8s/apps/downloads/prowlarr/app/helmrelease.yaml", "prowlarr", app_template())], &repo()).unwrap();
+        let site = chart_site(&[location("k8s/apps/depot/catalog/app/helmrelease.yaml", "catalog", common_chart())], &repo()).unwrap();
         assert_eq!(
             site.source,
-            VersionSource { file: "k8s/apps/downloads/prowlarr/app/ocirepository.yaml".into(), document: "OCIRepository/prowlarr".into(), key: "spec.ref.tag" }
+            VersionSource { file: "k8s/apps/depot/catalog/app/ocirepository.yaml".into(), document: "OCIRepository/catalog".into(), key: "spec.ref.tag" }
         );
-        assert_eq!(site.release.name, "prowlarr");
-        assert_eq!(site.release.namespace, "downloads");
+        assert_eq!(site.release.name, "catalog");
+        assert_eq!(site.release.namespace, "depot");
         assert!(site.release.values.contains("TZ: Europe/Warsaw"));
     }
 
     #[test]
     fn helm_repository_chart_version_lives_in_the_helm_release() {
         let chart = ChartRef {
-            name: "emqx-operator".into(),
+            name: "broker-operator".into(),
             version: "2.2.29".into(),
-            repository: "https://repos.emqx.io/charts".into(),
-            source_path: Some("k8s/apps/database/emqx/operator/helmrelease.yaml".into()),
+            repository: "https://repos.broker.io/charts".into(),
+            source_path: Some("k8s/apps/database/broker/operator/helmrelease.yaml".into()),
         };
-        let site = chart_site(&[location("k8s/apps/database/emqx/operator/helmrelease.yaml", "emqx-operator", chart)], &repo()).unwrap();
-        assert_eq!(site.source.document, "HelmRelease/emqx-operator");
+        let site = chart_site(&[location("k8s/apps/database/broker/operator/helmrelease.yaml", "broker-operator", chart)], &repo()).unwrap();
+        assert_eq!(site.source.document, "HelmRelease/broker-operator");
         assert_eq!(site.source.key, "spec.chart.spec.version");
-        assert_eq!(site.release.name, "database-emqx-operator");
+        assert_eq!(site.release.name, "database-broker-operator");
         assert_eq!(site.release.namespace, "database");
         assert_eq!(site.release.values, "{}\n");
     }
 
     #[test]
     fn charts_pinned_elsewhere_are_skipped() {
-        let moved = ChartRef { version: "5.2.0".into(), ..app_template() };
-        assert!(chart_site(&[location("k8s/apps/downloads/prowlarr/app/helmrelease.yaml", "prowlarr", moved)], &repo()).is_none());
-        let mut argo = location("k8s/apps/downloads/prowlarr/app/helmrelease.yaml", "prowlarr", app_template());
+        let moved = ChartRef { version: "5.2.0".into(), ..common_chart() };
+        assert!(chart_site(&[location("k8s/apps/depot/catalog/app/helmrelease.yaml", "catalog", moved)], &repo()).is_none());
+        let mut argo = location("k8s/apps/depot/catalog/app/helmrelease.yaml", "catalog", common_chart());
         argo.owner = Some(ObjectRef { kind: "Application".into(), ..argo.owner.clone().unwrap() });
         assert!(chart_site(&[argo], &repo()).is_none());
     }
 
     #[test]
     fn chart_versions_come_from_oci_paths_or_the_index() {
-        assert_eq!(oci_path("oci://ghcr.io/bjw-s-labs/helm/app-template", "app-template"), "ghcr.io/bjw-s-labs/helm/app-template");
-        assert_eq!(oci_path("oci://ghcr.io/home-operations/charts-mirror/", "external-dns"), "ghcr.io/home-operations/charts-mirror/external-dns");
-        let index = "apiVersion: v1\nentries:\n  emqx-operator:\n    - name: emqx-operator\n      version: 2.2.30\n      urls: [https://repos.emqx.io/charts/emqx-operator-2.2.30.tgz]\n    - name: emqx-operator\n      version: 2.2.29\n  emqx:\n    - version: 5.8.0\ngenerated: \"2026-12-01T00:00:00Z\"\n";
-        assert_eq!(index_versions(index, "emqx-operator").unwrap(), vec!["2.2.30", "2.2.29"]);
+        assert_eq!(oci_path("oci://ghcr.io/example/helm/common", "common"), "ghcr.io/example/helm/common");
+        assert_eq!(oci_path("oci://ghcr.io/example/charts-mirror/", "names"), "ghcr.io/example/charts-mirror/names");
+        let index = "apiVersion: v1\nentries:\n  broker-operator:\n    - name: broker-operator\n      version: 2.2.30\n      urls: [https://repos.broker.io/charts/broker-operator-2.2.30.tgz]\n    - name: broker-operator\n      version: 2.2.29\n  broker:\n    - version: 5.8.0\ngenerated: \"2026-12-01T00:00:00Z\"\n";
+        assert_eq!(index_versions(index, "broker-operator").unwrap(), vec!["2.2.30", "2.2.29"]);
         assert!(index_versions(index, "missing").unwrap().is_empty());
-        assert!(index_versions("entries: [", "emqx").is_err());
+        assert!(index_versions("entries: [", "broker").is_err());
     }
 
     #[tokio::test]
@@ -420,32 +420,32 @@ echo '{"matches":[]}'"#;
 
     #[test]
     fn rendered_images_must_change_and_improve() {
-        let current = image(&format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{OLD}"));
+        let current = image(&format!("ghcr.io/example/catalog:3.1.0.5799@{OLD}"));
         let references = vec![
-            "ghcr.io/home-operations/prowlarr:3.2.0.5840".to_string(),
-            "ghcr.io/home-operations/prowlarr:3.2.0.5840".to_string(),
+            "ghcr.io/example/catalog:3.2.0.5840".to_string(),
+            "ghcr.io/example/catalog:3.2.0.5840".to_string(),
             "docker.io/library/busybox:1.37".to_string(),
         ];
-        assert_eq!(matching_images(&references, &current), vec![image("ghcr.io/home-operations/prowlarr:3.2.0.5840")]);
-        assert!(unchanged(&image("ghcr.io/home-operations/prowlarr:3.1.0.5799"), &current));
-        assert!(!unchanged(&image(&format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{NEW}")), &current));
+        assert_eq!(matching_images(&references, &current), vec![image("ghcr.io/example/catalog:3.2.0.5840")]);
+        assert!(unchanged(&image("ghcr.io/example/catalog:3.1.0.5799"), &current));
+        assert!(!unchanged(&image(&format!("ghcr.io/example/catalog:3.1.0.5799@{NEW}")), &current));
         let baseline = report(&[("A", "apk", true), ("B", "go-module", true)]);
-        let better = vec![(image("ghcr.io/home-operations/prowlarr:3.2.0.5840"), Arc::new(report(&[("B", "go-module", true)])))];
+        let better = vec![(image("ghcr.io/example/catalog:3.2.0.5840"), Arc::new(report(&[("B", "go-module", true)])))];
         let candidate = assess(&baseline, "5.3.0", "5.4.0", better).unwrap();
         assert_eq!(candidate.jump, Jump::Minor);
-        let worse = vec![(image("ghcr.io/home-operations/prowlarr:3.2.0.5840"), Arc::new(report(&[("Z", "apk", true)])))];
+        let worse = vec![(image("ghcr.io/example/catalog:3.2.0.5840"), Arc::new(report(&[("Z", "apk", true)])))];
         assert!(assess(&baseline, "5.3.0", "5.4.0", worse).is_none());
         assert!(assess(&baseline, "5.3.0", "5.4.0", Vec::new()).is_none());
     }
 
     #[test]
     fn chart_options_change_the_version_source() {
-        let site = chart_site(&[location("k8s/apps/downloads/prowlarr/app/helmrelease.yaml", "prowlarr", app_template())], &repo()).unwrap();
-        let current = image(&format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{OLD}"));
+        let site = chart_site(&[location("k8s/apps/depot/catalog/app/helmrelease.yaml", "catalog", common_chart())], &repo()).unwrap();
+        let current = image(&format!("ghcr.io/example/catalog:3.1.0.5799@{OLD}"));
         let candidate = |version: &str, jump: Jump, findings: Report| ChartCandidate {
             version: version.into(),
             jump,
-            image: image("ghcr.io/home-operations/prowlarr:3.2.0.5840"),
+            image: image("ghcr.io/example/catalog:3.2.0.5840"),
             report: Arc::new(findings),
         };
         let options = chart_options(
@@ -460,8 +460,8 @@ echo '{"matches":[]}'"#;
         assert_eq!(
             options[0].changes,
             vec![ValueChange {
-                file: "k8s/apps/downloads/prowlarr/app/ocirepository.yaml".into(),
-                document: Some("OCIRepository/prowlarr".into()),
+                file: "k8s/apps/depot/catalog/app/ocirepository.yaml".into(),
+                document: Some("OCIRepository/catalog".into()),
                 key: "spec.ref.tag".into(),
                 value: "5.4.0".into(),
                 reason: String::new(),
@@ -476,11 +476,11 @@ echo '{"matches":[]}'"#;
         let offline = tempfile::tempdir().unwrap();
         let waiting = context(offline.path(), OFFLINE);
         let policy = policy(false);
-        let target = Target::image("ghcr.io/home-operations/prowlarr");
+        let target = Target::image("ghcr.io/example/catalog");
         let snapshot = Snapshot { sha: "abc".into(), files: repo() };
         let evidence = Evidence::default();
-        let input = Input { ctx: &waiting, policy: &policy, name: "prowlarr-0a1b2c3d4e", target: &target, findings: &[], snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[] };
-        let images = vec![image("ghcr.io/home-operations/prowlarr:3.2.0.5840")];
+        let input = Input { ctx: &waiting, policy: &policy, name: "catalog-0a1b2c3d4e", target: &target, findings: &[], snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[] };
+        let images = vec![image("ghcr.io/example/catalog:3.2.0.5840")];
         let error = scan_all(&input, images.clone()).await.unwrap_err();
         assert!(unavailable(&error).is_some(), "{error:#}");
         let online = tempfile::tempdir().unwrap();
@@ -488,16 +488,16 @@ echo '{"matches":[]}'"#;
         let input = Input { ctx: &ready, ..input };
         let scanned = scan_all(&input, images).await.unwrap().expect("the image is scanned");
         assert_eq!(scanned.len(), 1);
-        assert!(scan_all(&input, vec![image("ghcr.io/home-operations/broken:1")]).await.unwrap().is_none());
+        assert!(scan_all(&input, vec![image("ghcr.io/example/broken:1")]).await.unwrap().is_none());
     }
 
     #[test]
     fn pull_request_text_is_public() {
-        let (title, body) = chart_text(&app_template(), "5.4.0", "prowlarr");
-        assert_eq!(title, "Update app-template chart to 5.4.0");
+        let (title, body) = chart_text(&common_chart(), "5.4.0", "catalog");
+        assert_eq!(title, "Update common chart to 5.4.0");
         assert_eq!(
             body,
-            "Issue:\n- prowlarr from the app-template 5.3.0 chart is out of date\n\nSolution:\n- Update the app-template chart from 5.3.0 to 5.4.0"
+            "Issue:\n- catalog from the common 5.3.0 chart is out of date\n\nSolution:\n- Update the common chart from 5.3.0 to 5.4.0"
         );
         assert_public(&title);
         assert_public(&body);

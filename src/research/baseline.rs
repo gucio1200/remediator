@@ -94,7 +94,7 @@ exit 1"#;
         let error = current(&ctx, &policy, "nginx-unprivileged-307c1cee1e", &Target::image(NGINX), &[gateway_finding(RUNNING)], &running).await.err().unwrap();
         assert!(gone(&error).is_none());
         assert!(
-            format!("{error:#}").starts_with("The running digest sha256:c0b9a4ee62da of nginx-unprivileged 1.27.4-alpine is gone upstream and its Kubescape scan is not readable: read the Kubescape summary monitoring/deployment-loki-gateway-nginx: "),
+            format!("{error:#}").starts_with("The running digest sha256:c0b9a4ee62da of nginx-unprivileged 1.27.4-alpine is gone upstream and its Kubescape scan is not readable: read the Kubescape summary monitoring/deployment-logstore-gateway-nginx: "),
             "{error:#}"
         );
     }

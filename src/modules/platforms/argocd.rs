@@ -575,7 +575,7 @@ mod tests {
         }
         assert!(!same_repository("https://github.com/someone/home-infra.git", &ours));
         assert!(!same_repository("home-infra", &ours));
-        assert_eq!(chart_repository("ghcr.io/bjw-s-labs/helm"), "oci://ghcr.io/bjw-s-labs/helm");
+        assert_eq!(chart_repository("ghcr.io/example/helm"), "oci://ghcr.io/example/helm");
         assert_eq!(chart_repository("https://charts.example.com/"), "https://charts.example.com");
     }
 

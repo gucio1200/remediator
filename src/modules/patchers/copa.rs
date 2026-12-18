@@ -581,8 +581,8 @@ mod tests {
 
     const BASE: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
     const PATCHED: &str = "sha256:7d3ac4c5b2a1e0f9d8c7b6a5948372615f4e3d2c1b0a99887766554433221100";
-    const TARGET: &str = "ghcr.io/gucio1200/patched/ghcr.io/home-operations/prowlarr:3.2.0-patched";
-    const JOB: &str = "remediator-patch/prowlarr-0a1b2c3d4e-00000000";
+    const TARGET: &str = "ghcr.io/gucio1200/patched/ghcr.io/example/catalog:3.2.0-patched";
+    const JOB: &str = "remediator-patch/catalog-0a1b2c3d4e-00000000";
 
     #[derive(Default)]
     struct FakeCluster {
@@ -660,19 +660,19 @@ mod tests {
     fn images(patched: &[&str]) -> FakeImages {
         FakeImages {
             reports: BTreeMap::from([
-                (format!("ghcr.io/home-operations/prowlarr@{BASE}"), report(&["A", "B"])),
-                (format!("ghcr.io/gucio1200/patched/ghcr.io/home-operations/prowlarr@{PATCHED}"), report(patched)),
+                (format!("ghcr.io/example/catalog@{BASE}"), report(&["A", "B"])),
+                (format!("ghcr.io/gucio1200/patched/ghcr.io/example/catalog@{PATCHED}"), report(patched)),
             ]),
             unavailable: false,
         }
     }
 
     fn base() -> ImageTarget {
-        ImageTarget { name: "ghcr.io/home-operations/prowlarr".into(), tag: Some("3.2.0".into()), digest: Some(BASE.into()) }
+        ImageTarget { name: "ghcr.io/example/catalog".into(), tag: Some("3.2.0".into()), digest: Some(BASE.into()) }
     }
 
     fn patch(status: Option<PatchStatus>) -> Patch {
-        let mut patch = Patch::new("prowlarr-0a1b2c3d4e", PatchSpec { remediation: "prowlarr-0a1b2c3d4e".into(), base: base(), target: TARGET.into() });
+        let mut patch = Patch::new("catalog-0a1b2c3d4e", PatchSpec { remediation: "catalog-0a1b2c3d4e".into(), base: base(), target: TARGET.into() });
         patch.metadata.namespace = Some("remediator".into());
         patch.metadata.uid = Some("6c1f0b9e-1d2a-4f3b-8c5d-7e6f5a4b3c2d".into());
         patch.metadata.generation = Some(2);
@@ -733,7 +733,7 @@ mod tests {
     }
 
     fn scanning() -> Option<PatchStatus> {
-        let pushed = ImageTarget { name: "ghcr.io/gucio1200/patched/ghcr.io/home-operations/prowlarr".into(), tag: Some("3.2.0-patched".into()), digest: Some(PATCHED.into()) };
+        let pushed = ImageTarget { name: "ghcr.io/gucio1200/patched/ghcr.io/example/catalog".into(), tag: Some("3.2.0-patched".into()), digest: Some(PATCHED.into()) };
         Some(PatchStatus { phase: PatchPhase::Scanning, pushed: Some(pushed), built_at: Some(stamp(at(10))), ..building().unwrap() })
     }
 
@@ -771,7 +771,7 @@ mod tests {
             }),
             ..Pod::default()
         };
-        pod.metadata.name = Some("prowlarr-0a1b2c3d4e-00000000-x7k2p".into());
+        pod.metadata.name = Some("catalog-0a1b2c3d4e-00000000-x7k2p".into());
         pod
     }
 
@@ -800,13 +800,13 @@ mod tests {
         let labels = job.metadata.labels.clone().unwrap();
         assert_eq!(labels[LABEL_PATCH_UID], "6c1f0b9e-1d2a-4f3b-8c5d-7e6f5a4b3c2d");
         assert_eq!(labels[LABEL_GENERATION], "2");
-        assert_eq!(job.metadata.annotations.clone().unwrap()[ANNOTATION_PATCH], "remediator/prowlarr-0a1b2c3d4e");
+        assert_eq!(job.metadata.annotations.clone().unwrap()[ANNOTATION_PATCH], "remediator/catalog-0a1b2c3d4e");
         let spec = job.spec.clone().unwrap();
         assert_eq!(spec.active_deadline_seconds, Some(3600));
         let runner = &spec.template.spec.unwrap().containers[0];
         let args = runner.args.clone().unwrap();
         let request = Request::parse(&args[1..]).unwrap();
-        assert_eq!(request.image, format!("ghcr.io/home-operations/prowlarr@{BASE}"));
+        assert_eq!(request.image, format!("ghcr.io/example/catalog@{BASE}"));
         assert_eq!(request.target, TARGET);
         assert_eq!(request.platform, "linux/amd64");
         assert_eq!(request.timeout_seconds, 3300);
@@ -818,7 +818,7 @@ mod tests {
     fn job_names_are_short_stable_and_change_with_the_generation() {
         let first = job_name(&patch(None));
         assert_eq!(first, job_name(&patch(None)));
-        assert!(first.starts_with("prowlarr-0a1b2c3d4e-") && first.len() == "prowlarr-0a1b2c3d4e-".len() + 8, "{first}");
+        assert!(first.starts_with("catalog-0a1b2c3d4e-") && first.len() == "catalog-0a1b2c3d4e-".len() + 8, "{first}");
         let mut next = patch(None);
         next.metadata.generation = Some(3);
         assert_ne!(job_name(&next), first);
@@ -832,9 +832,9 @@ mod tests {
     async fn older_generations_of_the_job_are_removed_first() {
         let patch = patch(None);
         let current = job_name(&patch);
-        let cluster = FakeCluster { existing: vec!["prowlarr-0a1b2c3d4e-ffffffff".into(), current.clone()], ..FakeCluster::default() };
+        let cluster = FakeCluster { existing: vec!["catalog-0a1b2c3d4e-ffffffff".into(), current.clone()], ..FakeCluster::default() };
         advance(&cluster, &images(&[]), &patch, 0).await;
-        assert_eq!(*cluster.deleted.lock().unwrap(), ["prowlarr-0a1b2c3d4e-ffffffff"]);
+        assert_eq!(*cluster.deleted.lock().unwrap(), ["catalog-0a1b2c3d4e-ffffffff"]);
         assert_eq!(cluster.created.lock().unwrap().len(), 1);
     }
 
@@ -899,20 +899,20 @@ mod tests {
     async fn unsafe_references_never_reach_a_job() {
         let cluster = FakeCluster::default();
         let mut flag = patch(None);
-        flag.spec.target = "--output=x.y/patched/prowlarr:3.2.0-patched".into();
+        flag.spec.target = "--output=x.y/patched/catalog:3.2.0-patched".into();
         let status = advance(&cluster, &images(&[]), &flag, 0).await;
         assert_eq!(status.phase, PatchPhase::Failed);
-        assert_eq!(message(&status), "the patch target --output=x.y/patched/prowlarr:3.2.0-patched is not a valid image reference with a tag");
+        assert_eq!(message(&status), "the patch target --output=x.y/patched/catalog:3.2.0-patched is not a valid image reference with a tag");
         let mut spaced = patch(None);
         spaced.spec.target = format!(" {TARGET}");
         let status = advance(&cluster, &images(&[]), &spaced, 0).await;
         assert_eq!(status.phase, PatchPhase::Failed);
         assert_eq!(message(&status), format!(r#"no Job was created: the target: " {TARGET}" is not an image reference of the form host[:port]/path:tag"#));
         let mut base = patch(None);
-        base.spec.base.name = "ghcr.io;id/home-operations/prowlarr".into();
+        base.spec.base.name = "ghcr.io;id/example/catalog".into();
         let status = advance(&cluster, &images(&[]), &base, 0).await;
         assert_eq!(status.phase, PatchPhase::Failed);
-        assert!(message(&status).starts_with("the base image ghcr.io;id/home-operations/prowlarr:3.2.0@sha256:"), "{}", message(&status));
+        assert!(message(&status).starts_with("the base image ghcr.io;id/example/catalog:3.2.0@sha256:"), "{}", message(&status));
         assert!(message(&status).ends_with("is not a valid image reference with a tag and a digest"), "{}", message(&status));
         assert!(cluster.created.lock().unwrap().is_empty());
     }
@@ -925,7 +925,7 @@ mod tests {
         assert_eq!(message(&status), format!("Job {JOB} is starting BuildKit"));
         let running = FakeCluster { job: Some(job_with(None)), pod: Some(pod_with(state(true, None, None), 0, Some(state(true, None, None)))), ..FakeCluster::default() };
         let status = advance(&running, &images(&[]), &patch(building()), 3).await;
-        assert!(message(&status).contains("runs Copa on ghcr.io/home-operations/prowlarr:3.2.0@"), "{}", message(&status));
+        assert!(message(&status).contains("runs Copa on ghcr.io/example/catalog:3.2.0@"), "{}", message(&status));
         assert_eq!(status.completed_at, None);
     }
 
@@ -936,7 +936,7 @@ mod tests {
         let status = advance(&cluster, &images(&["A"]), &patch(building()), 12).await;
         assert_eq!(status.phase, PatchPhase::Succeeded, "{}", message(&status));
         let patched = status.patched.clone().unwrap();
-        assert_eq!(patched.name, "ghcr.io/gucio1200/patched/ghcr.io/home-operations/prowlarr");
+        assert_eq!(patched.name, "ghcr.io/gucio1200/patched/ghcr.io/example/catalog");
         assert_eq!(patched.tag.as_deref(), Some("3.2.0-patched"));
         assert_eq!(patched.digest.as_deref(), Some(PATCHED));
         assert_eq!(status.pushed, Some(patched));
@@ -1026,7 +1026,7 @@ mod tests {
         assert!(message(&early).contains("buildkitd is ImagePullBackOff"), "{}", message(&early));
         let late = advance(&cluster, &images(&[]), &patch(building()), 11).await;
         assert_eq!(late.phase, PatchPhase::Failed);
-        assert_eq!(*cluster.deleted.lock().unwrap(), ["prowlarr-0a1b2c3d4e-00000000"]);
+        assert_eq!(*cluster.deleted.lock().unwrap(), ["catalog-0a1b2c3d4e-00000000"]);
     }
 
     #[tokio::test]

@@ -136,21 +136,21 @@ mod tests {
 
     #[test]
     fn only_new_or_changed_findings_are_reported() {
-        let spec = FindingSpec { source: "kubescape".into(), workloads: vec![workload("media")], ..FindingSpec::default() };
+        let spec = FindingSpec { source: "kubescape".into(), workloads: vec![workload("store")], ..FindingSpec::default() };
         assert_eq!(change(None, &spec), Some("new"));
         assert_eq!(change(Some(&spec.clone()), &spec), None);
-        let moved = FindingSpec { workloads: vec![workload("media"), workload("tools")], ..spec.clone() };
+        let moved = FindingSpec { workloads: vec![workload("store"), workload("tools")], ..spec.clone() };
         assert_eq!(change(Some(&spec), &moved), Some("changed"));
     }
 
     #[test]
     fn excluded_namespaces_drop_workloads_and_empty_findings() {
         let observed = vec![
-            Observed { name: "a".into(), target: Target::image("ghcr.io/x/a"), spec: FindingSpec { workloads: vec![workload("kube-system"), workload("media")], ..FindingSpec::default() } },
+            Observed { name: "a".into(), target: Target::image("ghcr.io/x/a"), spec: FindingSpec { workloads: vec![workload("kube-system"), workload("store")], ..FindingSpec::default() } },
             Observed { name: "b".into(), target: Target::image("ghcr.io/x/b"), spec: FindingSpec { workloads: vec![workload("kube-system")], ..FindingSpec::default() } },
         ];
         let kept = scope(observed, &["kube-system".to_string()]);
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].spec.workloads, vec![workload("media")]);
+        assert_eq!(kept[0].spec.workloads, vec![workload("store")]);
     }
 }

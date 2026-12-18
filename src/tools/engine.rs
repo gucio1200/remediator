@@ -186,11 +186,11 @@ mod tests {
 
     #[test]
     fn patched_names_round_trip() {
-        let base = ImageRef::parse("ghcr.io/home-operations/prowlarr:3.2.0.5840").unwrap();
+        let base = ImageRef::parse("ghcr.io/example/catalog:3.2.0.5840").unwrap();
         let target = patched_target(PREFIX, &base).unwrap();
-        assert_eq!(target.to_string(), "ghcr.io/gucio1200/patched/ghcr.io/home-operations/prowlarr:3.2.0.5840-patched");
+        assert_eq!(target.to_string(), "ghcr.io/gucio1200/patched/ghcr.io/example/catalog:3.2.0.5840-patched");
         let upstream = upstream_of(PREFIX, &target).unwrap();
-        assert_eq!(upstream.to_string(), "ghcr.io/home-operations/prowlarr:3.2.0.5840");
+        assert_eq!(upstream.to_string(), "ghcr.io/example/catalog:3.2.0.5840");
         let python = ImageRef::parse("python:3.15-alpine").unwrap();
         let patched = patched_target(PREFIX, &python).unwrap();
         assert_eq!(patched.to_string(), "ghcr.io/gucio1200/patched/docker.io/library/python:3.15-alpine-patched");
@@ -203,10 +203,10 @@ mod tests {
 
     #[test]
     fn current_knows_its_upstream() {
-        let patched = ImageRef::parse(&format!("{PREFIX}/ghcr.io/home-operations/prowlarr:3.2.0.5840-patched@{DIGEST}")).unwrap();
+        let patched = ImageRef::parse(&format!("{PREFIX}/ghcr.io/example/catalog:3.2.0.5840-patched@{DIGEST}")).unwrap();
         let current = Current::new(patched.clone(), Some(PREFIX));
         assert!(current.patched);
-        assert_eq!(current.upstream.to_string(), "ghcr.io/home-operations/prowlarr:3.2.0.5840");
+        assert_eq!(current.upstream.to_string(), "ghcr.io/example/catalog:3.2.0.5840");
         let plain = Current::new(patched.clone(), None);
         assert!(!plain.patched);
         assert_eq!(plain.upstream, ImageRef { digest: None, ..patched });

@@ -121,11 +121,11 @@ mod tests {
     }
 
     fn upstream() -> Current {
-        Current::new(image(&format!("ghcr.io/home-operations/prowlarr:3.2.0.5840@{OLD}")), Some(PREFIX))
+        Current::new(image(&format!("ghcr.io/example/catalog:3.2.0.5840@{OLD}")), Some(PREFIX))
     }
 
     fn patched() -> Current {
-        Current::new(image(&format!("{PREFIX}/ghcr.io/home-operations/prowlarr:3.2.0.5840-patched@{OLD}")), Some(PREFIX))
+        Current::new(image(&format!("{PREFIX}/ghcr.io/example/catalog:3.2.0.5840-patched@{OLD}")), Some(PREFIX))
     }
 
     #[test]
@@ -133,8 +133,8 @@ mod tests {
         let current = upstream();
         let option = patch_option(PREFIX, &current, &current.image, &report(&[("A", "apk", true), ("B", "go-module", true)])).unwrap();
         assert_eq!(option.id, "patch:3.2.0.5840");
-        assert_eq!(option.base.as_ref().unwrap().to_string(), format!("ghcr.io/home-operations/prowlarr:3.2.0.5840@{OLD}"));
-        assert_eq!(option.target.as_ref().unwrap().to_string(), "ghcr.io/gucio1200/patched/ghcr.io/home-operations/prowlarr:3.2.0.5840-patched");
+        assert_eq!(option.base.as_ref().unwrap().to_string(), format!("ghcr.io/example/catalog:3.2.0.5840@{OLD}"));
+        assert_eq!(option.target.as_ref().unwrap().to_string(), "ghcr.io/gucio1200/patched/ghcr.io/example/catalog:3.2.0.5840-patched");
         assert_eq!(option.rank, plan::rank(ActionKind::ImagePatch, 0));
         assert!(option.rank > plan::rank(ActionKind::ImageBump, 999));
         assert!(!option.requires_analyst);
@@ -143,19 +143,19 @@ mod tests {
 
     #[test]
     fn patched_images_patch_the_newest_upstream_tag() {
-        let base = image(&format!("ghcr.io/home-operations/prowlarr:3.3.0.6000@{NEW}"));
+        let base = image(&format!("ghcr.io/example/catalog:3.3.0.6000@{NEW}"));
         let option = patch_option(PREFIX, &patched(), &base, &report(&[("A", "apk", true), ("B", "deb", true)])).unwrap();
         assert_eq!(option.id, "patch:3.3.0.6000");
         assert_eq!(option.id, patch_id(&base));
-        assert_eq!(option.base.as_ref().unwrap().to_string(), format!("ghcr.io/home-operations/prowlarr:3.3.0.6000@{NEW}"));
-        assert_eq!(option.target.as_ref().unwrap().to_string(), "ghcr.io/gucio1200/patched/ghcr.io/home-operations/prowlarr:3.3.0.6000-patched");
+        assert_eq!(option.base.as_ref().unwrap().to_string(), format!("ghcr.io/example/catalog:3.3.0.6000@{NEW}"));
+        assert_eq!(option.target.as_ref().unwrap().to_string(), "ghcr.io/gucio1200/patched/ghcr.io/example/catalog:3.3.0.6000-patched");
         assert_eq!(option.notes[0], "minor update");
         assert!(!option.requires_analyst);
     }
 
     #[test]
     fn patched_images_need_an_upstream_tag_with_only_os_fixable_findings() {
-        let base = image(&format!("ghcr.io/home-operations/prowlarr:3.3.0.6000@{NEW}"));
+        let base = image(&format!("ghcr.io/example/catalog:3.3.0.6000@{NEW}"));
         assert!(patch_option(PREFIX, &patched(), &base, &report(&[("A", "apk", true), ("B", "go-module", true)])).is_none());
         assert!(patch_option(PREFIX, &patched(), &base, &report(&[("A", "apk", true), ("C", "apk", false)])).is_none());
         assert!(patch_option(PREFIX, &patched(), &base, &report(&[])).is_none());

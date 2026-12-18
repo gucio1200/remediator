@@ -663,7 +663,7 @@ pub mod tests {
     }
 
     fn workload() -> WorkloadRef {
-        WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "media".into(), name: "app".into(), container: None }
+        WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "store".into(), name: "app".into(), container: None }
     }
 
     fn bump() -> RemediationOption {
@@ -672,7 +672,7 @@ pub mod tests {
     }
 
     fn analyst() -> AnalystSpec {
-        AnalystSpec { name: "litellm".into(), kind: AnalystType::OpenAI, endpoint: "https://llm.example/v1".into(), model: Some("chat".into()), credentials: None, timeout_seconds: 60 }
+        AnalystSpec { name: "proxy".into(), kind: AnalystType::OpenAI, endpoint: "https://llm.example/v1".into(), model: Some("chat".into()), credentials: None, timeout_seconds: 60 }
     }
 
     #[test]
@@ -761,7 +761,7 @@ pub mod tests {
         }
         let observed = &events[0]["fields"];
         assert_eq!((observed["change"].as_str(), observed["kind"].as_str(), observed["critical"].as_u64()), (Some("new"), Some("Vulnerability"), Some(1)));
-        assert_eq!(observed["workloads"], "Deployment media/app");
+        assert_eq!(observed["workloads"], "Deployment store/app");
         assert_eq!(events[2]["fields"]["reason"], "re-evaluation");
         assert_eq!(events[2]["fields"]["previous_phase"], "Waiting");
         assert_eq!(events[4]["fields"]["option_list"], "bump-1.1.0 ImageBump to ghcr.io/example/app:1.1.0, Minor update");
@@ -771,7 +771,7 @@ pub mod tests {
         assert_eq!((events[7]["fields"]["from"].as_str(), events[7]["fields"]["to"].as_str()), (Some("Proposing"), Some("DryRun")));
         assert_eq!((events[8]["fields"]["to"].as_str(), events[8]["fields"]["dry_run"].as_bool()), (Some("DryRun"), Some(true)));
         assert_eq!(events[9]["fields"]["from"], "New");
-        assert_eq!((events[10]["fields"]["candidate"].as_str(), events[10]["fields"]["workload"].as_str()), (Some("strict"), Some("Deployment media/app")));
+        assert_eq!((events[10]["fields"]["candidate"].as_str(), events[10]["fields"]["workload"].as_str()), (Some("strict"), Some("Deployment store/app")));
         let finished = &events[11]["fields"];
         assert_eq!((finished["verdict"].as_str(), finished["seconds"].as_u64()), (Some("Failed"), Some(95)));
         assert_eq!((finished["control"].as_str(), finished["tried"].as_str(), finished["candidate_permission_errors"].as_u64()), (Some("Healthy"), Some("Crashed"), Some(2)));
@@ -786,7 +786,7 @@ pub mod tests {
 
     #[test]
     fn replays_name_the_mode_and_the_stored_choice() {
-        let decided = DecisionSummary { action: ActionKind::ImageBump, option: "bump-1.1.0".into(), risk: Risk::Low, target: None, analyst: Some("litellm".into()) };
+        let decided = DecisionSummary { action: ActionKind::ImageBump, option: "bump-1.1.0".into(), risk: Risk::Low, target: None, analyst: Some("proxy".into()) };
         let status = RemediationStatus { phase: Some(Phase::Proposing), ..RemediationStatus::default() };
         let events = capture(|| replayed(NAME, &target(), &decided, Mode::Propose, Phase::DryRun, &status, Some("Policy now allows ImageBump pull requests")));
         assert_eq!(events.len(), 1);
@@ -827,7 +827,7 @@ pub mod tests {
             assert_eq!(answer(&asked, "chat", None, &Err(anyhow::anyhow!("no answer within 60 seconds")), Some(Duration::from_secs(60))), "failed");
         });
         let asked = &events[0]["fields"];
-        assert_eq!((asked["event"].as_str(), asked["analyst"].as_str(), asked["analyst_type"].as_str()), (Some("analysis.question"), Some("litellm"), Some("OpenAI")));
+        assert_eq!((asked["event"].as_str(), asked["analyst"].as_str(), asked["analyst_type"].as_str()), (Some("analysis.question"), Some("proxy"), Some("OpenAI")));
         assert_eq!((asked["route"].as_str(), asked["route_reason"].as_str()), (Some("default"), Some("every option is routine")));
         assert_eq!(asked["option_list"], "bump-1.1.0 (ImageBump)");
         assert_eq!(asked["system_sha256"], fingerprint("rules"));
@@ -876,14 +876,14 @@ pub mod tests {
 
     #[test]
     fn proposal_events_list_files_keys_and_blocked_checks() {
-        let change = ValueChange { file: "k8s/apps/media/app/helmrelease.yaml".into(), key: "spec.values.securityContext.runAsNonRoot".into(), value: "true".into(), ..ValueChange::default() };
+        let change = ValueChange { file: "k8s/apps/store/app/helmrelease.yaml".into(), key: "spec.values.securityContext.runAsNonRoot".into(), value: "true".into(), ..ValueChange::default() };
         let spec = ProposalSpec { remediation: NAME.into(), action: ActionKind::Hardening, title: "Harden app".into(), branch: "remediation/app".into(), changes: vec![change], ..ProposalSpec::default() };
         let proposal = Proposal::new(NAME, spec);
         let gate = vec![
             GateCheck { name: "paths".into(), passed: true, message: "every path is under k8s/".into() },
-            GateCheck { name: "yaml".into(), passed: false, message: "k8s/apps/media/app/helmrelease.yaml does not parse".into() },
+            GateCheck { name: "yaml".into(), passed: false, message: "k8s/apps/store/app/helmrelease.yaml does not parse".into() },
         ];
-        let blocked = ProposalStatus { phase: ProposalPhase::Blocked, gate, message: Some("yaml: k8s/apps/media/app/helmrelease.yaml does not parse".into()), ..ProposalStatus::default() };
+        let blocked = ProposalStatus { phase: ProposalPhase::Blocked, gate, message: Some("yaml: k8s/apps/store/app/helmrelease.yaml does not parse".into()), ..ProposalStatus::default() };
         let opened = ProposalStatus {
             phase: ProposalPhase::Draft,
             pull_request: Some(PullRequestRef { number: 7, url: "https://github.com/example/infra/pull/7".into(), checks: "pending".into(), ..PullRequestRef::default() }),
@@ -894,9 +894,9 @@ pub mod tests {
             proposal_phase(IMAGE, &proposal, ProposalPhase::Gated, &opened);
         });
         let first = &events[0]["fields"];
-        assert_eq!((first["files"].as_str(), first["keys"].as_str()), (Some("k8s/apps/media/app/helmrelease.yaml"), Some("k8s/apps/media/app/helmrelease.yaml spec.values.securityContext.runAsNonRoot")));
-        assert_eq!(first["gate"], "paths passed; yaml failed: k8s/apps/media/app/helmrelease.yaml does not parse");
-        assert_eq!(first["blocked"], "yaml: k8s/apps/media/app/helmrelease.yaml does not parse");
+        assert_eq!((first["files"].as_str(), first["keys"].as_str()), (Some("k8s/apps/store/app/helmrelease.yaml"), Some("k8s/apps/store/app/helmrelease.yaml spec.values.securityContext.runAsNonRoot")));
+        assert_eq!(first["gate"], "paths passed; yaml failed: k8s/apps/store/app/helmrelease.yaml does not parse");
+        assert_eq!(first["blocked"], "yaml: k8s/apps/store/app/helmrelease.yaml does not parse");
         assert_eq!((first["action"].as_str(), first["to"].as_str()), (Some("Hardening"), Some("Blocked")));
         let second = &events[1]["fields"];
         assert!(second.get("blocked").is_none());

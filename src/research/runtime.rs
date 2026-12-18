@@ -355,7 +355,7 @@ mod tests {
     const SERIES_SUFFIX: &str = "0123456789abcdef0123456789abcdef";
 
     fn workload(kind: &str, name: &str) -> WorkloadRef {
-        WorkloadRef { api_version: "apps/v1".into(), kind: kind.into(), namespace: "media".into(), name: name.into(), container: None }
+        WorkloadRef { api_version: "apps/v1".into(), kind: kind.into(), namespace: "store".into(), name: name.into(), container: None }
     }
 
     fn profile(name: &str, workload: &str, container: &str, created: &str, completion: &str, spec: serde_json::Value) -> DynamicObject {
@@ -364,7 +364,7 @@ mod tests {
             "kind": "ContainerProfile",
             "metadata": {
                 "name": name,
-                "namespace": "media",
+                "namespace": "store",
                 "creationTimestamp": created,
                 "labels": {KIND_LABEL: "Deployment", NAME_LABEL: workload, CONTAINER_LABEL: container},
                 "annotations": {STATUS_ANNOTATION: "completed", COMPLETION_ANNOTATION: completion}
@@ -378,9 +378,9 @@ mod tests {
         json!({
             "architectures": ["amd64"],
             "capabilities": ["NET_BIND_SERVICE", "CHOWN"],
-            "execs": [{"path": "/app/bin/Sonarr", "args": ["/app/bin/Sonarr", "--nobrowser"]}, {"path": "/bin/sh"}],
+            "execs": [{"path": "/app/bin/Shop", "args": ["/app/bin/Shop", "--nobrowser"]}, {"path": "/bin/sh"}],
             "opens": [
-                {"path": "/config/sonarr.db", "flags": ["O_RDWR", "O_CREAT", "O_CLOEXEC"]},
+                {"path": "/config/shop.db", "flags": ["O_RDWR", "O_CREAT", "O_CLOEXEC"]},
                 {"path": "/etc/ssl/certs/ca-certificates.crt", "flags": ["O_RDONLY", "O_CLOEXEC"]},
                 {"path": "/usr/lib/libssl.so.3", "flags": ["O_RDONLY", "O_CLOEXEC"]},
                 {"path": "/usr/lib/libsqlite3.so", "flags": ["O_RDONLY"]},
@@ -397,7 +397,7 @@ mod tests {
                 {"identifier": "b1", "type": "external", "dns": "", "dnsNames": ["updates.example.com."], "ipAddress": "",
                  "ports": [{"name": "", "protocol": "TCP", "port": 443}], "podSelector": null, "namespaceSelector": null},
                 {"identifier": "b2", "type": "internal", "dns": "", "dnsNames": null, "ipAddress": "", "ports": [],
-                 "serviceRefNamespace": "downloads", "serviceRefName": "qbittorrent"},
+                 "serviceRefNamespace": "depot", "serviceRefName": "transfer"},
                 {"identifier": "b3", "type": "internal", "dns": "", "ipAddress": "", "entity": "host", "ports": null}
             ]
         })
@@ -406,23 +406,23 @@ mod tests {
     #[test]
     fn newest_learned_profile_per_container_wins() {
         let profiles = vec![
-            profile("replicaset-sonarr-aaa-app-1111", "sonarr", "app", "2026-11-01T10:00:00Z", "complete", json!({"capabilities": ["SYS_ADMIN"]})),
-            profile("replicaset-sonarr-bbb-app-2222", "sonarr", "app", "2026-12-01T10:00:00Z", "complete", app_spec()),
-            profile(&format!("replicaset-sonarr-bbb-app-2222-{SERIES_SUFFIX}"), "sonarr", "app", "2026-12-05T10:00:00Z", "complete", json!({"capabilities": ["SYS_PTRACE"]})),
-            profile("replicaset-sonarr-bbb-exporter-3333", "sonarr", "exporter", "2026-12-01T10:00:00Z", "partial", json!({"capabilities": null, "execs": [{"path": "/exporter"}]})),
-            profile("replicaset-sonarr-mcp-ccc-app-4444", "sonarr-mcp", "app", "2026-12-06T10:00:00Z", "complete", json!({"capabilities": ["NET_RAW"]})),
+            profile("replicaset-shop-aaa-app-1111", "shop", "app", "2026-11-01T10:00:00Z", "complete", json!({"capabilities": ["SYS_ADMIN"]})),
+            profile("replicaset-shop-bbb-app-2222", "shop", "app", "2026-12-01T10:00:00Z", "complete", app_spec()),
+            profile(&format!("replicaset-shop-bbb-app-2222-{SERIES_SUFFIX}"), "shop", "app", "2026-12-05T10:00:00Z", "complete", json!({"capabilities": ["SYS_PTRACE"]})),
+            profile("replicaset-shop-bbb-exporter-3333", "shop", "exporter", "2026-12-01T10:00:00Z", "partial", json!({"capabilities": null, "execs": [{"path": "/exporter"}]})),
+            profile("replicaset-shop-mcp-ccc-app-4444", "shop-mcp", "app", "2026-12-06T10:00:00Z", "complete", json!({"capabilities": ["NET_RAW"]})),
         ];
-        assert_eq!(chosen(&workload("Deployment", "sonarr"), None, &profiles), vec!["replicaset-sonarr-bbb-app-2222", "replicaset-sonarr-bbb-exporter-3333"]);
+        assert_eq!(chosen(&workload("Deployment", "shop"), None, &profiles), vec!["replicaset-shop-bbb-app-2222", "replicaset-shop-bbb-exporter-3333"]);
         let found = facts(&[Profile::from(&profiles[1]), Profile::from(&profiles[3])]).unwrap();
         assert!(!found.profile_complete);
         assert_eq!(found.capabilities, vec!["CHOWN", "NET_BIND_SERVICE"]);
-        assert_eq!(found.execs, vec!["/app/bin/Sonarr", "/bin/sh", "/exporter"]);
-        assert_eq!(found.writes, vec!["/config/sonarr.db"]);
+        assert_eq!(found.execs, vec!["/app/bin/Shop", "/bin/sh", "/exporter"]);
+        assert_eq!(found.writes, vec!["/config/shop.db"]);
         assert_eq!(found.loaded_packages, vec!["libsqlite3.so", "libssl.so.3"]);
         assert_eq!(found.ingress, vec!["pods app.kubernetes.io/name=envoy in network TCP-8989"]);
-        assert_eq!(found.egress, vec!["host", "service downloads/qbittorrent", "updates.example.com TCP-443"]);
+        assert_eq!(found.egress, vec!["host", "service depot/transfer", "updates.example.com TCP-443"]);
         let wanted = BTreeSet::from(["app".to_string()]);
-        assert_eq!(chosen(&workload("Deployment", "sonarr"), Some(&wanted), &profiles), vec!["replicaset-sonarr-bbb-app-2222"]);
+        assert_eq!(chosen(&workload("Deployment", "shop"), Some(&wanted), &profiles), vec!["replicaset-shop-bbb-app-2222"]);
         assert!(facts(&[Profile::from(&profiles[1])]).unwrap().profile_complete);
     }
 
@@ -432,16 +432,16 @@ mod tests {
         spec["opens"].as_array_mut().unwrap().push(json!({"path": "/var/run/secrets/kubernetes.io/serviceaccount/token", "flags": ["O_RDONLY"]}));
         spec["syscalls"] = json!((0..40).map(|number| format!("call{number}")).collect::<Vec<_>>());
         let profiles = [
-            Profile::from(&profile("replicaset-sonarr-bbb-app-2222", "sonarr", "app", "2026-12-01T10:00:00Z", "complete", spec)),
-            Profile::from(&profile("replicaset-sonarr-bbb-exporter-3333", "sonarr", "exporter", "2026-12-01T10:00:00Z", "partial", json!({"capabilities": ["cap_net_raw"]}))),
+            Profile::from(&profile("replicaset-shop-bbb-app-2222", "shop", "app", "2026-12-01T10:00:00Z", "complete", spec)),
+            Profile::from(&profile("replicaset-shop-bbb-exporter-3333", "shop", "exporter", "2026-12-01T10:00:00Z", "partial", json!({"capabilities": ["cap_net_raw"]}))),
         ];
         let found = evidence(&profiles, None);
         let app = &found["app"];
         assert!(app.complete && app.token);
         assert_eq!(app.syscalls.len(), 40);
         assert_eq!(app.capabilities, BTreeSet::from(["CHOWN".to_string(), "NET_BIND_SERVICE".to_string()]));
-        assert_eq!(app.writes, BTreeSet::from(["/config/sonarr.db".to_string()]));
-        assert!(app.execs.contains("/app/bin/Sonarr"));
+        assert_eq!(app.writes, BTreeSet::from(["/config/shop.db".to_string()]));
+        assert!(app.execs.contains("/app/bin/Shop"));
         assert_eq!(app.calls_api, None);
         let exporter = &found["exporter"];
         assert!(!exporter.complete && !exporter.token);
@@ -556,20 +556,20 @@ mod tests {
 
     #[test]
     fn series_and_foreign_profiles_are_ignored() {
-        let mut annotated = profile("replicaset-sonarr-bbb-app-5555", "sonarr", "app", "2026-12-01T10:00:00Z", "complete", app_spec());
+        let mut annotated = profile("replicaset-shop-bbb-app-5555", "shop", "app", "2026-12-01T10:00:00Z", "complete", app_spec());
         annotated.metadata.annotations.get_or_insert_default().insert(SERIES_ANNOTATION.into(), "series".into());
-        let suffixed = profile(&format!("replicaset-sonarr-bbb-app-{SERIES_SUFFIX}"), "sonarr", "app", "2026-12-01T10:00:00Z", "complete", app_spec());
+        let suffixed = profile(&format!("replicaset-shop-bbb-app-{SERIES_SUFFIX}"), "shop", "app", "2026-12-01T10:00:00Z", "complete", app_spec());
         let profiles = vec![annotated, suffixed];
-        assert!(chosen(&workload("Deployment", "sonarr"), None, &profiles).is_empty());
-        let other = vec![profile("replicaset-sonarr-bbb-app-2222", "sonarr", "app", "2026-12-01T10:00:00Z", "complete", app_spec())];
-        assert!(chosen(&workload("StatefulSet", "sonarr"), None, &other).is_empty());
-        assert_eq!(chosen(&workload("deployment", "sonarr"), None, &other).len(), 1);
+        assert!(chosen(&workload("Deployment", "shop"), None, &profiles).is_empty());
+        let other = vec![profile("replicaset-shop-bbb-app-2222", "shop", "app", "2026-12-01T10:00:00Z", "complete", app_spec())];
+        assert!(chosen(&workload("StatefulSet", "shop"), None, &other).is_empty());
+        assert_eq!(chosen(&workload("deployment", "shop"), None, &other).len(), 1);
         assert!(facts(&[]).is_none());
     }
 
     #[test]
     fn broken_specs_count_as_empty() {
-        let odd = profile("replicaset-sonarr-bbb-app-2222", "sonarr", "app", "2026-12-01T10:00:00Z", "complete", json!({"capabilities": "all"}));
+        let odd = profile("replicaset-shop-bbb-app-2222", "shop", "app", "2026-12-01T10:00:00Z", "complete", json!({"capabilities": "all"}));
         let found = facts(&[Profile::from(&odd)]).unwrap();
         assert!(found.profile_complete);
         assert!(found.capabilities.is_empty());
@@ -577,7 +577,7 @@ mod tests {
 
     #[tokio::test]
     async fn profile_reads_stop_at_the_cap() {
-        let body = br#"{"metadata":{"name":"replicaset-sonarr-bbb-app-2222"}}"#;
+        let body = br#"{"metadata":{"name":"replicaset-shop-bbb-app-2222"}}"#;
         assert_eq!(capped(&body[..], body.len()).await.unwrap().as_deref(), Some(&body[..]));
         assert_eq!(capped(&body[..], body.len() - 1).await.unwrap(), None);
     }

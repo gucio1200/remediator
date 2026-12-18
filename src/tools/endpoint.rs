@@ -112,15 +112,15 @@ pub mod tests {
     fn only_https_or_cluster_services_are_secure() {
         let secure = |text: &str| secure(&Url::parse(text).unwrap());
         assert!(secure("https://api.example.com/v1"));
-        assert!(secure("http://litellm.litellm.svc:4000/v1"));
-        assert!(secure("http://litellm.litellm.svc.cluster.local:4000/v1"));
-        assert!(!secure("http://litellm.example:4000/v1"));
+        assert!(secure("http://proxy.proxy.svc:4000/v1"));
+        assert!(secure("http://proxy.proxy.svc.cluster.local:4000/v1"));
+        assert!(!secure("http://proxy.example:4000/v1"));
         assert!(!secure("http://evil.svc.example.com/"));
         assert!(!secure("http://svc.cluster.local.example.com/"));
         assert!(!secure("http://.svc/"));
         assert!(!secure("http://127.0.0.1:4000/v1"));
         assert!(!secure("ftp://files.example.com/index.yaml"));
-        let error = require_secure(&Url::parse("http://litellm.example:4000/v1").unwrap()).unwrap_err();
+        let error = require_secure(&Url::parse("http://proxy.example:4000/v1").unwrap()).unwrap_err();
         assert_eq!(error.to_string(), "only https is allowed, or plain http to a cluster Service (*.svc or *.svc.cluster.local)");
     }
 

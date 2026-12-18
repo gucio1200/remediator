@@ -445,11 +445,11 @@ mod tests {
         assert_eq!(known.recall("shop", "web-data", "block"), None);
         known.remember("shop", &copied(), &refusal(Scope::Claim, "it took too long"));
         assert_eq!(known.recall("shop", "web-data", "block").as_deref(), Some("it took too long"));
-        assert_eq!((known.recall("shop", "api-data", "block"), known.recall("media", "web-data", "block")), (None, None));
+        assert_eq!((known.recall("shop", "api-data", "block"), known.recall("store", "web-data", "block")), (None, None));
         known.remember("shop", &copied(), &refusal(Scope::Class, "the driver cannot clone"));
         known.remember("shop", &copied(), &refusal(Scope::Class, "something else"));
         let expected = "an earlier copy from the storage class block failed: the driver cannot clone";
-        assert_eq!(known.recall("media", "api-data", "block").as_deref(), Some(expected));
-        assert_eq!(known.recall("media", "api-data", "files"), None);
+        assert_eq!(known.recall("store", "api-data", "block").as_deref(), Some(expected));
+        assert_eq!(known.recall("store", "api-data", "files"), None);
     }
 }

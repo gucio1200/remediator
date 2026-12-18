@@ -185,7 +185,7 @@ mod tests {
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 
     fn research(generation: Option<i64>, status: Option<ResearchStatus>) -> Research {
-        let mut object = Research::new("prowlarr-0a1b2c3d4e", ResearchSpec { remediation: "prowlarr-0a1b2c3d4e".into(), target: Target::image("ghcr.io/home-operations/prowlarr"), seed: "abc".into(), ..ResearchSpec::default() });
+        let mut object = Research::new("catalog-0a1b2c3d4e", ResearchSpec { remediation: "catalog-0a1b2c3d4e".into(), target: Target::image("ghcr.io/example/catalog"), seed: "abc".into(), ..ResearchSpec::default() });
         object.metadata.generation = generation;
         object.status = status;
         object

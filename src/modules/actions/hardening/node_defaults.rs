@@ -91,7 +91,7 @@ fn same(left: &Candidate, right: &Candidate) -> bool {
 mod tests {
     use super::*;
 
-    const FILE: &str = "k8s/apps/monitoring/loki/app/helmrelease.yaml";
+    const FILE: &str = "k8s/apps/monitoring/logstore/app/helmrelease.yaml";
     const SIDECAR: &str = "spec.values.sidecar.securityContext";
 
     fn set(key: &str, value: &str) -> ValueChange {
@@ -99,17 +99,17 @@ mod tests {
     }
 
     fn renderer(pod: &str) -> ValueChange {
-        let patch = format!(r#"{{"apiVersion":"apps/v1","kind":"StatefulSet","metadata":{{"name":"loki-backend"}},"spec":{{"template":{{"spec":{pod}}}}}}}"#);
-        set("spec.postRenderers[+]", &format!(r#"{{kustomize: {{patches: [{{target: {{"kind":"StatefulSet","name":"loki-backend"}}, patch: '{patch}'}}]}}}}"#))
+        let patch = format!(r#"{{"apiVersion":"apps/v1","kind":"StatefulSet","metadata":{{"name":"logstore-backend"}},"spec":{{"template":{{"spec":{pod}}}}}}}"#);
+        set("spec.postRenderers[+]", &format!(r#"{{kustomize: {{patches: [{{target: {{"kind":"StatefulSet","name":"logstore-backend"}}, patch: '{patch}'}}]}}}}"#))
     }
 
     fn candidate(name: &str, changes: Vec<ValueChange>) -> Candidate {
-        Candidate { name: name.into(), body: release_body("loki", &changes, &changes).unwrap(), changes, ..Candidate::default() }
+        Candidate { name: name.into(), body: release_body("logstore", &changes, &changes).unwrap(), changes, ..Candidate::default() }
     }
 
     fn spec(strict: Vec<ValueChange>, fallbacks: Vec<Candidate>) -> ProposalSpec {
         let top = candidate("strict", strict);
-        let base = ProposalSpec { title: format!("{RELEASE_TITLE}loki"), branch: "remediation/monitoring-loki".into(), fallbacks, ..ProposalSpec::default() };
+        let base = ProposalSpec { title: format!("{RELEASE_TITLE}logstore"), branch: "remediation/monitoring-logstore".into(), fallbacks, ..ProposalSpec::default() };
         ProposalSpec { fallbacks: base.fallbacks.clone(), ..base.with_candidate(&top) }
     }
 
@@ -117,7 +117,7 @@ mod tests {
     fn a_change_that_only_sets_seccomp_profiles_leaves_nothing() {
         let seccomp = set(&format!("{SIDECAR}.seccompProfile.type"), "RuntimeDefault");
         let raw = ValueChange { document: Some("Deployment/web".into()), key: "spec.template.spec.containers[name=app].securityContext.seccompProfile.type".into(), ..seccomp.clone() };
-        let patched = renderer(r#"{"containers":[{"name":"loki","securityContext":{"seccompProfile":{"type":"RuntimeDefault"}}}]}"#);
+        let patched = renderer(r#"{"containers":[{"name":"logstore","securityContext":{"seccompProfile":{"type":"RuntimeDefault"}}}]}"#);
         assert!(without_seccomp(&spec(vec![seccomp, raw, patched], Vec::new())).is_none());
     }
 
@@ -125,11 +125,11 @@ mod tests {
     fn mixed_changes_keep_everything_but_their_seccomp_profiles() {
         let escalation = set(&format!("{SIDECAR}.allowPrivilegeEscalation"), "false");
         let seccomp = set(&format!("{SIDECAR}.seccompProfile.type"), "RuntimeDefault");
-        let profile_only = renderer(r#"{"containers":[{"name":"loki","securityContext":{"seccompProfile":{"type":"RuntimeDefault"}}}]}"#);
+        let profile_only = renderer(r#"{"containers":[{"name":"logstore","securityContext":{"seccompProfile":{"type":"RuntimeDefault"}}}]}"#);
         let mixed = renderer(
-            r#"{"automountServiceAccountToken":false,"containers":[{"name":"loki","securityContext":{"allowPrivilegeEscalation":false,"seccompProfile":{"type":"RuntimeDefault"}}}],"securityContext":{"seccompProfile":{"type":"RuntimeDefault"}}}"#,
+            r#"{"automountServiceAccountToken":false,"containers":[{"name":"logstore","securityContext":{"allowPrivilegeEscalation":false,"seccompProfile":{"type":"RuntimeDefault"}}}],"securityContext":{"seccompProfile":{"type":"RuntimeDefault"}}}"#,
         );
-        let narrowed = renderer(r#"{"automountServiceAccountToken":false,"containers":[{"name":"loki","securityContext":{"allowPrivilegeEscalation":false}}]}"#);
+        let narrowed = renderer(r#"{"automountServiceAccountToken":false,"containers":[{"name":"logstore","securityContext":{"allowPrivilegeEscalation":false}}]}"#);
         let added = set(&format!("{SIDECAR}.capabilities.add"), "[CHOWN, SETUID]");
         let fallbacks = vec![
             candidate("keep-startup-caps", vec![escalation.clone(), added.clone(), seccomp.clone()]),
@@ -141,7 +141,7 @@ mod tests {
         let policed = without_seccomp(&planned).unwrap();
         let strict = vec![escalation.clone(), narrowed];
         assert_eq!((policed.candidate.as_str(), &policed.changes), ("strict", &strict));
-        assert_eq!(policed.body, release_body("loki", &strict, &strict).unwrap());
+        assert_eq!(policed.body, release_body("logstore", &strict, &strict).unwrap());
         assert_eq!(policed.fallbacks, vec![candidate("keep-startup-caps", vec![escalation, added])]);
         assert_eq!((policed.title.as_str(), policed.branch.as_str()), (planned.title.as_str(), planned.branch.as_str()));
         for candidate in policed.candidates() {
@@ -152,9 +152,9 @@ mod tests {
     #[test]
     fn changes_without_seccomp_profiles_stay_as_planned() {
         let workload = ProposalSpec {
-            title: format!("{WORKLOAD_TITLE}sonarr"),
-            body: "Issue:\n- sonarr has security context settings to update\n".into(),
-            changes: vec![set("spec.values.controllers.sonarr.containers.app.securityContext.readOnlyRootFilesystem", "true")],
+            title: format!("{WORKLOAD_TITLE}shop"),
+            body: "Issue:\n- shop has security context settings to update\n".into(),
+            changes: vec![set("spec.values.controllers.shop.containers.app.securityContext.readOnlyRootFilesystem", "true")],
             ..ProposalSpec::default()
         };
         let policed = without_seccomp(&workload).unwrap();
@@ -162,7 +162,7 @@ mod tests {
         let first = set(&format!("{SIDECAR}.readOnlyRootFilesystem"), "true");
         let ladder = spec(vec![first.clone()], vec![candidate("minimal", vec![set(&format!("{SIDECAR}.capabilities.drop[+]"), "NET_RAW")])]);
         assert_eq!(without_seccomp(&ladder).unwrap().candidates(), ladder.candidates());
-        let revert = ProposalSpec { title: "Revert \"Harden the Helm values of loki\"".into(), revert_of: Some(7), ..ProposalSpec::default() };
+        let revert = ProposalSpec { title: "Revert \"Harden the Helm values of logstore\"".into(), revert_of: Some(7), ..ProposalSpec::default() };
         assert_eq!(without_seccomp(&revert).unwrap().candidates(), revert.candidates());
         assert!(!profiled(&revert) && !profiled(&workload) && !profiled(&ladder));
         assert!(profiled(&spec(vec![set(&format!("{SIDECAR}.seccompProfile.type"), "RuntimeDefault"), first], Vec::new())));

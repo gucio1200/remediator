@@ -60,7 +60,7 @@ mod tests {
         let selects = |policy: &Value, namespace: &str| Cilium.selects(policy, namespace, &pod);
         let own = json!({"spec": {"endpointSelector": {"matchLabels": {"k8s:app.kubernetes.io/name": "web", "k8s:io.kubernetes.pod.namespace": "default"}}}});
         assert!(selects(&own, "default"));
-        assert!(!selects(&own, "media"));
+        assert!(!selects(&own, "store"));
         let cluster = json!({"spec": {"endpointSelector": {"matchLabels": {"any:app.kubernetes.io/name": "web", "io.cilium.k8s.policy.cluster": "default"}}}});
         assert!(selects(&cluster, "default"));
         let everything = json!({"specs": [{"endpointSelector": {"matchLabels": {"app": "other"}}}, {"endpointSelector": {}}]});

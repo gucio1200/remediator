@@ -2117,11 +2117,11 @@ mod tests {
 apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
 metadata:
-  name: kodi-mcp
+  name: remote
 spec:
   values:
     controllers:
-      kodi-mcp:
+      remote:
         initContainers:
           download:
             image:
@@ -2159,7 +2159,7 @@ spec:
 
     #[test]
     fn replaces_a_nested_scalar_and_keeps_everything_else() {
-        let key = "spec.values.controllers.kodi-mcp.containers.app.image.tag";
+        let key = "spec.values.controllers.remote.containers.app.image.tag";
         let updated = set(RELEASE, None, key, "10.1-noble@sha256:6ea61654283daf48dbdbcc36cc88b69083a35a995d23ccb315c2e8239bb66e36").unwrap();
         assert_eq!(
             changed_lines(RELEASE, &updated),
@@ -2168,7 +2168,7 @@ spec:
                 "              tag: 10.1-noble@sha256:6ea61654283daf48dbdbcc36cc88b69083a35a995d23ccb315c2e8239bb66e36 # pinned by renovate".into()
             )]
         );
-        assert_eq!(get(&updated, Some("HelmRelease/kodi-mcp"), key).as_deref(), Some("10.1-noble@sha256:6ea61654283daf48dbdbcc36cc88b69083a35a995d23ccb315c2e8239bb66e36"));
+        assert_eq!(get(&updated, Some("HelmRelease/remote"), key).as_deref(), Some("10.1-noble@sha256:6ea61654283daf48dbdbcc36cc88b69083a35a995d23ccb315c2e8239bb66e36"));
     }
 
     #[test]
@@ -2298,11 +2298,11 @@ spec:
         assert!(set("a: 1\n---#b\nc: 2\n", None, "a", "2").is_err());
     }
 
-    const TQM: &str = "---
+    const JANITOR: &str = "---
 apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
 metadata:
-  name: tqm
+  name: janitor
 spec:
   interval: 30m
   values:
@@ -2311,7 +2311,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 2000
     controllers:
-      tqm:
+      janitor:
         type: cronjob
         cronjob: &cronJobSpec
           backoffLimit: 0
@@ -2321,7 +2321,7 @@ spec:
         initContainers:
           retag: &container
             image:
-              repository: ghcr.io/home-operations/tqm
+              repository: ghcr.io/example/janitor
               tag: 1.20.0
             args:
               - retag
@@ -2357,7 +2357,7 @@ spec:
       config:
         type: emptyDir
         globalMounts:
-          - path: /.config/tqm
+          - path: /.config/janitor
 ";
 
     const MERGED: &str = "base: &base\n  image: a\n  tag: '1'\nservice:\n  <<: *base\n  tag: '2'\nother:\n  !!merge <<: *base\n";
@@ -2444,33 +2444,33 @@ scalars:
     #[test]
     fn merged_values_get_a_local_override_and_keep_the_merge_key() {
         let key = "spec.values.controllers.orphaned.containers.app.securityContext.seccompProfile.type";
-        let edited = only(TQM, key, "RuntimeDefault", |document| {
+        let edited = only(JANITOR, key, "RuntimeDefault", |document| {
             let app = document.pointer_mut("/spec/values/controllers/orphaned/containers/app/securityContext").unwrap();
             app.as_object_mut().unwrap().insert("seccompProfile".into(), serde_json::json!({"type": "RuntimeDefault"}));
         });
-        let expected = TQM.replace(
+        let expected = JANITOR.replace(
             "              - orphan\n              - qb\n",
             &format!("              - orphan\n              - qb\n{COPIED}              seccompProfile:\n                type: RuntimeDefault\n"),
         );
         assert_eq!(edited.text, expected);
         assert_eq!(edited.overrides, vec!["spec.values.controllers.orphaned.containers.app.securityContext".to_string()]);
-        let before = effective(TQM);
+        let before = effective(JANITOR);
         let after = effective(&edited.text);
-        for user in ["/spec/values/controllers/tqm/initContainers/retag", "/spec/values/controllers/tqm/containers/clean"] {
+        for user in ["/spec/values/controllers/janitor/initContainers/retag", "/spec/values/controllers/janitor/containers/clean"] {
             assert_eq!(after.pointer(user), before.pointer(user), "{user}");
         }
         assert_eq!(after.pointer("/spec/values/controllers/orphaned/containers/app/args/0"), Some(&Value::String("orphan".into())));
-        assert_eq!(after.pointer("/spec/values/controllers/orphaned/containers/app/image"), before.pointer("/spec/values/controllers/tqm/initContainers/retag/image"));
+        assert_eq!(after.pointer("/spec/values/controllers/orphaned/containers/app/image"), before.pointer("/spec/values/controllers/janitor/initContainers/retag/image"));
     }
 
     #[test]
     fn anchored_values_keep_what_every_alias_sees() {
-        let key = "spec.values.controllers.tqm.initContainers.retag.securityContext.seccompProfile.type";
-        let edited = only(TQM, key, "RuntimeDefault", |document| {
-            let retag = document.pointer_mut("/spec/values/controllers/tqm/initContainers/retag/securityContext").unwrap();
+        let key = "spec.values.controllers.janitor.initContainers.retag.securityContext.seccompProfile.type";
+        let edited = only(JANITOR, key, "RuntimeDefault", |document| {
+            let retag = document.pointer_mut("/spec/values/controllers/janitor/initContainers/retag/securityContext").unwrap();
             retag.as_object_mut().unwrap().insert("seccompProfile".into(), serde_json::json!({"type": "RuntimeDefault"}));
         });
-        let expected = TQM
+        let expected = JANITOR
             .replace(
                 "                  - ALL\n        containers:",
                 "                  - ALL\n              seccompProfile:\n                type: RuntimeDefault\n        containers:",
@@ -2481,24 +2481,24 @@ scalars:
         assert_eq!(
             edited.overrides,
             vec![
-                "spec.values.controllers.tqm.containers.clean.securityContext".to_string(),
+                "spec.values.controllers.janitor.containers.clean.securityContext".to_string(),
                 "spec.values.controllers.orphaned.containers.app.securityContext".to_string(),
             ]
         );
-        let before = effective(TQM);
+        let before = effective(JANITOR);
         let after = effective(&edited.text);
-        for user in ["/spec/values/controllers/tqm/containers/clean", "/spec/values/controllers/orphaned/containers/app"] {
+        for user in ["/spec/values/controllers/janitor/containers/clean", "/spec/values/controllers/orphaned/containers/app"] {
             assert_eq!(after.pointer(user), before.pointer(user), "{user}");
         }
 
-        let edited = only(TQM, "spec.values.controllers.tqm.cronjob.schedule", "\"@daily\"", |document| {
-            *document.pointer_mut("/spec/values/controllers/tqm/cronjob/schedule").unwrap() = Value::String("@daily".into());
+        let edited = only(JANITOR, "spec.values.controllers.janitor.cronjob.schedule", "\"@daily\"", |document| {
+            *document.pointer_mut("/spec/values/controllers/janitor/cronjob/schedule").unwrap() = Value::String("@daily".into());
         });
-        assert_eq!(changed_lines(TQM, &edited.text), vec![("          schedule: \"@hourly\"".into(), "          schedule: \"@daily\"".into())]);
+        assert_eq!(changed_lines(JANITOR, &edited.text), vec![("          schedule: \"@hourly\"".into(), "          schedule: \"@daily\"".into())]);
         assert!(edited.overrides.is_empty());
 
-        let edited = only(TQM, "spec.values.controllers.tqm.cronjob.backoffLimit", "1", |document| {
-            *document.pointer_mut("/spec/values/controllers/tqm/cronjob/backoffLimit").unwrap() = serde_json::json!(1);
+        let edited = only(JANITOR, "spec.values.controllers.janitor.cronjob.backoffLimit", "1", |document| {
+            *document.pointer_mut("/spec/values/controllers/janitor/cronjob/backoffLimit").unwrap() = serde_json::json!(1);
         });
         assert!(edited.text.contains("          <<: *cronJobSpec\n          schedule: 0 0 * * 0\n          suspend: true\n          backoffLimit: 0\n"), "{}", edited.text);
         assert_eq!(edited.overrides, vec!["spec.values.controllers.orphaned.cronjob.backoffLimit".to_string()]);
@@ -2512,8 +2512,8 @@ scalars:
         assert_eq!(edited.text, "base: &base\n  image: a\n  tag: '1'\n  added: x\nservice:\n  image: a\n  tag: '2'\nother:\n  image: a\n  tag: '1'\n");
         assert_eq!(edited.overrides, vec!["service".to_string(), "other".to_string()]);
 
-        let edited = only(TQM, "spec.values.controllers.tqm.cronjob.timeZone", "Etc/UTC", |document| {
-            document.pointer_mut("/spec/values/controllers/tqm/cronjob").unwrap().as_object_mut().unwrap().insert("timeZone".into(), Value::String("Etc/UTC".into()));
+        let edited = only(JANITOR, "spec.values.controllers.janitor.cronjob.timeZone", "Etc/UTC", |document| {
+            document.pointer_mut("/spec/values/controllers/janitor/cronjob").unwrap().as_object_mut().unwrap().insert("timeZone".into(), Value::String("Etc/UTC".into()));
         });
         assert!(
             edited.text.contains(
@@ -2527,17 +2527,17 @@ scalars:
 
     #[test]
     fn aliases_become_local_values() {
-        let base = "spec.values.controllers.kodi-mcp";
+        let base = "spec.values.controllers.remote";
         let alias = "            securityContext: *securityContext\n";
         let edited = only(RELEASE, &format!("{base}.containers.app.securityContext.readOnlyRootFilesystem"), "true", |document| {
-            let app = document.pointer_mut("/spec/values/controllers/kodi-mcp/containers/app/securityContext").unwrap();
+            let app = document.pointer_mut("/spec/values/controllers/remote/containers/app/securityContext").unwrap();
             app.as_object_mut().unwrap().insert("readOnlyRootFilesystem".into(), Value::Bool(true));
         });
         assert_eq!(edited.text, RELEASE.replace(alias, "            securityContext:\n              <<: *securityContext\n              readOnlyRootFilesystem: true\n"));
         assert_eq!(edited.overrides, vec![format!("{base}.containers.app.securityContext")]);
 
         let edited = only(RELEASE, &format!("{base}.initContainers.download.securityContext.readOnlyRootFilesystem"), "true", |document| {
-            let download = document.pointer_mut("/spec/values/controllers/kodi-mcp/initContainers/download/securityContext").unwrap();
+            let download = document.pointer_mut("/spec/values/controllers/remote/initContainers/download/securityContext").unwrap();
             download.as_object_mut().unwrap().insert("readOnlyRootFilesystem".into(), Value::Bool(true));
         });
         let flow = "              capabilities: { drop: [\"ALL\"] }\n";
@@ -2548,7 +2548,7 @@ scalars:
         assert_eq!(edited.overrides, vec![format!("{base}.containers.app.securityContext")]);
 
         let edited = only(RELEASE, &format!("{base}.containers.app.probes.liveness.spec.httpGet.port"), "8080", |document| {
-            *document.pointer_mut("/spec/values/controllers/kodi-mcp/containers/app/probes/liveness/spec/httpGet/port").unwrap() = serde_json::json!(8080);
+            *document.pointer_mut("/spec/values/controllers/remote/containers/app/probes/liveness/spec/httpGet/port").unwrap() = serde_json::json!(8080);
         });
         assert_eq!(
             changed_lines(RELEASE, &edited.text),
@@ -2593,7 +2593,7 @@ scalars:
 
     #[test]
     fn every_value_can_change_without_touching_the_others() {
-        assert!(every_change_stays_on_its_target(TQM) > 50);
+        assert!(every_change_stays_on_its_target(JANITOR) > 50);
         assert!(every_change_stays_on_its_target(RELEASE) > 20);
         assert!(every_change_stays_on_its_target(MERGED) > 5);
         assert!(every_change_stays_on_its_target(FLOW) > 20);
@@ -2658,11 +2658,11 @@ scalars:
 
     #[test]
     fn keeps_crlf_line_endings_and_quoted_keys() {
-        let text = "metadata:\r\n  annotations:\r\n    \"reloader.stakater.com/auto\": \"true\"\r\n";
-        let updated = set(text, None, "metadata.annotations.\"reloader.stakater.com/auto\"", "false").unwrap();
-        assert_eq!(updated, "metadata:\r\n  annotations:\r\n    \"reloader.stakater.com/auto\": \"false\"\r\n");
+        let text = "metadata:\r\n  annotations:\r\n    \"reload.example.com/auto\": \"true\"\r\n";
+        let updated = set(text, None, "metadata.annotations.\"reload.example.com/auto\"", "false").unwrap();
+        assert_eq!(updated, "metadata:\r\n  annotations:\r\n    \"reload.example.com/auto\": \"false\"\r\n");
         let updated = set(text, None, "metadata.labels.\"app.kubernetes.io/name\"", "demo").unwrap();
-        assert_eq!(updated, "metadata:\r\n  annotations:\r\n    \"reloader.stakater.com/auto\": \"true\"\r\n  labels:\r\n    app.kubernetes.io/name: demo\r\n");
+        assert_eq!(updated, "metadata:\r\n  annotations:\r\n    \"reload.example.com/auto\": \"true\"\r\n  labels:\r\n    app.kubernetes.io/name: demo\r\n");
     }
 
     #[test]

@@ -1442,8 +1442,8 @@ pub(super) mod tests {
         }
     }
 
-    const APP: &str = "k8s/apps/media/sonarr/app";
-    const HELMRELEASE: &str = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: sonarr\nspec:\n  values:\n    image:\n      repository: ghcr.io/home-operations/sonarr\n      tag: 4.0.11\n";
+    const APP: &str = "k8s/apps/store/shop/app";
+    const HELMRELEASE: &str = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: shop\nspec:\n  values:\n    image:\n      repository: ghcr.io/example/shop\n      tag: 4.0.11\n";
     const KUSTOMIZATION: &str = "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - ./helmrelease.yaml\n";
 
     #[derive(Default)]
@@ -1561,7 +1561,7 @@ pub(super) mod tests {
             (&format!("{APP}/helmrelease.yaml"), HELMRELEASE),
             (&format!("{APP}/kustomization.yaml"), KUSTOMIZATION),
             (".github/workflows/ci.yaml", "on: push\n"),
-            ("k8s/apps/media/broken.yaml", "a: [unclosed\n"),
+            ("k8s/apps/store/broken.yaml", "a: [unclosed\n"),
         ])
     }
 
@@ -1571,11 +1571,11 @@ pub(super) mod tests {
 
     fn bump() -> ProposalSpec {
         ProposalSpec {
-            remediation: "sonarr-0a1b2c3d4e".into(),
+            remediation: "shop-0a1b2c3d4e".into(),
             action: ActionKind::ImageBump,
-            title: "Bump sonarr to 4.0.12".into(),
+            title: "Bump shop to 4.0.12".into(),
             body: "Issue:\n- The image is out of date\n\nSolution:\n- Use the newer release\n".into(),
-            branch: "remediation/sonarr-0a1b2c3d4e".into(),
+            branch: "remediation/shop-0a1b2c3d4e".into(),
             replacements: vec![replacement(&format!("{APP}/helmrelease.yaml"), "tag: 4.0.11", "tag: 4.0.12", 1)],
             labels: vec!["remediation".into()],
             ..ProposalSpec::default()
@@ -1620,10 +1620,10 @@ pub(super) mod tests {
         }
     }
 
-    const RENDERED: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: sonarr\nspec:\n  selector:\n    matchLabels:\n      app: sonarr\n  template:\n    spec:\n      securityContext:\n        runAsNonRoot: true\n      containers:\n        - name: app\n          image: ghcr.io/home-operations/sonarr:4.0.12\n";
+    const RENDERED: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: shop\nspec:\n  selector:\n    matchLabels:\n      app: shop\n  template:\n    spec:\n      securityContext:\n        runAsNonRoot: true\n      containers:\n        - name: app\n          image: ghcr.io/example/shop:4.0.12\n";
 
     fn rendering(control: &str, candidate: &str) -> Rendering {
-        Rendering { source: "HelmRelease media/sonarr".into(), namespace: Some("media".into()), control: control.into(), candidate: candidate.into() }
+        Rendering { source: "HelmRelease store/shop".into(), namespace: Some("store".into()), control: control.into(), candidate: candidate.into() }
     }
 
     #[test]
@@ -1641,8 +1641,8 @@ pub(super) mod tests {
     async fn the_pull_request_body_says_what_was_not_tested() {
         let mut gate = run_gate(&bump()).await;
         assert_eq!(gate.draft(&bump(), "base").body, bump().body);
-        gate.notes = vec!["not tested: whether `app` can still use its volume `media` with the new `capabilities`".into(), "a second note".into()];
-        assert_eq!(gate.draft(&bump(), "base").body, format!("{}- Not tested: whether `app` can still use its volume `media` with the new `capabilities`\n- A second note\n", bump().body));
+        gate.notes = vec!["not tested: whether `app` can still use its volume `store` with the new `capabilities`".into(), "a second note".into()];
+        assert_eq!(gate.draft(&bump(), "base").body, format!("{}- Not tested: whether `app` can still use its volume `store` with the new `capabilities`\n- A second note\n", bump().body));
     }
 
     #[test]
@@ -1652,7 +1652,7 @@ pub(super) mod tests {
         assert!(!applied(&bump(), &base()));
         assert!(applied(&bump(), &bumped));
         assert!(!applied(&bump(), &[(release.clone(), HELMRELEASE.replace("tag: 4.0.11", "tag: 4.0.13"))].into()));
-        let value = |value: &str| ValueChange { file: release.clone(), document: Some("HelmRelease/sonarr".into()), key: "spec.values.image.tag".into(), value: value.into(), reason: String::new() };
+        let value = |value: &str| ValueChange { file: release.clone(), document: Some("HelmRelease/shop".into()), key: "spec.values.image.tag".into(), value: value.into(), reason: String::new() };
         let set = |value: ValueChange| ProposalSpec { changes: vec![value], ..bump() };
         assert!(applied(&set(value("4.0.12")), &bumped));
         assert!(!applied(&set(value("4.0.13")), &bumped));
@@ -1670,8 +1670,8 @@ pub(super) mod tests {
     fn the_delivered_change_is_the_one_the_pull_request_carries() {
         let change = |key: &str, value: &str| ValueChange {
             file: format!("{APP}/helmrelease.yaml"),
-            document: Some("HelmRelease/sonarr".into()),
-            key: format!("spec.values.controllers.sonarr.containers.app.securityContext.{key}"),
+            document: Some("HelmRelease/shop".into()),
+            key: format!("spec.values.controllers.shop.containers.app.securityContext.{key}"),
             value: value.into(),
             reason: String::new(),
         };
@@ -1681,7 +1681,7 @@ pub(super) mod tests {
         let mut policy = RemediationPolicySpec::default();
         let sources = policy.sources.fingerprint();
         let carried = |spec: &ProposalSpec, policy: &RemediationPolicySpec, status: ProposalStatus| {
-            let mut proposal = Proposal::new("sonarr", spec.clone());
+            let mut proposal = Proposal::new("shop", spec.clone());
             proposal.metadata.generation = Some(2);
             proposal.status = Some(ProposalStatus { observed_generation: status.observed_generation.or(Some(2)), ..status });
             delivered(&proposal, policy).map(|spec| spec.changes)
@@ -1709,7 +1709,7 @@ pub(super) mod tests {
         let (blocked, pairs) = schema_gate(run_gate(&bump()).await, &templates, &base()).await.unwrap();
         assert!(!blocked.passed());
         assert_eq!(pairs.len(), 1);
-        assert_eq!(blocked.problems(), "schema: HelmRelease media/sonarr: Deployment/sonarr: /spec/template/spec/securityContext has unknown fields allowPrivilegeEscalation");
+        assert_eq!(blocked.problems(), "schema: HelmRelease store/shop: Deployment/shop: /spec/template/spec/securityContext has unknown fields allowPrivilegeEscalation");
         let mut status = ProposalStatus::default();
         let forge = FakeForge::default();
         submit(&bump(), &blocked, "c0ffee", 5, &forge, &mut status).await.unwrap();
@@ -1743,7 +1743,7 @@ pub(super) mod tests {
         assert_eq!(
             diff,
             format!(
-                "--- a/{APP}/helmrelease.yaml\n+++ b/{APP}/helmrelease.yaml\n@@ -6,4 +6,4 @@\n   values:\n     image:\n       repository: ghcr.io/home-operations/sonarr\n-      tag: 4.0.11\n+      tag: 4.0.12\n"
+                "--- a/{APP}/helmrelease.yaml\n+++ b/{APP}/helmrelease.yaml\n@@ -6,4 +6,4 @@\n   values:\n     image:\n       repository: ghcr.io/example/shop\n-      tag: 4.0.11\n+      tag: 4.0.12\n"
             )
         );
     }
@@ -1752,14 +1752,14 @@ pub(super) mod tests {
     async fn paths_stay_under_the_prefix_and_outside_github() {
         let mut spec = bump();
         spec.replacements.push(replacement(".github/workflows/ci.yaml", "push", "pull_request", 1));
-        spec.files.push(FileChange { path: "talos/patch.yaml".into(), content: Some("a: 1\n".into()) });
+        spec.files.push(FileChange { path: "nodes/patch.yaml".into(), content: Some("a: 1\n".into()) });
         spec.files.push(FileChange { path: "k8s/../secret.yaml".into(), content: Some("a: 1\n".into()) });
         let renderer = FakeRender::default();
         let blocked = gate(&spec, &base(), &repository("k8s/"), &renderer).await.unwrap();
         let paths = check(&blocked, "paths");
         assert!(!paths.passed);
         assert!(paths.message.contains(".github/workflows/ci.yaml is under .github/"), "{}", paths.message);
-        assert!(paths.message.contains("talos/patch.yaml is outside k8s/"), "{}", paths.message);
+        assert!(paths.message.contains("nodes/patch.yaml is outside k8s/"), "{}", paths.message);
         assert!(paths.message.contains("\"k8s/../secret.yaml\" is not a clean relative path"), "{}", paths.message);
         assert!(blocked.checks.iter().all(|check| check.name != "render"));
         assert!(renderer.seen.lock().unwrap().is_empty());
@@ -1781,10 +1781,10 @@ pub(super) mod tests {
         }
         let unprefixed = RepositorySpec { branch_prefix: String::new(), ..repository("k8s/") };
         let mut status = ProposalStatus::default();
-        assert!(misconfigured("remediation/sonarr-0a1b2c3d4e", &unprefixed, &mut status));
+        assert!(misconfigured("remediation/shop-0a1b2c3d4e", &unprefixed, &mut status));
         assert_eq!(status.message.as_deref(), Some("Configuration error: the policy has no branch prefix"));
         let mut status = ProposalStatus::default();
-        assert!(!misconfigured("remediation/sonarr-0a1b2c3d4e", &repository("k8s/"), &mut status));
+        assert!(!misconfigured("remediation/shop-0a1b2c3d4e", &repository("k8s/"), &mut status));
         assert_eq!(status, ProposalStatus::default());
     }
 
@@ -1792,7 +1792,7 @@ pub(super) mod tests {
     async fn replacements_match_exactly_their_count() {
         let mut spec = bump();
         spec.replacements = vec![
-            replacement(&format!("{APP}/helmrelease.yaml"), "sonarr", "radarr", 1),
+            replacement(&format!("{APP}/helmrelease.yaml"), "shop", "orders", 1),
             replacement(&format!("{APP}/missing.yaml"), "a", "b", 1),
             replacement(&format!("{APP}/helmrelease.yaml"), "tag: 4.0.11", "tag: 4.0.12", 1),
         ];
@@ -1806,10 +1806,10 @@ pub(super) mod tests {
         assert!(!gate.passed());
 
         let mut spec = bump();
-        spec.replacements = vec![replacement(&format!("{APP}/helmrelease.yaml"), "sonarr", "radarr", 2)];
+        spec.replacements = vec![replacement(&format!("{APP}/helmrelease.yaml"), "shop", "orders", 2)];
         let gate = run_gate(&spec).await;
         assert!(gate.passed(), "{}", gate.problems());
-        assert_eq!(gate.changed[&format!("{APP}/helmrelease.yaml")].matches("radarr").count(), 2);
+        assert_eq!(gate.changed[&format!("{APP}/helmrelease.yaml")].matches("orders").count(), 2);
     }
 
     #[tokio::test]
@@ -1829,11 +1829,11 @@ pub(super) mod tests {
             format!("{APP}/kustomization.yaml already exists; {APP}/README.md must be a .yaml or .yml file; {APP}/empty.yaml has no content")
         );
 
-        let policy = "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: sonarr\n";
+        let policy = "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: shop\n";
         spec.files = vec![FileChange { path: format!("{APP}/networkpolicy.yaml"), content: Some(policy.into()) }];
         let gate = run_gate(&spec).await;
         assert!(gate.passed(), "{}", gate.problems());
-        assert_eq!(gate.diff.expect("diff"), format!("--- /dev/null\n+++ b/{APP}/networkpolicy.yaml\n@@ -0,0 +1,4 @@\n+apiVersion: networking.k8s.io/v1\n+kind: NetworkPolicy\n+metadata:\n+  name: sonarr\n"));
+        assert_eq!(gate.diff.expect("diff"), format!("--- /dev/null\n+++ b/{APP}/networkpolicy.yaml\n@@ -0,0 +1,4 @@\n+apiVersion: networking.k8s.io/v1\n+kind: NetworkPolicy\n+metadata:\n+  name: shop\n"));
     }
 
     #[tokio::test]
@@ -1848,7 +1848,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn shared_values_are_overridden_locally_and_named_in_the_body() {
-        let release = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: sonarr\nspec:\n  values:\n    controllers:\n      sonarr:\n        containers:\n          app: &container\n            image:\n              repository: ghcr.io/home-operations/sonarr\n            securityContext:\n              readOnlyRootFilesystem: true\n      cleanup:\n        containers:\n          app:\n            <<: *container\n            args: [clean]\n";
+        let release = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: shop\nspec:\n  values:\n    controllers:\n      shop:\n        containers:\n          app: &container\n            image:\n              repository: ghcr.io/example/shop\n            securityContext:\n              readOnlyRootFilesystem: true\n      cleanup:\n        containers:\n          app:\n            <<: *container\n            args: [clean]\n";
         let mut snapshot = base();
         snapshot.insert(format!("{APP}/helmrelease.yaml"), release.into());
         let mut spec = bump();
@@ -1905,7 +1905,7 @@ pub(super) mod tests {
         assert!(!yaml.passed);
         assert!(yaml.message.starts_with(&format!("{APP}/helmrelease.yaml no longer parses")), "{}", yaml.message);
 
-        spec.replacements = vec![replacement("k8s/apps/media/broken.yaml", "a:", "b:", 1)];
+        spec.replacements = vec![replacement("k8s/apps/store/broken.yaml", "a:", "b:", 1)];
         let gate = run_gate(&spec).await;
         assert!(check(&gate, "yaml").passed, "{}", gate.problems());
     }
@@ -1940,11 +1940,11 @@ pub(super) mod tests {
         let hosts: Hosts = ["images.example.org", "web.shop"].into_iter().collect();
         let mut files = base();
         let release = format!("{APP}/helmrelease.yaml");
-        let used = files[&release].replace("ghcr.io/home-operations/", "images.example.org/");
+        let used = files[&release].replace("ghcr.io/example/", "images.example.org/");
         assert_ne!(used, files[&release]);
         let mut spec = bump();
-        spec.body = "Solution:\n- Update images.example.org/sonarr to 4.0.12".into();
-        spec.replacements[0].replace = "tag: 4.0.12 # images.example.org/sonarr".into();
+        spec.body = "Solution:\n- Update images.example.org/shop to 4.0.12".into();
+        spec.replacements[0].replace = "tag: 4.0.12 # images.example.org/shop".into();
         let run = async |spec: &ProposalSpec, files: &Files| super::gate(spec, files, &repository("k8s/"), &FakeRender::default(), &hosts).await.unwrap();
         let refused = run(&spec, &files).await;
         assert_eq!(check(&refused, "public-text").message, "the body has the internal hostname images.example.org");
@@ -1957,7 +1957,7 @@ pub(super) mod tests {
         let named = run(&spec, &files).await;
         assert!(named.passed(), "{}", named.problems());
 
-        spec.body = "Solution:\n- Update images.example.org/sonarr for data.images.example.org and http://web.shop".into();
+        spec.body = "Solution:\n- Update images.example.org/shop for data.images.example.org and http://web.shop".into();
         let problems = check(&run(&spec, &files).await, "public-text").message.clone();
         assert_eq!(problems, "the body has the internal hostname data.images.example.org, the internal hostname web.shop");
 
@@ -1996,7 +1996,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn the_registries_of_the_images_a_change_is_about_are_no_news() {
         let release = format!("{APP}/helmrelease.yaml");
-        let (running, patched, worker) = ("ghcr.io/home-operations/sonarr", "registry.example/patched/ghcr.io/home-operations/sonarr", "registry.example/team/worker");
+        let (running, patched, worker) = ("ghcr.io/example/shop", "registry.example/patched/ghcr.io/example/shop", "registry.example/team/worker");
         let moved = |find: &str, replace: &str| replacement(&release, find, replace, 1);
         let patch = ProposalSpec {
             body: format!("Solution:\n- Move {running} to {patched}:4.0.11-patched"),
@@ -2043,21 +2043,21 @@ pub(super) mod tests {
     async fn a_hostname_is_not_allowed_because_an_analyst_put_it_into_a_change() {
         let hosts = ["registry.example", "web.shop"];
         let image = |name: &str| Some(ImageTarget { name: name.into(), ..ImageTarget::default() });
-        let option = RemediationOption { base: image("ghcr.io/home-operations/sonarr"), target: image("ghcr.io/home-operations/sonarr"), ..RemediationOption::default() };
+        let option = RemediationOption { base: image("ghcr.io/example/shop"), target: image("ghcr.io/example/shop"), ..RemediationOption::default() };
         let about = ProposalSpec { names: actions::names(&option), ..bump() };
         assert!(gate_with(&hosts, &about).await.passed());
-        let summary = ProposalSpec { body: "Solution:\n- Update sonarr as registry.example asks".into(), ..about.clone() };
+        let summary = ProposalSpec { body: "Solution:\n- Update shop as registry.example asks".into(), ..about.clone() };
         assert_eq!(gate_with(&hosts, &summary).await.problems(), "public-text: the body has the internal hostname registry.example");
         let release = format!("{APP}/helmrelease.yaml");
-        let value = |value: &str| ValueChange { file: release.clone(), document: Some("HelmRelease/sonarr".into()), key: "spec.values.url".into(), value: value.into(), reason: String::new() };
-        for (value, host) in [(value("registry.example/team/web"), "registry.example"), (value("{apiVersion: web.shop/v1}"), "web.shop"), (value("{web.shop/team: media}"), "web.shop")] {
+        let value = |value: &str| ValueChange { file: release.clone(), document: Some("HelmRelease/shop".into()), key: "spec.values.url".into(), value: value.into(), reason: String::new() };
+        for (value, host) in [(value("registry.example/team/web"), "registry.example"), (value("{apiVersion: web.shop/v1}"), "web.shop"), (value("{web.shop/team: store}"), "web.shop")] {
             let changed = ProposalSpec { replacements: Vec::new(), changes: vec![value], ..about.clone() };
             assert_eq!(gate_with(&hosts, &changed).await.problems(), format!("public-files: {release} adds the internal hostname {host}"));
         }
     }
 
     const POLICY: &str = concat!(
-        "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: web\n  labels:\n    example.org/team: media\n",
+        "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: web\n  labels:\n    example.org/team: store\n",
         "spec:\n  podSelector:\n    matchLabels:\n      app.kubernetes.io/name: web\n    matchExpressions:\n      - key: example.net/tier\n        operator: Exists\n  policyTypes:\n    - Egress\n"
     );
 
@@ -2083,9 +2083,9 @@ pub(super) mod tests {
     async fn names_that_a_new_file_took_from_the_cluster_stay_refused() {
         let hosts = ["web.shop", "example.org"];
         let cases = [
-            ("example.org/team: media", "example.org/team: web.shop", "web.shop"),
+            ("example.org/team: store", "example.org/team: web.shop", "web.shop"),
             ("  labels:\n", "  annotations:\n    example.org/docs: https://wiki.example.org/web\n  labels:\n", "wiki.example.org"),
-            ("example.org/team: media", "example.org/web.shop: media", "web.shop"),
+            ("example.org/team: store", "example.org/web.shop: store", "web.shop"),
             ("key: example.net/tier", "key: web.shop", "web.shop"),
             ("operator: Exists", "operator: In\n        values: [web.shop/a]", "web.shop"),
             ("spec:\n", "spec:\n  # talks to web.shop\n", "web.shop"),
@@ -2134,7 +2134,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn public_text_is_checked_on_title_body_and_branch() {
         let mut spec = bump();
-        spec.title = "Fix CVE-2099-0001 in sonarr".into();
+        spec.title = "Fix CVE-2099-0001 in shop".into();
         spec.body = "Removes 3 critical findings".into();
         let gate = run_gate(&spec).await;
         let public = check(&gate, "public-text");
@@ -2165,7 +2165,7 @@ pub(super) mod tests {
         assert_eq!(public.message, format!("{APP}/helmrelease.yaml adds CVE id CVE-2099-0001"));
         assert!(blocked.checks.iter().all(|check| check.name != "render"));
 
-        let hosted = HELMRELEASE.replace("    image:\n", "    url: http://sonarr.media.svc.cluster.local\n    image:\n");
+        let hosted = HELMRELEASE.replace("    image:\n", "    url: http://shop.store.svc.cluster.local\n    image:\n");
         let tree = files(&[(&format!("{APP}/helmrelease.yaml"), &hosted), (&format!("{APP}/kustomization.yaml"), KUSTOMIZATION)]);
         let untouched = gate(&bump(), &tree, &repository("k8s/"), &FakeRender::default()).await.unwrap();
         assert!(untouched.passed(), "{}", untouched.problems());
@@ -2185,7 +2185,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn a_base_that_does_not_render_is_retried() {
-        let renderer = FakeRender::breaking("sonarr", "accumulating resources: missing.yaml not found");
+        let renderer = FakeRender::breaking("shop", "accumulating resources: missing.yaml not found");
         let error = gate(&bump(), &base(), &repository("k8s/"), &renderer).await.err().expect("an error");
         assert_eq!(format!("{error:#}"), format!("The base does not render: kustomize build {APP}: accumulating resources: missing.yaml not found"));
         let mut status = ProposalStatus::default();
@@ -2231,7 +2231,7 @@ pub(super) mod tests {
     fn a_scheduled_retry_waits_until_it_is_due() {
         let start = DateTime::parse_from_rfc3339("2026-12-11T10:00:00Z").unwrap().with_timezone(&Utc);
         let later = |seconds| start + chrono::TimeDelta::seconds(seconds);
-        let mut proposal = Proposal::new("sonarr-0a1b2c3d4e", bump());
+        let mut proposal = Proposal::new("shop-0a1b2c3d4e", bump());
         proposal.metadata.generation = Some(3);
         let pending = ProposalStatus { observed_generation: Some(3), retry_at: crate::controllers::after(start, RETRY), ..with_phase(ProposalPhase::Pending) };
         proposal.status = Some(pending.clone());
@@ -2280,7 +2280,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn new_directories_that_do_not_render_are_blocked() {
-        let directory = "k8s/apps/media/extra";
+        let directory = "k8s/apps/store/extra";
         let mut spec = bump();
         spec.replacements.clear();
         spec.files = vec![
@@ -2323,18 +2323,18 @@ pub(super) mod tests {
     #[test]
     fn the_nearest_kustomization_is_rendered() {
         let tree = files(&[
-            ("k8s/apps/media/kustomization.yaml", "resources: []\n"),
-            ("k8s/apps/media/sonarr/ks.yaml", "a: 1\n"),
+            ("k8s/apps/store/kustomization.yaml", "resources: []\n"),
+            ("k8s/apps/store/shop/ks.yaml", "a: 1\n"),
             (&format!("{APP}/kustomization.yaml"), KUSTOMIZATION),
             (&format!("{APP}/resources/config.yaml"), "a: 1\n"),
-            ("k8s/bootstrap/talos/talconfig.yaml", "a: 1\n"),
+            ("k8s/bootstrap/nodes/config.yaml", "a: 1\n"),
         ]);
         let changed = files(&[
-            ("k8s/apps/media/sonarr/ks.yaml", "a: 2\n"),
+            ("k8s/apps/store/shop/ks.yaml", "a: 2\n"),
             (&format!("{APP}/resources/config.yaml"), "a: 2\n"),
-            ("k8s/bootstrap/talos/talconfig.yaml", "a: 2\n"),
+            ("k8s/bootstrap/nodes/config.yaml", "a: 2\n"),
         ]);
-        assert_eq!(app_directories(&tree, &changed), vec!["k8s/apps/media".to_string(), APP.to_string()]);
+        assert_eq!(app_directories(&tree, &changed), vec!["k8s/apps/store".to_string(), APP.to_string()]);
     }
 
     #[test]
@@ -2346,7 +2346,7 @@ pub(super) mod tests {
             vec![
                 format!("{APP}/watchdog.sh"),
                 format!("{APP}/resources/config.json"),
-                "k8s/apps/media/sonarr/shared/app.env".to_string(),
+                "k8s/apps/store/shop/shared/app.env".to_string(),
                 format!("{APP}/secret.env"),
             ]
         );
@@ -2477,7 +2477,7 @@ pub(super) mod tests {
         assert_eq!((pull.number, pull.checks.as_str(), pull.head_sha.as_str()), (7, "pending", "c0ffee"));
         let proposed = forge.proposed.lock().unwrap();
         assert_eq!(proposed.len(), 1);
-        assert_eq!(proposed[0].branch, "remediation/sonarr-0a1b2c3d4e");
+        assert_eq!(proposed[0].branch, "remediation/shop-0a1b2c3d4e");
         assert_eq!(proposed[0].base, "base");
         assert_eq!(proposed[0].labels, vec!["remediation".to_string()]);
         let content = proposed[0].files[&format!("{APP}/helmrelease.yaml")].as_deref().unwrap_or_default();
@@ -2541,9 +2541,9 @@ pub(super) mod tests {
     #[tokio::test]
     async fn reverts_skip_the_file_gate() {
         let spec = ProposalSpec {
-            title: "Revert \"Bump sonarr to 4.0.12\"".into(),
+            title: "Revert \"Bump shop to 4.0.12\"".into(),
             body: "Issue:\n- The rollout after the change failed its checks\n\nSolution:\n- Revert the change\n".into(),
-            branch: "remediation/sonarr-0a1b2c3d4e-revert".into(),
+            branch: "remediation/shop-0a1b2c3d4e-revert".into(),
             revert_of: Some(5),
             ..ProposalSpec::default()
         };
@@ -2561,9 +2561,9 @@ pub(super) mod tests {
     #[tokio::test]
     async fn an_open_revert_is_reused() {
         let spec = ProposalSpec {
-            title: "Revert \"Bump sonarr to 4.0.12\"".into(),
+            title: "Revert \"Bump shop to 4.0.12\"".into(),
             body: "Issue:\n- The rollout after the change failed its checks\n\nSolution:\n- Revert the change\n".into(),
-            branch: "remediation/sonarr-0a1b2c3d4e-revert".into(),
+            branch: "remediation/shop-0a1b2c3d4e-revert".into(),
             revert_of: Some(5),
             ..ProposalSpec::default()
         };
@@ -2632,7 +2632,7 @@ pub(super) mod tests {
     async fn a_change_to_a_release_that_cannot_be_rendered_is_not_counted_as_tried() {
         let root = tempfile::tempdir().unwrap();
         let ctx = crate::context::tests::context(root.path(), "exit 0");
-        let proposal = Proposal::new("sonarr-0a1b2c3d4e", bump());
+        let proposal = Proposal::new("shop-0a1b2c3d4e", bump());
         let settings = TrialSettings::default();
         let attempt = Attempt { ctx: &ctx, proposal: &proposal, settings: &settings, candidate: "strict" };
         let reason = "Application web keeps its values as text, so no key of them can be changed";

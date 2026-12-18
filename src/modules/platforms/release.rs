@@ -500,7 +500,7 @@ mod tests {
         assert_eq!(find_document(&repo, Some("k8s/c"), "ConfigMap", "shared", Some("one")), None);
         assert_eq!(find_document(&repo, None, "configmap", "lonely", None).map(|(path, _)| path).as_deref(), Some("k8s/c/app.yaml"));
         assert_eq!(find_document(&repo, Some("k8s/a"), "ConfigMap", "shared", Some("two")).map(|(path, _)| path).as_deref(), Some("k8s/b/app.yaml"));
-        assert_eq!(normalize("./k8s/apps/ai/kodi-mcp/app/").as_deref(), Some("k8s/apps/ai/kodi-mcp/app"));
+        assert_eq!(normalize("./k8s/apps/ai/remote/app/").as_deref(), Some("k8s/apps/ai/remote/app"));
         assert_eq!(normalize("k8s/../.."), None);
         assert_eq!(dotted(&["controllers", "app.kubernetes.io/name", "image"]), "controllers.\"app.kubernetes.io/name\".image");
         assert_eq!(pointer(&["a/b", "c~d"]), "/a~1b/c~0d");

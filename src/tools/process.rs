@@ -145,14 +145,14 @@ mod tests {
         assert_eq!(redact(keys), "[redacted] [redacted] [redacted] [redacted]");
         let pem = "before -----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY----- after";
         assert_eq!(redact(pem), "before [redacted] after");
-        let plain = "[0002] ERROR failed to catalog: - oci-registry: UNAUTHORIZED: authentication required for ghcr.io/home-operations/prowlarr-some-long-name@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
+        let plain = "[0002] ERROR failed to catalog: - oci-registry: UNAUTHORIZED: authentication required for ghcr.io/example/catalog-some-long-name@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
         assert_eq!(redact(plain), plain);
         assert_eq!(redact("the token service of ghcr.io is down"), "the token service of ghcr.io is down");
     }
 
     #[test]
     fn paths_with_random_parts_survive_redaction() {
-        let path = "Error: accumulating resources: open /tmp/.tmpAbC123/proposals/proposal-XyZ789/k8s/apps/media/sonarr/app/missing.yaml: no such file or directory";
+        let path = "Error: accumulating resources: open /tmp/.tmpAbC123/proposals/proposal-XyZ789/k8s/apps/store/shop/app/missing.yaml: no such file or directory";
         assert_eq!(redact(path), path);
         assert_eq!(redact("key Ab3dEfGhIjKlMnOpQrStUv/Wx4zAbCdEfGh+IjKl="), "key [redacted]");
         assert_eq!(redact("key Ab3dEfGhIjKlMn/OpQrStUvWx4zAb/CdEfGhIjKl5="), "key [redacted]");

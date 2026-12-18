@@ -248,8 +248,8 @@ mod tests {
     use crate::modules::sources::kubescape::tests::storage;
 
     fn analysis(generation: Option<i64>, status: Option<AnalysisStatus>) -> Analysis {
-        let spec = AnalysisSpec { remediation: "prowlarr-0a1b2c3d4e".into(), research: "prowlarr-0a1b2c3d4e".into(), evidence_hash: "abc".into() };
-        let mut object = Analysis::new("prowlarr-0a1b2c3d4e", spec);
+        let spec = AnalysisSpec { remediation: "catalog-0a1b2c3d4e".into(), research: "catalog-0a1b2c3d4e".into(), evidence_hash: "abc".into() };
+        let mut object = Analysis::new("catalog-0a1b2c3d4e", spec);
         object.metadata.generation = generation;
         object.status = status;
         object
@@ -346,14 +346,14 @@ mod tests {
         assert_eq!(status.model.as_deref(), Some("gpt-6"));
         assert_eq!(status.attempts, 2);
         assert_eq!(status.decision.map(|decision| decision.option), Some("wait".to_string()));
-        let quiet = completed(&spec("litellm"), Answer { decision: Decision::default(), model: String::new() }, 1, &[]);
+        let quiet = completed(&spec("proxy"), Answer { decision: Decision::default(), model: String::new() }, 1, &[]);
         assert_eq!(quiet.model, None);
     }
 
     #[test]
     fn statuses_are_readable() {
-        let running = running(&spec("litellm"));
-        assert_eq!((running.phase, running.message.as_deref(), running.observed_generation), (StepPhase::Running, Some("Asking litellm"), None));
+        let running = running(&spec("proxy"));
+        assert_eq!((running.phase, running.message.as_deref(), running.observed_generation), (StepPhase::Running, Some("Asking proxy"), None));
         let failed = failure("x".repeat(5000));
         assert_eq!(failed.phase, StepPhase::Failed);
         assert_eq!(failed.message.map(|message| message.chars().count()), Some(MESSAGE_LIMIT));

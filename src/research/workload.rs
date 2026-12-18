@@ -98,16 +98,16 @@ mod tests {
         let found = describe(&json!({
             "apiVersion": "apps/v1",
             "kind": "Deployment",
-            "metadata": {"name": "sonarr", "namespace": "media"},
+            "metadata": {"name": "shop", "namespace": "store"},
             "spec": {
                 "replicas": 2,
-                "selector": {"matchLabels": {"app.kubernetes.io/name": "sonarr"}},
+                "selector": {"matchLabels": {"app.kubernetes.io/name": "shop"}},
                 "template": {
-                    "metadata": {"labels": {"app.kubernetes.io/name": "sonarr", "app.kubernetes.io/instance": "sonarr"}},
+                    "metadata": {"labels": {"app.kubernetes.io/name": "shop", "app.kubernetes.io/instance": "shop"}},
                     "spec": {
-                        "containers": [{"name": "app", "image": "ghcr.io/home-operations/sonarr:4.0.0", "securityContext": {"privileged": true}}],
+                        "containers": [{"name": "app", "image": "ghcr.io/example/shop:4.0.0", "securityContext": {"privileged": true}}],
                         "volumes": [
-                            {"name": "config", "persistentVolumeClaim": {"claimName": "sonarr"}},
+                            {"name": "config", "persistentVolumeClaim": {"claimName": "shop"}},
                             {"name": "tmp", "emptyDir": {}},
                             {"name": "dev", "hostPath": {"path": "/dev/dri"}}
                         ]
@@ -122,7 +122,7 @@ mod tests {
         assert!(found.facts.privileged);
         assert!(found.facts.host_access);
         assert_eq!(found.facts.volumes, vec!["config (persistentVolumeClaim)", "dev (hostPath)", "tmp (emptyDir)"]);
-        assert_eq!(found.pod_labels.get("app.kubernetes.io/name").map(String::as_str), Some("sonarr"));
+        assert_eq!(found.pod_labels.get("app.kubernetes.io/name").map(String::as_str), Some("shop"));
     }
 
     #[test]
@@ -147,7 +147,7 @@ mod tests {
         let found = describe(&json!({
             "apiVersion": "batch/v1",
             "kind": "CronJob",
-            "metadata": {"name": "backup", "namespace": "media"},
+            "metadata": {"name": "backup", "namespace": "store"},
             "spec": {
                 "schedule": "0 3 * * *",
                 "jobTemplate": {"spec": {"template": {"spec": {

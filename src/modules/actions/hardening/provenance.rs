@@ -77,22 +77,22 @@ mod tests {
     use crate::modules::platforms::flux;
     use crate::tools::repo::Files;
 
-    const RELEASE: &str = "k8s/apps/cert-manager/app/helmrelease.yaml";
-    const VALUES: &str = "k8s/apps/cert-manager/app/values.yaml";
+    const RELEASE: &str = "k8s/apps/issuer/app/helmrelease.yaml";
+    const VALUES: &str = "k8s/apps/issuer/app/values.yaml";
 
     fn document(values: &str) -> String {
-        format!("apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: cert-manager\nspec:\n  interval: 15m\n  values:\n{values}")
+        format!("apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: issuer\nspec:\n  interval: 15m\n  values:\n{values}")
     }
 
     fn release() -> Release {
-        let kustomization = "configMapGenerator:\n  - name: cert-manager-values\n    files:\n      - values.yaml\n";
-        let current = document("    webhook:\n      containerSecurityContext:\n        runAsGroup: 1000\n").replace("spec:\n", "spec:\n  valuesFrom:\n    - kind: ConfigMap\n      name: cert-manager-values\n");
+        let kustomization = "configMapGenerator:\n  - name: issuer-values\n    files:\n      - values.yaml\n";
+        let current = document("    webhook:\n      containerSecurityContext:\n        runAsGroup: 1000\n").replace("spec:\n", "spec:\n  valuesFrom:\n    - kind: ConfigMap\n      name: issuer-values\n");
         let files = Files::from([
             (RELEASE.to_string(), current),
             (VALUES.to_string(), "replicaCount: 1\n".to_string()),
-            ("k8s/apps/cert-manager/app/kustomization.yaml".to_string(), kustomization.to_string()),
+            ("k8s/apps/issuer/app/kustomization.yaml".to_string(), kustomization.to_string()),
         ]);
-        let live = json!({"metadata": {"name": "cert-manager", "namespace": "cert-manager"}});
+        let live = json!({"metadata": {"name": "issuer", "namespace": "issuer"}});
         let found = flux::deployed(&files, None, live).expect("the release resolves").release;
         assert_eq!(found.sources.iter().map(|source| source.place.file.as_str()).collect::<Vec<_>>(), [VALUES, RELEASE]);
         found

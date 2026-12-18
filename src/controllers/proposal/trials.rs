@@ -535,15 +535,15 @@ mod tests {
 
     #[test]
     fn notes_say_what_the_trial_could_not_cover() {
-        let one = untested("app", &["capabilities"], &["media"]);
-        assert_eq!(notes(std::slice::from_ref(&one), "strict"), ["not tested: whether `app` can still use its volume `media` with the new `capabilities`"]);
+        let one = untested("app", &["capabilities"], &["store"]);
+        assert_eq!(notes(std::slice::from_ref(&one), "strict"), ["not tested: whether `app` can still use its volume `store` with the new `capabilities`"]);
         assert!(notes(std::slice::from_ref(&one), "minimal").is_empty());
         assert!(notes(&[result("a", TrialPhase::Passed, ""), TrialResult { untested: None, ..one.clone() }], "strict").is_empty());
-        let two = untested("app", &["runAsUser", "runAsGroup", "capabilities"], &["config", "media"]);
-        assert_eq!(notes(&[two.clone(), two], "strict"), ["not tested: whether `app` can still use its volumes `config` and `media` with the new `runAsUser`, `runAsGroup` and `capabilities`"]);
+        let two = untested("app", &["runAsUser", "runAsGroup", "capabilities"], &["config", "store"]);
+        assert_eq!(notes(&[two.clone(), two], "strict"), ["not tested: whether `app` can still use its volumes `config` and `store` with the new `runAsUser`, `runAsGroup` and `capabilities`"]);
         let hidden = untested("app", &["fsGroup"], &["nas.internal"]);
         assert_eq!(notes(&[hidden], "strict"), ["not tested: whether a container can still use its volume with the new `fsGroup`"]);
-        let many: Vec<TrialResult> = ["a", "b", "c", "d", "e"].iter().map(|name| untested(name, &["capabilities"], &["media"])).collect();
+        let many: Vec<TrialResult> = ["a", "b", "c", "d", "e"].iter().map(|name| untested(name, &["capabilities"], &["store"])).collect();
         let shown = notes(&many, "strict");
         assert_eq!((shown.len(), shown[3].as_str()), (4, "not tested: 2 more containers with data that the trial could not copy"));
         for note in shown {
@@ -575,18 +575,18 @@ mod tests {
             assert_eq!(notes(&results, "strict"), [expected]);
             assert!(notes(&results, "minimal").is_empty() && sanitize::public_text(expected, &Hosts::default()).is_empty(), "{expected}");
         }
-        let both = notes(&[started(&["app"]), untested("app", &["capabilities"], &["media"])], "strict");
+        let both = notes(&[started(&["app"]), untested("app", &["capabilities"], &["store"])], "strict");
         assert_eq!(both.iter().map(|note| note.split(' ').next().unwrap()).collect::<Vec<_>>(), ["not", "the"]);
     }
 
     #[test]
     fn without_trials_a_root_container_keeps_its_data_capabilities() {
-        use crate::tools::trial::volumes::tests::{music_server, without_capabilities};
-        let workload = WorkloadRef { kind: "Deployment".into(), namespace: "media".into(), name: "music".into(), ..WorkloadRef::default() };
-        let pair = |candidate: Value| Pair { workload: workload.clone(), control: music_server(), candidate };
-        let reason = unproven(&[pair(without_capabilities(music_server(), &["NET_BIND_SERVICE"]))]).unwrap();
-        assert!(reason.starts_with("Deployment media/music: app runs as root, writes to data and media and would lose CHOWN, DAC_OVERRIDE and FOWNER"), "{reason}");
-        assert_eq!(unproven(&[pair(without_capabilities(music_server(), &trial::STARTUP_CAPABILITIES))]), None);
+        use crate::tools::trial::volumes::tests::{library_server, without_capabilities};
+        let workload = WorkloadRef { kind: "Deployment".into(), namespace: "store".into(), name: "library".into(), ..WorkloadRef::default() };
+        let pair = |candidate: Value| Pair { workload: workload.clone(), control: library_server(), candidate };
+        let reason = unproven(&[pair(without_capabilities(library_server(), &["NET_BIND_SERVICE"]))]).unwrap();
+        assert!(reason.starts_with("Deployment store/library: app runs as root, writes to data and store and would lose CHOWN, DAC_OVERRIDE and FOWNER"), "{reason}");
+        assert_eq!(unproven(&[pair(without_capabilities(library_server(), &trial::STARTUP_CAPABILITIES))]), None);
         assert_eq!(unproven(&[]), None);
     }
 

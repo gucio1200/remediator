@@ -381,9 +381,9 @@ mod tests {
 
     #[test]
     fn reads_labels_from_the_image_config() {
-        let config = r#"{"architecture":"amd64","os":"linux","config":{"Env":["PATH=/bin"],"Labels":{"org.opencontainers.image.source":"https://github.com/Prowlarr/Prowlarr","build":"7","number":1}},"rootfs":{"type":"layers","diff_ids":[]}}"#;
+        let config = r#"{"architecture":"amd64","os":"linux","config":{"Env":["PATH=/bin"],"Labels":{"org.opencontainers.image.source":"https://github.com/Catalog/Catalog","build":"7","number":1}},"rootfs":{"type":"layers","diff_ids":[]}}"#;
         let labels = config_labels(config).unwrap();
-        assert_eq!(labels.get("org.opencontainers.image.source").map(String::as_str), Some("https://github.com/Prowlarr/Prowlarr"));
+        assert_eq!(labels.get("org.opencontainers.image.source").map(String::as_str), Some("https://github.com/Catalog/Catalog"));
         assert_eq!(labels.len(), 2);
         assert!(config_labels(r#"{"config":{"Labels":null}}"#).unwrap().is_empty());
         assert!(config_labels(r#"{"os":"linux"}"#).unwrap().is_empty());
@@ -392,11 +392,11 @@ mod tests {
 
     #[test]
     fn pins_by_digest_then_tag() {
-        let image = ImageRef::parse(&format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{DIGEST}")).unwrap();
+        let image = ImageRef::parse(&format!("ghcr.io/example/catalog:3.1.0.5799@{DIGEST}")).unwrap();
         assert_eq!(Registry::pinned(&image).unwrap(), DIGEST);
-        let image = ImageRef::parse("ghcr.io/home-operations/prowlarr:3.1.0.5799").unwrap();
+        let image = ImageRef::parse("ghcr.io/example/catalog:3.1.0.5799").unwrap();
         assert_eq!(Registry::pinned(&image).unwrap(), "3.1.0.5799");
-        assert!(Registry::pinned(&ImageRef::parse("ghcr.io/home-operations/prowlarr").unwrap()).is_err());
+        assert!(Registry::pinned(&ImageRef::parse("ghcr.io/example/catalog").unwrap()).is_err());
     }
 
     #[test]

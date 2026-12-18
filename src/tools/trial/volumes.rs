@@ -342,17 +342,17 @@ pub mod tests {
     use crate::api::{LABEL_TRIAL, LABEL_TRIAL_ROLE};
     use serde_json::json;
 
-    pub fn music_server() -> Value {
+    pub fn library_server() -> Value {
         json!({
             "securityContext": {"runAsUser": 0, "runAsGroup": 1000},
             "containers": [{
                 "name": "app",
-                "image": "ghcr.io/example/music:1.0.0",
-                "volumeMounts": [{"name": "data", "mountPath": "/data"}, {"name": "media", "mountPath": "/media"}, {"name": "tmp", "mountPath": "/tmp"}]
+                "image": "ghcr.io/example/library:1.0.0",
+                "volumeMounts": [{"name": "data", "mountPath": "/data"}, {"name": "store", "mountPath": "/store"}, {"name": "tmp", "mountPath": "/tmp"}]
             }],
             "volumes": [
-                {"name": "data", "persistentVolumeClaim": {"claimName": "music-data"}},
-                {"name": "media", "nfs": {"server": "nas", "path": "/music"}},
+                {"name": "data", "persistentVolumeClaim": {"claimName": "library-data"}},
+                {"name": "store", "nfs": {"server": "nas", "path": "/library"}},
                 {"name": "tmp", "emptyDir": {}}
             ]
         })
@@ -365,10 +365,10 @@ pub mod tests {
 
     pub fn claim(name: &str, driver: &str, size: &str) -> PersistentVolumeClaim {
         serde_json::from_value(json!({
-            "metadata": {"name": name, "namespace": "media", "annotations": {"volume.kubernetes.io/storage-provisioner": driver}},
+            "metadata": {"name": name, "namespace": "store", "annotations": {"volume.kubernetes.io/storage-provisioner": driver}},
             "spec": {
                 "accessModes": ["ReadWriteOnce"],
-                "dataSourceRef": {"apiGroup": "volsync.backube", "kind": "ReplicationDestination", "name": "music-bootstrap"},
+                "dataSourceRef": {"apiGroup": "backup.example.io", "kind": "ReplicationDestination", "name": "library-bootstrap"},
                 "resources": {"requests": {"storage": "1Gi"}},
                 "storageClassName": "block",
                 "volumeMode": "Filesystem",
@@ -384,7 +384,7 @@ pub mod tests {
     }
 
     fn workload(kind: &str) -> WorkloadRef {
-        WorkloadRef { kind: kind.into(), namespace: "media".into(), name: "music".into(), ..WorkloadRef::default() }
+        WorkloadRef { kind: kind.into(), namespace: "store".into(), name: "library".into(), ..WorkloadRef::default() }
     }
 
     fn shown(plans: &BTreeMap<String, Plan>) -> Vec<String> {
@@ -398,10 +398,10 @@ pub mod tests {
 
     #[test]
     fn written_claims_are_copied_and_nfs_is_mounted_read_only() {
-        let pod = spec(&music_server());
-        assert_eq!(shown(&plan(&pod, &workload("Deployment"), None)), ["data: copy music-data", r#"media: mount {"path":"/music","readOnly":true,"server":"nas"}"#]);
+        let pod = spec(&library_server());
+        assert_eq!(shown(&plan(&pod, &workload("Deployment"), None)), ["data: copy library-data", r#"store: mount {"path":"/library","readOnly":true,"server":"nas"}"#]);
         let off = "trials may not copy volumes in this cluster";
-        assert_eq!(shown(&plan(&pod, &workload("Deployment"), Some(off))), [format!("data: skip music-data: {off}"), format!("media: skip -: {off}")]);
+        assert_eq!(shown(&plan(&pod, &workload("Deployment"), Some(off))), [format!("data: skip library-data: {off}"), format!("store: skip -: {off}")]);
 
         let mixed = spec(&json!({
             "initContainers": [{"name": "setup", "volumeMounts": [{"name": "shared", "mountPath": "/shared"}]}],
@@ -422,7 +422,7 @@ pub mod tests {
             ]
         }));
         for kind in ["StatefulSet", "Database"] {
-            assert_eq!(shown(&plan(&mixed, &workload(kind), None)), ["disk: skip -: a trial cannot copy iscsi volumes", "shared: copy shared", "state: copy state-music-0"]);
+            assert_eq!(shown(&plan(&mixed, &workload(kind), None)), ["disk: skip -: a trial cannot copy iscsi volumes", "shared: copy shared", "state: copy state-library-0"]);
         }
     }
 
@@ -508,28 +508,28 @@ pub mod tests {
 
     #[test]
     fn copies_carry_the_trial_labels_and_read_only_volumes_lose_their_writes() {
-        let pod = spec(&music_server());
+        let pod = spec(&library_server());
         let real = BTreeMap::from([
-            ("data".to_string(), found(&claim("music-data", DRIVER, "10Gi")).unwrap().copy("data")),
-            ("media".to_string(), match plan(&pod, &workload("Deployment"), None).remove("media") {
+            ("data".to_string(), found(&claim("library-data", DRIVER, "10Gi")).unwrap().copy("data")),
+            ("store".to_string(), match plan(&pod, &workload("Deployment"), None).remove("store") {
                 Some(Plan::Mount(volume)) => *volume,
-                _ => panic!("media is not mounted"),
+                _ => panic!("store is not mounted"),
             }),
         ]);
         for role in [Role::Control, Role::Candidate] {
-            let tried = serde_json::to_value(trial_pod(pod.clone(), "music-0a1b2c3d4e", role, "media", 420, &real)).unwrap();
+            let tried = serde_json::to_value(trial_pod(pod.clone(), "library-0a1b2c3d4e", role, "store", 420, &real)).unwrap();
             let volumes = &tried["spec"]["volumes"];
             let template = &volumes[0]["ephemeral"]["volumeClaimTemplate"];
-            assert_eq!(template["metadata"]["labels"], json!({LABEL_TRIAL: "music-0a1b2c3d4e", LABEL_TRIAL_ROLE: role.label()}));
-            assert_eq!(template["spec"]["dataSource"]["name"], "music-data");
-            assert_eq!(volumes[1], json!({"name": "media", "nfs": {"server": "nas", "path": "/music", "readOnly": true}}));
+            assert_eq!(template["metadata"]["labels"], json!({LABEL_TRIAL: "library-0a1b2c3d4e", LABEL_TRIAL_ROLE: role.label()}));
+            assert_eq!(template["spec"]["dataSource"]["name"], "library-data");
+            assert_eq!(volumes[1], json!({"name": "store", "nfs": {"server": "nas", "path": "/library", "readOnly": true}}));
             assert_eq!(volumes[2]["emptyDir"], json!({"sizeLimit": "1Gi"}));
             let mounts = &tried["spec"]["containers"][0]["volumeMounts"];
-            assert_eq!(*mounts, json!([{"name": "data", "mountPath": "/data"}, {"name": "media", "mountPath": "/media", "readOnly": true}, {"name": "tmp", "mountPath": "/tmp"}]));
+            assert_eq!(*mounts, json!([{"name": "data", "mountPath": "/data"}, {"name": "store", "mountPath": "/store", "readOnly": true}, {"name": "tmp", "mountPath": "/tmp"}]));
         }
         let templated = spec(&json!({"containers": [{"name": "app", "volumeMounts": [{"name": "state", "mountPath": "/state"}]}]}));
-        let state = BTreeMap::from([("state".to_string(), found(&claim("state-music-0", DRIVER, "10Gi")).unwrap().copy("state"))]);
-        let tried = trial_pod(templated, "music-0a1b2c3d4e", Role::Control, "media", 420, &state).spec.unwrap();
+        let state = BTreeMap::from([("state".to_string(), found(&claim("state-library-0", DRIVER, "10Gi")).unwrap().copy("state"))]);
+        let tried = trial_pod(templated, "library-0a1b2c3d4e", Role::Control, "store", 420, &state).spec.unwrap();
         assert!(tried.volumes.unwrap()[0].ephemeral.is_some());
     }
 
@@ -550,38 +550,38 @@ pub mod tests {
 
     #[test]
     fn a_root_container_keeps_its_data_capabilities_unless_a_copy_of_its_data_was_tried() {
-        let control = music_server();
-        let strict = without_capabilities(music_server(), &["NET_BIND_SERVICE"]);
+        let control = library_server();
+        let strict = without_capabilities(library_server(), &["NET_BIND_SERVICE"]);
         let lost = "would lose CHOWN, DAC_OVERRIDE and FOWNER, which only a trial on a copy of that data proves safe";
         let disabled = judged(&control, &strict, &[], &[]);
-        assert_eq!(disabled.problem.unwrap(), format!("app runs as root, writes to data and media and {lost} (no trial copied it)"));
-        assert_eq!(disabled.untested, untested(&["capabilities"], &["data", "media"]));
+        assert_eq!(disabled.problem.unwrap(), format!("app runs as root, writes to data and store and {lost} (no trial copied it)"));
+        assert_eq!(disabled.untested, untested(&["capabilities"], &["data", "store"]));
 
-        let refused = covered(&[("data", VolumeData::Empty, "the claim music-data is not bound"), ("media", VolumeData::ReadOnly, "a trial mounts NFS read-only")]);
-        let reasons = "a trial mounts NFS read-only; the claim music-data is not bound";
-        assert_eq!(judged(&control, &strict, &refused, &[]).problem.unwrap(), format!("app runs as root, writes to data and media and {lost} ({reasons})"));
+        let refused = covered(&[("data", VolumeData::Empty, "the claim library-data is not bound"), ("store", VolumeData::ReadOnly, "a trial mounts NFS read-only")]);
+        let reasons = "a trial mounts NFS read-only; the claim library-data is not bound";
+        assert_eq!(judged(&control, &strict, &refused, &[]).problem.unwrap(), format!("app runs as root, writes to data and store and {lost} ({reasons})"));
 
-        let copied = covered(&[("data", VolumeData::Copy, ""), ("media", VolumeData::ReadOnly, "a trial mounts NFS read-only")]);
+        let copied = covered(&[("data", VolumeData::Copy, ""), ("store", VolumeData::ReadOnly, "a trial mounts NFS read-only")]);
         let proven = judged(&control, &strict, &copied, &[]);
-        assert_eq!((proven.problem, proven.untested), (None, untested(&["capabilities"], &["media"])));
+        assert_eq!((proven.problem, proven.untested), (None, untested(&["capabilities"], &["store"])));
 
-        let startup = without_capabilities(music_server(), &["CHOWN", "CAP_DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]);
+        let startup = without_capabilities(library_server(), &["CHOWN", "CAP_DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]);
         let kept = judged(&control, &startup, &refused, &[]);
-        assert_eq!((kept.problem, kept.untested), (None, untested(&["capabilities"], &["data", "media"])));
+        assert_eq!((kept.problem, kept.untested), (None, untested(&["capabilities"], &["data", "store"])));
         assert_eq!(judged(&strict, &strict, &[], &[]), Exposure::default());
-        assert_eq!(judged(&control, &strict, &covered(&[("data", VolumeData::Copy, ""), ("media", VolumeData::Copy, "")]), &[]), Exposure::default());
+        assert_eq!(judged(&control, &strict, &covered(&[("data", VolumeData::Copy, ""), ("store", VolumeData::Copy, "")]), &[]), Exposure::default());
     }
 
     #[test]
     fn containers_that_do_not_run_as_root_are_noted_and_not_held() {
-        let control = music_server();
-        let strict = without_capabilities(music_server(), &[]);
+        let control = library_server();
+        let strict = without_capabilities(library_server(), &[]);
         assert_eq!(judged(&control, &strict, &[], &[("app", 1000)]).problem, None);
         assert!(judged(&control, &strict, &[], &[("app", 0)]).problem.is_some());
         let mut user = strict.clone();
         user["containers"][0]["securityContext"]["runAsUser"] = json!(1000);
         let noted = judged(&control, &user, &[], &[]);
-        assert_eq!((noted.problem, noted.untested), (None, untested(&["runAsUser", "capabilities"], &["data", "media"])));
+        assert_eq!((noted.problem, noted.untested), (None, untested(&["runAsUser", "capabilities"], &["data", "store"])));
         let (mut unknown, mut checked) = (control.clone(), strict.clone());
         unknown["securityContext"] = json!({});
         checked["securityContext"] = json!({});
@@ -592,9 +592,9 @@ pub mod tests {
         let mut ids = control.clone();
         ids["securityContext"] = json!({"runAsUser": 0, "runAsGroup": 0, "fsGroup": 1000});
         ids["containers"][0]["securityContext"] = json!({"readOnlyRootFilesystem": true, "seccompProfile": {"type": "RuntimeDefault"}});
-        assert_eq!(judged(&control, &ids, &[], &[]).untested, untested(&["runAsGroup", "fsGroup", "readOnlyRootFilesystem"], &["data", "media"]));
+        assert_eq!(judged(&control, &ids, &[], &[]).untested, untested(&["runAsGroup", "fsGroup", "readOnlyRootFilesystem"], &["data", "store"]));
         let mut image = control.clone();
-        image["containers"][0]["image"] = json!("ghcr.io/example/music:2.0.0");
+        image["containers"][0]["image"] = json!("ghcr.io/example/library:2.0.0");
         assert_eq!(judged(&control, &image, &[], &[]), Exposure::default());
         let mut plain = strict;
         plain["containers"][0]["volumeMounts"] = json!([{"name": "data", "mountPath": "/data", "readOnly": true}, {"name": "tmp", "mountPath": "/tmp"}]);
@@ -620,13 +620,13 @@ pub mod tests {
 
     #[test]
     fn read_only_errors_on_a_trial_mount_do_not_count() {
-        let pod = spec(&music_server());
+        let pod = spec(&library_server());
         let lines: Vec<String> = [
-            "open '/media/a/cover.jpg': Read-only file system",
-            "EROFS: read-only file system, mkdir /media",
+            "open '/store/a/cover.jpg': Read-only file system",
+            "EROFS: read-only file system, mkdir /store",
             "open /mediaserver/a: Read-only file system",
-            "open /opt/media/a: Read-only file system",
-            "open /media/a: Permission denied",
+            "open /opt/store/a: Read-only file system",
+            "open /store/a: Permission denied",
         ]
         .map(String::from)
         .to_vec();

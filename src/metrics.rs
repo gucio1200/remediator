@@ -258,7 +258,7 @@ mod tests {
             };
             (0..600).map(document).collect()
         };
-        let rendering = Rendering { source: "HelmRelease media/apps".into(), namespace: Some("media".into()), control: manifest("app:1"), candidate: manifest("app:2") };
+        let rendering = Rendering { source: "HelmRelease store/apps".into(), namespace: Some("store".into()), control: manifest("app:1"), candidate: manifest("app:2") };
         let compared = tokio::spawn(trials::compared(vec![rendering]));
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
         stream.write_all(b"GET /healthz HTTP/1.1\r\nHost: operator\r\nConnection: close\r\n\r\n").await.unwrap();
@@ -272,7 +272,7 @@ mod tests {
     #[test]
     fn flow_metrics_render_with_low_cardinality_labels() {
         let metrics = Metrics::new();
-        metrics.answered("litellm", "accepted", Some(Duration::from_secs(3)));
+        metrics.answered("proxy", "accepted", Some(Duration::from_secs(3)));
         metrics.answered("kagent", "failed", None);
         metrics.researched("completed", Duration::from_secs(42));
         metrics.scanned("cached", None);
@@ -288,9 +288,9 @@ mod tests {
         metrics.research_active.inc();
         let text = metrics.render();
         for line in [
-            "remediator_analyst_requests_total{analyst=\"litellm\",outcome=\"accepted\"} 1",
+            "remediator_analyst_requests_total{analyst=\"proxy\",outcome=\"accepted\"} 1",
             "remediator_analyst_requests_total{analyst=\"kagent\",outcome=\"failed\"} 1",
-            "remediator_analyst_request_duration_seconds_count{analyst=\"litellm\"} 1",
+            "remediator_analyst_request_duration_seconds_count{analyst=\"proxy\"} 1",
             "remediator_research_duration_seconds_sum{outcome=\"completed\"} 42.0",
             "remediator_scans_total{outcome=\"cached\"} 1",
             "remediator_scan_duration_seconds_count 1",

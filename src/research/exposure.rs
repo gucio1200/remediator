@@ -218,7 +218,7 @@ mod tests {
 
     fn service(name: &str, selector: serde_json::Value, kind: Option<&str>, cluster_ip: Option<&str>) -> Service {
         serde_json::from_value(json!({
-            "metadata": {"name": name, "namespace": "media"},
+            "metadata": {"name": name, "namespace": "store"},
             "spec": {"selector": selector, "type": kind, "clusterIP": cluster_ip, "ports": [{"port": 80}]}
         }))
         .unwrap()
@@ -228,7 +228,7 @@ mod tests {
         serde_json::from_value(json!({
             "apiVersion": "gateway.networking.k8s.io/v1",
             "kind": "HTTPRoute",
-            "metadata": {"name": name, "namespace": "media"},
+            "metadata": {"name": name, "namespace": "store"},
             "spec": {
                 "parentRefs": [{"name": "envoy-external", "namespace": "network", "sectionName": "https"}, {"name": "envoy-internal"}],
                 "rules": [{"matches": [{"path": {"type": "PathPrefix", "value": "/"}}], "backendRefs": [backend]}]
@@ -239,7 +239,7 @@ mod tests {
 
     fn ingress(name: &str, backend: &str) -> Ingress {
         serde_json::from_value(json!({
-            "metadata": {"name": name, "namespace": "media"},
+            "metadata": {"name": name, "namespace": "store"},
             "spec": {
                 "ingressClassName": "nginx",
                 "rules": [{"http": {"paths": [{"path": "/", "pathType": "Prefix", "backend": {"service": {"name": backend, "port": {"number": 80}}}}]}}]
@@ -250,31 +250,31 @@ mod tests {
 
     #[test]
     fn finds_services_routes_and_ingresses_of_the_pods() {
-        let labels: BTreeMap<String, String> = [("app.kubernetes.io/name", "sonarr"), ("app.kubernetes.io/instance", "sonarr")].into_iter().map(|(key, value)| (key.into(), value.into())).collect();
+        let labels: BTreeMap<String, String> = [("app.kubernetes.io/name", "shop"), ("app.kubernetes.io/instance", "shop")].into_iter().map(|(key, value)| (key.into(), value.into())).collect();
         let around = Neighbourhood {
             services: vec![
-                service("sonarr", json!({"app.kubernetes.io/name": "sonarr"}), None, None),
-                service("sonarr-lb", json!({"app.kubernetes.io/name": "sonarr", "app.kubernetes.io/instance": "sonarr"}), Some("LoadBalancer"), None),
-                service("sonarr-headless", json!({"app.kubernetes.io/name": "sonarr"}), Some("ClusterIP"), Some("None")),
-                service("radarr", json!({"app.kubernetes.io/name": "radarr"}), Some("NodePort"), None),
+                service("shop", json!({"app.kubernetes.io/name": "shop"}), None, None),
+                service("shop-lb", json!({"app.kubernetes.io/name": "shop", "app.kubernetes.io/instance": "shop"}), Some("LoadBalancer"), None),
+                service("shop-headless", json!({"app.kubernetes.io/name": "shop"}), Some("ClusterIP"), Some("None")),
+                service("orders", json!({"app.kubernetes.io/name": "orders"}), Some("NodePort"), None),
                 service("external", serde_json::Value::Null, Some("ExternalName"), None),
             ],
             routes: vec![
-                route("sonarr", json!({"name": "sonarr", "port": 80})),
-                route("radarr", json!({"name": "radarr", "port": 80})),
-                route("elsewhere", json!({"name": "sonarr", "namespace": "other", "port": 80})),
-                route("mirror", json!({"group": "example.io", "kind": "Bucket", "name": "sonarr"})),
+                route("shop", json!({"name": "shop", "port": 80})),
+                route("orders", json!({"name": "orders", "port": 80})),
+                route("elsewhere", json!({"name": "shop", "namespace": "other", "port": 80})),
+                route("mirror", json!({"group": "example.io", "kind": "Bucket", "name": "shop"})),
             ],
-            ingresses: vec![ingress("sonarr", "sonarr-lb"), ingress("radarr", "radarr")],
+            ingresses: vec![ingress("shop", "shop-lb"), ingress("orders", "orders")],
         };
         assert_eq!(
-            describe("media", &labels, &around),
+            describe("store", &labels, &around),
             vec![
-                "Service media/sonarr (ClusterIP)",
-                "Service media/sonarr-lb (LoadBalancer)",
-                "Service media/sonarr-headless (headless)",
-                "HTTPRoute media/sonarr via network/envoy-external, envoy-internal",
-                "Ingress media/sonarr (class nginx)",
+                "Service store/shop (ClusterIP)",
+                "Service store/shop-lb (LoadBalancer)",
+                "Service store/shop-headless (headless)",
+                "HTTPRoute store/shop via network/envoy-external, envoy-internal",
+                "Ingress store/shop (class nginx)",
             ]
         );
     }
@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn nothing_selects_unlabelled_pods() {
-        let around = Neighbourhood { services: vec![service("sonarr", json!({"app": "sonarr"}), None, None)], ..Neighbourhood::default() };
-        assert!(describe("media", &BTreeMap::new(), &around).is_empty());
+        let around = Neighbourhood { services: vec![service("shop", json!({"app": "shop"}), None, None)], ..Neighbourhood::default() };
+        assert!(describe("store", &BTreeMap::new(), &around).is_empty());
     }
 }

@@ -473,13 +473,13 @@ data:
     #[test]
     fn builds_helm_arguments() {
         let show = |chart: &ChartRef| helm_args(&["show", "values"], chart, &[]);
-        let oci = chart("app-template", "5.3.0", "oci://ghcr.io/bjw-s-labs/helm/app-template");
+        let oci = chart("common", "5.3.0", "oci://ghcr.io/example/helm/common");
         assert_eq!(
-            helm_args(&["template", "kodi-mcp"], &oci, &["--namespace", "ai", "--values", "/tmp/values.yaml", "--skip-tests"]).unwrap(),
+            helm_args(&["template", "remote"], &oci, &["--namespace", "ai", "--values", "/tmp/values.yaml", "--skip-tests"]).unwrap(),
             [
                 "template",
-                "kodi-mcp",
-                "oci://ghcr.io/bjw-s-labs/helm/app-template",
+                "remote",
+                "oci://ghcr.io/example/helm/common",
                 "--version",
                 "5.3.0",
                 "--namespace",
@@ -489,8 +489,8 @@ data:
                 "--skip-tests"
             ]
         );
-        let oci_repository = chart("emqx-operator", "2.2.29", "oci://ghcr.io/example/charts/");
-        assert_eq!(show(&oci_repository).unwrap(), ["show", "values", "oci://ghcr.io/example/charts/emqx-operator", "--version", "2.2.29"]);
+        let oci_repository = chart("broker-operator", "2.2.29", "oci://ghcr.io/example/charts/");
+        assert_eq!(show(&oci_repository).unwrap(), ["show", "values", "oci://ghcr.io/example/charts/broker-operator", "--version", "2.2.29"]);
         let http = chart("kube-cleanup-operator", "1.0.4", "https://charts.lwolf.org");
         assert_eq!(show(&http).unwrap(), ["show", "values", "kube-cleanup-operator", "--repo", "https://charts.lwolf.org", "--version", "1.0.4"]);
         let digest = chart("app", "sha256:abc", "oci://ghcr.io/example/app");
@@ -503,8 +503,8 @@ data:
 
     #[test]
     fn builds_local_chart_arguments_and_post_render_kustomizations() {
-        let args = |skip_schema: bool| local_template_args("loki", Path::new("/tmp/chart/loki"), "monitoring", Path::new("/tmp/values.yaml"), skip_schema);
-        assert_eq!(args(false), ["template", "loki", "/tmp/chart/loki", "--namespace", "monitoring", "--values", "/tmp/values.yaml", "--skip-tests"]);
+        let args = |skip_schema: bool| local_template_args("logstore", Path::new("/tmp/chart/logstore"), "monitoring", Path::new("/tmp/values.yaml"), skip_schema);
+        assert_eq!(args(false), ["template", "logstore", "/tmp/chart/logstore", "--namespace", "monitoring", "--values", "/tmp/values.yaml", "--skip-tests"]);
         assert_eq!(args(true).last().map(String::as_str), Some("--skip-schema-validation"));
         let kustomize = json!({"patches": [{"target": {"kind": "Deployment", "name": "web"}, "patch": "{}"}], "images": null, "unknown": 1});
         let written: Value = serde_json::from_str(&post_render_kustomization(&kustomize).unwrap()).unwrap();
@@ -526,15 +526,15 @@ data:
 
     #[tokio::test]
     async fn helm_template_needs_a_release_and_namespace() {
-        let oci = chart("app-template", "5.3.0", "oci://ghcr.io/bjw-s-labs/helm/app-template");
-        for (release, namespace) in [("", "ai"), ("kodi-mcp", " "), ("--debug", "ai")] {
+        let oci = chart("common", "5.3.0", "oci://ghcr.io/example/helm/common");
+        for (release, namespace) in [("", "ai"), ("remote", " "), ("--debug", "ai")] {
             assert!(helm_template(&oci, "", release, namespace).await.is_err(), "{release} {namespace}");
         }
     }
 
     #[test]
     fn builds_kustomize_arguments_inside_the_repository() {
-        assert_eq!(inside_repository("./k8s/apps/ai/kodi-mcp/app").unwrap(), PathBuf::from("k8s/apps/ai/kodi-mcp/app"));
+        assert_eq!(inside_repository("./k8s/apps/ai/remote/app").unwrap(), PathBuf::from("k8s/apps/ai/remote/app"));
         assert_eq!(inside_repository("").unwrap(), PathBuf::new());
         assert!(inside_repository("../outside").is_err());
         assert!(inside_repository("/etc").is_err());
@@ -589,37 +589,37 @@ data:
         let pointers: Vec<String> = image_paths(&values, &image).into_iter().map(|path| path.pointer).collect();
         assert_eq!(pointers[0], "/app.kubernetes.io~1part/image");
         assert_eq!(pointers[4], "/sidecars/0/image");
-        let docker = ImageRef::parse("docker.io/bitnami/redis").unwrap();
-        let bitnami = json!({"image": {"registry": "docker.io", "repository": "bitnami/redis", "tag": "7"}});
-        assert_eq!(image_paths(&bitnami, &docker), vec![ValuesPath { pointer: "/image".into(), key: "image".into() }]);
+        let docker = ImageRef::parse("docker.io/example/redis").unwrap();
+        let example = json!({"image": {"registry": "docker.io", "repository": "example/redis", "tag": "7"}});
+        assert_eq!(image_paths(&example, &docker), vec![ValuesPath { pointer: "/image".into(), key: "image".into() }]);
         assert!(image_paths(&json!({"image": "{{ .Values.x }}"}), &image).is_empty());
     }
 
     #[test]
     fn image_settings_named_apart_from_their_registry_are_candidates() {
-        let kyverno = ImageRef::parse("reg.kyverno.io/kyverno/kyverno").unwrap();
+        let guard = ImageRef::parse("images.example.org/guard/guard").unwrap();
         let values = json!({
             "global": {"image": {"registry": null}},
             "admissionController": {
-                "initContainer": {"image": {"registry": null, "defaultRegistry": "reg.kyverno.io", "repository": "kyverno/kyvernopre", "tag": "v1.20.0", "pullPolicy": null}},
-                "container": {"image": {"registry": null, "defaultRegistry": "reg.kyverno.io", "repository": "kyverno/kyverno", "tag": "v1.20.0", "pullPolicy": "IfNotPresent"}}
+                "initContainer": {"image": {"registry": null, "defaultRegistry": "images.example.org", "repository": "guard/guardpre", "tag": "v1.20.0", "pullPolicy": null}},
+                "container": {"image": {"registry": null, "defaultRegistry": "images.example.org", "repository": "guard/guard", "tag": "v1.20.0", "pullPolicy": "IfNotPresent"}}
             },
-            "serviceMonitor": {"name": "kyverno"},
-            "exact": {"image": {"repository": "reg.kyverno.io/kyverno/kyverno"}}
+            "serviceMonitor": {"name": "guard"},
+            "exact": {"image": {"repository": "images.example.org/guard/guard"}}
         });
-        assert_eq!(image_paths(&values, &kyverno).into_iter().map(|path| path.key).collect::<Vec<_>>(), ["exact.image"]);
-        assert_eq!(image_candidates(&values, &kyverno).into_iter().map(|path| path.key).collect::<Vec<_>>(), ["admissionController.container.image"]);
-        let controller = ImageRef::parse("quay.io/jetstack/cert-manager-controller").unwrap();
-        let cert_manager = json!({
+        assert_eq!(image_paths(&values, &guard).into_iter().map(|path| path.key).collect::<Vec<_>>(), ["exact.image"]);
+        assert_eq!(image_candidates(&values, &guard).into_iter().map(|path| path.key).collect::<Vec<_>>(), ["admissionController.container.image"]);
+        let controller = ImageRef::parse("quay.io/example/issuer-controller").unwrap();
+        let issuer = json!({
             "imageRegistry": "quay.io",
-            "imageNamespace": "jetstack",
-            "image": {"name": "cert-manager-controller", "repository": "", "pullPolicy": "IfNotPresent"},
-            "webhook": {"image": {"name": "cert-manager-webhook", "repository": "", "pullPolicy": "IfNotPresent"}},
+            "imageNamespace": "example",
+            "image": {"name": "issuer-controller", "repository": "", "pullPolicy": "IfNotPresent"},
+            "webhook": {"image": {"name": "issuer-webhook", "repository": "", "pullPolicy": "IfNotPresent"}},
             "plain": {"image": {"name": "controller", "pullPolicy": "IfNotPresent"}},
             "templated": {"image": {"name": "{{ .Values.name }}", "pullPolicy": "IfNotPresent"}}
         });
-        assert!(image_paths(&cert_manager, &controller).is_empty());
-        assert_eq!(image_candidates(&cert_manager, &controller), vec![ValuesPath { pointer: "/image".into(), key: "image".into() }]);
+        assert!(image_paths(&issuer, &controller).is_empty());
+        assert_eq!(image_candidates(&issuer, &controller), vec![ValuesPath { pointer: "/image".into(), key: "image".into() }]);
         let nginx = ImageRef::parse("registry.k8s.io/ingress-nginx/controller").unwrap();
         let ingress = json!({"controller": {"image": {"registry": "registry.k8s.io", "image": "ingress-nginx/controller", "tag": "v1.13.0"}}});
         assert_eq!(image_candidates(&ingress, &nginx).into_iter().map(|path| path.key).collect::<Vec<_>>(), ["controller.image"]);

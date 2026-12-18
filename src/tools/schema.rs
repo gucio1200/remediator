@@ -152,7 +152,7 @@ mod tests {
 
     use super::*;
 
-    const DEPLOYMENT: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: snmp-exporter\n  creationTimestamp: null\nspec:\n  selector:\n    matchLabels:\n      app: snmp\n  strategy:\n    rollingUpdate:\n      maxUnavailable: 25%\n  template:\n    metadata:\n      labels:\n        app: snmp\n    spec:\n      securityContext:\n{pod}      containers:\n        - name: snmp-exporter\n          image: quay.io/prometheus/snmp-exporter:v0.29.0\n          ports:\n            - containerPort: 9116\n          resources:\n            limits:\n              cpu: 1\n              memory: 64Mi\n          securityContext:\n            readOnlyRootFilesystem: true\n            runAsNonRoot: true\n            runAsUser: 1000\n      volumes:\n        - name: tmp\n          emptyDir: {}\n";
+    const DEPLOYMENT: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: sensor\n  creationTimestamp: null\nspec:\n  selector:\n    matchLabels:\n      app: sensor\n  strategy:\n    rollingUpdate:\n      maxUnavailable: 25%\n  template:\n    metadata:\n      labels:\n        app: sensor\n    spec:\n      securityContext:\n{pod}      containers:\n        - name: sensor\n          image: quay.io/prometheus/sensor:v0.29.0\n          ports:\n            - containerPort: 9116\n          resources:\n            limits:\n              cpu: 1\n              memory: 64Mi\n          securityContext:\n            readOnlyRootFilesystem: true\n            runAsNonRoot: true\n            runAsUser: 1000\n      volumes:\n        - name: tmp\n          emptyDir: {}\n";
 
     fn deployment(pod: &str) -> String {
         DEPLOYMENT.replace("{pod}", pod)
@@ -165,7 +165,7 @@ mod tests {
         let misplaced = deployment("        allowPrivilegeEscalation: false\n        capabilities:\n          drop:\n            - ALL\n        privileged: false\n        readOnlyRootFilesystem: true\n        runAsGroup: 1000\n        runAsNonRoot: true\n        runAsUser: 1000\n        seccompProfile:\n          type: RuntimeDefault\n");
         assert_eq!(
             problems(&misplaced),
-            vec!["Deployment/snmp-exporter: /spec/template/spec/securityContext has unknown fields allowPrivilegeEscalation, capabilities, privileged, readOnlyRootFilesystem".to_string()]
+            vec!["Deployment/sensor: /spec/template/spec/securityContext has unknown fields allowPrivilegeEscalation, capabilities, privileged, readOnlyRootFilesystem".to_string()]
         );
     }
 
@@ -173,7 +173,7 @@ mod tests {
     fn a_pod_with_a_group_needs_a_user_of_its_own() {
         let refused = |object: &str, pod: &str| vec![format!("{object}: {pod}/securityContext sets runAsGroup without runAsUser, so the container runtime refuses the pod")];
         let lone = deployment("        runAsGroup: 1000\n");
-        assert_eq!(problems(&lone), refused("Deployment/snmp-exporter", "/spec/template/spec"));
+        assert_eq!(problems(&lone), refused("Deployment/sensor", "/spec/template/spec"));
         assert!(problems(&deployment("        runAsGroup: 1000\n        runAsUser: 1000\n")).is_empty());
         let beside = deployment("        runAsNonRoot: true\n").replace("            runAsUser: 1000\n", "            runAsGroup: 1000\n            runAsUser: 1000\n");
         assert!(problems(&beside).is_empty(), "{:?}", problems(&beside));
@@ -188,12 +188,12 @@ mod tests {
         let typed = deployment("        runAsNonRoot: \"yes please\"\n");
         let found = problems(&typed);
         assert_eq!(found.len(), 1, "{found:?}");
-        assert!(found[0].starts_with("Deployment/snmp-exporter: invalid type: string \"…\""), "{found:?}");
+        assert!(found[0].starts_with("Deployment/sensor: invalid type: string \"…\""), "{found:?}");
         assert!(!found[0].contains("yes please"), "{found:?}");
-        let unnamed = deployment("").replace("        - name: snmp-exporter\n          image:", "        - image:");
-        assert_eq!(problems(&unnamed), vec!["Deployment/snmp-exporter: /spec/template/spec/containers/0 is missing required fields name".to_string()]);
-        let unselected = deployment("").replace("  selector:\n    matchLabels:\n      app: snmp\n", "");
-        assert_eq!(problems(&unselected), vec!["Deployment/snmp-exporter: /spec is missing required fields selector".to_string()]);
+        let unnamed = deployment("").replace("        - name: sensor\n          image:", "        - image:");
+        assert_eq!(problems(&unnamed), vec!["Deployment/sensor: /spec/template/spec/containers/0 is missing required fields name".to_string()]);
+        let unselected = deployment("").replace("  selector:\n    matchLabels:\n      app: sensor\n", "");
+        assert_eq!(problems(&unselected), vec!["Deployment/sensor: /spec is missing required fields selector".to_string()]);
         let others = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: a\nspec:\n  anything: 1\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: b\nstringData:\n  token: 5\nwhatever: true\n---\napiVersion: batch/v1beta1\nkind: CronJob\nmetadata:\n  name: c\nspec:\n  unknown: 1\n";
         assert!(problems(others).is_empty(), "{:?}", problems(others));
         let policy = "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: d\nspec:\n  podSelector: {}\n  ingress:\n    - from:\n        - podSelector: {}\n      port: 80\n";

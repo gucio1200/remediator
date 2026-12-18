@@ -363,11 +363,11 @@ mod tests {
 
     #[test]
     fn clean_pull_request_text_passes() {
-        let text = "Bump prowlarr from 3.1.0.5799 to 3.2.0.5840\n\nIssue:\n- The image is out of date\n\nSolution:\n- Use the newer release with a digest pin\n";
+        let text = "Bump catalog from 3.1.0.5799 to 3.2.0.5840\n\nIssue:\n- The image is out of date\n\nSolution:\n- Use the newer release with a digest pin\n";
         assert!(public_text(text).is_empty(), "{:?}", public_text(text));
-        assert!(public_text("remediation/prowlarr-0a1b2c3d4e").is_empty());
+        assert!(public_text("remediation/catalog-0a1b2c3d4e").is_empty());
         assert!(public_text("Update values.local.yaml and the localhost probe").is_empty());
-        assert!(public_text("Pin ghcr.io/home-operations/sonarr:4.0.11@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd").is_empty());
+        assert!(public_text("Pin ghcr.io/example/shop:4.0.11@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd").is_empty());
         assert!(public_text("Raise the timeout to 12:30:45 and keep v1.2.3.4 or 1.2.3.4.5").is_empty());
         assert!(public_text("Keep the highly available setup with 3 replicas").is_empty());
     }
@@ -380,9 +380,9 @@ mod tests {
             "- Set `persistence.home.globalMounts[0].readOnly` to `true` and `persistence.tmp` to `{type: emptyDir}`",
             "Update minio to RELEASE.2025-04-22T22-12-26Z",
             "Update the OS packages of ghcr.io/x/golang 1.24.2 and go-task 3.43",
-            "Release notes: https://github.com/go-gitea/gitea/releases/tag/v1.24.0",
-            "Update mealie to 2024.12.1 and immich to v1.132.3",
-            "Move the app-template chart from 4.0.1 to 4.1.0",
+            "Release notes: https://github.com/example/forge/releases/tag/v1.24.0",
+            "Update mealie to 2024.12.1 and photos to v1.132.3",
+            "Move the common-chart chart from 4.0.1 to 4.1.0",
         ] {
             assert!(public_text(text).is_empty(), "{text}: {:?}", public_text(text));
         }
@@ -450,7 +450,7 @@ mod tests {
         assert_eq!(public_text("Eleven CVEs"), vec!["the severity count \"Eleven CVEs\""]);
         assert_eq!(public_text("Closes 2 advisories"), vec!["the severity count \"2 advisories\""]);
         assert!(public_text("Someone critical, often high and a highly available pair").is_empty());
-        assert!(public_text("Update prowlarr to 3.1.0.5799 and sonarr to 4.0.11.2680").is_empty());
+        assert!(public_text("Update catalog to 3.1.0.5799 and shop to 4.0.11.2680").is_empty());
     }
 
     #[test]
@@ -469,7 +469,7 @@ mod tests {
         assert_eq!(public_text("Reach 192.0.2.10 now"), vec!["the IP address 192.0.2.10"]);
         assert_eq!(public_text("Reach [fd00::1]:8080"), vec!["the IP address fd00::1"]);
         assert_eq!(public_text("fe80::1ff:fe23:4567:890a is local"), vec!["the IP address fe80::1ff:fe23:4567:890a"]);
-        assert_eq!(public_text("http://grafana.monitoring.svc.cluster.local:3000/"), vec!["the internal hostname grafana.monitoring.svc.cluster.local"]);
+        assert_eq!(public_text("http://dashboards.monitoring.svc.cluster.local:3000/"), vec!["the internal hostname dashboards.monitoring.svc.cluster.local"]);
         assert_eq!(public_text("Use nas.lan."), vec!["the internal hostname nas.lan"]);
         assert_eq!(public_text("router.home.arpa"), vec!["the internal hostname router.home.arpa"]);
         assert_eq!(public_text("api.corp.internal"), vec!["the internal hostname api.corp.internal"]);
@@ -622,13 +622,13 @@ mod tests {
 
     #[test]
     fn published_fields_follow_their_grammar() {
-        assert!(name("prowlarr") && name("app-template") && name("web.v2"));
+        assert!(name("catalog") && name("common-chart") && name("web.v2"));
         assert!(!name("Web") && !name("-web") && !name("web app") && !name("@octocat") && !name(""));
         assert!(version("3.2.0.5840") && version("v1.2.3-alpine") && version("5.4.0+build.1") && version("RELEASE.2025-04-22T22-12-26Z"));
         assert!(!version("1.0 <b>") && !version("-rc1") && !version("1.0`") && !version(""));
-        assert!(image("ghcr.io/home-operations/prowlarr") && image("docker.io/library/python") && image("registry.example:5000/tools/app"));
+        assert!(image("ghcr.io/example/catalog") && image("docker.io/library/python") && image("registry.example:5000/tools/app"));
         assert!(!image("ghcr.io") && !image("ev<il.example/x") && !image("ghcr.io/@octocat/x") && !image("ghcr.io/x/Y"));
-        assert!(url("https://github.com/Prowlarr/Prowlarr/releases/tag/v3.2.0.5840"));
+        assert!(url("https://github.com/Catalog/Catalog/releases/tag/v3.2.0.5840"));
         assert!(!url("http://github.com/x") && !url("https://github.com/x/@octocat") && !url("https://github.com/x?a=b") && !url("https://github.com/x#1"));
         assert!(key("spec.values.controllers.app.containers[name=app].securityContext.capabilities.drop[+]"));
         assert!(!key("a[name=b.c]") && !key("a[name=<b>]") && !key(&"a.".repeat(101)));
@@ -664,9 +664,9 @@ mod tests {
     fn references_and_plain_names_are_not_secrets() {
         assert!(secrets("password: ${SECRET_PASSWORD_VALUE}").is_empty());
         assert!(secrets("token: \"{{ .Values.githubToken }}\"").is_empty());
-        assert!(secrets("existingSecret: grafana-admin-credentials").is_empty());
+        assert!(secrets("existingSecret: dashboards-admin-credentials").is_empty());
         assert!(secrets("automountServiceAccountToken: false").is_empty());
-        assert!(secrets("tokenSecretRef:\n  name: onepassword-connect-token").is_empty());
+        assert!(secrets("tokenSecretRef:\n  name: vault-token").is_empty());
         assert!(secrets("a ghp_ token and task-runner-with-a-long-name").is_empty());
     }
 }

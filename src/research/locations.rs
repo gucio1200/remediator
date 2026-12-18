@@ -65,16 +65,16 @@ mod tests {
     #[test]
     fn repository_occurrences_become_locations() {
         let repo = files(&[
-            ("k8s/apps/downloads/prowlarr/app/helmrelease.yaml", "image:\n  repository: ghcr.io/home-operations/prowlarr\n  tag: 3.1.0.5799\n"),
-            ("k8s/apps/downloads/prowlarr/app/job.yaml", &format!("image: ghcr.io/home-operations/prowlarr:3.1.0.5799@{OLD}\nother: ghcr.io/home-operations/prowlarr:3.1.0.5799@{OLD}\n")),
+            ("k8s/apps/depot/catalog/app/helmrelease.yaml", "image:\n  repository: ghcr.io/example/catalog\n  tag: 3.1.0.5799\n"),
+            ("k8s/apps/depot/catalog/app/job.yaml", &format!("image: ghcr.io/example/catalog:3.1.0.5799@{OLD}\nother: ghcr.io/example/catalog:3.1.0.5799@{OLD}\n")),
         ]);
-        let image = ImageRef::parse(&format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{OLD}")).unwrap();
+        let image = ImageRef::parse(&format!("ghcr.io/example/catalog:3.1.0.5799@{OLD}")).unwrap();
         let occurrences = repo::locate(&repo, &image);
         let flux = Location {
             platform: "flux".into(),
             form: LocationForm::ImageSplit,
-            path: "k8s/apps/downloads/prowlarr/app/helmrelease.yaml".into(),
-            owner: Some(ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: "HelmRelease".into(), namespace: Some("downloads".into()), name: "prowlarr".into() }),
+            path: "k8s/apps/depot/catalog/app/helmrelease.yaml".into(),
+            owner: Some(ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: "HelmRelease".into(), namespace: Some("depot".into()), name: "catalog".into() }),
             values_path: None,
             chart: None,
         };
@@ -85,14 +85,14 @@ mod tests {
         assert_eq!(located[0], flux);
         assert_eq!(located[1].platform, "repository");
         assert_eq!(located[1].form, LocationForm::ImageInline);
-        assert_eq!(located[1].path, "k8s/apps/downloads/prowlarr/app/job.yaml");
+        assert_eq!(located[1].path, "k8s/apps/depot/catalog/app/job.yaml");
     }
 
     #[test]
     fn current_image_prefers_the_pinned_one() {
-        let repo = files(&[("k8s/a.yaml", "image:\n  repository: ghcr.io/home-operations/prowlarr\n  tag: 3.2.0\n")]);
-        let older = ImageRef::parse(&format!("ghcr.io/home-operations/prowlarr@{OLD}")).unwrap();
-        let pinned = ImageRef::parse("ghcr.io/home-operations/prowlarr:3.2.0").unwrap();
+        let repo = files(&[("k8s/a.yaml", "image:\n  repository: ghcr.io/example/catalog\n  tag: 3.2.0\n")]);
+        let older = ImageRef::parse(&format!("ghcr.io/example/catalog@{OLD}")).unwrap();
+        let pinned = ImageRef::parse("ghcr.io/example/catalog:3.2.0").unwrap();
         let occurrences = [(older.clone(), repo::locate(&repo, &older)), (pinned.clone(), repo::locate(&repo, &pinned))];
         assert_eq!(current(&occurrences), Some(pinned));
         assert_eq!(current(&[(older.clone(), Vec::new())]), Some(older));
@@ -101,8 +101,8 @@ mod tests {
 
     #[test]
     fn current_image_borrows_the_tag_from_the_repository() {
-        let repo = files(&[("k8s/a.yaml", &format!("image: ghcr.io/home-operations/prowlarr:3.1.0.5799@{OLD}\n"))]);
-        let digest_only = ImageRef::parse(&format!("ghcr.io/home-operations/prowlarr@{OLD}")).unwrap();
+        let repo = files(&[("k8s/a.yaml", &format!("image: ghcr.io/example/catalog:3.1.0.5799@{OLD}\n"))]);
+        let digest_only = ImageRef::parse(&format!("ghcr.io/example/catalog@{OLD}")).unwrap();
         let found = repo::locate(&repo, &digest_only);
         let image = current(&[(digest_only, found)]).unwrap();
         assert_eq!(image.tag.as_deref(), Some("3.1.0.5799"));

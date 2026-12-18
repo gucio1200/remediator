@@ -1766,29 +1766,29 @@ spec:
         let cainjector = change("cainjector.containerSecurityContext.runAsGroup", "65532", "correction of PR #5077");
         let tighten = change("webhook.containerSecurityContext.readOnlyRootFilesystem", "true", "");
         let offered = vec![webhook.clone(), cainjector.clone(), tighten.clone()];
-        let issue = "Issue:\n- PR #5077 set run-as ids for cert-manager that differ from the ids its evidence gives\n\nSolution:\n";
+        let issue = "Issue:\n- PR #5077 set run-as ids for issuer that differ from the ids its evidence gives\n\nSolution:\n";
         assert_eq!(
-            release_body("cert-manager", &[webhook.clone(), cainjector.clone()], &offered).unwrap(),
+            release_body("issuer", &[webhook.clone(), cainjector.clone()], &offered).unwrap(),
             format!("{issue}- Set `webhook.containerSecurityContext.runAsGroup` and `cainjector.containerSecurityContext.runAsGroup` to `65532` as a correction of PR #5077")
         );
         assert_eq!(
-            release_body("cert-manager", &[tighten.clone(), webhook.clone()], &offered).unwrap(),
-            "Issue:\n- cert-manager leaves pod and container settings unset that its chart can tighten\n- PR #5077 set run-as ids for cert-manager that differ from the ids its evidence gives\n\nSolution:\n- Set `webhook.containerSecurityContext.readOnlyRootFilesystem` to `true`\n- Set `webhook.containerSecurityContext.runAsGroup` to `65532` as a correction of PR #5077"
+            release_body("issuer", &[tighten.clone(), webhook.clone()], &offered).unwrap(),
+            "Issue:\n- issuer leaves pod and container settings unset that its chart can tighten\n- PR #5077 set run-as ids for issuer that differ from the ids its evidence gives\n\nSolution:\n- Set `webhook.containerSecurityContext.readOnlyRootFilesystem` to `true`\n- Set `webhook.containerSecurityContext.runAsGroup` to `65532` as a correction of PR #5077"
         );
         let copied = ValueChange { reason: "the analyst kept it".into(), ..webhook.clone() };
-        assert_eq!(release_body("cert-manager", &[copied], &offered).unwrap(), format!("{issue}- Set `webhook.containerSecurityContext.runAsGroup` to `65532` as a correction of PR #5077"));
+        assert_eq!(release_body("issuer", &[copied], &offered).unwrap(), format!("{issue}- Set `webhook.containerSecurityContext.runAsGroup` to `65532` as a correction of PR #5077"));
         let forged = change("containerSecurityContext.runAsGroup", "65532", "correction of PR #5077");
         let moved = ValueChange { value: "1000".into(), ..webhook.clone() };
         assert_eq!(
-            release_body("cert-manager", &[forged, moved], &offered).unwrap(),
-            "Issue:\n- cert-manager leaves pod and container settings unset that its chart can tighten\n\nSolution:\n- Set `containerSecurityContext.runAsGroup` to `65532`\n- Set `webhook.containerSecurityContext.runAsGroup` to `1000`"
+            release_body("issuer", &[forged, moved], &offered).unwrap(),
+            "Issue:\n- issuer leaves pod and container settings unset that its chart can tighten\n\nSolution:\n- Set `containerSecurityContext.runAsGroup` to `65532`\n- Set `webhook.containerSecurityContext.runAsGroup` to `1000`"
         );
         let option = RemediationOption { id: "harden:corrected-ids".into(), action: ActionKind::Hardening, changes: vec![webhook.clone(), cainjector.clone()], ..RemediationOption::default() };
-        let (title, _) = preview("cert-manager", &option, &Hosts::default()).unwrap();
-        assert_eq!(title, "Correct the run-as ids of cert-manager");
+        let (title, _) = preview("issuer", &option, &Hosts::default()).unwrap();
+        assert_eq!(title, "Correct the run-as ids of issuer");
         let option = RemediationOption { changes: offered, ..option };
-        let (title, _) = preview("cert-manager", &option, &Hosts::default()).unwrap();
-        assert_eq!(title, "Harden the Helm values of cert-manager");
+        let (title, _) = preview("issuer", &option, &Hosts::default()).unwrap();
+        assert_eq!(title, "Harden the Helm values of issuer");
         assert_eq!(option_ids([Check::ReadOnlyRoot], true), "read-only-root+corrected-ids");
         assert_eq!(option_ids([], true), "corrected-ids");
         assert_eq!(option_ids([Check::ReadOnlyRoot], false), "read-only-root");

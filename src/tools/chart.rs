@@ -323,7 +323,7 @@ pub(crate) mod tests {
         image.get(key).and_then(Value::as_str).filter(|text| !text.is_empty())
     }
 
-    pub(crate) fn cert_manager(values: &Value) -> Vec<String> {
+    pub(crate) fn issuer(values: &Value) -> Vec<String> {
         ["/image", "/webhook/image", "/cainjector/image", "/startupapicheck/image"]
             .iter()
             .filter_map(|pointer| values.pointer(pointer))
@@ -345,7 +345,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    pub(crate) fn kyverno(values: &Value) -> Vec<String> {
+    pub(crate) fn guard(values: &Value) -> Vec<String> {
         let global = values.pointer("/global/image").and_then(|image| text(image, "registry"));
         ["/admissionController/initContainer/image", "/admissionController/container/image", "/backgroundController/image"]
             .iter()
@@ -401,45 +401,45 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn values_with_long_comment_blocks_are_read() {
         let options = ["noPublish: false", "enableTaints: false", "informerPageSize: 200", "labelWhiteList: \"foo\"", "resyncPeriod: \"2h\"", "nfdApiParallelism: 10"];
-        let mut values = String::from("master:\n  enable: true\n  dnsPolicy: ClusterFirstWithHostNet\n  config: ### <NFD-MASTER-CONF-START-DO-NOT-REMOVE>\n");
+        let mut values = String::from("master:\n  enable: true\n  dnsPolicy: ClusterFirstWithHostNet\n  config: ### <LABELS-MASTER-CONF-START-DO-NOT-REMOVE>\n");
         for option in options.iter().cycle().take(120) {
             values.push_str(&format!("    # {option}\n"));
         }
-        values.push_str("  ### <NFD-MASTER-CONF-END-DO-NOT-REMOVE>\n\n  port: 8080\nimage:\n  repository: registry.k8s.io/nfd/node-feature-discovery\n  pullPolicy: IfNotPresent\n");
-        let chart = chart_directory(&[("Chart.yaml", b"apiVersion: v2\nname: node-feature-discovery\nversion: 0.20.1\n"), ("values.yaml", values.as_bytes())]);
+        values.push_str("  ### <LABELS-MASTER-CONF-END-DO-NOT-REMOVE>\n\n  port: 8080\nimage:\n  repository: registry.k8s.io/labels/labeller\n  pullPolicy: IfNotPresent\n");
+        let chart = chart_directory(&[("Chart.yaml", b"apiVersion: v2\nname: labeller\nversion: 0.20.1\n"), ("values.yaml", values.as_bytes())]);
         let defaults = default_values(chart.path()).expect("the chart values are read");
         assert_eq!(defaults.pointer("/master/port"), Some(&json!(8080)));
-        let found = image_paths(&defaults, &Broken, &json!({}), "node-feature-discovery", "kube-system", &reference("registry.k8s.io/nfd/node-feature-discovery")).await;
+        let found = image_paths(&defaults, &Broken, &json!({}), "labeller", "kube-system", &reference("registry.k8s.io/labels/labeller")).await;
         assert_eq!(keys(&found), ["image"]);
     }
 
     #[test]
     fn subchart_defaults_sit_under_their_alias() {
-        let parent = "apiVersion: v2\nname: rook-ceph\nversion: v1.20.11\ndependencies:\n  - name: library\n    repository: file://../library\n    version: 0.0.1\n  - alias: ceph-csi-operator\n    condition: csi.installCsiOperator\n    name: ceph-csi-operator\n    repository: https://ceph.github.io/ceph-csi-operator\n    version: 1.0.4\n";
-        let values = "image:\n  repository: docker.io/rook/ceph\n  tag: v1.20.11\n  pullPolicy: IfNotPresent\ncsi:\n  installCsiOperator: true\nceph-csi-operator:\n  nameOverride: ceph-csi\n  fullnameOverride: ceph-csi\n  controllerManager:\n    manager:\n      env:\n        csiServiceAccountPrefix: \"\"\n";
-        let operator = "apiVersion: v2\nname: ceph-csi-operator\nversion: 1.0.4\nappVersion: v1.0.4\ntype: application\n";
-        let operator_values = "controllerManager:\n  replicas: 1\n  manager:\n    image:\n      repository: quay.io/cephcsi/ceph-csi-operator\n      tag: v1.0.4\n    env:\n      csiServiceAccountPrefix: ceph-csi-operator-\n      watchNamespace: \"\"\n";
+        let parent = "apiVersion: v2\nname: storage\nversion: v1.20.11\ndependencies:\n  - name: library\n    repository: file://../library\n    version: 0.0.1\n  - alias: driver-operator\n    condition: csi.installCsiOperator\n    name: driver-operator\n    repository: https://ceph.github.io/driver-operator\n    version: 1.0.4\n";
+        let values = "image:\n  repository: docker.io/example/storage\n  tag: v1.20.11\n  pullPolicy: IfNotPresent\ncsi:\n  installCsiOperator: true\ndriver-operator:\n  nameOverride: driver\n  fullnameOverride: driver\n  controllerManager:\n    manager:\n      env:\n        csiServiceAccountPrefix: \"\"\n";
+        let operator = "apiVersion: v2\nname: driver-operator\nversion: 1.0.4\nappVersion: v1.0.4\ntype: application\n";
+        let operator_values = "controllerManager:\n  replicas: 1\n  manager:\n    image:\n      repository: quay.io/example/driver-operator\n      tag: v1.0.4\n    env:\n      csiServiceAccountPrefix: driver-operator-\n      watchNamespace: \"\"\n";
         let library = "apiVersion: v2\nname: library\nversion: 0.0.1\ntype: library\n";
-        let archive = packed("ceph-csi-operator", &[("Chart.yaml", operator), ("values.yaml", operator_values), ("templates/deployment.yaml", "kind: Deployment\n")]);
+        let archive = packed("driver-operator", &[("Chart.yaml", operator), ("values.yaml", operator_values), ("templates/deployment.yaml", "kind: Deployment\n")]);
         let unpacked = chart_directory(&[
             ("Chart.yaml", parent.as_bytes()),
             ("values.yaml", values.as_bytes()),
-            ("charts/ceph-csi-operator/Chart.yaml", operator.as_bytes()),
-            ("charts/ceph-csi-operator/values.yaml", operator_values.as_bytes()),
+            ("charts/driver-operator/Chart.yaml", operator.as_bytes()),
+            ("charts/driver-operator/values.yaml", operator_values.as_bytes()),
             ("charts/library/Chart.yaml", library.as_bytes()),
         ]);
         let packaged = chart_directory(&[
             ("Chart.yaml", parent.as_bytes()),
             ("values.yaml", values.as_bytes()),
-            ("charts/ceph-csi-operator-1.0.4.tgz", archive.as_slice()),
+            ("charts/driver-operator-1.0.4.tgz", archive.as_slice()),
             ("charts/library/Chart.yaml", library.as_bytes()),
         ]);
         for chart in [unpacked, packaged] {
             let defaults = default_values(chart.path()).expect("the chart values are read");
-            assert_eq!(keys(&render::image_paths(&defaults, &reference("quay.io/cephcsi/ceph-csi-operator"))), ["ceph-csi-operator.controllerManager.manager.image"]);
-            assert_eq!(keys(&render::image_paths(&defaults, &reference("docker.io/rook/ceph"))), ["image"]);
-            let operator = &defaults["ceph-csi-operator"];
-            assert_eq!(operator["nameOverride"], json!("ceph-csi"));
+            assert_eq!(keys(&render::image_paths(&defaults, &reference("quay.io/example/driver-operator"))), ["driver-operator.controllerManager.manager.image"]);
+            assert_eq!(keys(&render::image_paths(&defaults, &reference("docker.io/example/storage"))), ["image"]);
+            let operator = &defaults["driver-operator"];
+            assert_eq!(operator["nameOverride"], json!("driver"));
             assert_eq!(operator.pointer("/controllerManager/manager/env"), Some(&json!({"csiServiceAccountPrefix": "", "watchNamespace": ""})));
             assert_eq!(operator.pointer("/controllerManager/replicas"), Some(&json!(1)));
             assert!(defaults.get("library").is_none());
@@ -452,39 +452,39 @@ pub(crate) mod tests {
     async fn images_named_by_parts_are_found_by_rendering() {
         let defaults = json!({
             "imageRegistry": "quay.io",
-            "imageNamespace": "jetstack",
-            "image": {"name": "cert-manager-controller", "repository": "", "pullPolicy": "IfNotPresent"},
-            "webhook": {"image": {"name": "cert-manager-webhook", "repository": "", "pullPolicy": "IfNotPresent"}},
-            "cainjector": {"image": {"name": "cert-manager-cainjector", "repository": "", "pullPolicy": "IfNotPresent"}},
-            "acmesolver": {"image": {"name": "cert-manager-acmesolver", "repository": "", "pullPolicy": "IfNotPresent"}},
-            "startupapicheck": {"image": {"name": "cert-manager-startupapicheck", "repository": "", "pullPolicy": "IfNotPresent"}}
+            "imageNamespace": "example",
+            "image": {"name": "issuer-controller", "repository": "", "pullPolicy": "IfNotPresent"},
+            "webhook": {"image": {"name": "issuer-webhook", "repository": "", "pullPolicy": "IfNotPresent"}},
+            "cainjector": {"image": {"name": "issuer-cainjector", "repository": "", "pullPolicy": "IfNotPresent"}},
+            "acmesolver": {"image": {"name": "issuer-acmesolver", "repository": "", "pullPolicy": "IfNotPresent"}},
+            "startupapicheck": {"image": {"name": "issuer-startupapicheck", "repository": "", "pullPolicy": "IfNotPresent"}}
         });
-        let chart = Rendered(cert_manager, defaults.clone());
+        let chart = Rendered(issuer, defaults.clone());
         let values = json!({"installCRDs": true, "replicaCount": 1, "webhook": {"replicaCount": 1}, "cainjector": {"replicaCount": 1}});
         for (name, key) in [("controller", "image"), ("webhook", "webhook.image"), ("cainjector", "cainjector.image")] {
-            let found = image_paths(&defaults, &chart, &values, "cert-manager", "cert-manager", &reference(&format!("quay.io/jetstack/cert-manager-{name}"))).await;
+            let found = image_paths(&defaults, &chart, &values, "issuer", "issuer", &reference(&format!("quay.io/example/issuer-{name}"))).await;
             assert_eq!(keys(&found), [key], "{name}");
         }
         let pinned = json!({"image": {"digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"}});
-        assert_eq!(keys(&image_paths(&defaults, &chart, &pinned, "cert-manager", "cert-manager", &reference("quay.io/jetstack/cert-manager-controller")).await), ["image"]);
-        assert!(image_paths(&defaults, &chart, &values, "cert-manager", "cert-manager", &reference("ghcr.io/example/cert-manager-controller")).await.is_empty());
-        assert!(image_paths(&defaults, &Broken, &values, "cert-manager", "cert-manager", &reference("quay.io/jetstack/cert-manager-controller")).await.is_empty());
+        assert_eq!(keys(&image_paths(&defaults, &chart, &pinned, "issuer", "issuer", &reference("quay.io/example/issuer-controller")).await), ["image"]);
+        assert!(image_paths(&defaults, &chart, &values, "issuer", "issuer", &reference("ghcr.io/example/issuer-controller")).await.is_empty());
+        assert!(image_paths(&defaults, &Broken, &values, "issuer", "issuer", &reference("quay.io/example/issuer-controller")).await.is_empty());
 
         let defaults = json!({
             "global": {"image": {"registry": null}},
             "admissionController": {
-                "initContainer": {"image": {"registry": null, "defaultRegistry": "reg.kyverno.io", "repository": "kyverno/kyvernopre", "tag": "v1.20.0", "pullPolicy": null}},
-                "container": {"image": {"registry": null, "defaultRegistry": "reg.kyverno.io", "repository": "kyverno/kyverno", "tag": "v1.20.0", "pullPolicy": "IfNotPresent"}}
+                "initContainer": {"image": {"registry": null, "defaultRegistry": "images.example.org", "repository": "guard/guardpre", "tag": "v1.20.0", "pullPolicy": null}},
+                "container": {"image": {"registry": null, "defaultRegistry": "images.example.org", "repository": "guard/guard", "tag": "v1.20.0", "pullPolicy": "IfNotPresent"}}
             },
-            "backgroundController": {"image": {"registry": null, "defaultRegistry": "reg.kyverno.io", "repository": "kyverno/background-controller", "tag": "v1.20.0", "pullPolicy": "IfNotPresent"}}
+            "backgroundController": {"image": {"registry": null, "defaultRegistry": "images.example.org", "repository": "guard/background-controller", "tag": "v1.20.0", "pullPolicy": "IfNotPresent"}}
         });
-        let chart = Rendered(kyverno, defaults.clone());
+        let chart = Rendered(guard, defaults.clone());
         let values = json!({"admissionController": {"replicas": 1}});
-        assert_eq!(keys(&image_paths(&defaults, &chart, &values, "kyverno", "kyverno", &reference("reg.kyverno.io/kyverno/kyverno")).await), ["admissionController.container.image"]);
-        assert_eq!(keys(&image_paths(&defaults, &chart, &values, "kyverno", "kyverno", &reference("reg.kyverno.io/kyverno/kyvernopre")).await), ["admissionController.initContainer.image"]);
+        assert_eq!(keys(&image_paths(&defaults, &chart, &values, "guard", "guard", &reference("images.example.org/guard/guard")).await), ["admissionController.container.image"]);
+        assert_eq!(keys(&image_paths(&defaults, &chart, &values, "guard", "guard", &reference("images.example.org/guard/guardpre")).await), ["admissionController.initContainer.image"]);
         let mirrored = json!({"global": {"image": {"registry": "registry.example.com"}}});
-        assert_eq!(keys(&image_paths(&defaults, &chart, &mirrored, "kyverno", "kyverno", &reference("registry.example.com/kyverno/kyverno")).await), ["admissionController.container.image"]);
-        assert!(image_paths(&defaults, &chart, &values, "kyverno", "kyverno", &reference("ghcr.io/kyverno/kyverno")).await.is_empty());
+        assert_eq!(keys(&image_paths(&defaults, &chart, &mirrored, "guard", "guard", &reference("registry.example.com/guard/guard")).await), ["admissionController.container.image"]);
+        assert!(image_paths(&defaults, &chart, &values, "guard", "guard", &reference("ghcr.io/guard/guard")).await.is_empty());
     }
 
     #[tokio::test]

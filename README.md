@@ -53,7 +53,7 @@ Needs the Kubescape operator (vulnerability and configuration scans; container p
    kubectl -n remediator apply -f policy-minimal.yaml
    ```
 
-`examples/policy-full.yaml` shows every module: LiteLLM and kagent analysts with routing, Copa patching, Discord notifications and limits. The operator pulls and scans images without registry credentials, so the packages under `patching.registryPrefix` (for example `ghcr.io/<owner>/patched/...`) must be public; scans of private ones fail. With the policy in Helm values (`--set-file` or a values file with `policy:`) the chart renders it and grants the Secrets it names, so `secrets` is only for a policy kept outside the chart.
+`examples/policy-full.yaml` shows every module: an OpenAI-compatible gateway and kagent as analysts with routing, Copa patching, Discord notifications and limits. The operator pulls and scans images without registry credentials, so the packages under `patching.registryPrefix` (for example `ghcr.io/<owner>/patched/...`) must be public; scans of private ones fail. With the policy in Helm values (`--set-file` or a values file with `policy:`) the chart renders it and grants the Secrets it names, so `secrets` is only for a policy kept outside the chart.
 
 ## Reading the status
 
@@ -94,7 +94,7 @@ Metrics on `:8080/metrics` (OpenMetrics):
 
 Each step also logs one JSON line at `info` whose `event` field names it, with the `remediation` and its `target`: `finding.observed`, `finding.resolved`, `research.requested` (its `reason` is `new`, `retry`, `research-missing`, `re-evaluation`, `option-rejected`, `findings-changed`, `scan-changed`, `operator-updated`, `sources-changed` or `files-changed`), `research.started`, `research.scan`, `research.finished`, `analysis.requested`, `analysis.question` (the full prompt), `analysis.answer` (the decision, or the rejected answer), `remediation.decision`, `remediation.replayed` (a stored decision acting again after a policy change; `remediator_decisions_total` counts only new decisions), `remediation.phase`, `proposal.phase`, `trial.started`, `trial.finished` (the verdict, seconds, how each pod ended and permission error counts), `patch.phase`, `verification.phase`, `verification.check` (a check that starts passing or failing) and `verification.verdict` (`Passed`, `Failed` or `Inconclusive`, with the baseline time, the failed checks and the evidence). Logged text passes the same secret redaction as tool output, and proposals log changed files and keys without values. The dashboard reads these lines from Loki; its collapsed LLM usage row reads LiteLLM metrics for the key aliases in `key_alias`.
 
-Metrics and `/healthz` have no authentication and listen on every pod address; `networkPolicy.enabled=true` limits who reaches them. `metrics.serviceMonitor.enabled=true` adds a ServiceMonitor; `dashboard.enabled=true` adds a Grafana dashboard ConfigMap labelled `grafana_dashboard: "1"` for the Grafana sidecar.
+Metrics and `/healthz` have no authentication and listen on every pod address; `networkPolicy.enabled=true` limits who reaches them. `metrics.serviceMonitor.enabled=true` adds a ServiceMonitor; `dashboard.enabled=true` adds a Grafana dashboard ConfigMap labelled `grafana_dashboard: "1"` for the Grafana sidecar; its collapsed row `LLM usage` reads the metrics of LiteLLM and stays empty with another gateway.
 
 ## Modules
 

@@ -246,19 +246,19 @@ fn patch(key: &str, text: &str) -> Option<Value> {
 mod tests {
     use super::*;
 
-    const FILE: &str = "k8s/apps/media/sonarr/app/helmrelease.yaml";
-    const CONTAINER: &str = "spec.values.controllers.sonarr.containers.app.securityContext";
+    const FILE: &str = "k8s/apps/store/shop/app/helmrelease.yaml";
+    const CONTAINER: &str = "spec.values.controllers.shop.containers.app.securityContext";
 
     fn release(security: &str) -> String {
         let indented: String = security.lines().map(|line| format!("              {line}\n")).collect();
         format!(
-            "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: sonarr\nspec:\n  values:\n    controllers:\n      sonarr:\n        containers:\n          app:\n            image:\n              tag: 4.0.11\n            securityContext:\n{indented}"
+            "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: shop\nspec:\n  values:\n    controllers:\n      shop:\n        containers:\n          app:\n            image:\n              tag: 4.0.11\n            securityContext:\n{indented}"
         )
     }
 
     fn change(field: &str, values: &[&str]) -> RejectedChange {
         let values = values.iter().map(|value| value.to_string()).collect();
-        RejectedChange { file: FILE.into(), document: Some("HelmRelease/sonarr".into()), key: format!("{CONTAINER}.{field}"), values, removed: Vec::new() }
+        RejectedChange { file: FILE.into(), document: Some("HelmRelease/shop".into()), key: format!("{CONTAINER}.{field}"), values, removed: Vec::new() }
     }
 
     fn without(field: &str, removed: &[&str]) -> RejectedChange {
@@ -358,7 +358,7 @@ mod tests {
         for base in [files(&bare), files(&partly), Files::new()] {
             assert!(!applied(&change, &base), "{base:?}");
         }
-        let policy = MergedFile { path: "networkpolicy.yaml".into(), before: None, after: Some("kind: NetworkPolicy\nmetadata:\n  name: sonarr\n".into()) };
+        let policy = MergedFile { path: "networkpolicy.yaml".into(), before: None, after: Some("kind: NetworkPolicy\nmetadata:\n  name: shop\n".into()) };
         assert!(!applied(&[change[0].clone(), policy], &files(&dropped)));
         assert!(applied(&[file(Some(&bare), None)], &Files::new()));
         assert!(!applied(&[file(Some(&bare), None)], &files(&bare)));
@@ -368,10 +368,10 @@ mod tests {
 
     #[test]
     fn documents_and_long_values_stay_apart() {
-        let after = "kind: Service\nmetadata:\n  name: web\n  annotations:\n    reloader.stakater.com/auto: true\n---\nport: 80\n";
+        let after = "kind: Service\nmetadata:\n  name: web\n  annotations:\n    reload.example.com/auto: true\n---\nport: 80\n";
         let before = "kind: Service\nmetadata:\n  name: web\n---\nport: 443\n";
         let found: Vec<(Option<String>, String)> = changes(FILE, before, after).into_iter().map(|change| (change.document, change.key)).collect();
-        assert_eq!(found, [(Some("#2".to_string()), "port".to_string()), (Some("Service/web".to_string()), "metadata.annotations.\"reloader.stakater.com/auto\"".to_string())]);
+        assert_eq!(found, [(Some("#2".to_string()), "port".to_string()), (Some("Service/web".to_string()), "metadata.annotations.\"reload.example.com/auto\"".to_string())]);
         let script = changes(FILE, "", &format!("run: {}\n", "a".repeat(VALUE_LIMIT + 1)));
         assert_eq!(script.len(), 1);
         assert!(script[0].values[0].starts_with("sha256:") && script[0].values[0].len() == 71, "{script:?}");
@@ -394,7 +394,7 @@ mod tests {
         assert_eq!(repeats(&bare, &other), None);
         assert_eq!(repeats(&escalation, &both), Some(5));
         assert_eq!(repeats(&both, &more), None);
-        assert_eq!(matching(&closed, &files(&bare), &[("k8s/apps/media/radarr/app/helmrelease.yaml".to_string(), both.clone())].into()), None);
+        assert_eq!(matching(&closed, &files(&bare), &[("k8s/apps/store/orders/app/helmrelease.yaml".to_string(), both.clone())].into()), None);
 
         let narrow = [rejection(5, changes(FILE, &bare, &other))];
         assert_eq!(matching(&narrow, &files(&bare), &files(&both)), None);
@@ -410,10 +410,10 @@ mod tests {
         let pinned = vec![set("HelmRelease/web", "1.2.3@sha256:0123")];
         let digest = vec![set("HelmRelease/web", "sha256:0123")];
         let cases = [
-            ("netpol:media/web", &hardened, false),
-            ("netpol:media/web", &vec![set("NetworkPolicy/web", "Ingress")], true),
-            ("netpol:media/web", &vec![set("CiliumNetworkPolicy/web", "cluster")], true),
-            ("netpol:media/web", &Vec::new(), true),
+            ("netpol:store/web", &hardened, false),
+            ("netpol:store/web", &vec![set("NetworkPolicy/web", "Ingress")], true),
+            ("netpol:store/web", &vec![set("CiliumNetworkPolicy/web", "cluster")], true),
+            ("netpol:store/web", &Vec::new(), true),
             ("bump:1.2.3", &hardened, false),
             ("bump:1.2.3", &pinned, true),
             ("bump:1.2.3", &digest, true),
@@ -437,8 +437,8 @@ mod tests {
         let hardened = Closing::Rejected(rejection(5, vec![change("capabilities.drop", &["ALL"])]));
         let closings: BTreeMap<u64, Closing> = [(5, hardened), (6, Closing::Withdrawn), (7, Closing::Unread)].into();
         let wrong = [
-            ("PR #5 was closed, option netpol:media/web will not be proposed again", (5, "netpol:media/web")),
-            ("PR #5 was closed; PR #5 was closed, option netpol:media/web will not be proposed again", (5, "netpol:media/web")),
+            ("PR #5 was closed, option netpol:store/web will not be proposed again", (5, "netpol:store/web")),
+            ("PR #5 was closed; PR #5 was closed, option netpol:store/web will not be proposed again", (5, "netpol:store/web")),
             ("Policy now allows Hardening pull requests; PR #6 was closed, option harden:seccomp will not be proposed again", (6, "harden:seccomp")),
         ];
         for (message, (number, option)) in wrong {
@@ -448,15 +448,15 @@ mod tests {
         let right = [
             "PR #5 was closed, option harden:drop-capabilities will not be proposed again",
             "PR #5 was closed, its change will not be proposed again",
-            "PR #7 was closed, option netpol:media/web will not be proposed again",
-            "PR #8 was closed, option netpol:media/web will not be proposed again",
-            "PR was closed, option netpol:media/web will not be proposed again",
+            "PR #7 was closed, option netpol:store/web will not be proposed again",
+            "PR #8 was closed, option netpol:store/web will not be proposed again",
+            "PR was closed, option netpol:store/web will not be proposed again",
             "PR #5 with an earlier change was closed, checking the findings again",
             "PR #5 was closed; No serious findings remain",
             "Revert PR #5 was closed, the change stays",
         ];
         assert_eq!(mistaken(&history(&right), &closings), []);
-        let both = ["PR #5 was closed, option netpol:media/web will not be proposed again", "PR #7 was closed, option netpol:media/web will not be proposed again"];
+        let both = ["PR #5 was closed, option netpol:store/web will not be proposed again", "PR #7 was closed, option netpol:store/web will not be proposed again"];
         assert_eq!(mistaken(&history(&both), &closings), []);
     }
 }

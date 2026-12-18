@@ -616,7 +616,7 @@ pub(crate) mod tests {
     const DIGEST: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
     const OTHER: &str = "sha256:229b0685768aec0adf7f0d9536890c93bcffc06b17336e1c1fdd4372c4c27dca";
     const PREFIX: &str = "ghcr.io/gucio1200/patched";
-    const PROWLARR: &str = "ghcr.io/home-operations/prowlarr";
+    const CATALOG: &str = "ghcr.io/example/catalog";
 
     fn object(value: Value) -> DynamicObject {
         serde_json::from_value(value).unwrap()
@@ -631,7 +631,7 @@ pub(crate) mod tests {
                 "namespace": namespace,
                 "labels": {
                     "kubescape.io/context": "filtered",
-                    "kubescape.io/image-id": "ghcr-io-home-operations-prowlarr-sha256-0f9552bb28711333d",
+                    "kubescape.io/image-id": "ghcr-io-example-catalog-sha256-0f9552bb28711333d",
                     "kubescape.io/workload-api-group": "apps",
                     "kubescape.io/workload-api-version": "v1",
                     "kubescape.io/workload-container-name": container,
@@ -656,7 +656,7 @@ pub(crate) mod tests {
                     "unknown": {}
                 },
                 "vulnerabilitiesRef": {
-                    "all": {"kind": "vulnerabilitymanifests", "name": "ghcr.io-home-operations-prowlarr-3.1.0.5799-6346dd", "namespace": "kubescape"},
+                    "all": {"kind": "vulnerabilitymanifests", "name": "ghcr.io-example-catalog-3.1.0.5799-6346dd", "namespace": "kubescape"},
                     "relevant": {"kind": "vulnerabilitymanifests", "name": format!("deployment-{workload}-{container}-5c4f-8d2e"), "namespace": "kubescape"}
                 }
             },
@@ -780,33 +780,33 @@ pub(crate) mod tests {
 
     #[test]
     fn summaries_without_relevancy_leave_it_unknown() {
-        let tag = format!("{PROWLARR}:3.1.0.5799");
-        let id = format!("{PROWLARR}@{DIGEST}");
-        let mut unfiltered = summary("media", "prowlarr", "init", &tag, &id, 1, 5);
+        let tag = format!("{CATALOG}:3.1.0.5799");
+        let id = format!("{CATALOG}@{DIGEST}");
+        let mut unfiltered = summary("store", "catalog", "init", &tag, &id, 1, 5);
         unfiltered.data["spec"]["vulnerabilitiesRef"].as_object_mut().unwrap().remove("relevant");
         let alone = vulnerabilities(std::slice::from_ref(&unfiltered), None);
         assert_eq!((alone[0].spec.severities.relevant_critical, alone[0].spec.severities.relevant_high), (None, None));
-        let mixed = vulnerabilities(&[summary("media", "prowlarr", "app", &tag, &id, 2, 5), unfiltered], None);
+        let mixed = vulnerabilities(&[summary("store", "catalog", "app", &tag, &id, 2, 5), unfiltered], None);
         assert_eq!(mixed.len(), 1);
         assert_eq!((mixed[0].spec.severities.critical, mixed[0].spec.severities.relevant_critical), (2, None));
-        let filtered = vulnerabilities(&[summary("media", "prowlarr", "app", &tag, &id, 0, 5)], None);
+        let filtered = vulnerabilities(&[summary("store", "catalog", "app", &tag, &id, 0, 5)], None);
         assert_eq!((filtered[0].spec.severities.relevant_critical, filtered[0].spec.severities.relevant_high), (Some(0), Some(0)));
     }
 
     #[test]
     fn same_image_in_two_workloads_is_one_finding() {
-        let tag = format!("{PROWLARR}:3.1.0.5799");
-        let id = format!("{PROWLARR}@{DIGEST}");
+        let tag = format!("{CATALOG}:3.1.0.5799");
+        let id = format!("{CATALOG}@{DIGEST}");
         let objects = vec![
-            summary("media", "prowlarr", "app", &tag, &id, 2, 5),
-            summary("downloads", "prowlarr", "app", &tag, &id, 2, 5),
-            summary("media", "prowlarr", "init", &format!("{tag}@{DIGEST}"), &id, 1, 5),
+            summary("store", "catalog", "app", &tag, &id, 2, 5),
+            summary("depot", "catalog", "app", &tag, &id, 2, 5),
+            summary("store", "catalog", "init", &format!("{tag}@{DIGEST}"), &id, 1, 5),
         ];
         let found = vulnerabilities(&objects, Some(PREFIX));
         assert_eq!(found.len(), 1);
         let finding = &found[0];
-        assert_eq!(finding.spec.image, Some(ImageTarget { name: PROWLARR.into(), tag: Some("3.1.0.5799".into()), digest: Some(DIGEST.into()) }));
-        assert_eq!(finding.target, Target::image(PROWLARR));
+        assert_eq!(finding.spec.image, Some(ImageTarget { name: CATALOG.into(), tag: Some("3.1.0.5799".into()), digest: Some(DIGEST.into()) }));
+        assert_eq!(finding.target, Target::image(CATALOG));
         assert_eq!(finding.spec.source, "kubescape");
         assert_eq!(finding.spec.kind, FindingType::Vulnerability);
         let workloads: Vec<String> = finding
@@ -815,7 +815,7 @@ pub(crate) mod tests {
             .iter()
             .map(|workload| format!("{} {} {}/{} {}", workload.api_version, workload.kind, workload.namespace, workload.name, workload.container.as_deref().unwrap_or("-")))
             .collect();
-        assert_eq!(workloads, ["apps/v1 Deployment downloads/prowlarr app", "apps/v1 Deployment media/prowlarr app", "apps/v1 Deployment media/prowlarr init"]);
+        assert_eq!(workloads, ["apps/v1 Deployment depot/catalog app", "apps/v1 Deployment store/catalog app", "apps/v1 Deployment store/catalog init"]);
         assert_eq!(finding.spec.severities, Severities { critical: 2, high: 5, medium: 4, low: 2, relevant_critical: Some(1), relevant_high: Some(0) });
         assert_eq!(finding.spec.source_refs.len(), 3);
         assert_eq!(
@@ -823,8 +823,8 @@ pub(crate) mod tests {
             ObjectRef {
                 api_version: "spdx.softwarecomposition.kubescape.io/v1beta1".into(),
                 kind: "VulnerabilityManifestSummary".into(),
-                namespace: Some("downloads".into()),
-                name: "deployment-prowlarr-app".into(),
+                namespace: Some("depot".into()),
+                name: "deployment-catalog-app".into(),
             }
         );
         assert!(finding.spec.controls.is_empty());
@@ -832,10 +832,10 @@ pub(crate) mod tests {
 
     #[test]
     fn different_digests_of_one_repository_share_the_target() {
-        let tag = format!("{PROWLARR}:3.1.0.5799");
+        let tag = format!("{CATALOG}:3.1.0.5799");
         let objects = vec![
-            summary("media", "prowlarr", "app", &tag, &format!("{PROWLARR}@{DIGEST}"), 1, 0),
-            summary("media", "prowlarr-canary", "app", &tag, &format!("{PROWLARR}@{OTHER}"), 1, 0),
+            summary("store", "catalog", "app", &tag, &format!("{CATALOG}@{DIGEST}"), 1, 0),
+            summary("store", "catalog-canary", "app", &tag, &format!("{CATALOG}@{OTHER}"), 1, 0),
         ];
         let found = vulnerabilities(&objects, None);
         assert_eq!(found.len(), 2);
@@ -845,14 +845,14 @@ pub(crate) mod tests {
 
     #[test]
     fn patched_image_follows_its_upstream_target() {
-        let patched = format!("{PREFIX}/{PROWLARR}");
-        let objects = vec![summary("media", "prowlarr", "app", &format!("{patched}:3.1.0.5799-patched@{OTHER}"), &format!("{patched}@{OTHER}"), 0, 1)];
+        let patched = format!("{PREFIX}/{CATALOG}");
+        let objects = vec![summary("store", "catalog", "app", &format!("{patched}:3.1.0.5799-patched@{OTHER}"), &format!("{patched}@{OTHER}"), 0, 1)];
         let found = vulnerabilities(&objects, Some(&format!("{PREFIX}/")));
-        assert_eq!(found[0].target, Target::image(PROWLARR));
-        assert_eq!(found[0].target.slug(), Target::image(PROWLARR).slug());
+        assert_eq!(found[0].target, Target::image(CATALOG));
+        assert_eq!(found[0].target.slug(), Target::image(CATALOG).slug());
         assert_eq!(found[0].spec.image, Some(ImageTarget { name: patched.clone(), tag: Some("3.1.0.5799-patched".into()), digest: Some(OTHER.into()) }));
         assert_eq!(vulnerabilities(&objects, None)[0].target, Target::image(&patched));
-        let unpatched_tag = vec![summary("media", "prowlarr", "app", &format!("{patched}:3.1.0.5799"), &format!("{patched}@{OTHER}"), 0, 1)];
+        let unpatched_tag = vec![summary("store", "catalog", "app", &format!("{patched}:3.1.0.5799"), &format!("{patched}@{OTHER}"), 0, 1)];
         assert_eq!(vulnerabilities(&unpatched_tag, Some(PREFIX))[0].target, Target::image(&patched));
         let hub = format!("{PREFIX}/docker.io/library/python");
         let python = vec![summary("tools", "python", "app", &format!("{hub}:3.15-alpine-patched"), &format!("{hub}@{DIGEST}"), 3, 0)];
@@ -964,11 +964,11 @@ pub(crate) mod tests {
 
     #[test]
     fn finding_names_are_stable() {
-        let image = ImageTarget { name: PROWLARR.into(), tag: Some("3.1.0.5799".into()), digest: Some(DIGEST.into()) };
-        assert_eq!(image_finding_name(&image), "kubescape-prowlarr-3-1-0-5799-b527e600c6");
-        assert_eq!(image_finding_name(&image), format!("kubescape-{}", slug("prowlarr:3.1.0.5799", &format!("{PROWLARR}:3.1.0.5799@{DIGEST}"))));
+        let image = ImageTarget { name: CATALOG.into(), tag: Some("3.1.0.5799".into()), digest: Some(DIGEST.into()) };
+        assert_eq!(image_finding_name(&image), "kubescape-catalog-3-1-0-5799-7f30d9bc16");
+        assert_eq!(image_finding_name(&image), format!("kubescape-{}", slug("catalog:3.1.0.5799", &format!("{CATALOG}:3.1.0.5799@{DIGEST}"))));
         assert_ne!(image_finding_name(&image), image_finding_name(&ImageTarget { digest: Some(OTHER.into()), ..image.clone() }));
-        assert!(image_finding_name(&ImageTarget { tag: None, ..image.clone() }).starts_with("kubescape-prowlarr-"));
+        assert!(image_finding_name(&ImageTarget { tag: None, ..image.clone() }).starts_with("kubescape-catalog-"));
         let finding = posture_finding(scan_of(&web(), Level::Medium).unwrap(), None);
         assert_eq!(finding.name, "kubescape-posture-default-web-a16d562268");
         assert_eq!(finding.name, format!("kubescape-posture-{}", slug("default-web", "apps/v1/Deployment/default/web")));
@@ -1002,7 +1002,7 @@ pub(crate) mod tests {
     pub(crate) const NGINX: &str = "ghcr.io/nginxinc/nginx-unprivileged";
     pub(crate) const RUNNING: &str = "sha256:c0b9a4ee62daf4e8b59c39215d0d5184859a0e0e169dd73bd1f057e3e70d0f73";
     pub(crate) const REBUILT: &str = "sha256:e234d4f7e346c098f7b22245690372382aded5be988611eb2c53ae62231eece7";
-    pub(crate) const SUMMARY_PATH: &str = "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/namespaces/monitoring/vulnerabilitymanifestsummaries/deployment-loki-gateway-nginx";
+    pub(crate) const SUMMARY_PATH: &str = "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/namespaces/monitoring/vulnerabilitymanifestsummaries/deployment-logstore-gateway-nginx";
     pub(crate) const MANIFEST_PATH: &str =
         "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/namespaces/kubescape/vulnerabilitymanifests/ghcr.io-nginxinc-nginx-unprivileged-1.27.4-alpine-0d0f73";
 
@@ -1011,14 +1011,14 @@ pub(crate) mod tests {
             source: SOURCE.into(),
             kind: FindingType::Vulnerability,
             image: Some(ImageTarget { name: NGINX.into(), tag: Some("1.27.4-alpine".into()), digest: Some(digest.into()) }),
-            workloads: vec![WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "monitoring".into(), name: "loki-gateway".into(), container: Some("nginx".into()) }],
+            workloads: vec![WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "monitoring".into(), name: "logstore-gateway".into(), container: Some("nginx".into()) }],
             severities: Severities { critical: 1, high: 2, medium: 1, low: 0, relevant_critical: Some(1), relevant_high: Some(1) },
             controls: Vec::new(),
             source_refs: vec![ObjectRef {
                 api_version: format!("{GROUP}/{VERSION}"),
                 kind: SUMMARY_KIND.into(),
                 namespace: Some("monitoring".into()),
-                name: "deployment-loki-gateway-nginx".into(),
+                name: "deployment-logstore-gateway-nginx".into(),
             }],
         };
         Finding::new("kubescape-nginx-unprivileged-1-27-4-alpine-473e6f496f", spec)
@@ -1029,16 +1029,16 @@ pub(crate) mod tests {
             "apiVersion": "spdx.softwarecomposition.kubescape.io/v1beta1",
             "kind": "VulnerabilityManifestSummary",
             "metadata": {
-                "name": "deployment-loki-gateway-nginx",
+                "name": "deployment-logstore-gateway-nginx",
                 "namespace": "monitoring",
-                "labels": {"kubescape.io/workload-kind": "deployment", "kubescape.io/workload-name": "loki-gateway", "kubescape.io/workload-container-name": "nginx"},
+                "labels": {"kubescape.io/workload-kind": "deployment", "kubescape.io/workload-name": "logstore-gateway", "kubescape.io/workload-container-name": "nginx"},
                 "annotations": {"kubescape.io/image-id": format!("{NGINX}@{RUNNING}"), "kubescape.io/image-tag": format!("{NGINX}:1.27.4-alpine"), "kubescape.io/status": "ready"}
             },
             "spec": {
                 "severities": {"critical": {"all": 1, "relevant": 1}, "high": {"all": 2, "relevant": 1}, "medium": {"all": 1, "relevant": 1}, "low": {"all": 0}, "negligible": {"all": 0}, "unknown": {"all": 0}},
                 "vulnerabilitiesRef": {
                     "all": {"kind": "vulnerabilitymanifests", "name": "ghcr.io-nginxinc-nginx-unprivileged-1.27.4-alpine-0d0f73", "namespace": "kubescape"},
-                    "relevant": {"kind": "vulnerabilitymanifests", "name": "replicaset-loki-gateway-7655cf4f7b-nginx-0bf9-ede2", "namespace": "kubescape"}
+                    "relevant": {"kind": "vulnerabilitymanifests", "name": "replicaset-logstore-gateway-7655cf4f7b-nginx-0bf9-ede2", "namespace": "kubescape"}
                 }
             }
         })

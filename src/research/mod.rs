@@ -294,10 +294,10 @@ mod tests {
     use crate::context::tests::context;
 
     const DIGEST: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
-    const PROFILES: &str = "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/namespaces/media/containerprofiles";
+    const PROFILES: &str = "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/namespaces/store/containerprofiles";
 
     fn workload(name: &str, container: Option<&str>) -> WorkloadRef {
-        WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "media".into(), name: name.into(), container: container.map(Into::into) }
+        WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "store".into(), name: name.into(), container: container.map(Into::into) }
     }
 
     fn finding(name: &str, image: Option<ImageTarget>, workloads: Vec<WorkloadRef>) -> Finding {
@@ -308,7 +308,7 @@ mod tests {
         Evidence {
             baseline: Some(ScanSummary { serious: 2, fixable: 1, os_fixable: 1, kev: 0, max_epss: Some(0.12), max_risk: Some(3.5) }),
             advisories: vec![Advisory { id: "VULN-1".into(), severity: "High".into(), package: "busybox".into(), ..Advisory::default() }],
-            exposure: vec!["Service media/sonarr (ClusterIP)".into()],
+            exposure: vec!["Service store/shop (ClusterIP)".into()],
             ..Evidence::default()
         }
     }
@@ -326,40 +326,40 @@ mod tests {
         assert_eq!(first, evidence_hash(&evidence(), &options));
         assert_ne!(first, evidence_hash(&evidence(), &[option("bump:1.2.5", 1)]));
         let mut changed = evidence();
-        changed.exposure.push("Service media/sonarr-lb (LoadBalancer)".into());
+        changed.exposure.push("Service store/shop-lb (LoadBalancer)".into());
         assert_ne!(first, evidence_hash(&changed, &options));
     }
 
     #[test]
     fn images_come_from_matching_findings() {
-        let wanted = ImageRef::parse("ghcr.io/home-operations/prowlarr").unwrap();
-        let image = |tag: &str| Some(ImageTarget { name: "ghcr.io/home-operations/prowlarr".into(), tag: Some(tag.into()), digest: Some(DIGEST.into()) });
-        let other = Some(ImageTarget { name: "ghcr.io/home-operations/sonarr".into(), tag: Some("4.0.0".into()), digest: None });
+        let wanted = ImageRef::parse("ghcr.io/example/catalog").unwrap();
+        let image = |tag: &str| Some(ImageTarget { name: "ghcr.io/example/catalog".into(), tag: Some(tag.into()), digest: Some(DIGEST.into()) });
+        let other = Some(ImageTarget { name: "ghcr.io/example/shop".into(), tag: Some("4.0.0".into()), digest: None });
         let findings = vec![finding("b", image("3.2.0"), vec![]), finding("a", image("3.1.0"), vec![]), finding("c", image("3.1.0"), vec![]), finding("d", other, vec![]), finding("e", None, vec![])];
         let found: Vec<String> = images(&wanted, &findings, None).iter().map(ToString::to_string).collect();
-        assert_eq!(found, vec![format!("ghcr.io/home-operations/prowlarr:3.1.0@{DIGEST}"), format!("ghcr.io/home-operations/prowlarr:3.2.0@{DIGEST}")]);
-        let patched = Some(ImageTarget { name: "ghcr.io/owner/patched/ghcr.io/home-operations/prowlarr".into(), tag: Some("3.1.0-patched".into()), digest: Some(DIGEST.into()) });
+        assert_eq!(found, vec![format!("ghcr.io/example/catalog:3.1.0@{DIGEST}"), format!("ghcr.io/example/catalog:3.2.0@{DIGEST}")]);
+        let patched = Some(ImageTarget { name: "ghcr.io/owner/patched/ghcr.io/example/catalog".into(), tag: Some("3.1.0-patched".into()), digest: Some(DIGEST.into()) });
         let findings = vec![finding("p", patched, vec![])];
         assert!(images(&wanted, &findings, None).is_empty());
         let found: Vec<String> = images(&wanted, &findings, Some("ghcr.io/owner/patched")).iter().map(ToString::to_string).collect();
-        assert_eq!(found, vec![format!("ghcr.io/owner/patched/ghcr.io/home-operations/prowlarr:3.1.0-patched@{DIGEST}")]);
+        assert_eq!(found, vec![format!("ghcr.io/owner/patched/ghcr.io/example/catalog:3.1.0-patched@{DIGEST}")]);
     }
 
     #[test]
     fn workloads_follow_the_target_kind() {
-        let findings = vec![finding("a", None, vec![workload("sonarr", Some("app")), workload("radarr", None)]), finding("b", None, vec![workload("sonarr", Some("app"))])];
-        let image_target = Target::image("ghcr.io/home-operations/sonarr");
-        assert_eq!(workloads(&image_target, &findings), vec![workload("radarr", None), workload("sonarr", Some("app"))]);
+        let findings = vec![finding("a", None, vec![workload("shop", Some("app")), workload("orders", None)]), finding("b", None, vec![workload("shop", Some("app"))])];
+        let image_target = Target::image("ghcr.io/example/shop");
+        assert_eq!(workloads(&image_target, &findings), vec![workload("orders", None), workload("shop", Some("app"))]);
         let workload_target = Target::workload(workload("lidarr", Some("app")));
         assert_eq!(workloads(&workload_target, &findings), vec![workload("lidarr", None)]);
     }
 
     #[test]
     fn grouping_keeps_wanted_containers() {
-        let grouped = group(&[workload("sonarr", Some("app")), workload("sonarr", Some("exporter")), workload("radarr", Some("app")), workload("radarr", None)]);
+        let grouped = group(&[workload("shop", Some("app")), workload("shop", Some("exporter")), workload("orders", Some("app")), workload("orders", None)]);
         assert_eq!(grouped.len(), 2);
-        assert_eq!(grouped[&workload("sonarr", None)], Some(BTreeSet::from(["app".to_string(), "exporter".to_string()])));
-        assert_eq!(grouped[&workload("radarr", None)], None);
+        assert_eq!(grouped[&workload("shop", None)], Some(BTreeSet::from(["app".to_string(), "exporter".to_string()])));
+        assert_eq!(grouped[&workload("orders", None)], None);
     }
 
     #[test]
@@ -395,7 +395,7 @@ mod tests {
             "kind": "ContainerProfile",
             "metadata": {
                 "name": name,
-                "namespace": "media",
+                "namespace": "store",
                 "creationTimestamp": created,
                 "labels": {"kubescape.io/workload-kind": "Deployment", "kubescape.io/workload-name": workload, "kubescape.io/workload-container-name": container},
                 "annotations": {"kubescape.io/status": "completed", "kubescape.io/completion": "complete"}
@@ -451,45 +451,45 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_facts_come_from_the_full_profiles() {
-        let app = json!({"capabilities": ["NET_BIND_SERVICE"], "execs": [{"path": "/app/bin/Sonarr"}], "opens": [{"path": "/usr/lib/libssl.so.3", "flags": ["O_RDONLY"]}]});
+        let app = json!({"capabilities": ["NET_BIND_SERVICE"], "execs": [{"path": "/app/bin/Shop"}], "opens": [{"path": "/usr/lib/libssl.so.3", "flags": ["O_RDONLY"]}]});
         let profiles = vec![
-            stored("sonarr", "replicaset-sonarr-aaa-app-1111", "app", "2026-11-01T10:00:00Z", json!({"capabilities": ["SYS_ADMIN"]})),
-            stored("sonarr", "replicaset-sonarr-bbb-app-2222", "app", "2026-12-01T10:00:00Z", app),
-            stored("sonarr", "replicaset-sonarr-bbb-exporter-3333", "exporter", "2026-12-01T10:00:00Z", json!({"execs": [{"path": "/exporter"}]})),
+            stored("shop", "replicaset-shop-aaa-app-1111", "app", "2026-11-01T10:00:00Z", json!({"capabilities": ["SYS_ADMIN"]})),
+            stored("shop", "replicaset-shop-bbb-app-2222", "app", "2026-12-01T10:00:00Z", app),
+            stored("shop", "replicaset-shop-bbb-exporter-3333", "exporter", "2026-12-01T10:00:00Z", json!({"execs": [{"path": "/exporter"}]})),
         ];
         let root = tempfile::tempdir().unwrap();
         let mut ctx = context(root.path(), "exit 0");
         let (client, requests) = storage(profiles).await;
         ctx.client = client;
         let mut notes = Vec::new();
-        let runtime = observe(&ctx, &[workload("sonarr", None)], &mut notes).await.unwrap().runtime.unwrap();
+        let runtime = observe(&ctx, &[workload("shop", None)], &mut notes).await.unwrap().runtime.unwrap();
         assert!(notes.is_empty(), "{notes:?}");
         assert!(runtime.profile_complete);
         assert_eq!(runtime.capabilities, vec!["NET_BIND_SERVICE"]);
-        assert_eq!(runtime.execs, vec!["/app/bin/Sonarr", "/exporter"]);
+        assert_eq!(runtime.execs, vec!["/app/bin/Shop", "/exporter"]);
         assert_eq!(runtime.loaded_packages, vec!["libssl.so.3"]);
         let requests = requests.lock().unwrap().clone();
         assert!(requests.iter().all(|request| !request.contains("fullSpec")), "{requests:?}");
         let prefix = format!("{PROFILES}/");
         let read: Vec<&str> = requests.iter().filter_map(|request| request.strip_prefix(prefix.as_str())).collect();
-        assert_eq!(read, vec!["replicaset-sonarr-bbb-app-2222", "replicaset-sonarr-bbb-exporter-3333"]);
+        assert_eq!(read, vec!["replicaset-shop-bbb-app-2222", "replicaset-shop-bbb-exporter-3333"]);
     }
 
     #[tokio::test]
     async fn oversized_profiles_leave_out_all_runtime_facts() {
-        let huge = json!({"execs": [{"path": "/app/bin/Sonarr", "args": ["x".repeat(5 << 20)]}]});
+        let huge = json!({"execs": [{"path": "/app/bin/Shop", "args": ["x".repeat(5 << 20)]}]});
         let profiles = vec![
-            stored("radarr", "replicaset-radarr-ccc-app-5555", "app", "2026-12-01T10:00:00Z", json!({"capabilities": ["CHOWN"]})),
-            stored("sonarr", "replicaset-sonarr-bbb-app-2222", "app", "2026-12-01T10:00:00Z", huge),
+            stored("orders", "replicaset-orders-ccc-app-5555", "app", "2026-12-01T10:00:00Z", json!({"capabilities": ["CHOWN"]})),
+            stored("shop", "replicaset-shop-bbb-app-2222", "app", "2026-12-01T10:00:00Z", huge),
         ];
         let root = tempfile::tempdir().unwrap();
         let mut ctx = context(root.path(), "exit 0");
         let (client, _) = storage(profiles).await;
         ctx.client = client;
         let mut notes = Vec::new();
-        let observed = observe(&ctx, &[workload("sonarr", None), workload("radarr", None)], &mut notes).await.unwrap();
+        let observed = observe(&ctx, &[workload("shop", None), workload("orders", None)], &mut notes).await.unwrap();
         assert!(observed.runtime.is_none());
-        assert_eq!(notes, vec!["Runtime profiles are not readable: the container profile replicaset-sonarr-bbb-app-2222 is larger than 5 MiB"]);
+        assert_eq!(notes, vec!["Runtime profiles are not readable: the container profile replicaset-shop-bbb-app-2222 is larger than 5 MiB"]);
     }
 
     #[tokio::test]
@@ -501,6 +501,6 @@ mod tests {
         let mut notes = Vec::new();
         let observed = observe(&ctx, &[worker, workload("web", None)], &mut notes).await.unwrap();
         assert_eq!(observed.workload, None);
-        assert_eq!(notes, vec!["Worker media/web is not readable: the cluster offers the operator no namespaced Worker in API version \"example.com/v1\""]);
+        assert_eq!(notes, vec!["Worker store/web is not readable: the cluster offers the operator no namespaced Worker in API version \"example.com/v1\""]);
     }
 }

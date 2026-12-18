@@ -635,7 +635,7 @@ pub mod tests {
         ImageTarget, LocationForm, ReleaseNote, RemediationPolicySpec, ResearchSpec, ResearchStatus, ScanSummary, StepPhase, Target, ValueChange, WorkloadFacts,
     };
 
-    const VALUES: &str = "k8s/apps/media/prowlarr/app/helmrelease.yaml";
+    const VALUES: &str = "k8s/apps/store/catalog/app/helmrelease.yaml";
 
     pub fn check_change(change: &ValueChange, option: &RemediationOption) -> anyhow::Result<()> {
         super::check_change(change, option, &Hosts::default())
@@ -651,13 +651,13 @@ pub mod tests {
 
     fn research(options: Vec<RemediationOption>) -> Research {
         let spec = ResearchSpec {
-            remediation: "prowlarr-0a1b2c3d4e".into(),
-            target: Target::image("ghcr.io/home-operations/prowlarr"),
+            remediation: "catalog-0a1b2c3d4e".into(),
+            target: Target::image("ghcr.io/example/catalog"),
             seed: "seed".into(),
             rejected: vec!["bump-1.1.0".into()],
             ..ResearchSpec::default()
         };
-        let mut research = Research::new("prowlarr-0a1b2c3d4e", spec);
+        let mut research = Research::new("catalog-0a1b2c3d4e", spec);
         research.status = Some(ResearchStatus {
             phase: StepPhase::Completed,
             locations: vec![Location { platform: "flux".into(), form: LocationForm::HelmValues, path: VALUES.into(), ..Location::default() }],
@@ -669,7 +669,7 @@ pub mod tests {
 
     fn standard() -> Research {
         let mut bump = option("bump-1.2.3", ActionKind::ImageBump, false, 0);
-        bump.target = Some(ImageTarget { name: "ghcr.io/home-operations/prowlarr".into(), tag: Some("1.2.3".into()), digest: None });
+        bump.target = Some(ImageTarget { name: "ghcr.io/example/catalog".into(), tag: Some("1.2.3".into()), digest: None });
         bump.notes = vec!["Minor update".into()];
         bump.scan = Some(ScanSummary { serious: 0, ..ScanSummary::default() });
         research(vec![
@@ -740,7 +740,7 @@ pub mod tests {
     fn schema_matches_the_decision_fields() {
         let schema = request(&standard(), &policy()).schema;
         let full = Decision {
-            changes: vec![ValueChange { document: Some("HelmRelease/prowlarr".into()), reason: "drop root".into(), ..change("a.b") }],
+            changes: vec![ValueChange { document: Some("HelmRelease/catalog".into()), reason: "drop root".into(), ..change("a.b") }],
             exception_days: Some(7),
             justification: Some("not loaded".into()),
             ..decision("hardening", ActionKind::Hardening)
@@ -772,10 +772,10 @@ pub mod tests {
         let prompt: Value = serde_json::from_str(&request.prompt).unwrap();
         let ids: Vec<&str> = prompt["options"].as_array().unwrap().iter().map(|option| option["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["bump-1.2.3", "hardening", "exception", "wait"]);
-        assert_eq!(prompt["options"][0]["target"], "ghcr.io/home-operations/prowlarr:1.2.3");
+        assert_eq!(prompt["options"][0]["target"], "ghcr.io/example/catalog:1.2.3");
         assert_eq!(prompt["options"][1]["requiresAnalyst"], true);
         assert_eq!(prompt["locations"][0]["path"], VALUES);
-        assert_eq!(prompt["target"]["image"]["name"], "ghcr.io/home-operations/prowlarr");
+        assert_eq!(prompt["target"]["image"]["name"], "ghcr.io/example/catalog");
         let advisories: Vec<&str> = prompt["evidence"]["advisories"].as_array().unwrap().iter().map(|advisory| advisory["id"].as_str().unwrap()).collect();
         assert_eq!(advisories, ["A-3", "A-2", "A-1"]);
         assert_eq!(prompt["evidence"]["releases"][0]["excerpt"], "Fixes a crash");
@@ -878,17 +878,17 @@ pub mod tests {
     fn analyst_changes_keep_to_the_changes_the_option_offers() {
         let key = "spec.values.controllers.app.containers.app.securityContext.readOnlyRootFilesystem";
         let mut offering = option("harden:C-0017", ActionKind::Hardening, true, 2);
-        offering.changes = vec![ValueChange { document: Some("HelmRelease/prowlarr".into()), ..change(key) }];
+        offering.changes = vec![ValueChange { document: Some("HelmRelease/catalog".into()), ..change(key) }];
         let research = research(vec![offering]);
         let policy = policy();
         let answer = |changes: Vec<ValueChange>| Decision { changes, ..decision("harden:C-0017", ActionKind::Hardening) };
         let error = |changes: Vec<ValueChange>| format!("{:#}", validate(answer(changes), &research, &policy).unwrap_err());
-        let same = ValueChange { document: Some("HelmRelease/prowlarr".into()), value: " true ".into(), ..change(key) };
+        let same = ValueChange { document: Some("HelmRelease/catalog".into()), value: " true ".into(), ..change(key) };
         assert_eq!(validate(answer(vec![same]), &research, &policy).unwrap().changes.len(), 1);
-        let other_value = ValueChange { document: Some("HelmRelease/prowlarr".into()), value: "false".into(), ..change(key) };
+        let other_value = ValueChange { document: Some("HelmRelease/catalog".into()), value: "false".into(), ..change(key) };
         let flipped = error(vec![other_value]);
         assert!(flipped.contains("must keep the value true that option harden:C-0017 offers"), "{flipped}");
-        let other_key = ValueChange { document: Some("HelmRelease/prowlarr".into()), ..change("spec.values.controllers.app.pod.securityContext.runAsUser") };
+        let other_key = ValueChange { document: Some("HelmRelease/catalog".into()), ..change("spec.values.controllers.app.pod.securityContext.runAsUser") };
         let added = error(vec![other_key]);
         assert!(added.contains("is not one of the changes option harden:C-0017 offers"), "{added}");
         let no_document = error(vec![change(key)]);
@@ -970,13 +970,13 @@ pub mod tests {
 
     #[test]
     fn chart_proven_keys_open_upstream_layouts() {
-        let allowed = |key: &str, scope: KeyScope| AllowedKey { file: VALUES.into(), document: Some("HelmRelease/loki".into()), key: key.into(), scope, run_as_id: None };
+        let allowed = |key: &str, scope: KeyScope| AllowedKey { file: VALUES.into(), document: Some("HelmRelease/logstore".into()), key: key.into(), scope, run_as_id: None };
         let mut offering = option("harden-review:seccomp", ActionKind::Hardening, true, 15);
-        offering.changes = vec![ValueChange { document: Some("HelmRelease/loki".into()), value: "RuntimeDefault".into(), ..change("spec.values.loki.podSecurityContext.seccompProfile.type") }];
+        offering.changes = vec![ValueChange { document: Some("HelmRelease/logstore".into()), value: "RuntimeDefault".into(), ..change("spec.values.logstore.podSecurityContext.seccompProfile.type") }];
         offering.allowed_keys = vec![
-            allowed("spec.values.loki.containerSecurityContext", KeyScope::ContainerSecurityContext),
+            allowed("spec.values.logstore.containerSecurityContext", KeyScope::ContainerSecurityContext),
             allowed("spec.values.gateway.containerSecurityContext", KeyScope::ContainerSecurityContext),
-            AllowedKey { run_as_id: Some(10001), ..allowed("spec.values.loki.podSecurityContext", KeyScope::PodSecurityContext) },
+            AllowedKey { run_as_id: Some(10001), ..allowed("spec.values.logstore.podSecurityContext", KeyScope::PodSecurityContext) },
             allowed("spec.values.containerSecurityContext", KeyScope::ContainerSecurityContext),
             allowed("spec.values.serviceAccount.automountServiceAccountToken", KeyScope::PodField),
             allowed("spec.values.networkPolicy", KeyScope::NetworkPolicy),
@@ -985,14 +985,14 @@ pub mod tests {
         let policy = policy();
         let check = |key: &str, value: &str| {
             let answer = Decision {
-                changes: vec![ValueChange { document: Some("HelmRelease/loki".into()), value: value.into(), ..change(key) }],
+                changes: vec![ValueChange { document: Some("HelmRelease/logstore".into()), value: value.into(), ..change(key) }],
                 ..decision("harden-review:seccomp", ActionKind::Hardening)
             };
             validate(answer, &research, &policy).err().map(|error| format!("{error:#}"))
         };
         for (key, value) in [
-            ("spec.values.loki.podSecurityContext.seccompProfile.type", "RuntimeDefault"),
-            ("spec.values.loki.containerSecurityContext.seccompProfile.type", "RuntimeDefault"),
+            ("spec.values.logstore.podSecurityContext.seccompProfile.type", "RuntimeDefault"),
+            ("spec.values.logstore.containerSecurityContext.seccompProfile.type", "RuntimeDefault"),
             ("spec.values.gateway.containerSecurityContext.seccompProfile.type", "RuntimeDefault"),
             ("spec.values.containerSecurityContext.seccompProfile.type", "RuntimeDefault"),
             ("spec.values.containerSecurityContext.allowPrivilegeEscalation", "false"),
@@ -1000,43 +1000,43 @@ pub mod tests {
             ("spec.values.containerSecurityContext.capabilities.drop", "[ALL]"),
             ("spec.values.containerSecurityContext.capabilities.drop[+]", "ALL"),
             ("spec.values.containerSecurityContext.enabled", "true"),
-            ("spec.values.loki.podSecurityContext.runAsNonRoot", "true"),
-            ("spec.values.loki.podSecurityContext.fsGroup", "10001"),
+            ("spec.values.logstore.podSecurityContext.runAsNonRoot", "true"),
+            ("spec.values.logstore.podSecurityContext.fsGroup", "10001"),
             ("spec.values.serviceAccount.automountServiceAccountToken", "false"),
             ("spec.values.networkPolicy.enabled", "true"),
         ] {
             assert_eq!(check(key, value), None, "{key} = {value}");
         }
         for (key, value) in [
-            ("spec.values.loki.containerSecurityContext.allowPrivilegeEscalation", "true"),
-            ("spec.values.loki.containerSecurityContext.capabilities.add", "[NET_ADMIN]"),
-            ("spec.values.loki.podSecurityContext.runAsUser", "0"),
-            ("spec.values.loki.podSecurityContext.fsGroup", "root"),
-            ("spec.values.loki.podSecurityContext.fsGroup", "1000"),
-            ("spec.values.loki.podSecurityContext.runAsGroup", "010001"),
-            ("spec.values.loki.containerSecurityContext.runAsGroup", "10001"),
+            ("spec.values.logstore.containerSecurityContext.allowPrivilegeEscalation", "true"),
+            ("spec.values.logstore.containerSecurityContext.capabilities.add", "[NET_ADMIN]"),
+            ("spec.values.logstore.podSecurityContext.runAsUser", "0"),
+            ("spec.values.logstore.podSecurityContext.fsGroup", "root"),
+            ("spec.values.logstore.podSecurityContext.fsGroup", "1000"),
+            ("spec.values.logstore.podSecurityContext.runAsGroup", "010001"),
+            ("spec.values.logstore.containerSecurityContext.runAsGroup", "10001"),
             ("spec.values.serviceAccount.automountServiceAccountToken", "true"),
             ("spec.values.networkPolicy.enabled", "false"),
-            ("spec.values.loki.podSecurityContext.seccompProfile.type", "Unconfined"),
+            ("spec.values.logstore.podSecurityContext.seccompProfile.type", "Unconfined"),
         ] {
             assert!(check(key, value).is_some_and(|text| text.contains(" accepts only ")), "{key} = {value}");
         }
         for key in [
-            "spec.values.loki.containerSecurityContext",
-            "spec.values.loki.containerSecurityContextExtra.privileged",
-            "spec.values.loki.podSecurityContext.allowPrivilegeEscalation",
-            "spec.values.loki.podSecurityContext.sysctls[0].name",
-            "spec.values.loki.containerSecurityContext.seLinuxOptions.type",
+            "spec.values.logstore.containerSecurityContext",
+            "spec.values.logstore.containerSecurityContextExtra.privileged",
+            "spec.values.logstore.podSecurityContext.allowPrivilegeEscalation",
+            "spec.values.logstore.podSecurityContext.sysctls[0].name",
+            "spec.values.logstore.containerSecurityContext.seLinuxOptions.type",
             "spec.values.sidecar.securityContext.seccompProfile.type",
             "spec.values.networkPolicy.egress.enabled",
             "spec.values.serviceAccount.automountServiceAccountToken.extra",
             "spec.values.persistence.tmp.type",
-            "spec.values.loki.image.tag",
+            "spec.values.logstore.image.tag",
         ] {
             assert!(check(key, "false").is_some_and(|text| text.contains("is not a security context setting")), "{key}");
         }
         let other_file = Decision {
-            changes: vec![ValueChange { file: "k8s/apps/other/values.yaml".into(), document: Some("HelmRelease/loki".into()), value: "RuntimeDefault".into(), ..change("spec.values.containerSecurityContext.seccompProfile.type") }],
+            changes: vec![ValueChange { file: "k8s/apps/other/values.yaml".into(), document: Some("HelmRelease/logstore".into()), value: "RuntimeDefault".into(), ..change("spec.values.containerSecurityContext.seccompProfile.type") }],
             ..decision("harden-review:seccomp", ActionKind::Hardening)
         };
         assert!(validate(other_file, &research, &policy).is_err());
@@ -1047,7 +1047,7 @@ pub mod tests {
         assert!(format!("{:#}", validate(other_document, &research, &policy).unwrap_err()).contains("is not a security context setting"));
         let request = request(&research, &policy);
         let prompt: Value = serde_json::from_str(&request.prompt).unwrap();
-        assert_eq!(prompt["options"][0]["allowedKeys"][0]["key"], "spec.values.loki.containerSecurityContext");
+        assert_eq!(prompt["options"][0]["allowedKeys"][0]["key"], "spec.values.logstore.containerSecurityContext");
         assert_eq!(prompt["options"][0]["allowedKeys"][0]["scope"], "ContainerSecurityContext");
         assert_eq!(prompt["options"][0]["allowedKeys"][2]["runAsId"], 10001);
         assert!(request.system.contains("the key's runAsId") && !request.system.contains("a numeric id from 1"), "{}", request.system);

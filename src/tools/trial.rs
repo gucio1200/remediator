@@ -542,14 +542,14 @@ mod tests {
                 "ports": [{"containerPort": 8080, "hostPort": 8080, "hostIP": "0.0.0.0"}],
                 "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"memory": "256Mi"}},
                 "securityContext": {"allowPrivilegeEscalation": false},
-                "volumeMounts": [{"name": "data", "mountPath": "/data"}, {"name": "config", "mountPath": "/config"}, {"name": "token", "mountPath": "/token"}, {"name": "cache", "mountPath": "/cache"}, {"name": "claimed", "mountPath": "/claimed"}, {"name": "nfs", "mountPath": "/media"}, {"name": "tmp", "mountPath": "/tmp"}]
+                "volumeMounts": [{"name": "data", "mountPath": "/data"}, {"name": "config", "mountPath": "/config"}, {"name": "token", "mountPath": "/token"}, {"name": "cache", "mountPath": "/cache"}, {"name": "claimed", "mountPath": "/claimed"}, {"name": "nfs", "mountPath": "/store"}, {"name": "tmp", "mountPath": "/tmp"}]
             }],
             "volumes": [
                 {"name": "data", "persistentVolumeClaim": {"claimName": "app-data"}},
                 {"name": "config", "configMap": {"name": "app-config"}},
                 {"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}},
                 {"name": "cache", "projected": {"sources": [{"secret": {"name": "app"}}, {"serviceAccountToken": {"path": "token"}}]}},
-                {"name": "nfs", "nfs": {"server": "nas", "path": "/media"}},
+                {"name": "nfs", "nfs": {"server": "nas", "path": "/store"}},
                 {"name": "tmp", "emptyDir": {"medium": "Memory"}}
             ]
         })
@@ -557,10 +557,10 @@ mod tests {
 
     #[test]
     fn trial_pods_keep_the_workload_shape_but_nothing_that_reaches_outside() {
-        let pod = trial_pod(spec(template()), "app-strict-0a1b2c3d4e", Role::Candidate, "media", 420, &BTreeMap::new());
+        let pod = trial_pod(spec(template()), "app-strict-0a1b2c3d4e", Role::Candidate, "store", 420, &BTreeMap::new());
         let value = serde_json::to_value(&pod).unwrap();
         assert_eq!(value.pointer("/metadata/name"), Some(&json!("app-strict-0a1b2c3d4e-candidate")));
-        assert_eq!(value.pointer("/metadata/namespace"), Some(&json!("media")));
+        assert_eq!(value.pointer("/metadata/namespace"), Some(&json!("store")));
         assert_eq!(value.pointer("/metadata/labels"), Some(&json!({LABEL_TRIAL: "app-strict-0a1b2c3d4e", LABEL_TRIAL_ROLE: "candidate"})));
         assert!(value.pointer("/metadata/ownerReferences").is_none());
         let spec = &value["spec"];
@@ -600,7 +600,7 @@ mod tests {
             (json!({"containers": [{"name": "app"}], "volumes": [{"name": "dev", "hostPath": {"path": "/dev/dri"}}]}), "the pod mounts the host path volume dev"),
             (json!({"containers": [{"name": "app", "securityContext": {"privileged": true}}]}), "app runs privileged"),
             (json!({"initContainers": [{"name": "setup", "securityContext": {"capabilities": {"add": ["NET_ADMIN"]}}}], "containers": [{"name": "app"}]}), "setup adds the capability NET_ADMIN"),
-            (json!({"containers": [{"name": "app", "resources": {"limits": {"gpu.intel.com/i915": "1"}}}]}), "app requests the extended resource gpu.intel.com/i915"),
+            (json!({"containers": [{"name": "app", "resources": {"limits": {"example.com/gpu": "1"}}}]}), "app requests the extended resource example.com/gpu"),
             (json!({"containers": [{"name": "app", "volumeDevices": [{"name": "disk", "devicePath": "/dev/xvda"}]}]}), "app uses a raw block device"),
         ];
         for (value, reason) in cases {
@@ -905,7 +905,7 @@ mod tests {
     #[test]
     fn a_log_line_with_the_name_of_its_trial_pod_is_not_new() {
         let lines = |role| {
-            let pod = pod_name("sonarr-strict-0a1b2c3d4e", role);
+            let pod = pod_name("shop-strict-0a1b2c3d4e", role);
             permission_lines(&format!(r#"{{"level":50,"pid":1,"hostname":"{pod}","msg":"EACCES: permission denied, mkdir '/app/.cache'"}}"#), &pod)
         };
         let (control, candidate) = (lines(Role::Control), lines(Role::Candidate));

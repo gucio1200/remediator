@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn a_success_resets_the_backoff() {
-        let mut object = Proposal::new("sonarr", ProposalSpec::default());
+        let mut object = Proposal::new("shop", ProposalSpec::default());
         object.metadata.uid = Some("a-success-resets-the-backoff".into());
         let now = Instant::now();
         assert_eq!(record(&mut failures(), key(&object), now), ERROR_RETRY);
@@ -174,8 +174,8 @@ mod tests {
         recovered(&object);
         assert_eq!(record(&mut failures(), key(&object), now), ERROR_RETRY);
         recovered(&object);
-        let unnamed = Proposal::new("radarr", ProposalSpec::default());
-        assert!(key(&unnamed).ends_with("Proposal//radarr"), "{}", key(&unnamed));
+        let unnamed = Proposal::new("orders", ProposalSpec::default());
+        assert!(key(&unnamed).ends_with("Proposal//orders"), "{}", key(&unnamed));
     }
 
     #[test]

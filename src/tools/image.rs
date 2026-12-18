@@ -150,12 +150,12 @@ mod tests {
 
     #[test]
     fn parses_full_reference() {
-        let image = ImageRef::parse(&format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{DIGEST}")).unwrap();
+        let image = ImageRef::parse(&format!("ghcr.io/example/catalog:3.1.0.5799@{DIGEST}")).unwrap();
         assert_eq!(image.registry, "ghcr.io");
-        assert_eq!(image.repository, "home-operations/prowlarr");
+        assert_eq!(image.repository, "example/catalog");
         assert_eq!(image.tag.as_deref(), Some("3.1.0.5799"));
         assert_eq!(image.digest.as_deref(), Some(DIGEST));
-        assert_eq!(image.short(), "prowlarr");
+        assert_eq!(image.short(), "catalog");
     }
 
     #[test]

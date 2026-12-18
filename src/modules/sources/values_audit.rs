@@ -98,19 +98,19 @@ mod tests {
 
     #[test]
     fn findings_target_the_release_per_workload() {
-        let owner = ObjectRef { api_version: "example.com/v1".into(), kind: "Release".into(), namespace: Some("monitoring".into()), name: "loki".into() };
-        let reference = WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "monitoring".into(), name: "loki-gateway".into(), container: None };
+        let owner = ObjectRef { api_version: "example.com/v1".into(), kind: "Release".into(), namespace: Some("monitoring".into()), name: "logstore".into() };
+        let reference = WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "monitoring".into(), name: "logstore-gateway".into(), container: None };
         let document = json!({
-            "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "loki-gateway"},
+            "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "logstore-gateway"},
             "spec": {"template": {"spec": {"containers": [{"name": "nginx", "image": "example/nginx", "resources": {"requests": {"cpu": "1m", "memory": "1Mi"}, "limits": {"memory": "2Mi"}}}]}}}
         });
         let workload = Workload::from_document(&document).unwrap();
         let gaps = workload.gaps(&BTreeMap::new());
         let item = finding(&owner, &reference, &workload, &gaps).unwrap();
         assert_eq!(item.target.kind, TargetType::Release);
-        assert_eq!(item.target.release.as_ref().map(|release| release.name.as_str()), Some("loki"));
-        assert!(item.name.starts_with("values-audit-monitoring-loki-gateway-"));
-        assert_eq!(item.spec.workloads[0].name, "loki-gateway");
+        assert_eq!(item.target.release.as_ref().map(|release| release.name.as_str()), Some("logstore"));
+        assert!(item.name.starts_with("values-audit-monitoring-logstore-gateway-"));
+        assert_eq!(item.spec.workloads[0].name, "logstore-gateway");
         let ids: Vec<&str> = item.spec.controls.iter().map(|control| control.id.as_str()).collect();
         assert!(ids.contains(&"seccomp") && ids.contains(&"service-account-token") && ids.contains(&"read-only-root"), "{ids:?}");
         assert!(!ids.contains(&"resources"));

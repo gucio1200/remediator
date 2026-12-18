@@ -947,10 +947,10 @@ mod tests {
 
     #[test]
     fn only_operator_branches_of_the_owner_count() {
-        assert!(operator_branch(Some("gucio1200:remediation/sonarr-0a1b"), "remediation/sonarr-0a1b", "Gucio1200", "remediation/"));
-        assert!(!operator_branch(Some("someone:remediation/sonarr-0a1b"), "remediation/sonarr-0a1b", "gucio1200", "remediation/"));
-        assert!(!operator_branch(Some("gucio1200:renovate/sonarr"), "renovate/sonarr", "gucio1200", "remediation/"));
-        assert!(!operator_branch(None, "remediation/sonarr-0a1b", "gucio1200", "remediation/"));
+        assert!(operator_branch(Some("gucio1200:remediation/shop-0a1b"), "remediation/shop-0a1b", "Gucio1200", "remediation/"));
+        assert!(!operator_branch(Some("someone:remediation/shop-0a1b"), "remediation/shop-0a1b", "gucio1200", "remediation/"));
+        assert!(!operator_branch(Some("gucio1200:renovate/shop"), "renovate/shop", "gucio1200", "remediation/"));
+        assert!(!operator_branch(None, "remediation/shop-0a1b", "gucio1200", "remediation/"));
         assert!(!operator_branch(Some("gucio1200:feature"), "feature", "gucio1200", ""));
     }
 
@@ -1288,10 +1288,10 @@ mod tests {
 
     #[test]
     fn reverts_of_the_owner_are_found_by_branch() {
-        assert!(reverts(Some("gucio1200:revert-5-remediation/sonarr-0a1b"), "revert-5-remediation/sonarr-0a1b", "Gucio1200", 5));
-        assert!(!reverts(Some("gucio1200:revert-55-remediation/sonarr-0a1b"), "revert-55-remediation/sonarr-0a1b", "gucio1200", 5));
-        assert!(!reverts(Some("someone:revert-5-remediation/sonarr-0a1b"), "revert-5-remediation/sonarr-0a1b", "gucio1200", 5));
-        assert!(!reverts(Some("gucio1200:remediation/sonarr-0a1b"), "remediation/sonarr-0a1b", "gucio1200", 5));
+        assert!(reverts(Some("gucio1200:revert-5-remediation/shop-0a1b"), "revert-5-remediation/shop-0a1b", "Gucio1200", 5));
+        assert!(!reverts(Some("gucio1200:revert-55-remediation/shop-0a1b"), "revert-55-remediation/shop-0a1b", "gucio1200", 5));
+        assert!(!reverts(Some("someone:revert-5-remediation/shop-0a1b"), "revert-5-remediation/shop-0a1b", "gucio1200", 5));
+        assert!(!reverts(Some("gucio1200:remediation/shop-0a1b"), "remediation/shop-0a1b", "gucio1200", 5));
     }
 
     const BEFORE: &str = "kind: HelmRelease\nspec:\n  values:\n    webhook:\n      replicaCount: 1\n    cainjector:\n      replicaCount: 1\n    prometheus:\n      enabled: false\n";

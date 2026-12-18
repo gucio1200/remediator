@@ -91,8 +91,8 @@ mod tests {
     use crate::api::{ImageTarget, PatchSpec};
 
     fn patch(generation: i64, status: Option<PatchStatus>) -> Patch {
-        let base = ImageTarget { name: "ghcr.io/home-operations/prowlarr".into(), tag: Some("3.2.0".into()), digest: None };
-        let mut patch = Patch::new("prowlarr-0a1b2c3d4e", PatchSpec { remediation: "prowlarr-0a1b2c3d4e".into(), base, target: "ghcr.io/x/prowlarr:3.2.0-patched".into() });
+        let base = ImageTarget { name: "ghcr.io/example/catalog".into(), tag: Some("3.2.0".into()), digest: None };
+        let mut patch = Patch::new("catalog-0a1b2c3d4e", PatchSpec { remediation: "catalog-0a1b2c3d4e".into(), base, target: "ghcr.io/x/catalog:3.2.0-patched".into() });
         patch.metadata.generation = Some(generation);
         patch.status = status;
         patch

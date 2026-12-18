@@ -450,9 +450,9 @@ mod tests {
     use crate::controllers::proposal::trials::{Outcome, combine, notes, result_of};
     use crate::tools::trial::seal::Seal;
     use crate::tools::trial::ports::tests::service;
-    use crate::tools::trial::volumes::tests::{claim, music_server, without_capabilities};
+    use crate::tools::trial::volumes::tests::{claim, library_server, without_capabilities};
 
-    const TRIAL: &str = "music-0a1b2c3d4e";
+    const TRIAL: &str = "library-0a1b2c3d4e";
     const DRIVER: &str = "block.csi.example.com";
     const LOCKED: &str = "sqlite3.OperationalError: attempt to write a readonly database\n";
 
@@ -498,7 +498,7 @@ mod tests {
         }
 
         fn names(&self, plural: &str) -> Vec<String> {
-            let marker = format!("/namespaces/media/{plural}/");
+            let marker = format!("/namespaces/store/{plural}/");
             self.objects.lock().unwrap().keys().filter_map(|path| path.split_once(&marker).map(|(_, name)| name.to_string())).collect()
         }
 
@@ -522,11 +522,11 @@ mod tests {
                 };
                 let copy = format!("{name}-{}", volume["name"].as_str().unwrap());
                 let owner = json!([{"apiVersion": "v1", "kind": "Pod", "name": name, "uid": uid, "controller": true}]);
-                let source = path::<PersistentVolumeClaim>("media", template["spec"]["dataSource"]["name"].as_str().unwrap());
+                let source = path::<PersistentVolumeClaim>("store", template["spec"]["dataSource"]["name"].as_str().unwrap());
                 assert!(objects.contains_key(&source), "{source} is missing");
-                let metadata = json!({"name": copy, "namespace": "media", "uid": format!("uid-{copy}"), "creationTimestamp": ago(90), "labels": template["metadata"]["labels"], "ownerReferences": owner});
+                let metadata = json!({"name": copy, "namespace": "store", "uid": format!("uid-{copy}"), "creationTimestamp": ago(90), "labels": template["metadata"]["labels"], "ownerReferences": owner});
                 let object = json!({"metadata": metadata, "spec": template["spec"]});
-                objects.insert(path::<PersistentVolumeClaim>("media", &copy), object);
+                objects.insert(path::<PersistentVolumeClaim>("store", &copy), object);
             }
             objects.insert(format!("{collection}/{name}"), sent.clone());
             sent
@@ -604,11 +604,11 @@ mod tests {
         async fn new(driver: &str, candidate: Value) -> Case {
             let cluster = Arc::new(Cluster::default());
             let spec = TrialSpec {
-                remediation: "music".into(),
-                proposal: "music".into(),
+                remediation: "library".into(),
+                proposal: "library".into(),
                 candidate: "strict".into(),
-                workload: WorkloadRef { kind: "Deployment".into(), namespace: "media".into(), name: "music".into(), ..WorkloadRef::default() },
-                control_pod: music_server(),
+                workload: WorkloadRef { kind: "Deployment".into(), namespace: "store".into(), name: "library".into(), ..WorkloadRef::default() },
+                control_pod: library_server(),
                 candidate_pod: candidate,
                 timeout_seconds: 300,
                 ready_seconds: 30,
@@ -620,7 +620,7 @@ mod tests {
             trial.metadata.finalizers = Some(vec![FINALIZER.into()]);
             cluster.put(path::<Trial>("remediator", TRIAL), &trial);
             cluster.put(path::<RemediationPolicy>("remediator", "default"), &RemediationPolicy::new("default", Default::default()));
-            cluster.put(path::<PersistentVolumeClaim>("media", "music-data"), &claim("music-data", driver, "10Gi"));
+            cluster.put(path::<PersistentVolumeClaim>("store", "library-data"), &claim("library-data", driver, "10Gi"));
             cluster.put(shared::<CSIDriver>(DRIVER), &json!({"metadata": {"name": DRIVER}, "spec": {}}));
             cluster.put(shared::<StorageClass>("block"), &json!({"metadata": {"name": "block"}, "provisioner": DRIVER, "reclaimPolicy": "Delete"}));
             cluster.put(shared::<PersistentVolume>("other"), &json!({"metadata": {"name": "other"}, "spec": {"storageClassName": "files"}}));
@@ -680,7 +680,7 @@ mod tests {
         }
 
         fn pod(&self, role: Role) -> String {
-            path::<Pod>("media", &trial::pod_name(TRIAL, role))
+            path::<Pod>("store", &trial::pod_name(TRIAL, role))
         }
 
         fn copy(role: Role) -> String {
@@ -689,7 +689,7 @@ mod tests {
 
         fn bind(&self, role: Role, change: impl Fn(&mut Value)) {
             let mut objects = self.cluster.objects.lock().unwrap();
-            let Some(claim) = objects.get_mut(&path::<PersistentVolumeClaim>("media", &Case::copy(role))) else {
+            let Some(claim) = objects.get_mut(&path::<PersistentVolumeClaim>("store", &Case::copy(role))) else {
                 return;
             };
             let name = format!("pvc-{}", Case::copy(role));
@@ -703,7 +703,7 @@ mod tests {
 
         fn tell(&self, about: &str, reason: &str, note: &str) {
             let event = json!({"metadata": {"name": reason}, "regarding": {"uid": format!("uid-{about}")}, "reason": reason, "note": note, "deprecatedFirstTimestamp": ago(80), "deprecatedLastTimestamp": ago(1)});
-            self.cluster.put(path::<Event>("media", &format!("{about}-{reason}")), &event);
+            self.cluster.put(path::<Event>("store", &format!("{about}-{reason}")), &event);
         }
 
         fn recorded(&self, field: &str, value: Value) {
@@ -750,12 +750,12 @@ mod tests {
         }
 
         fn serve(&self, selector: &str, ports: Value) {
-            let mut found = service("music", ports);
+            let mut found = service("library", ports);
             found.spec.as_mut().unwrap().selector = Some(BTreeMap::from([("app".to_string(), selector.to_string())]));
-            self.cluster.put(path::<Service>("media", "music"), &found);
-            let template = json!({"metadata": {"labels": {"app": "music", "release": "music"}}, "spec": {"containers": [{"name": "app"}]}});
-            let live = json!({"metadata": {"name": "music", "namespace": "media"}, "spec": {"selector": {"matchLabels": {"app": "music"}}, "template": template}});
-            self.cluster.put(path::<Deployment>("media", "music"), &live);
+            self.cluster.put(path::<Service>("store", "library"), &found);
+            let template = json!({"metadata": {"labels": {"app": "library", "release": "library"}}, "spec": {"containers": [{"name": "app"}]}});
+            let live = json!({"metadata": {"name": "library", "namespace": "store"}, "spec": {"selector": {"matchLabels": {"app": "library"}}, "template": template}});
+            self.cluster.put(path::<Deployment>("store", "library"), &live);
         }
 
         fn change(&self, field: &str, value: Value) {
@@ -786,11 +786,11 @@ mod tests {
     }
 
     fn strict() -> Value {
-        without_capabilities(music_server(), &["NET_BIND_SERVICE"])
+        without_capabilities(library_server(), &["NET_BIND_SERVICE"])
     }
 
     fn source() -> (Vec<String>, Vec<String>) {
-        (Vec::new(), vec!["music-data".to_string()])
+        (Vec::new(), vec!["library-data".to_string()])
     }
 
     #[tokio::test]
@@ -798,15 +798,15 @@ mod tests {
         let case = Case::new(DRIVER, strict()).await;
         let status = case.step().await.status.unwrap();
         assert_eq!(status.phase, TrialPhase::Running);
-        let expected = [("data", Some("music-data"), VolumeData::Copy), ("media", None, VolumeData::ReadOnly)];
+        let expected = [("data", Some("library-data"), VolumeData::Copy), ("store", None, VolumeData::ReadOnly)];
         assert_eq!(status.volumes.iter().map(|volume| (volume.name.as_str(), volume.claim.as_deref(), volume.data)).collect::<Vec<_>>(), expected);
         let copies = [Role::Candidate, Role::Control].map(|role| format!("{TRIAL}-{}-data", role.label()));
-        assert_eq!(case.left().1, [copies.as_slice(), &["music-data".to_string()]].concat());
+        assert_eq!(case.left().1, [copies.as_slice(), &["library-data".to_string()]].concat());
         for role in [Role::Control, Role::Candidate] {
             let volumes = case.cluster.object(&case.pod(role))["spec"]["volumes"].clone();
             let template = &volumes[0]["ephemeral"]["volumeClaimTemplate"];
             assert_eq!(template["metadata"]["labels"], json!({LABEL_TRIAL: TRIAL, LABEL_TRIAL_ROLE: role.label()}));
-            assert_eq!(template["spec"]["dataSource"], json!({"kind": "PersistentVolumeClaim", "name": "music-data"}));
+            assert_eq!(template["spec"]["dataSource"], json!({"kind": "PersistentVolumeClaim", "name": "library-data"}));
             assert_eq!((&template["spec"]["storageClassName"], &template["spec"]["resources"]["requests"]["storage"]), (&json!("block"), &json!("10Gi")));
             assert_eq!(volumes[1]["nfs"]["readOnly"], true);
             case.report(role, true);
@@ -848,13 +848,13 @@ mod tests {
         let web = json!([{"port": 80, "targetPort": 8095}]);
         let note = "the trial only covered the start of `app`, because the current version did not open its port there";
         let cases = [(true, true, TrialPhase::Passed, None), (true, false, TrialPhase::Failed, None), (false, false, TrialPhase::Passed, Some(note)), (false, true, TrialPhase::Passed, Some(note))];
-        let mut hardened = music_server();
+        let mut hardened = library_server();
         hardened["containers"][0]["securityContext"] = json!({"allowPrivilegeEscalation": false});
         for (control, candidate, phase, expected) in cases {
             let case = Case::new(DRIVER, hardened.clone()).await;
-            case.serve("music", web.clone());
+            case.serve("library", web.clone());
             let status = case.step().await.status.unwrap();
-            assert_eq!(status.control.unwrap().ports, [TrialPort { container: "app".into(), service: "music".into(), port: 8095, opened: false }]);
+            assert_eq!(status.control.unwrap().ports, [TrialPort { container: "app".into(), service: "library".into(), port: 8095, opened: false }]);
             for (role, ready) in [(Role::Control, control), (Role::Candidate, candidate)] {
                 assert_eq!(case.probe(role)["tcpSocket"]["port"], 8095);
                 case.report(role, ready);
@@ -879,8 +879,8 @@ mod tests {
             pod
         };
         let case = Case::new(DRIVER, own(strict())).await;
-        case.serve("music", json!([{"port": 80, "targetPort": 8095}]));
-        case.change("controlPod", own(music_server()));
+        case.serve("library", json!([{"port": 80, "targetPort": 8095}]));
+        case.change("controlPod", own(library_server()));
         assert!(case.step().await.status.unwrap().control.unwrap().ports.is_empty());
         for role in [Role::Control, Role::Candidate] {
             assert_eq!(case.probe(role), json!({"httpGet": {"path": "/health", "port": 8095}}));
@@ -893,7 +893,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_tcp_port_of_a_service_that_selects_the_workload_is_checked() {
-        for (selector, ports) in [("other", json!([{"port": 8095}])), ("music", json!([{"port": 5353, "protocol": "UDP"}]))] {
+        for (selector, ports) in [("other", json!([{"port": 8095}])), ("library", json!([{"port": 5353, "protocol": "UDP"}]))] {
             let case = Case::new(DRIVER, strict()).await;
             case.serve(selector, ports);
             assert!(case.step().await.status.unwrap().control.unwrap().ports.is_empty());
@@ -907,14 +907,14 @@ mod tests {
         let spare = json!({"metadata": {"name": "spare"}, "spec": {"storageClassName": "block"}});
         let forbidden = json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "Forbidden", "message": "not allowed", "code": 403});
         let cases = [
-            (shared::<CSIDriver>(DRIVER), Some(forbidden.clone()), "the CSI driver block.csi.example.com cannot be read, so the claim music-data cannot be copied"),
-            (PersistentVolume::url_path(&(), None), Some(forbidden), "the volumes of the cluster cannot be listed, so the claim music-data cannot be copied"),
-            (shared::<CSIDriver>(DRIVER), None, "the CSI driver block.csi.example.com does not exist, so the claim music-data cannot be copied"),
-            (shared::<StorageClass>("block"), None, "the storage class block does not exist, so the claim music-data cannot be copied"),
-            (shared::<StorageClass>("block"), Some(class("example.com/local-path", "Delete")), "the storage class block belongs to example.com/local-path, but block.csi.example.com made the claim music-data"),
+            (shared::<CSIDriver>(DRIVER), Some(forbidden.clone()), "the CSI driver block.csi.example.com cannot be read, so the claim library-data cannot be copied"),
+            (PersistentVolume::url_path(&(), None), Some(forbidden), "the volumes of the cluster cannot be listed, so the claim library-data cannot be copied"),
+            (shared::<CSIDriver>(DRIVER), None, "the CSI driver block.csi.example.com does not exist, so the claim library-data cannot be copied"),
+            (shared::<StorageClass>("block"), None, "the storage class block does not exist, so the claim library-data cannot be copied"),
+            (shared::<StorageClass>("block"), Some(class("example.com/local-path", "Delete")), "the storage class block belongs to example.com/local-path, but block.csi.example.com made the claim library-data"),
             (shared::<StorageClass>("block"), Some(class(DRIVER, "Retain")), "the storage class block keeps the volumes of deleted claims, so a copy would outlive its trial"),
-            (shared::<PersistentVolume>("spare"), Some(spare), "the cluster would give the unclaimed volume spare of the storage class block to a copy of the claim music-data"),
-            (path::<PersistentVolumeClaim>("media", "music-data"), None, "the claim music-data does not exist"),
+            (shared::<PersistentVolume>("spare"), Some(spare), "the cluster would give the unclaimed volume spare of the storage class block to a copy of the claim library-data"),
+            (path::<PersistentVolumeClaim>("store", "library-data"), None, "the claim library-data does not exist"),
         ];
         for (path, object, expected) in cases {
             let case = Case::new(DRIVER, strict()).await;
@@ -961,10 +961,10 @@ mod tests {
         case.tell(&Case::copy(Role::Candidate), "ProvisioningFailed", "CSI driver does not support clone operations");
         let trial = case.step().await;
         let status = trial.status.clone().unwrap();
-        let refused = "the claim music-data could not be copied: CSI driver does not support clone operations";
+        let refused = "the claim library-data could not be copied: CSI driver does not support clone operations";
         assert_eq!((status.phase, status.started_at, status.reason.unwrap()), (TrialPhase::Pending, None, format!("Starting again with empty volumes: {refused}")));
         assert!(matches!(combine(&[result_of(&trial)]), Outcome::Running));
-        assert_eq!(status.volumes.iter().map(|volume| (volume.name.as_str(), volume.data)).collect::<Vec<_>>(), [("media", VolumeData::ReadOnly), ("data", VolumeData::Empty)]);
+        assert_eq!(status.volumes.iter().map(|volume| (volume.name.as_str(), volume.data)).collect::<Vec<_>>(), [("store", VolumeData::ReadOnly), ("data", VolumeData::Empty)]);
         assert_eq!(case.left(), source());
         let status = case.step().await.status.unwrap();
         assert_eq!((status.phase, status.volumes.len()), (TrialPhase::Running, 2));
@@ -993,12 +993,12 @@ mod tests {
             case.tell(&Case::copy(role), "ProvisioningFailed", "rpc error: code = Aborted desc = the copy is still in progress");
         }
         let status = case.step().await.status.unwrap();
-        assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Running, Some("Copying music-data")));
+        assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Running, Some("Copying library-data")));
         case.report(Role::Control, true);
         case.bind(Role::Candidate, |_| {});
         case.tell(&trial::pod_name(TRIAL, Role::Candidate), "FailedAttachVolume", &format!("AttachVolume.Attach failed for volume \"pvc-{}\" : rpc error: code = Aborted", Case::copy(Role::Candidate)));
         let status = case.step().await.status.unwrap();
-        assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Running, Some("Copying music-data")));
+        assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Running, Some("Copying library-data")));
         case.run(Role::Candidate, false);
         let status = case.step().await.status.unwrap();
         assert_eq!((status.phase, status.reason, status.control.unwrap().seconds_to_ready), (TrialPhase::Running, None, Some(20)));
@@ -1045,7 +1045,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_pull_error_of_an_image_the_candidate_changed_fails_it() {
         let mut newer = strict();
-        newer["containers"][0]["image"] = json!("ghcr.io/example/music:1.1.0");
+        newer["containers"][0]["image"] = json!("ghcr.io/example/library:1.1.0");
         let waited = |who: &str| format!("{who} still waited for the image of app 75 minutes after its pod started");
         let cases = [
             (strict(), Role::Candidate, "ImagePullBackOff", Some(waited("the candidate"))),
@@ -1082,8 +1082,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_mount_failure_that_names_no_volume_of_the_pod_is_waited_for() {
-        let generic = "Unable to attach or mount volumes: unmounted volumes=[media], unattached volumes=[], failed to process volumes=[]: timed out waiting for the condition";
-        let named = "MountVolume.SetUp failed for volume \"media\" : mount failed: exit status 32";
+        let generic = "Unable to attach or mount volumes: unmounted volumes=[store], unattached volumes=[], failed to process volumes=[]: timed out waiting for the condition";
+        let named = "MountVolume.SetUp failed for volume \"store\" : mount failed: exit status 32";
         for (note, phase) in [(generic, TrialPhase::Running), (named, TrialPhase::Failed)] {
             let case = Case::new(DRIVER, strict()).await;
             case.change("copyVolumes", json!(false));
@@ -1195,9 +1195,9 @@ mod tests {
     #[tokio::test]
     async fn pods_the_network_can_reach_get_no_data() {
         let case = Case::guarded().await;
-        let shared = json!({"metadata": {"name": "shared-dns", "namespace": "media"}, "spec": {"podSelector": {}, "egress": [{"ports": [{"port": 53}]}]}});
+        let shared = json!({"metadata": {"name": "shared-dns", "namespace": "store"}, "spec": {"podSelector": {}, "egress": [{"ports": [{"port": 53}]}]}});
         case.step().await;
-        case.cluster.put(path::<NetworkPolicy>("media", "shared-dns"), &shared);
+        case.cluster.put(path::<NetworkPolicy>("store", "shared-dns"), &shared);
         let status = case.step().await.status.unwrap();
         let open = "the network policy shared-dns lets traffic through to trial pods";
         assert_eq!(status.volumes.iter().map(|volume| (volume.data, volume.reason.as_deref())).collect::<Vec<_>>(), [(VolumeData::Empty, Some(open)); 2]);
@@ -1208,14 +1208,14 @@ mod tests {
         let case = Case::guarded().await;
         case.step().await;
         assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
-        case.cluster.put(path::<NetworkPolicy>("media", "shared-dns"), &shared);
+        case.cluster.put(path::<NetworkPolicy>("store", "shared-dns"), &shared);
         let reason = "the trial was stopped, because the network policy shared-dns lets traffic through to its pods";
         assert_eq!((stopped(case.step().await.status.unwrap()), case.left()), ((TrialPhase::Inconclusive, reason.into()), source()));
 
         let case = Case::guarded().await;
         case.step().await;
         case.step().await;
-        case.cluster.delete(&path::<NetworkPolicy>("media", TRIAL));
+        case.cluster.delete(&path::<NetworkPolicy>("store", TRIAL));
         let reason = "the trial was stopped, because the network policy that cuts its pods off was removed or changed";
         assert_eq!((stopped(case.step().await.status.unwrap()), case.left()), ((TrialPhase::Inconclusive, reason.into()), source()));
     }
@@ -1321,8 +1321,8 @@ mod tests {
     #[tokio::test]
     async fn a_trial_without_its_network_policy_does_not_start() {
         let case = Case::guarded().await;
-        let wider = json!({"metadata": {"name": TRIAL, "namespace": "media"}, "spec": {"podSelector": {}, "policyTypes": ["Ingress"]}});
-        case.cluster.put(path::<NetworkPolicy>("media", TRIAL), &wider);
+        let wider = json!({"metadata": {"name": TRIAL, "namespace": "store"}, "spec": {"podSelector": {}, "policyTypes": ["Ingress"]}});
+        case.cluster.put(path::<NetworkPolicy>("store", TRIAL), &wider);
         let status = case.step().await.status.unwrap();
         assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Inconclusive, Some("the network policy of the trial could not be created: the object already exists")));
         case.step().await;
@@ -1359,21 +1359,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_volume_of_the_current_version_alone_is_copied_and_recorded_too() {
-        let mut candidate = music_server();
+        let mut candidate = library_server();
         candidate["volumes"][0] = json!({"name": "data", "emptyDir": {}});
         let case = Case::new(DRIVER, candidate).await;
         let volumes = case.step().await.status.unwrap().volumes;
-        assert_eq!(volumes.iter().map(|volume| (volume.name.as_str(), volume.data)).collect::<Vec<_>>(), [("media", VolumeData::ReadOnly), ("data", VolumeData::Copy)]);
-        assert_eq!(case.left().1, [format!("{TRIAL}-control-data"), "music-data".to_string()]);
+        assert_eq!(volumes.iter().map(|volume| (volume.name.as_str(), volume.data)).collect::<Vec<_>>(), [("store", VolumeData::ReadOnly), ("data", VolumeData::Copy)]);
+        assert_eq!(case.left().1, [format!("{TRIAL}-control-data"), "library-data".to_string()]);
     }
 
     #[tokio::test]
     async fn a_root_container_whose_data_is_not_copied_stays_untested() {
         let case = Case::new("example.com/local-path", strict()).await;
         let status = case.step().await.status.unwrap();
-        let refused = "the CSI driver example.com/local-path does not exist, so the claim music-data cannot be copied";
+        let refused = "the CSI driver example.com/local-path does not exist, so the claim library-data cannot be copied";
         assert_eq!((status.volumes[0].data, status.volumes[0].reason.as_deref()), (VolumeData::Empty, Some(refused)));
-        assert_eq!(case.left().1, ["music-data"]);
+        assert_eq!(case.left().1, ["library-data"]);
         assert!(case.cluster.object(&case.pod(Role::Control))["spec"]["volumes"][0]["emptyDir"].is_object());
         case.report(Role::Control, true);
         case.report(Role::Candidate, true);
@@ -1381,11 +1381,11 @@ mod tests {
         let status = trial.status.clone().unwrap();
         assert_eq!(status.phase, TrialPhase::Untested);
         let reason = status.reason.unwrap();
-        assert!(reason.starts_with("app runs as root, writes to data and media and would lose CHOWN, DAC_OVERRIDE and FOWNER") && reason.contains(refused), "{reason}");
-        assert_eq!(status.untested.unwrap()[0].volumes, ["data", "media"]);
+        assert!(reason.starts_with("app runs as root, writes to data and store and would lose CHOWN, DAC_OVERRIDE and FOWNER") && reason.contains(refused), "{reason}");
+        assert_eq!(status.untested.unwrap()[0].volumes, ["data", "store"]);
         assert!(matches!(combine(&[result_of(&trial)]), Outcome::Untested(_)));
 
-        let startup = Case::new("example.com/local-path", without_capabilities(music_server(), &trial::STARTUP_CAPABILITIES)).await;
+        let startup = Case::new("example.com/local-path", without_capabilities(library_server(), &trial::STARTUP_CAPABILITIES)).await;
         startup.step().await;
         startup.report(Role::Control, true);
         startup.report(Role::Candidate, true);

@@ -50,12 +50,12 @@ spec:
       storage: 20Gi
     ttlSecondsAfterFinished: 86400
   analysts:
-    - name: litellm
+    - name: gateway
       type: OpenAI
-      endpoint: http://litellm.litellm.svc.cluster.local:4000/v1
+      endpoint: http://gateway.ai.svc.cluster.local:4000/v1
       model: remediator
       credentials:
-        name: remediator-litellm
+        name: remediator-gateway
         key: api-key
       timeoutSeconds: 300
     - name: kagent
@@ -63,7 +63,7 @@ spec:
       endpoint: http://kagent-controller.kagent.svc.cluster.local:8083/api/a2a/kagent/cve-analyst/
       timeoutSeconds: 600
   routing:
-    defaultAnalyst: litellm
+    defaultAnalyst: gateway
     deepAnalyst: kagent
   trial:
     enabled: true
