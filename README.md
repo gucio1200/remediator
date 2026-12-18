@@ -311,6 +311,8 @@ Helm does not upgrade CRDs; after an upgrade apply the ones of the new chart ver
 helm show crds oci://ghcr.io/gucio1200/charts/remediator --version <version> | kubectl apply --server-side -f -
 ```
 
+Upgrade note: `policy.trial.cephfsCloneLimitGi` is gone. `trial.copyLimitGi` (default `10`) replaces it and caps the claims of every storage class, also those that were copied at any size before; `trial.storageClassCopyLimitsGi` gives a storage class its own limit, for example `{block: 200}` where clones are copy-on-write. Values or manifests that still set `cephfsCloneLimitGi` fail to apply, because the new CRD does not declare it: move the number to `copyLimitGi` or to its class in `storageClassCopyLimitsGi` before the upgrade. A policy stored before the upgrade loses the field silently and gets the default.
+
 ## Build and release
 
 ```sh
