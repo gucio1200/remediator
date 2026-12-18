@@ -3,12 +3,16 @@ use std::collections::BTreeMap;
 use anyhow::{Context as _, Result};
 use k8s_openapi::api::core::v1::Service;
 use k8s_openapi::api::networking::v1::Ingress;
-use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams};
+use kube::Client;
+use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams, ObjectList};
 use serde::Deserialize;
+use serde_json::Value;
 
-use super::{optional, workload};
+use super::optional;
 use crate::api::WorkloadRef;
 use crate::context::Context;
+use crate::tools::sanitize::Hosts;
+use crate::tools::workload::{self, Live, View};
 
 #[derive(Default)]
 pub struct Neighbourhood {
@@ -43,6 +47,75 @@ fn http_routes() -> ApiResource {
     ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk("gateway.networking.k8s.io", "v1", "HTTPRoute"), "httproutes")
 }
 
+#[derive(Debug)]
+pub struct Unlisted(Vec<(&'static str, kube::Error)>);
+
+impl std::fmt::Display for Unlisted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let named = |refused: bool| {
+            let names: Vec<&str> = self.0.iter().filter(|(_, error)| forbidden(error) == refused).map(|(resource, _)| *resource).collect();
+            (!names.is_empty()).then(|| names.join(", "))
+        };
+        let refused = named(true).map(|names| format!("the operator has no right to list {names} in all namespaces"));
+        let failed = named(false).map(|names| format!("{names} could not be listed"));
+        formatter.write_str(&refused.into_iter().chain(failed).collect::<Vec<_>>().join(", and "))
+    }
+}
+
+impl std::error::Error for Unlisted {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.first().map(|(_, error)| error as _)
+    }
+}
+
+fn forbidden(error: &kube::Error) -> bool {
+    matches!(error, kube::Error::Api(status) if status.is_forbidden())
+}
+
+impl Unlisted {
+    fn items<K: Clone>(&mut self, resource: &'static str, listed: kube::Result<ObjectList<K>>) -> Vec<K> {
+        match listed {
+            Ok(list) => list.items,
+            Err(error) => {
+                self.0.push((resource, error));
+                Vec::new()
+            }
+        }
+    }
+}
+
+pub async fn hosts(client: &Client) -> Result<Hosts, Unlisted> {
+    let everything = ListParams::default();
+    let (services, ingresses) = (Api::<Service>::all(client.clone()), Api::<Ingress>::all(client.clone()));
+    let routes = Api::<DynamicObject>::all_with(client.clone(), &http_routes());
+    let (services, ingresses, routes) = tokio::join!(services.list_metadata(&everything), ingresses.list(&everything), routes.list(&everything));
+    let mut unlisted = Unlisted(Vec::new());
+    let services = unlisted.items("services", services);
+    let ingresses = unlisted.items("ingresses.networking.k8s.io", ingresses);
+    let routes = match routes {
+        Err(kube::Error::Api(status)) if status.is_not_found() => Vec::new(),
+        routes => unlisted.items("httproutes.gateway.networking.k8s.io", routes),
+    };
+    if !unlisted.0.is_empty() {
+        return Err(unlisted);
+    }
+    let services = services.iter().map(|service| format!("{}.{}", service.metadata.name.as_deref().unwrap_or_default(), service.metadata.namespace.as_deref().unwrap_or_default()));
+    Ok(services.chain(ingresses.iter().flat_map(ingress_hosts)).chain(routes.iter().flat_map(route_hosts)).collect())
+}
+
+fn ingress_hosts(ingress: &Ingress) -> Vec<String> {
+    let Some(spec) = ingress.spec.as_ref() else {
+        return Vec::new();
+    };
+    let rules = spec.rules.iter().flatten().filter_map(|rule| rule.host.clone());
+    rules.chain(spec.tls.iter().flatten().flat_map(|tls| tls.hosts.iter().flatten().cloned())).collect()
+}
+
+fn route_hosts(route: &DynamicObject) -> Vec<String> {
+    let hostnames = route.data["spec"]["hostnames"].as_array();
+    hostnames.into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()
+}
+
 pub async fn neighbourhood(ctx: &Context, namespace: &str) -> Result<Neighbourhood> {
     let everything = ListParams::default();
     let services = Api::<Service>::namespaced(ctx.client.clone(), namespace).list(&everything).await.map(|list| list.items);
@@ -56,12 +129,16 @@ pub async fn neighbourhood(ctx: &Context, namespace: &str) -> Result<Neighbourho
 }
 
 pub async fn services(ctx: &Context, reference: &WorkloadRef) -> Result<Vec<Service>> {
-    let Some(workload) = workload::fetch(ctx, reference).await? else {
+    let Live::Found(object) = workload::live(&ctx.client, reference).await? else {
+        return Ok(Vec::new());
+    };
+    let Some(view) = View::of(&object) else {
         return Ok(Vec::new());
     };
     let found = Api::<Service>::namespaced(ctx.client.clone(), &reference.namespace).list(&ListParams::default()).await.map(|list| list.items);
     let services = optional(found).with_context(|| format!("list Services in {}", reference.namespace))?;
-    Ok(services.into_iter().filter(|service| selects(service, &workload.pod_labels)).collect())
+    let labels = view.labels();
+    Ok(services.into_iter().filter(|service| selects(service, &labels)).collect())
 }
 
 pub fn describe(namespace: &str, pod_labels: &BTreeMap<String, String>, around: &Neighbourhood) -> Vec<String> {
@@ -133,12 +210,15 @@ fn ingress_line(namespace: &str, ingress: &Ingress) -> String {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::StatusCode;
+
     use super::*;
+    use crate::modules::sources::kubescape::tests::storage;
     use serde_json::json;
 
     fn service(name: &str, selector: serde_json::Value, kind: Option<&str>, cluster_ip: Option<&str>) -> Service {
         serde_json::from_value(json!({
-            "metadata": {"name": name, "namespace": "media"},
+            "metadata": {"name": name, "namespace": "store"},
             "spec": {"selector": selector, "type": kind, "clusterIP": cluster_ip, "ports": [{"port": 80}]}
         }))
         .unwrap()
@@ -148,7 +228,7 @@ mod tests {
         serde_json::from_value(json!({
             "apiVersion": "gateway.networking.k8s.io/v1",
             "kind": "HTTPRoute",
-            "metadata": {"name": name, "namespace": "media"},
+            "metadata": {"name": name, "namespace": "store"},
             "spec": {
                 "parentRefs": [{"name": "envoy-external", "namespace": "network", "sectionName": "https"}, {"name": "envoy-internal"}],
                 "rules": [{"matches": [{"path": {"type": "PathPrefix", "value": "/"}}], "backendRefs": [backend]}]
@@ -159,7 +239,7 @@ mod tests {
 
     fn ingress(name: &str, backend: &str) -> Ingress {
         serde_json::from_value(json!({
-            "metadata": {"name": name, "namespace": "media"},
+            "metadata": {"name": name, "namespace": "store"},
             "spec": {
                 "ingressClassName": "nginx",
                 "rules": [{"http": {"paths": [{"path": "/", "pathType": "Prefix", "backend": {"service": {"name": backend, "port": {"number": 80}}}}]}}]
@@ -170,38 +250,90 @@ mod tests {
 
     #[test]
     fn finds_services_routes_and_ingresses_of_the_pods() {
-        let labels: BTreeMap<String, String> = [("app.kubernetes.io/name", "sonarr"), ("app.kubernetes.io/instance", "sonarr")].into_iter().map(|(key, value)| (key.into(), value.into())).collect();
+        let labels: BTreeMap<String, String> = [("app.kubernetes.io/name", "shop"), ("app.kubernetes.io/instance", "shop")].into_iter().map(|(key, value)| (key.into(), value.into())).collect();
         let around = Neighbourhood {
             services: vec![
-                service("sonarr", json!({"app.kubernetes.io/name": "sonarr"}), None, None),
-                service("sonarr-lb", json!({"app.kubernetes.io/name": "sonarr", "app.kubernetes.io/instance": "sonarr"}), Some("LoadBalancer"), None),
-                service("sonarr-headless", json!({"app.kubernetes.io/name": "sonarr"}), Some("ClusterIP"), Some("None")),
-                service("radarr", json!({"app.kubernetes.io/name": "radarr"}), Some("NodePort"), None),
+                service("shop", json!({"app.kubernetes.io/name": "shop"}), None, None),
+                service("shop-lb", json!({"app.kubernetes.io/name": "shop", "app.kubernetes.io/instance": "shop"}), Some("LoadBalancer"), None),
+                service("shop-headless", json!({"app.kubernetes.io/name": "shop"}), Some("ClusterIP"), Some("None")),
+                service("orders", json!({"app.kubernetes.io/name": "orders"}), Some("NodePort"), None),
                 service("external", serde_json::Value::Null, Some("ExternalName"), None),
             ],
             routes: vec![
-                route("sonarr", json!({"name": "sonarr", "port": 80})),
-                route("radarr", json!({"name": "radarr", "port": 80})),
-                route("elsewhere", json!({"name": "sonarr", "namespace": "other", "port": 80})),
-                route("mirror", json!({"group": "example.io", "kind": "Bucket", "name": "sonarr"})),
+                route("shop", json!({"name": "shop", "port": 80})),
+                route("orders", json!({"name": "orders", "port": 80})),
+                route("elsewhere", json!({"name": "shop", "namespace": "other", "port": 80})),
+                route("mirror", json!({"group": "example.io", "kind": "Bucket", "name": "shop"})),
             ],
-            ingresses: vec![ingress("sonarr", "sonarr-lb"), ingress("radarr", "radarr")],
+            ingresses: vec![ingress("shop", "shop-lb"), ingress("orders", "orders")],
         };
         assert_eq!(
-            describe("media", &labels, &around),
+            describe("store", &labels, &around),
             vec![
-                "Service media/sonarr (ClusterIP)",
-                "Service media/sonarr-lb (LoadBalancer)",
-                "Service media/sonarr-headless (headless)",
-                "HTTPRoute media/sonarr via network/envoy-external, envoy-internal",
-                "Ingress media/sonarr (class nginx)",
+                "Service store/shop (ClusterIP)",
+                "Service store/shop-lb (LoadBalancer)",
+                "Service store/shop-headless (headless)",
+                "HTTPRoute store/shop via network/envoy-external, envoy-internal",
+                "Ingress store/shop (class nginx)",
             ]
         );
     }
 
+    const SERVICES: &str = "/api/v1/services";
+    const INGRESSES: &str = "/apis/networking.k8s.io/v1/ingresses";
+    const ROUTES: &str = "/apis/gateway.networking.k8s.io/v1/httproutes";
+
+    fn listed(items: Value) -> (StatusCode, Value) {
+        (StatusCode::OK, json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": items}))
+    }
+
+    async fn read(answers: &[(&str, &(StatusCode, Value))]) -> Result<Hosts, Unlisted> {
+        let (client, _) = storage(answers.iter().map(|(path, (status, body))| (*path, *status, body.clone())).collect()).await;
+        hosts(&client).await
+    }
+
+    #[tokio::test]
+    async fn the_hostnames_of_the_cluster_come_from_services_ingresses_and_routes() {
+        let services = listed(json!([{"metadata": {"name": "web", "namespace": "shop"}}, {"metadata": {"name": "data", "namespace": "shop"}}]));
+        let ingresses = listed(json!([
+            {"metadata": {"name": "web", "namespace": "shop"}, "spec": {"rules": [{"host": "shop.example.org"}, {}], "tls": [{"hosts": ["cart.example.org"]}, {}]}},
+            {"metadata": {"name": "fallback", "namespace": "shop"}}
+        ]));
+        let routes = listed(json!([
+            {"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute", "metadata": {"name": "api", "namespace": "shop"}, "spec": {"hostnames": ["api.example.org", "*.apps.example.org"]}},
+            {"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute", "metadata": {"name": "any", "namespace": "shop"}, "spec": {}}
+        ]));
+        let found = read(&[(SERVICES, &services), (INGRESSES, &ingresses), (ROUTES, &routes)]).await.unwrap();
+        let expected = ["web.shop", "data.shop", "shop.example.org", "cart.example.org", "api.example.org", "*.apps.example.org"];
+        assert_eq!(found, expected.into_iter().collect());
+        let without_routes = read(&[(SERVICES, &services), (INGRESSES, &ingresses)]).await.unwrap();
+        assert_eq!(without_routes, expected.into_iter().take(4).collect());
+    }
+
+    #[tokio::test]
+    async fn hostnames_that_cannot_be_read_are_an_error_that_names_the_missing_rights() {
+        let failed = |status: StatusCode, reason: &str| {
+            (status, json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure", "reason": reason, "message": "no", "code": status.as_u16()}))
+        };
+        let (refused, broken, none) = (failed(StatusCode::FORBIDDEN, "Forbidden"), failed(StatusCode::INTERNAL_SERVER_ERROR, "InternalError"), listed(json!([])));
+        let cases = [
+            (&refused, &none, &none, "the operator has no right to list services in all namespaces"),
+            (&none, &refused, &none, "the operator has no right to list ingresses.networking.k8s.io in all namespaces"),
+            (&none, &none, &refused, "the operator has no right to list httproutes.gateway.networking.k8s.io in all namespaces"),
+            (&refused, &refused, &none, "the operator has no right to list services, ingresses.networking.k8s.io in all namespaces"),
+            (&none, &broken, &none, "ingresses.networking.k8s.io could not be listed"),
+            (&broken, &none, &refused, "the operator has no right to list httproutes.gateway.networking.k8s.io in all namespaces, and services could not be listed"),
+        ];
+        for (services, ingresses, routes, reason) in cases {
+            let error = read(&[(SERVICES, services), (INGRESSES, ingresses), (ROUTES, routes)]).await.unwrap_err();
+            assert_eq!(error.to_string(), reason);
+            assert!(std::error::Error::source(&error).is_some_and(|source| source.to_string().contains("no")), "{error:?}");
+        }
+    }
+
     #[test]
     fn nothing_selects_unlabelled_pods() {
-        let around = Neighbourhood { services: vec![service("sonarr", json!({"app": "sonarr"}), None, None)], ..Neighbourhood::default() };
-        assert!(describe("media", &BTreeMap::new(), &around).is_empty());
+        let around = Neighbourhood { services: vec![service("shop", json!({"app": "shop"}), None, None)], ..Neighbourhood::default() };
+        assert!(describe("store", &BTreeMap::new(), &around).is_empty());
     }
 }

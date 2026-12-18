@@ -360,8 +360,8 @@ mod tests {
     const COPA: &str = "sha256:9ed8069404cf7587ad8d79a111467846ae605f028216f87c943608b9dd35ddc3";
     const LABELLED: &str = "sha256:5d1c8f0b9a7e6d5c4b3a29180f7e6d5c4b3a29180f7e6d5c4b3a29180f7e6d5c";
     const OLD: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
-    const TARGET: &str = "registry.example/patched/docker.io/openspeedtest/latest:v2.0.9-patched";
-    const REPOSITORY: &str = "registry.example/patched/docker.io/openspeedtest/latest";
+    const TARGET: &str = "registry.example/patched/docker.io/speed/latest:v2.0.9-patched";
+    const REPOSITORY: &str = "registry.example/patched/docker.io/speed/latest";
 
     struct FakeTools {
         architecture: &'static str,
@@ -429,7 +429,7 @@ mod tests {
 
     fn request() -> Request {
         Request {
-            image: format!("docker.io/openspeedtest/latest@{INDEX}"),
+            image: format!("docker.io/speed/latest@{INDEX}"),
             target: TARGET.into(),
             platform: "linux/amd64".into(),
             buildkit: BUILDKIT_ADDRESS.into(),
@@ -457,7 +457,7 @@ mod tests {
 
     #[test]
     fn references_need_a_host_a_path_and_their_pin() {
-        let pinned = [format!("docker.io/library/alpine@{INDEX}"), format!("localhost:5000/patched/app@{AMD64}"), format!("ghcr.io/home-operations/prowlarr@{COPA}")];
+        let pinned = [format!("docker.io/library/alpine@{INDEX}"), format!("localhost:5000/patched/app@{AMD64}"), format!("ghcr.io/example/catalog@{COPA}")];
         for valid in &pinned {
             assert!(reference(valid, Pin::Digest).is_ok(), "{valid}");
         }
@@ -522,11 +522,11 @@ mod tests {
         let outcome = patch(&request(), &tools).await.unwrap();
         assert_eq!(outcome, Outcome { patched: true, signed: false, digest: Some(COPA.into()), error: None });
         let calls = tools.calls();
-        assert_eq!(calls[0], format!("crane digest --platform linux/amd64 docker.io/openspeedtest/latest@{INDEX}"));
-        assert_eq!(calls[1], format!("crane config docker.io/openspeedtest/latest@{AMD64}"));
+        assert_eq!(calls[0], format!("crane digest --platform linux/amd64 docker.io/speed/latest@{INDEX}"));
+        assert_eq!(calls[1], format!("crane config docker.io/speed/latest@{AMD64}"));
         assert_eq!(
             calls[3],
-            format!("copa patch --image docker.io/openspeedtest/latest@{AMD64} --tag {TARGET} --addr {BUILDKIT_ADDRESS} --push --timeout 1500s --progress plain")
+            format!("copa patch --image docker.io/speed/latest@{AMD64} --tag {TARGET} --addr {BUILDKIT_ADDRESS} --push --timeout 1500s --progress plain")
         );
         assert_eq!(calls.len(), 5);
     }

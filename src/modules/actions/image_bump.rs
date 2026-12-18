@@ -12,7 +12,7 @@ use crate::tools::image::ImageRef;
 use crate::tools::plan::{self, Scanned};
 use crate::tools::registry::Registry;
 use crate::tools::repo::{self, Files, Form, Occurrence};
-use crate::tools::sanitize;
+use crate::tools::sanitize::{self, Hosts};
 
 static KEY_VALUE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^\s*(?:-\s+)?(?:registry|repository|tag|digest):\s*(?P<quote>["']?)(?P<value>[^"'\s#]+)"#).unwrap());
@@ -48,7 +48,8 @@ impl ActionModule for ImageBump {
         }
         let replacements = replacements(&input.snapshot.files, &occurrences, &base, &target)?;
         let current = Current::new(base, patched_prefix(input.policy));
-        let (title, body) = bump_text(&current, &target, &input.evidence.releases)?;
+        let hosts = input.ctx.hosts().await?;
+        let (title, body) = bump_text(&current, &target, &input.evidence.releases, &hosts)?;
         Ok(Rendered { title, body, replacements, ..Rendered::default() })
     }
 }
@@ -82,7 +83,7 @@ pub(super) fn notes(current: &Current, candidate: &Scanned) -> Vec<String> {
     notes
 }
 
-fn bump_text(current: &Current, target: &ImageRef, releases: &[ReleaseNote]) -> Result<(String, String)> {
+fn bump_text(current: &Current, target: &ImageRef, releases: &[ReleaseNote], hosts: &Hosts) -> Result<(String, String)> {
     let old = current.image.tag.as_deref().unwrap_or_default();
     let new = target.tag.as_deref().unwrap_or_default();
     let short = target.short();
@@ -96,7 +97,7 @@ fn bump_text(current: &Current, target: &ImageRef, releases: &[ReleaseNote]) -> 
         (format!("Update {short} to {new}"), format!("Issue:\n- {} is out of date\n\nSolution:\n- Update {name}{} to {new}", tagged(&short, old), from(old)))
     };
     if current.upstream.tag.as_deref() != Some(new)
-        && let Some(url) = release_notes(releases, new)
+        && let Some(url) = release_notes(releases, new, hosts)
     {
         body.push_str(&format!("\n- Release notes: {url}"));
     }
@@ -121,7 +122,7 @@ pub(super) fn from(tag: &str) -> String {
     if tag.is_empty() { String::new() } else { format!(" from {tag}") }
 }
 
-pub(super) fn release_notes<'a>(releases: &'a [ReleaseNote], tag: &str) -> Option<&'a str> {
+pub(super) fn release_notes<'a>(releases: &'a [ReleaseNote], tag: &str, hosts: &Hosts) -> Option<&'a str> {
     let version = version_part(tag);
     releases
         .iter()
@@ -130,7 +131,7 @@ pub(super) fn release_notes<'a>(releases: &'a [ReleaseNote], tag: &str) -> Optio
             !released.is_empty() && version.strip_prefix(released).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '+', '_']))
         })
         .map(|note| note.url.as_str())
-        .filter(|url| sanitize::url(url) && !ADVISORY.is_match(url) && sanitize::public_text(url).is_empty())
+        .filter(|url| sanitize::url(url) && !ADVISORY.is_match(url) && sanitize::public_text(url, hosts).is_empty())
 }
 
 fn version_part(tag: &str) -> &str {
@@ -430,6 +431,14 @@ pub(super) mod tests {
         Regex::new(r"(?i)(cve-|ghsa-|\b(critical|high|medium|low|severity|vulnerabilit\w*|exploit\w*)\b|\d+\s+(serious|findings?|issues?|fix(es|able)?)\b)").unwrap()
     });
 
+    fn bump_text(current: &Current, target: &ImageRef, releases: &[ReleaseNote]) -> Result<(String, String)> {
+        super::bump_text(current, target, releases, &Hosts::default())
+    }
+
+    fn release_notes<'a>(releases: &'a [ReleaseNote], tag: &str) -> Option<&'a str> {
+        super::release_notes(releases, tag, &Hosts::default())
+    }
+
     pub fn assert_public(text: &str) {
         assert!(!PRIVATE.is_match(text), "pull request text leaks scan details: {text}");
     }
@@ -453,7 +462,7 @@ pub(super) mod tests {
         RemediationPolicy::new("default", spec)
     }
 
-    const APP_TEMPLATE: &str = "spec:\n  values:\n    controllers:\n      prowlarr:\n        containers:\n          app:\n            image:\n              repository: ghcr.io/home-operations/prowlarr\n              tag: 3.1.0.5799\n            env:\n              TZ: Europe/Warsaw\n";
+    const SPLIT_IMAGE: &str = "spec:\n  values:\n    controllers:\n      catalog:\n        containers:\n          app:\n            image:\n              repository: ghcr.io/example/catalog\n              tag: 3.1.0.5799\n            env:\n              TZ: Europe/Warsaw\n";
 
     fn image(text: &str) -> ImageRef {
         ImageRef::parse(text).unwrap()
@@ -472,20 +481,20 @@ pub(super) mod tests {
 
     #[test]
     fn split_form_is_replaced_as_one_block() {
-        let repo = files(&[("k8s/apps/downloads/prowlarr/app/helmrelease.yaml", APP_TEMPLATE)]);
-        let current = image(&format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{OLD}"));
-        let target = image(&format!("ghcr.io/home-operations/prowlarr:3.2.0.5840@{NEW}"));
+        let repo = files(&[("k8s/apps/depot/catalog/app/helmrelease.yaml", SPLIT_IMAGE)]);
+        let current = image(&format!("ghcr.io/example/catalog:3.1.0.5799@{OLD}"));
+        let target = image(&format!("ghcr.io/example/catalog:3.2.0.5840@{NEW}"));
         let (replacements, changed) = render(&repo, &current, &target).unwrap();
         assert_eq!(
             replacements,
             vec![Replacement {
-                file: "k8s/apps/downloads/prowlarr/app/helmrelease.yaml".into(),
-                find: "              repository: ghcr.io/home-operations/prowlarr\n              tag: 3.1.0.5799".into(),
-                replace: format!("              repository: ghcr.io/home-operations/prowlarr\n              tag: 3.2.0.5840@{NEW}"),
+                file: "k8s/apps/depot/catalog/app/helmrelease.yaml".into(),
+                find: "              repository: ghcr.io/example/catalog\n              tag: 3.1.0.5799".into(),
+                replace: format!("              repository: ghcr.io/example/catalog\n              tag: 3.2.0.5840@{NEW}"),
                 count: 1,
             }]
         );
-        assert_eq!(changed["k8s/apps/downloads/prowlarr/app/helmrelease.yaml"], APP_TEMPLATE.replace("tag: 3.1.0.5799", &format!("tag: 3.2.0.5840@{NEW}")));
+        assert_eq!(changed["k8s/apps/depot/catalog/app/helmrelease.yaml"], SPLIT_IMAGE.replace("tag: 3.1.0.5799", &format!("tag: 3.2.0.5840@{NEW}")));
     }
 
     #[test]
@@ -575,21 +584,21 @@ pub(super) mod tests {
 
     #[test]
     fn running_images_follow_the_target() {
-        let target = Target::image("ghcr.io/home-operations/prowlarr");
+        let target = Target::image("ghcr.io/example/catalog");
         let findings = vec![
-            finding("b", &format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{OLD}")),
-            finding("a", &format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{OLD}")),
-            finding("c", &format!("ghcr.io/home-operations/sonarr:4.0.0@{OLD}")),
-            finding("d", &format!("{PREFIX}/ghcr.io/home-operations/prowlarr:3.1.0.5799-patched@{NEW}")),
+            finding("b", &format!("ghcr.io/example/catalog:3.1.0.5799@{OLD}")),
+            finding("a", &format!("ghcr.io/example/catalog:3.1.0.5799@{OLD}")),
+            finding("c", &format!("ghcr.io/example/shop:4.0.0@{OLD}")),
+            finding("d", &format!("{PREFIX}/ghcr.io/example/catalog:3.1.0.5799-patched@{NEW}")),
         ];
         let images = running_images(&target, &findings, None);
-        assert_eq!(images, vec![image(&format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{OLD}"))]);
+        assert_eq!(images, vec![image(&format!("ghcr.io/example/catalog:3.1.0.5799@{OLD}"))]);
         let with_patched = running_images(&target, &findings, Some(PREFIX));
         assert_eq!(
             with_patched,
             vec![
-                image(&format!("{PREFIX}/ghcr.io/home-operations/prowlarr:3.1.0.5799-patched@{NEW}")),
-                image(&format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{OLD}")),
+                image(&format!("ghcr.io/example/catalog:3.1.0.5799@{OLD}")),
+                image(&format!("{PREFIX}/ghcr.io/example/catalog:3.1.0.5799-patched@{NEW}")),
             ]
         );
         let workload = Target { image: None, ..target };
@@ -622,7 +631,7 @@ pub(super) mod tests {
     }
 
     fn current() -> Current {
-        Current::new(image(&format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{OLD}")), None)
+        Current::new(image(&format!("ghcr.io/example/catalog:3.1.0.5799@{OLD}")), None)
     }
 
     #[test]
@@ -641,8 +650,8 @@ pub(super) mod tests {
         assert!(options.iter().all(|option| option.action == ActionKind::ImageBump && !option.requires_analyst));
         assert_eq!(options[1].notes, vec!["major update"]);
         assert_eq!(options[2].notes, vec!["patch update"]);
-        assert_eq!(options[0].base.as_ref().unwrap().to_string(), format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{OLD}"));
-        assert_eq!(options[0].target.as_ref().unwrap().to_string(), "ghcr.io/home-operations/prowlarr:3.2.0.5840@sha256:3.2.0.5840");
+        assert_eq!(options[0].base.as_ref().unwrap().to_string(), format!("ghcr.io/example/catalog:3.1.0.5799@{OLD}"));
+        assert_eq!(options[0].target.as_ref().unwrap().to_string(), "ghcr.io/example/catalog:3.2.0.5840@sha256:3.2.0.5840");
         assert_eq!(options[2].scan.as_ref().map(|scan| scan.serious), Some(1));
     }
 
@@ -650,7 +659,7 @@ pub(super) mod tests {
     fn a_rebuilt_tag_is_pinned_by_its_new_digest() {
         let running = format!("ghcr.io/nginxinc/nginx-unprivileged:1.27.4-alpine@{OLD}");
         let text = "spec:\n  values:\n    gateway:\n      image:\n        registry: ghcr.io\n        repository: nginxinc/nginx-unprivileged\n        tag: 1.27.4-alpine\n";
-        let repo = files(&[("k8s/apps/monitoring/loki/app/helmrelease.yaml", text)]);
+        let repo = files(&[("k8s/apps/monitoring/logstore/app/helmrelease.yaml", text)]);
         let (current, _) = pinned_current(&Target::image("ghcr.io/nginxinc/nginx-unprivileged"), &[finding("nginx", &running)], &repo, None).unwrap().unwrap();
         let baseline = report(&[("A", "apk", true), ("B", "apk", true), ("C", "apk", false)]);
         let candidates = vec![
@@ -664,7 +673,7 @@ pub(super) mod tests {
         assert_eq!(options[0].notes, vec!["rebuild of the same tag"]);
         let rebuilt = image(&format!("ghcr.io/nginxinc/nginx-unprivileged:1.27.4-alpine@{NEW}"));
         let (_, changed) = render(&repo, &current.image, &rebuilt).unwrap();
-        assert_eq!(changed["k8s/apps/monitoring/loki/app/helmrelease.yaml"], text.replace("tag: 1.27.4-alpine", &format!("tag: 1.27.4-alpine@{NEW}")));
+        assert_eq!(changed["k8s/apps/monitoring/logstore/app/helmrelease.yaml"], text.replace("tag: 1.27.4-alpine", &format!("tag: 1.27.4-alpine@{NEW}")));
         let (title, body) = bump_text(&current, &rebuilt, &[]).unwrap();
         assert_eq!(title, "Rebuild nginx-unprivileged 1.27.4-alpine");
         assert_eq!(body, "Issue:\n- nginx-unprivileged 1.27.4-alpine has a newer upstream build\n\nSolution:\n- Update ghcr.io/nginxinc/nginx-unprivileged 1.27.4-alpine to the newer build");
@@ -730,6 +739,8 @@ pub(super) mod tests {
         assert_eq!(release_notes(&releases, "1.2"), Some("https://example.org/release-1.2"));
         assert_eq!(release_notes(&releases, "1.2.3"), None);
         assert_eq!(release_notes(&releases, "1.27.30"), None);
+        let hosts: Hosts = ["example.org"].into_iter().collect();
+        assert_eq!(super::release_notes(&releases, "2.0.0", &hosts), None);
         let unsafe_notes = vec![
             ReleaseNote { tag: "v3.0.0".into(), url: "https://example.org/v3.0.0?ref=@octocat".into(), ..ReleaseNote::default() },
             ReleaseNote { tag: "v3.1.0".into(), url: "https://git.home/app/v3.1.0".into(), ..ReleaseNote::default() },
@@ -742,35 +753,35 @@ pub(super) mod tests {
 
     #[test]
     fn pull_request_text_is_short_and_public() {
-        let base = image(&format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{OLD}"));
+        let base = image(&format!("ghcr.io/example/catalog:3.1.0.5799@{OLD}"));
         let current = Current::new(base.clone(), Some(PREFIX));
-        let target = image(&format!("ghcr.io/home-operations/prowlarr:3.2.0.5840@{NEW}"));
+        let target = image(&format!("ghcr.io/example/catalog:3.2.0.5840@{NEW}"));
         let releases = vec![
-            ReleaseNote { tag: "v3.2.0.5840".into(), url: "https://github.com/Prowlarr/Prowlarr/releases/tag/v3.2.0.5840".into(), ..ReleaseNote::default() },
+            ReleaseNote { tag: "v3.2.0.5840".into(), url: "https://github.com/Catalog/Catalog/releases/tag/v3.2.0.5840".into(), ..ReleaseNote::default() },
             ReleaseNote { tag: "v3.1.0.5801".into(), url: "https://github.com/advisories/GHSA-aaaa-bbbb-cccc".into(), ..ReleaseNote::default() },
-            ReleaseNote { tag: "v3.1.0.5799".into(), url: "https://github.com/Prowlarr/Prowlarr/releases/tag/v3.1.0.5799".into(), ..ReleaseNote::default() },
+            ReleaseNote { tag: "v3.1.0.5799".into(), url: "https://github.com/Catalog/Catalog/releases/tag/v3.1.0.5799".into(), ..ReleaseNote::default() },
         ];
         let (title, body) = bump_text(&current, &target, &releases).unwrap();
-        assert_eq!(title, "Update prowlarr to 3.2.0.5840");
+        assert_eq!(title, "Update catalog to 3.2.0.5840");
         assert_eq!(
             body,
-            "Issue:\n- prowlarr 3.1.0.5799 is out of date\n\nSolution:\n- Update ghcr.io/home-operations/prowlarr from 3.1.0.5799 to 3.2.0.5840\n- Release notes: https://github.com/Prowlarr/Prowlarr/releases/tag/v3.2.0.5840"
+            "Issue:\n- catalog 3.1.0.5799 is out of date\n\nSolution:\n- Update ghcr.io/example/catalog from 3.1.0.5799 to 3.2.0.5840\n- Release notes: https://github.com/Catalog/Catalog/releases/tag/v3.2.0.5840"
         );
         assert_public(&title);
         assert_public(&body);
-        let advisory = image(&format!("ghcr.io/home-operations/prowlarr:3.1.0.5801@{NEW}"));
+        let advisory = image(&format!("ghcr.io/example/catalog:3.1.0.5801@{NEW}"));
         let (_, body) = bump_text(&current, &advisory, &releases).unwrap();
         assert!(!body.contains("Release notes"));
         assert_public(&body);
         let (title, body) = bump_text(&current, &ImageRef { digest: Some(NEW.into()), ..base.clone() }, &releases).unwrap();
-        assert_eq!(title, "Rebuild prowlarr 3.1.0.5799");
-        assert_eq!(body, "Issue:\n- prowlarr 3.1.0.5799 has a newer upstream build\n\nSolution:\n- Update ghcr.io/home-operations/prowlarr 3.1.0.5799 to the newer build");
+        assert_eq!(title, "Rebuild catalog 3.1.0.5799");
+        assert_eq!(body, "Issue:\n- catalog 3.1.0.5799 has a newer upstream build\n\nSolution:\n- Update ghcr.io/example/catalog 3.1.0.5799 to the newer build");
         assert_public(&body);
-        let untagged = Current::new(image(&format!("ghcr.io/home-operations/prowlarr@{OLD}")), None);
+        let untagged = Current::new(image(&format!("ghcr.io/example/catalog@{OLD}")), None);
         let (_, body) = bump_text(&untagged, &target, &[]).unwrap();
-        assert_eq!(body, "Issue:\n- prowlarr is out of date\n\nSolution:\n- Update ghcr.io/home-operations/prowlarr to 3.2.0.5840");
-        assert!(ImageRef::parse(&format!("Ev!l.example/x/prowlarr:3.2.0.5840@{NEW}")).is_none());
-        let odd = ImageRef { registry: "Ev!l.example".into(), repository: "x/prowlarr".into(), ..target.clone() };
+        assert_eq!(body, "Issue:\n- catalog is out of date\n\nSolution:\n- Update ghcr.io/example/catalog to 3.2.0.5840");
+        assert!(ImageRef::parse(&format!("Ev!l.example/x/catalog:3.2.0.5840@{NEW}")).is_none());
+        let odd = ImageRef { registry: "Ev!l.example".into(), repository: "x/catalog".into(), ..target.clone() };
         assert!(bump_text(&current, &odd, &[]).is_err());
     }
 

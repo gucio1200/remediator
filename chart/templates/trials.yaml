@@ -34,7 +34,7 @@ spec:
     - name: native
       expression: "['cpu', 'memory', 'ephemeral-storage']"
     - name: added
-      expression: "['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'SETGID', 'SETUID', 'NET_BIND_SERVICE', 'CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_FOWNER', 'CAP_SETGID', 'CAP_SETUID', 'CAP_NET_BIND_SERVICE']"
+      expression: "['AUDIT_WRITE', 'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'MKNOD', 'NET_BIND_SERVICE', 'NET_RAW', 'SETFCAP', 'SETGID', 'SETPCAP', 'SETUID', 'SYS_CHROOT', 'CAP_AUDIT_WRITE', 'CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_FOWNER', 'CAP_FSETID', 'CAP_KILL', 'CAP_MKNOD', 'CAP_NET_BIND_SERVICE', 'CAP_NET_RAW', 'CAP_SETFCAP', 'CAP_SETGID', 'CAP_SETPCAP', 'CAP_SETUID', 'CAP_SYS_CHROOT']"
   validations:
     - expression: "'{{ $trial }}' in variables.labels && '{{ $role }}' in variables.labels && variables.labels['{{ $role }}'] in ['control', 'candidate']"
       message: The remediator only creates trial pods with the trial and role labels
@@ -55,7 +55,7 @@ spec:
     - expression: "variables.containers.all(container, !has(container.securityContext) || !has(container.securityContext.privileged) || !container.securityContext.privileged)"
       message: Trial pods must not run privileged containers
     - expression: "variables.containers.all(container, !has(container.securityContext) || !has(container.securityContext.capabilities) || !has(container.securityContext.capabilities.add) || container.securityContext.capabilities.add.all(capability, capability in variables.added))"
-      message: Trial pods only add the capabilities a container needs to start
+      message: Trial pods only add capabilities that a container has by default
     - expression: "variables.containers.all(container, !has(container.ports) || container.ports.all(port, !has(port.hostPort) || port.hostPort == 0))"
       message: Trial pods must not bind host ports
     - expression: "variables.containers.all(container, !has(container.volumeDevices) && (!has(container.resources) || ((!has(container.resources.limits) || container.resources.limits.all(name, name in variables.native || name.startsWith('hugepages-'))) && (!has(container.resources.requests) || container.resources.requests.all(name, name in variables.native || name.startsWith('hugepages-'))))))"
@@ -69,6 +69,53 @@ metadata:
     {{- include "remediator.labels" . | nindent 4 }}
 spec:
   policyName: {{ include "remediator.fullname" . }}-trial-pods
+  validationActions:
+    - Deny
+{{- end }}
+{{- if and (include "remediator.trialPolicies" .) .Values.trials.admissionPolicy.enabled }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "remediator.fullname" . }}-trial-policies
+  labels:
+    {{- include "remediator.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - networking.k8s.io
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+          - DELETE
+        resources:
+          - networkpolicies
+  matchConditions:
+    - name: remediator
+      expression: request.userInfo.username == "system:serviceaccount:{{ .Release.Namespace }}:{{ include "remediator.serviceAccountName" . }}"
+  variables:
+    - name: metadata
+      expression: "request.operation == 'DELETE' ? oldObject.metadata : object.metadata"
+  validations:
+    - expression: "has(variables.metadata.labels) && '{{ $trial }}' in variables.metadata.labels"
+      message: The remediator only creates and deletes the network policies of trials
+    - expression: "request.operation == 'DELETE' || (has(object.spec.podSelector.matchLabels) && '{{ $trial }}' in object.spec.podSelector.matchLabels)"
+      message: The network policy of a trial must select its pods only
+    - expression: "request.operation == 'DELETE' || ('Ingress' in object.spec.policyTypes && 'Egress' in object.spec.policyTypes && (!has(object.spec.ingress) || size(object.spec.ingress) == 0) && (!has(object.spec.egress) || size(object.spec.egress) == 0))"
+      message: The network policy of a trial must deny all traffic
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "remediator.fullname" . }}-trial-policies
+  labels:
+    {{- include "remediator.labels" . | nindent 4 }}
+spec:
+  policyName: {{ include "remediator.fullname" . }}-trial-policies
   validationActions:
     - Deny
 {{- end }}

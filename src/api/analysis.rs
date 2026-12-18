@@ -19,6 +19,7 @@ use super::common::{ActionKind, Risk, StepPhase, ValueChange};
     printcolumn = r#"{"name":"Action","type":"string","jsonPath":".status.decision.action"}"#,
     printcolumn = r#"{"name":"Risk","type":"string","jsonPath":".status.decision.risk"}"#,
     printcolumn = r#"{"name":"Analyst","type":"string","jsonPath":".status.analyst"}"#,
+    printcolumn = r#"{"name":"Message","type":"string","priority":1,"jsonPath":".status.message"}"#,
     printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#
 )]
 #[serde(rename_all = "camelCase")]

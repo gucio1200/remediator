@@ -32,8 +32,9 @@ async fn main() -> Result<()> {
         Some("plan") => plan(&args[1..]).await,
         Some("audit") => audit(&args[1..]).await,
         Some("patch-image") => tools::copa::run(&args[1..]).await,
+        Some(tools::trial::seal::COMMAND) => tools::trial::seal::run(&args[1..]).await,
         _ => bail!(
-            "usage: remediator <run | crds | plan --image REF --repo DIR [--prefix k8s/] [--patched-prefix PREFIX] | audit --repo DIR --release NAMESPACE/NAME... [--prefix k8s/] [--cluster] [--seccomp-default] [--github OWNER/NAME [--branch-prefix remediation/]] | patch-image --image REF@DIGEST --target REF:TAG [--platform OS/ARCH] [--source URL] [--key FILE]>"
+            "usage: remediator <run | crds | plan --image REF --repo DIR [--prefix k8s/] [--patched-prefix PREFIX] | audit --repo DIR --release NAMESPACE/NAME... [--prefix k8s/] [--cluster] [--seccomp-default] [--github OWNER/NAME [--branch-prefix remediation/]] | patch-image --image REF@DIGEST --target REF:TAG [--platform OS/ARCH] [--source URL] [--key FILE] | await-isolation ADDRESS:PORT>"
         ),
     }
 }
@@ -115,48 +116,58 @@ async fn plan(args: &[String]) -> Result<()> {
 
 async fn audit(args: &[String]) -> Result<()> {
     use modules::actions::hardening;
-    use modules::platforms::flux;
+    use modules::platforms::{self, release::unreadable};
     let option = |name: &str| args.iter().position(|arg| arg == name).and_then(|index| args.get(index + 1)).cloned();
     let root = PathBuf::from(option("--repo").context("--repo is required")?);
     let prefix = option("--prefix").unwrap_or_else(|| "k8s/".into());
+    let base_branch = option("--base-branch").unwrap_or_else(|| "main".into());
     let releases: Vec<&String> = args.windows(2).filter(|pair| pair[0] == "--release").map(|pair| &pair[1]).collect();
     if releases.is_empty() {
         bail!("--release NAMESPACE/NAME is required");
     }
     let files = tools::repo::from_directory(&root, &prefix)?;
     let client = if args.iter().any(|arg| arg == "--cluster") { Some(kube::Client::try_default().await?) } else { None };
-    let addresses = match &client {
-        Some(client) => hardening::api_server_addresses(client).await.ok(),
-        None => None,
+    let hosts = match &client {
+        Some(client) => research::exposure::hosts(client).await?,
+        None => tools::sanitize::Hosts::default(),
     };
-    let forge = match option("--github") {
+    let (repository, forge) = match option("--github") {
         Some(repository) => {
             let (owner, name) = repository.split_once('/').context("--github takes OWNER/NAME")?;
             let branch_prefix = option("--branch-prefix").unwrap_or_else(|| "remediation/".into());
-            let spec = api::RepositorySpec { provider: "github".into(), owner: owner.into(), name: name.into(), branch_prefix, ..api::RepositorySpec::default() };
+            let spec = api::RepositorySpec { provider: "github".into(), owner: owner.into(), name: name.into(), base_branch, branch_prefix, ..api::RepositorySpec::default() };
             let token = std::env::var("GITHUB_TOKEN").ok().filter(|token| !token.trim().is_empty()).map(|token| secrecy::SecretString::from(token.trim()));
-            Some((modules::forges::reading(&spec, token)?, spec.branch_prefix))
+            let forge = modules::forges::reading(&spec, token)?;
+            (spec, Some(forge))
         }
-        None => None,
+        None => (api::RepositorySpec { base_branch, ..api::RepositorySpec::default() }, None),
     };
     for release in releases {
         let (namespace, name) = release.split_once('/').context("--release takes NAMESPACE/NAME")?;
-        let key = flux::Key::new(namespace, name);
-        let resolved = match &client {
-            Some(client) => flux::resolve(client, &files, &key).await?,
-            None => offline_release(&files, &key),
+        let deployed = match platforms::named(client.as_ref(), &repository, &files, namespace, name).await {
+            Err(error) if unreadable(&error).is_some() => {
+                println!("failed    {error:#}");
+                continue;
+            }
+            found => found?,
         };
-        let Some(resolved) = resolved else {
+        let Some(mut deployed) = deployed else {
             println!("unmanaged {release}");
             continue;
         };
-        let chart = resolved.found.release.chart.as_ref().map(|chart| format!("{} {}", chart.name, chart.version)).unwrap_or_default();
+        if let Some(client) = &client {
+            if let Err(error) = platforms::share(client, &repository, &files, &mut deployed).await {
+                println!("failed    {error:#}");
+                continue;
+            }
+            for (place, reader) in &deployed.readers {
+                println!("shared    {} {} {}/{}", place.file, reader.kind, reader.namespace.as_deref().unwrap_or_default(), reader.name);
+            }
+        }
+        let chart = deployed.release.chart.as_ref().map(|chart| format!("{} {}", chart.name, chart.version)).unwrap_or_default();
         println!("release   {release} chart {chart}");
         let evidence = match &client {
-            Some(client) => {
-                let workloads: Vec<api::WorkloadRef> = modules::sources::inventory(&resolved.live).iter().map(|entry| entry.reference()).collect();
-                hardening::collect_evidence(client, workloads.iter()).await
-            }
+            Some(client) => hardening::collect_evidence(client, deployed.workloads.iter()).await,
             None => hardening::audit::RuntimeEvidence::new(),
         };
         for (workload, containers) in &evidence {
@@ -165,9 +176,9 @@ async fn audit(args: &[String]) -> Result<()> {
             }
         }
         let merged = match &forge {
-            Some((forge, prefix)) => {
-                let branch = format!("{prefix}{}", api::Target::release(resolved.found.release.owner.clone()).slug());
-                let paths: Vec<String> = resolved.found.release.sources.iter().map(|source| source.path.clone()).collect();
+            Some(forge) => {
+                let branch = format!("{}{}", repository.branch_prefix, api::Target::release(deployed.release.owner.clone()).slug());
+                let paths: Vec<String> = deployed.release.sources.iter().map(|source| source.place.file.clone()).collect();
                 match forge.merged(&branch, &paths).await {
                     Ok(merged) => {
                         println!("branch    {branch} merged={}", merged.len());
@@ -181,11 +192,11 @@ async fn audit(args: &[String]) -> Result<()> {
             }
             None => Vec::new(),
         };
-        for owned in hardening::provenance::owned(&resolved.found.release, &merged) {
-            println!("owned     PR #{} {} {} = {}", owned.pull, owned.file, modules::platforms::flux::dotted(&owned.path), owned.value);
+        for owned in hardening::provenance::owned(&deployed.release, &merged) {
+            println!("owned     PR #{} {} {} = {}", owned.pull, owned.file, platforms::release::dotted(&owned.path), owned.value);
         }
         let mode = hardening::Mode { seccomp_default: args.iter().any(|arg| arg == "--seccomp-default"), trial: true };
-        let found = match hardening::audit_release(&resolved, &files, &evidence, addresses.as_deref(), None, mode, &merged).await {
+        let found = match hardening::audit_release(&deployed, &files, &evidence, None, mode, &merged).await {
             Ok(found) => found,
             Err(error) => {
                 println!("failed    {error:#}");
@@ -217,7 +228,7 @@ async fn audit(args: &[String]) -> Result<()> {
         for remediation in hardening::audit_options(name, &found) {
             println!("option    {} rank={} analyst={} changes={} allowed={}", remediation.id, remediation.rank, remediation.requires_analyst, remediation.changes.len(), remediation.allowed_keys.len());
             if !remediation.requires_analyst {
-                match hardening::preview(name, &remediation) {
+                match hardening::preview(name, &remediation, &hosts) {
                     Ok((title, body)) => println!("title     {title}\n{body}"),
                     Err(error) => println!("refused   {error:#}"),
                 }
@@ -225,16 +236,4 @@ async fn audit(args: &[String]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn offline_release(files: &tools::repo::Files, key: &modules::platforms::flux::Key) -> Option<modules::platforms::flux::Resolved> {
-    use modules::platforms::flux;
-    let (_, document) = flux::find_document(files, None, "HelmRelease", &key.name, Some(&key.namespace))?;
-    let mut live = document;
-    if let Some(metadata) = live.get_mut("metadata").and_then(serde_json::Value::as_object_mut) {
-        metadata.insert("namespace".into(), serde_json::Value::String(key.namespace.clone()));
-    }
-    let found = flux::flux_release(files, None, &live)?;
-    let namespace = flux::release_namespace(&live);
-    Some(flux::Resolved { live, directory: None, found, namespace })
 }

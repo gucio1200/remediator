@@ -36,6 +36,8 @@ pub struct ProposalSpec {
     pub changes: Vec<ValueChange>,
     #[serde(default)]
     pub files: Vec<FileChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
     #[serde(default)]
     pub labels: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,6 +150,8 @@ pub struct ProposalStatus {
     pub message: Option<String>,
     #[serde(default)]
     pub gate: Vec<GateCheck>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked_by_hostnames: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

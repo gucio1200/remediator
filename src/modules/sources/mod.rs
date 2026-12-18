@@ -1,8 +1,6 @@
 pub(crate) mod kubescape;
 mod values_audit;
 
-pub use values_audit::inventory;
-
 use async_trait::async_trait;
 
 use crate::api::{FindingSpec, RemediationPolicy, Target};

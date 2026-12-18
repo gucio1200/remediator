@@ -20,7 +20,7 @@ const REFUSED: &str = "FailedCreate";
 const FAILURE_REASONS: [&str; 10] =
     ["BackOff", "CrashLoopBackOff", "Failed", "FailedAttachVolume", "FailedCreatePodSandBox", "FailedMount", "OOMKilling", "Unhealthy", "FailedScheduling", REFUSED];
 const TRANSIENT_NOTES: [&str; 3] = ["waiting for ephemeral volume controller", "unbound immediate persistentvolumeclaims", "failed calling webhook"];
-const NOTE_LIMIT: usize = 160;
+pub const NOTE_LIMIT: usize = 160;
 const OMITTED_AT_ZERO: [&str; 9] = ["hostIPC", "hostNetwork", "hostPID", "hostPort", "initialDelaySeconds", "readOnly", "stdin", "stdinOnce", "tty"];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -157,43 +157,9 @@ pub fn fresh<'a>(known: &[String], lines: &'a [Line]) -> Vec<(&'a Line, bool)> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Dependent {
-    pub label: String,
-    pub ready: bool,
-    pub message: String,
-}
-
-pub fn dependent(object: &Value, kind: &str) -> Option<Dependent> {
-    let text = |pointer: &str| object.pointer(pointer).and_then(Value::as_str);
-    let name = text("/metadata/name")?;
-    let namespace = text("/metadata/namespace").unwrap_or_default();
-    let ready = object.pointer("/status/conditions")?.as_array()?.iter().find(|condition| condition.get("type").and_then(Value::as_str) == Some("Ready"))?;
-    let field = |key: &str| ready.get(key).and_then(Value::as_str).unwrap_or_default();
-    let state = match field("status") {
-        "True" => true,
-        "False" => false,
-        _ => return None,
-    };
-    Some(Dependent { label: format!("{kind} {namespace}/{name}"), ready: state, message: flow::text(&format!("{}: {}", field("reason"), field("message")), NOTE_LIMIT) })
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Consumer {
     pub namespace: String,
     pub labels: BTreeMap<String, String>,
-    pub images: Vec<String>,
-}
-
-impl Consumer {
-    pub fn new(namespace: &str, labels: &BTreeMap<String, String>, pod: &Value) -> Consumer {
-        let images = leaves(pod).iter().filter(|(path, _)| image_path(path)).filter_map(|(_, image)| image.as_str().map(String::from)).collect();
-        Consumer { namespace: namespace.into(), labels: labels.clone(), images }
-    }
-
-    pub fn operates(&self, group: &str) -> bool {
-        let product = group.split('.').next().unwrap_or(group);
-        self.images.iter().any(|image| image.contains(product))
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -516,8 +482,8 @@ mod tests {
         json!({
             "apiVersion": "events.k8s.io/v1",
             "kind": "Event",
-            "metadata": {"name": format!("{pod}.1"), "namespace": "downloads", "creationTimestamp": "2026-12-13T23:56:28Z"},
-            "regarding": {"kind": "Pod", "name": pod, "namespace": "downloads", "fieldPath": "spec.containers{app}"},
+            "metadata": {"name": format!("{pod}.1"), "namespace": "depot", "creationTimestamp": "2026-12-13T23:56:28Z"},
+            "regarding": {"kind": "Pod", "name": pod, "namespace": "depot", "fieldPath": "spec.containers{app}"},
             "reason": reason,
             "note": note,
             "type": "Warning",
@@ -532,8 +498,8 @@ mod tests {
         json!({
             "apiVersion": "events.k8s.io/v1",
             "kind": "Event",
-            "metadata": {"name": format!("{pod}.2"), "namespace": "downloads"},
-            "regarding": {"kind": "Pod", "name": pod, "namespace": "downloads"},
+            "metadata": {"name": format!("{pod}.2"), "namespace": "depot"},
+            "regarding": {"kind": "Pod", "name": pod, "namespace": "depot"},
             "eventTime": "2026-12-13T23:56:20.123456Z",
             "reason": "FailedScheduling",
             "note": note,
@@ -545,26 +511,26 @@ mod tests {
 
     #[test]
     fn warnings_are_named_once_and_transient_ones_are_ignored() {
-        let pod = "sabnzbd-5d7bbdc85-zcsz2";
+        let pod = "loader-5d7bbdc85-zcsz2";
         let refused = "Readiness probe failed: Get \"http://pod:8080/api?mode=version\": dial tcp pod:8080: connect: connection refused";
         let normal: Event = serde_json::from_value(json!({"metadata": {"name": "normal"}, "type": "Normal", "reason": "Pulled", "regarding": {"kind": "Pod", "name": pod}})).unwrap();
         assert!(seen(&normal).is_none());
         let objects = |pod: &str| BTreeSet::from([("Pod".to_string(), pod.to_string())]);
         let since = at("2026-12-13T23:56:00Z");
         let events = [
-            event(scheduler(pod, "0/8 nodes are available: waiting for ephemeral volume controller to create the persistentvolumeclaim \"sabnzbd-5d7bbdc85-zcsz2-ephemeral\". not found")),
+            event(scheduler(pod, "0/8 nodes are available: waiting for ephemeral volume controller to create the persistentvolumeclaim \"loader-5d7bbdc85-zcsz2-ephemeral\". not found")),
             event(scheduler(pod, "0/8 nodes are available: pod has unbound immediate PersistentVolumeClaims. not found")),
             event(json!({"metadata": {"name": "n"}, "type": "Warning", "reason": "Pulled", "regarding": {"kind": "Pod", "name": pod}})),
         ];
         assert!(failures(&events, &objects(pod), since).is_empty());
         let unhealthy = event(kubelet(pod, "Unhealthy", refused, 5, "2026-12-14T00:05:00Z"));
-        let backoff = event(kubelet(pod, "BackOff", "Back-off restarting failed container app in pod sabnzbd", 4, "2026-12-14T00:04:00Z"));
+        let backoff = event(kubelet(pod, "BackOff", "Back-off restarting failed container app in pod loader", 4, "2026-12-14T00:04:00Z"));
         let events = [unhealthy, backoff.clone(), backoff];
         let found = failures(&events, &objects(pod), since);
         assert_eq!(found.len(), 2, "{found:?}");
-        assert!(found[0].starts_with("Unhealthy on Pod sabnzbd-5d7bbdc85-zcsz2 (x5): Readiness probe failed"), "{found:?}");
-        assert!(found[1].starts_with("BackOff on Pod sabnzbd-5d7bbdc85-zcsz2 (x4)"), "{found:?}");
-        assert!(failures(&events, &objects("radarr-1"), since).is_empty());
+        assert!(found[0].starts_with("Unhealthy on Pod loader-5d7bbdc85-zcsz2 (x5): Readiness probe failed"), "{found:?}");
+        assert!(found[1].starts_with("BackOff on Pod loader-5d7bbdc85-zcsz2 (x4)"), "{found:?}");
+        assert!(failures(&events, &objects("orders-1"), since).is_empty());
         assert!(failures(&events, &objects(pod), at("2026-12-14T00:06:00Z")).is_empty());
     }
 
@@ -576,18 +542,18 @@ mod tests {
                 "type": "Warning",
                 "reason": "FailedCreate",
                 "note": note,
-                "regarding": {"kind": "ReplicaSet", "name": "searxng-6f5d7c8b9"},
+                "regarding": {"kind": "ReplicaSet", "name": "search-6f5d7c8b9"},
                 "deprecatedLastTimestamp": "2026-12-13T22:51:00Z"
             }))
         };
-        let objects = BTreeSet::from([("ReplicaSet".to_string(), "searxng-6f5d7c8b9".to_string())]);
-        let found = failures(&[refused("Error creating: pods \"searxng-6f5d7c8b9-\" is forbidden: violates PodSecurity")], &objects, at("2026-12-13T22:50:00Z"));
+        let objects = BTreeSet::from([("ReplicaSet".to_string(), "search-6f5d7c8b9".to_string())]);
+        let found = failures(&[refused("Error creating: pods \"search-6f5d7c8b9-\" is forbidden: violates PodSecurity")], &objects, at("2026-12-13T22:50:00Z"));
         assert!(found.len() == 1 && super::refused(&found[0]), "{found:?}");
-        assert!(!super::refused("FailedCreatePodSandBox on Pod searxng-6f5d7c8b9-x2k4p: Failed to create pod sandbox"));
-        let down = refused("Error creating: Internal error occurred: failed calling webhook \"mutate.kyverno.svc-fail\": no endpoints available for service \"kyverno-svc\"");
+        assert!(!super::refused("FailedCreatePodSandBox on Pod search-6f5d7c8b9-x2k4p: Failed to create pod sandbox"));
+        let down = refused("Error creating: Internal error occurred: failed calling webhook \"mutate.guard.svc-fail\": no endpoints available for service \"guard-svc\"");
         assert!(failures(&[down], &objects, at("2026-12-13T22:50:00Z")).is_empty());
-        assert!(replica_set("searxng", "searxng-6f5d7c8b9") && replica_set("searxng-exporter", "searxng-exporter-5d8f7c6b9"));
-        assert!(!replica_set("searxng", "searxng-exporter-5d8f7c6b9") && !replica_set("searxng", "searxng"));
+        assert!(replica_set("search", "search-6f5d7c8b9") && replica_set("search-exporter", "search-exporter-5d8f7c6b9"));
+        assert!(!replica_set("search", "search-exporter-5d8f7c6b9") && !replica_set("search", "search"));
     }
 
     #[test]
@@ -597,17 +563,17 @@ mod tests {
                 "metadata": {"name": name},
                 "type": "Warning",
                 "reason": "FailedCreate",
-                "note": "Internal error occurred: failed calling webhook \"webhook.cert-manager.io\": failed to call webhook: no endpoints available for service \"cert-manager-webhook\"",
+                "note": "Internal error occurred: failed calling webhook \"webhook.issuer.io\": failed to call webhook: no endpoints available for service \"issuer-webhook\"",
                 "regarding": {"kind": "CertificateRequest", "name": name},
                 "deprecatedCount": count,
                 "deprecatedLastTimestamp": last
             }))
         };
         let events = [failed("web-1", 2, "2026-12-14T10:05:00Z"), failed("web-2", 5, "2026-12-14T10:02:00Z")];
-        let calls = webhook_failures(&events, "webhook.cert-manager.io");
+        let calls = webhook_failures(&events, "webhook.issuer.io");
         assert_eq!((calls.count, calls.last), (7, Some(at("2026-12-14T10:05:00Z"))));
         assert!(calls.line.starts_with("FailedCreate on CertificateRequest web-1 (x2): Internal error occurred: failed calling webhook"), "{}", calls.line);
-        assert_eq!(webhook_failures(&events, "validate.kyverno.svc"), FailedCalls::default());
+        assert_eq!(webhook_failures(&events, "validate.guard.svc"), FailedCalls::default());
     }
 
     #[test]
@@ -647,44 +613,20 @@ mod tests {
     }
 
     #[test]
-    fn dependents_report_whether_they_are_ready() {
-        let external = |ready: &str| {
-            json!({
-                "metadata": {"name": "sonarr", "namespace": "media"},
-                "status": {"conditions": [{"type": "Ready", "status": ready, "reason": "SecretSyncedError", "message": "could not get secret data from provider"}]}
-            })
-        };
-        let synced = dependent(&external("True"), "ExternalSecret").unwrap();
-        assert_eq!((synced.label.as_str(), synced.ready), ("ExternalSecret media/sonarr", true));
-        let failed = dependent(&external("False"), "ExternalSecret").unwrap();
-        assert_eq!((failed.ready, failed.message.as_str()), (false, "SecretSyncedError: could not get secret data from provider"));
-        assert!(dependent(&external("Unknown"), "ExternalSecret").is_none());
-        assert!(dependent(&json!({"metadata": {"name": "x"}}), "Issuer").is_none());
-    }
-
-    #[test]
-    fn operators_are_told_by_their_image() {
-        let consumer = |image: &str| Consumer::new("media", &BTreeMap::new(), &json!({"containers": [{"name": "app", "image": image, "envFrom": [{"secretRef": {"name": "sonarr-env"}}]}]}));
-        let operator = consumer("oci.external-secrets.io/external-secrets/external-secrets:v2.1.0");
-        assert!(operator.operates("external-secrets.io") && !operator.operates("cert-manager.io"));
-        assert!(!consumer("ghcr.io/home-operations/sonarr:4.0.0").operates("external-secrets.io"));
-    }
-
-    #[test]
     fn webhooks_point_at_services_that_select_the_pods() {
         let configuration = json!({
-            "metadata": {"name": "cert-manager-webhook"},
+            "metadata": {"name": "issuer-webhook"},
             "webhooks": [
-                {"name": "webhook.cert-manager.io", "clientConfig": {"caBundle": "TFMwdExTMUNSVWRKVGlCRA==", "service": {"name": "cert-manager-webhook", "namespace": "cert-manager", "path": "/validate"}}},
+                {"name": "webhook.issuer.io", "clientConfig": {"caBundle": "TFMwdExTMUNSVWRKVGlCRA==", "service": {"name": "issuer-webhook", "namespace": "issuer", "path": "/validate"}}},
                 {"name": "url.example.io", "clientConfig": {"url": "https://example.invalid/hook"}},
-                {"name": "empty.example.io", "clientConfig": {"caBundle": "", "service": {"name": "other", "namespace": "cert-manager"}}}
+                {"name": "empty.example.io", "clientConfig": {"caBundle": "", "service": {"name": "other", "namespace": "issuer"}}}
             ]
         });
         let found = hooks(&configuration);
         assert_eq!(found.len(), 2);
-        assert_eq!(found[0], Hook { name: "webhook.cert-manager.io".into(), namespace: "cert-manager".into(), service: "cert-manager-webhook".into(), ca: true });
+        assert_eq!(found[0], Hook { name: "webhook.issuer.io".into(), namespace: "issuer".into(), service: "issuer-webhook".into(), ca: true });
         assert!(!found[1].ca);
-        let labels = BTreeMap::from([("app.kubernetes.io/name".to_string(), "webhook".to_string()), ("app.kubernetes.io/instance".to_string(), "cert-manager".to_string())]);
+        let labels = BTreeMap::from([("app.kubernetes.io/name".to_string(), "webhook".to_string()), ("app.kubernetes.io/instance".to_string(), "issuer".to_string())]);
         assert!(selects(&json!({"spec": {"selector": {"app.kubernetes.io/name": "webhook"}}}), &labels));
         assert!(!selects(&json!({"spec": {"selector": {"app.kubernetes.io/name": "cainjector"}}}), &labels));
         assert!(!selects(&json!({"spec": {}}), &labels));
@@ -695,7 +637,7 @@ mod tests {
 
     #[test]
     fn jobs_report_their_outcome() {
-        let job = |conditions: Value| serde_json::from_value::<Job>(json!({"metadata": {"name": "disk-health-29431245"}, "spec": {"template": {}}, "status": {"conditions": conditions}})).unwrap();
+        let job = |conditions: Value| serde_json::from_value::<Job>(json!({"metadata": {"name": "report-29431245"}, "spec": {"template": {}}, "status": {"conditions": conditions}})).unwrap();
         assert_eq!(job_state(&job(json!([{"type": "SuccessCriteriaMet", "status": "True"}, {"type": "Complete", "status": "True"}]))), JobState::Succeeded);
         assert_eq!(
             job_state(&job(json!([{"type": "FailureTarget", "status": "True", "reason": "BackoffLimitExceeded", "message": "Job has reached the specified backoff limit"}]))),
@@ -715,7 +657,7 @@ mod tests {
 
     #[test]
     fn changes_next_to_the_own_fields_are_told_apart() {
-        let before = template("searxng:1");
+        let before = template("search:1");
         assert!(changes(&before, &before, &[]).is_empty());
         let mut hardened = before.clone();
         hardened["containers"][0]["securityContext"]["runAsGroup"] = json!(977);
@@ -724,7 +666,7 @@ mod tests {
         assert!(changes(&before, &hardened, &own).is_empty());
         assert_eq!(changes(&before, &hardened, &own[..1]), ["/securityContext/seccompProfile/type"]);
         let mut bumped = hardened.clone();
-        bumped["containers"][0]["image"] = json!("searxng:2");
+        bumped["containers"][0]["image"] = json!("search:2");
         assert_eq!(changes(&before, &bumped, &own), ["/containers/app/image"]);
         assert!(image_path("/containers/app/image") && image_path("/initContainers/init/image") && !image_path("/containers/app/imagePullPolicy"));
         let mut sidecar = hardened.clone();
@@ -735,7 +677,7 @@ mod tests {
 
     #[test]
     fn defaults_the_server_adds_to_an_own_object_belong_to_the_change() {
-        let before = template("searxng:1");
+        let before = template("search:1");
         let mut probed = before.clone();
         probed["containers"][0]["livenessProbe"] = json!({"httpGet": {"path": "/healthz", "port": 8080, "scheme": "HTTP"}, "periodSeconds": 10, "timeoutSeconds": 1});
         let own = ["/containers/app/livenessProbe/httpGet/path", "/containers/app/livenessProbe/httpGet/port"];
@@ -768,13 +710,13 @@ mod tests {
 
     #[test]
     fn changed_fields_follow_containers_by_name() {
-        let control = json!({"containers": [{"name": "app", "image": "searxng:1", "securityContext": {"runAsUser": 977, "capabilities": {"add": ["CHOWN"]}}}], "volumes": [{"name": "tmp", "emptyDir": {}}]});
+        let control = json!({"containers": [{"name": "app", "image": "search:1", "securityContext": {"runAsUser": 977, "capabilities": {"add": ["CHOWN"]}}}], "volumes": [{"name": "tmp", "emptyDir": {}}]});
         let candidate = json!({
             "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
-            "containers": [{"name": "app", "image": "searxng:1", "securityContext": {"runAsUser": 977, "runAsGroup": 977, "capabilities": {"drop": ["ALL"]}}, "resources": {"limits": {"memory": "512Mi", "cpu": "0.5"}}}],
+            "containers": [{"name": "app", "image": "search:1", "securityContext": {"runAsUser": 977, "runAsGroup": 977, "capabilities": {"drop": ["ALL"]}}, "resources": {"limits": {"memory": "512Mi", "cpu": "0.5"}}}],
             "volumes": [{"name": "tmp", "emptyDir": {}}]
         });
-        let fields = changed_fields("Deployment selfhosted/searxng", &control, &candidate);
+        let fields = changed_fields("Deployment office/search", &control, &candidate);
         let paths: Vec<(&str, &str)> = fields.iter().map(|field| (field.path.as_str(), field.value.as_deref().unwrap_or_default())).collect();
         assert_eq!(
             paths,
@@ -789,7 +731,7 @@ mod tests {
         );
         let live = json!({
             "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
-            "containers": [{"name": "app", "image": "searxng:1", "imagePullPolicy": "IfNotPresent", "securityContext": {"runAsUser": 977, "runAsGroup": 977, "capabilities": {"drop": ["ALL"]}}, "resources": {"limits": {"memory": "512Mi", "cpu": "500m"}}}],
+            "containers": [{"name": "app", "image": "search:1", "imagePullPolicy": "IfNotPresent", "securityContext": {"runAsUser": 977, "runAsGroup": 977, "capabilities": {"drop": ["ALL"]}}, "resources": {"limits": {"memory": "512Mi", "cpu": "500m"}}}],
             "volumes": [{"name": "tmp", "emptyDir": {}}]
         });
         let all: Vec<&ExpectedField> = fields.iter().collect();

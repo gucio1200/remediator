@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,8 +24,13 @@ use crate::api::{LABEL_REMEDIATION, MANAGER, RemediationPolicy};
 use crate::metrics::Metrics;
 use crate::modules::Snapshot;
 use crate::modules::forges::{self, Forge};
+use crate::research::exposure::{self, Unlisted};
 use crate::tools::image::ImageRef;
-use crate::tools::scan::{self, Database, Report, Scanner, Unavailable};
+use crate::tools::sanitize::Hosts;
+use crate::tools::scan::{self, Database, Report, Scanner};
+use crate::tools::unavailable::Unavailable;
+use crate::tools::trial::copies::Refusals;
+use crate::tools::trial::seal::Seal;
 
 #[derive(Debug)]
 pub struct Error(pub anyhow::Error);
@@ -57,6 +63,8 @@ pub struct Settings {
     pub controllers: Vec<String>,
     pub build: Option<String>,
     pub volume_copies: bool,
+    pub trial_policies: bool,
+    pub seal: Option<Seal>,
 }
 
 const MIN_RESYNC_SECONDS: u64 = 60;
@@ -84,6 +92,10 @@ impl Settings {
                 .ok_or_else(|| anyhow!("METRICS_PORT must be a port from 1 to 65535, not {value:?}"))?,
             None => 8080,
         };
+        let enabled = |name: &str| var(name).is_some_and(|value| value == "true");
+        let trial_policies = enabled("TRIAL_NETWORK_POLICY");
+        let address = var("TRIAL_PEER_ADDRESS").and_then(|address| address.parse().ok()).filter(|_| trial_policies);
+        let seal = var("BUILD").zip(address).map(|(image, address)| Seal { image, peer: SocketAddr::new(address, metrics_port) });
         Ok(Settings {
             namespace: var("POD_NAMESPACE").unwrap_or_else(|| "remediator".into()),
             policy: var("POLICY").unwrap_or_else(|| "default".into()),
@@ -98,7 +110,9 @@ impl Settings {
                 .map(|value| value.split(',').map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect())
                 .unwrap_or_default(),
             build: var("BUILD"),
-            volume_copies: var("TRIAL_VOLUME_COPIES").is_some_and(|value| value == "true"),
+            volume_copies: enabled("TRIAL_VOLUME_COPIES") && (seal.is_some() || !trial_policies),
+            trial_policies,
+            seal,
         })
     }
 
@@ -128,6 +142,9 @@ const DATABASE_REFRESH: Duration = Duration::from_secs(6 * 3600);
 const DATABASE_RETRY: Duration = Duration::from_secs(600);
 const DATABASE_MISSING_RETRY: Duration = Duration::from_secs(60);
 const DATABASE_TIMEOUT: Duration = Duration::from_secs(1800);
+const HOSTS_REFRESH: Duration = Duration::from_secs(300);
+const HOSTS_RETRY: Duration = Duration::from_secs(60);
+pub const HOSTS_UNKNOWN: &str = "Nothing can be published before the hostnames of the cluster are known";
 
 #[derive(Default)]
 struct Freshness {
@@ -149,11 +166,13 @@ pub struct Context {
     pub recorder: Recorder,
     pub metrics: Arc<Metrics>,
     pub started: DateTime<Utc>,
+    pub refusals: Refusals,
     forge: Mutex<Option<(String, Arc<dyn Forge>)>>,
     snapshot: Mutex<Option<(String, Arc<Snapshot>)>>,
     scans: Mutex<HashMap<String, (Instant, Arc<Report>)>>,
     scan_slots: Semaphore,
     database: RwLock<Freshness>,
+    hosts: Mutex<Option<(Instant, Arc<Hosts>)>>,
 }
 
 impl Context {
@@ -166,11 +185,13 @@ impl Context {
             recorder,
             metrics,
             started: Utc::now(),
+            refusals: Refusals::default(),
             forge: Mutex::new(None),
             snapshot: Mutex::new(None),
             scans: Mutex::new(HashMap::new()),
             scan_slots: Semaphore::new(2),
             database: RwLock::new(Freshness::default()),
+            hosts: Mutex::new(None),
         }
     }
 
@@ -245,9 +266,32 @@ impl Context {
             state.downgrade()
         };
         match &state.missing {
-            Some(cause) => Err(Unavailable(cause.clone()).into()),
+            Some(cause) => Err(Unavailable::database(cause).into()),
             None => Ok(state),
         }
+    }
+
+    pub async fn ready_to_publish(&self) -> anyhow::Result<()> {
+        self.hosts().await.map(drop)
+    }
+
+    pub async fn hosts(&self) -> anyhow::Result<Arc<Hosts>> {
+        let mut known = self.hosts.lock().await;
+        if let Some((due, hosts)) = known.as_ref()
+            && Instant::now() < *due
+        {
+            return Ok(hosts.clone());
+        }
+        let (wait, hosts) = match (exposure::hosts(&self.client).await, known.take()) {
+            (Ok(hosts), _) => (HOSTS_REFRESH, Arc::new(hosts)),
+            (Err(error), Some((_, hosts))) => {
+                warn!(error = %format!("{:#}", anyhow::Error::new(error)), "the hostnames of the cluster could not be read again, the last ones stay");
+                (HOSTS_RETRY, hosts)
+            }
+            (Err(error), None) => return Err(anyhow::Error::new(error).context(HOSTS_UNKNOWN)),
+        };
+        *known = Some((Instant::now() + wait, hosts.clone()));
+        Ok(hosts)
     }
 
     pub fn api<K>(&self) -> Api<K>
@@ -375,6 +419,11 @@ where
     }
 }
 
+pub fn unpublishable(error: &anyhow::Error) -> Option<String> {
+    let cause = error.chain().find_map(|cause| cause.downcast_ref::<Unlisted>())?;
+    Some(format!("{HOSTS_UNKNOWN}: {cause}"))
+}
+
 pub fn current<K: Resource>(object: &K, observed: Option<i64>) -> bool {
     object.meta().generation.is_some() && object.meta().generation == observed
 }
@@ -389,12 +438,14 @@ pub mod tests {
 
     use std::collections::BTreeMap;
 
+    use axum::http::StatusCode;
     use k8s_openapi::ByteString;
     use secrecy::ExposeSecret;
 
     use super::*;
+    use crate::modules::sources::kubescape::tests::storage;
     use crate::tools::scan::tests::tool;
-    use crate::tools::scan::unavailable;
+    use crate::tools::unavailable::unavailable;
 
     pub const OFFLINE: &str = r#"[ "$1" = db ] || exit 3
 echo "network down" >&2
@@ -417,9 +468,12 @@ exit 1"#;
             controllers: Vec::new(),
             build: None,
             volume_copies: false,
+            trial_policies: false,
+            seal: None,
         };
         let client = Client::try_from(kube::Config::new("http://127.0.0.1:9".parse().unwrap())).unwrap();
-        Context { started: DateTime::default(), ..Context::new(client, settings, Arc::new(Metrics::new())) }
+        let hosts = Mutex::new(Some((Instant::now() + HOSTS_REFRESH, Arc::default())));
+        Context { started: DateTime::default(), hosts, ..Context::new(client, settings, Arc::new(Metrics::new())) }
     }
 
     pub fn calls(root: &Path) -> Vec<String> {
@@ -430,6 +484,44 @@ exit 1"#;
         assert!(policy.spec.repository.credentials_secret.is_empty(), "a test forge stands in only for a policy without credentials");
         let key = format!("{}/{}/", policy.metadata.uid.clone().unwrap_or_default(), policy.metadata.generation.unwrap_or_default());
         *ctx.forge.lock().await = Some((key, forge));
+    }
+
+    pub async fn with_hosts(ctx: &Context, hosts: Option<Hosts>) {
+        *ctx.hosts.lock().await = hosts.map(|hosts| (Instant::now() + HOSTS_REFRESH, Arc::new(hosts)));
+    }
+
+    async fn expire_hosts(ctx: &Context) {
+        ctx.hosts.lock().await.as_mut().unwrap().0 = Instant::now();
+    }
+
+    #[tokio::test]
+    async fn the_hostnames_of_the_cluster_stay_known_after_the_first_read() {
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = context(root.path(), OFFLINE);
+        with_hosts(&ctx, None).await;
+        let reason = "Nothing can be published before the hostnames of the cluster are known: services, ingresses.networking.k8s.io, httproutes.gateway.networking.k8s.io could not be listed";
+        let error = ctx.hosts().await.unwrap_err();
+        assert!(format!("{error:#}").starts_with(&format!("{reason}: ")), "{error:#}");
+        assert_eq!(unpublishable(&error.context("rendering")).as_deref(), Some(reason));
+        assert_eq!(unpublishable(&anyhow!("no route to host")), None);
+        assert!(ctx.ready_to_publish().await.is_err());
+
+        let listed = |items: serde_json::Value| (StatusCode::OK, json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": items}));
+        let (found, body) = listed(json!([{"metadata": {"name": "web", "namespace": "shop"}}]));
+        let (client, requests) = storage(vec![("/api/v1/services", found, body), ("/apis/networking.k8s.io/v1/ingresses", StatusCode::OK, listed(json!([])).1)]).await;
+        let offline = std::mem::replace(&mut ctx.client, client);
+        let known: Hosts = ["web.shop"].into_iter().collect();
+        assert_eq!(*ctx.hosts().await.unwrap(), known);
+        ctx.ready_to_publish().await.unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        expire_hosts(&ctx).await;
+        assert_eq!(*ctx.hosts().await.unwrap(), known);
+        assert_eq!(requests.lock().unwrap().len(), 6);
+
+        ctx.client = offline;
+        expire_hosts(&ctx).await;
+        assert_eq!(*ctx.hosts().await.unwrap(), known);
+        ctx.ready_to_publish().await.unwrap();
     }
 
     #[tokio::test]
@@ -488,10 +580,9 @@ exit 1"#;
         let defaults = settings(&[]).unwrap();
         assert_eq!(defaults.metrics_port, 8080);
         assert_eq!(defaults.resync, Duration::from_secs(900));
-        assert_eq!((defaults.build, defaults.volume_copies), (None, false));
+        assert_eq!((defaults.build, defaults.volume_copies, defaults.trial_policies, defaults.seal), (None, false, false, None));
         assert_eq!(defaults.kustomize, PathBuf::from("kustomize"));
-        let set = settings(&[("METRICS_PORT", " 9090 "), ("RESYNC_SECONDS", "60"), ("BUILD", "ghcr.io/example/remediator:abc1234"), ("TRIAL_VOLUME_COPIES", "true"), ("KUSTOMIZE_PATH", "/opt/kustomize")]).unwrap();
-        assert!(set.volume_copies);
+        let set = settings(&[("METRICS_PORT", " 9090 "), ("RESYNC_SECONDS", "60"), ("BUILD", "ghcr.io/example/remediator:abc1234"), ("KUSTOMIZE_PATH", "/opt/kustomize")]).unwrap();
         assert_eq!(set.kustomize, PathBuf::from("/opt/kustomize"));
         assert_eq!(set.metrics_port, 9090);
         assert_eq!(set.resync, Duration::from_secs(60));
@@ -503,6 +594,25 @@ exit 1"#;
         for seconds in ["0", "59", "1.5", "soon"] {
             let error = settings(&[("RESYNC_SECONDS", seconds)]).unwrap_err();
             assert!(error.to_string().starts_with("RESYNC_SECONDS must be a whole number of seconds, at least 60"), "{error}");
+        }
+    }
+
+    #[test]
+    fn volumes_are_copied_only_where_trial_pods_can_prove_that_they_are_cut_off() {
+        let build = ("BUILD", "ghcr.io/example/remediator:abc1234");
+        let (copies, policy, peer) = (("TRIAL_VOLUME_COPIES", "true"), ("TRIAL_NETWORK_POLICY", "true"), ("TRIAL_PEER_ADDRESS", "fd00::7"));
+        let cases = [
+            (vec![copies, build], true, false),
+            (vec![copies, build, peer], true, false),
+            (vec![copies, build, policy], false, false),
+            (vec![copies, policy, peer], false, false),
+            (vec![policy, build, peer], false, true),
+            (vec![copies, policy, build, peer], true, true),
+        ];
+        for (pairs, copied, sealed) in cases {
+            let set = settings(&pairs).unwrap();
+            assert_eq!((set.volume_copies, set.seal.is_some()), (copied, sealed), "{pairs:?}");
+            assert!(set.seal.is_none_or(|seal| seal.image == build.1 && seal.peer.to_string() == "[fd00::7]:8080"), "{pairs:?}");
         }
     }
 

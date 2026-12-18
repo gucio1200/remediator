@@ -6,17 +6,18 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use super::provenance::Owned;
-use super::{DEFAULT_CAPABILITIES, Node, SETUID_TOOLS, SYSTEM_PATHS, parse_documents, reaches_api, under};
+use super::{DEFAULT_CAPABILITIES, Node, SYSTEM_PATHS, parse_documents, setuid_tool, under};
 use crate::api::{AllowedKey, ChartRef, KeyScope, ValueChange};
-use crate::modules::platforms::flux::{Release, clip, dotted, pointer};
+use crate::modules::platforms::release::{clip, dotted, pointer, read_by};
+use crate::modules::platforms::{Deployed, Patching, Place, Release};
 use crate::tools::image::ImageRef;
 use crate::tools::posture::{self, Check, ContainerEvidence, Gap, Posture, RUNTIME_DEFAULT, Workload};
 use crate::tools::registry::Registry;
 use crate::tools::render::{self, LocalChart};
 use crate::tools::repo::Files;
+use crate::tools::workload::{self, Builtin};
 use crate::tools::{schema, trial, work, yamledit};
 
-pub const POST_RENDERERS: &str = "spec.postRenderers[+]";
 pub const CORRECTION: &str = "correction of PR #";
 const MAX_PROBES: usize = 60;
 const MAX_DEPTH: usize = 12;
@@ -24,8 +25,6 @@ const MAX_VISITS: usize = 20_000;
 const PATCH_LIMIT: usize = 500;
 const TMP: &str = "/tmp";
 const TMP_VOLUME: &str = "tmp";
-const PERSISTENCE: &str = "persistence";
-const PROBE_VOLUME: &str = "remediator-probe";
 const EMPTY_DIR: &str = "emptyDir";
 const KUBELET_FILES: [&str; 4] = ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf", "/dev/termination-log"];
 const POD_FIELDS: [&str; 5] = ["automountServiceAccountToken", "automount", "hostNetwork", "hostPID", "hostIPC"];
@@ -40,6 +39,7 @@ const MAX_ID: u32 = 2_147_483_647;
 const USER_LIMIT: usize = 32;
 const ERROR_LIMIT: usize = 200;
 const LATEST: &str = "latest";
+const APPEND: &str = "[+]";
 const ID_FIELDS: [&str; 3] = ["runAsUser", "runAsGroup", "fsGroup"];
 const FS_GROUP: &str = "fsGroup";
 const CONTEXT_FIELDS: [&str; 19] = [
@@ -156,6 +156,7 @@ pub struct HelmChart {
     namespace: String,
     defaults: Value,
     schema: Option<Value>,
+    skip_schema: bool,
 }
 
 impl HelmChart {
@@ -167,7 +168,11 @@ impl HelmChart {
             (local, defaults, schema)
         });
         let (local, defaults, schema) = read.await.context("read the chart values")?;
-        Ok(HelmChart { local, release: release.to_string(), namespace: namespace.to_string(), defaults, schema })
+        Ok(HelmChart { local, release: release.to_string(), namespace: namespace.to_string(), defaults, schema, skip_schema: false })
+    }
+
+    pub fn skipping_schema(self, skip_schema: bool) -> HelmChart {
+        HelmChart { skip_schema, ..self }
     }
 }
 
@@ -175,7 +180,7 @@ impl HelmChart {
 impl Chart for HelmChart {
     async fn render(&self, values: &Value) -> Result<String> {
         let text = serde_json::to_string(values).context("writing the values for helm")?;
-        self.local.template(&text, &self.release, &self.namespace).await
+        self.local.template(&text, &self.release, &self.namespace, self.skip_schema).await
     }
 
     async fn post_render(&self, manifests: String, renderers: &[Value]) -> Result<String> {
@@ -241,26 +246,10 @@ impl Ids {
     }
 }
 
-pub struct Loaded {
-    pub values: Value,
-    pub renderers: Vec<Value>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Patching {
-    Allowed,
-    Refused(String),
-}
-
 pub struct Subject<'a> {
     pub files: &'a Files,
-    pub release: &'a Release,
-    pub document: Option<String>,
-    pub reload: &'a (dyn Fn(&Files) -> Option<Loaded> + Send + Sync),
-    pub live_renderers: Option<&'a [Value]>,
-    pub patching: Patching,
+    pub deployed: &'a Deployed,
     pub evidence: &'a RuntimeEvidence,
-    pub api_addresses: Option<&'a [String]>,
     pub scope: Option<&'a str>,
     pub seccomp_default: bool,
     pub trial: bool,
@@ -472,11 +461,17 @@ struct Spot {
     key: String,
 }
 
+impl Spot {
+    fn at(place: &Place, files: &Files, path: &[String]) -> Spot {
+        Spot { file: place.file.clone(), document: place.selector(files), key: place.key(path) }
+    }
+}
+
 struct Probed {
     candidate: Candidate,
     effect: Option<Effect>,
     shared: bool,
-    spot: Spot,
+    spot: Result<Spot, String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -487,7 +482,7 @@ struct Bundle {
 
 impl Bundle {
     fn push(&mut self, change: ValueChange) {
-        let known = self.changes.iter().any(|known| known.file == change.file && known.document == change.document && known.key == change.key && known.key != POST_RENDERERS);
+        let known = self.changes.iter().any(|known| known.file == change.file && known.document == change.document && known.key == change.key && !known.key.ends_with(APPEND));
         if !known {
             self.changes.push(change);
         }
@@ -508,10 +503,10 @@ impl Bundle {
 }
 
 pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
-    let loaded = (subject.reload)(subject.files).context("the HelmRelease values could not be read from the repository")?;
-    let renderers = subject.live_renderers.map_or_else(|| loaded.renderers.clone(), <[Value]>::to_vec);
-    let mut renderer = Renderer { chart, renderers, probes: 0 };
-    let baseline = renderer.rendered(&loaded.values, &[]).await.context("the chart could not be rendered with the release values")?;
+    let release = &subject.deployed.release;
+    let values = release.merged();
+    let mut renderer = Renderer { chart, renderers: subject.deployed.live_renderers.clone(), probes: 0 };
+    let baseline = renderer.rendered(&values, &[]).await.context("the chart could not be rendered with the release values")?;
     let in_scope = |workload: &str| subject.scope.is_none_or(|scope| scope == workload);
     let mut audit = Audit::default();
     for workload in baseline.workloads.iter().filter(|workload| in_scope(&workload.key())) {
@@ -525,7 +520,7 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
         }
         return Ok(audit);
     }
-    let mut plan = decide(&baseline, subject.evidence, subject.api_addresses, subject.seccomp_default, subject.trial);
+    let mut plan = decide(&baseline, subject.evidence, subject.seccomp_default, subject.trial);
     let ids = derive_ids(&baseline, subject.images).await;
     for workload in baseline.workloads.iter().filter(|workload| in_scope(&workload.key())) {
         for container in workload.containers() {
@@ -538,15 +533,15 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
     }
     let corrected = corrections(&renderer, subject, &mut audit).await;
     let mut merged = chart.defaults().clone();
-    merge(&mut merged, &loaded.values);
-    let persistence = persistence_probe(&mut renderer, &loaded.values, &baseline, chart.defaults()).await;
-    let candidates = discover(chart.defaults(), &loaded.values, chart.schema());
+    merge(&mut merged, &values);
+    let candidates = discover(chart.defaults(), &values, chart.schema());
     let mut probes = Vec::new();
     let mut unprobed = 0;
     for candidate in candidates.into_iter().filter(|candidate| worth(candidate, &baseline, &merged)) {
-        let spot = spot(subject, &candidate.path);
-        let shared = shared(subject.files, subject.release, &spot);
-        match probe(&mut renderer, &loaded.values, &baseline, &candidate).await {
+        let found = place(subject.deployed, &candidate.path);
+        let spot = found.clone().map(|place| Spot::at(place, subject.files, &candidate.path));
+        let shared = found.as_ref().ok().zip(spot.as_ref().ok()).is_some_and(|(place, spot)| shared(subject.files, place, &spot.key));
+        match probe(&mut renderer, &values, &baseline, &candidate).await {
             Some(effect) => probes.push(Probed { candidate, effect, shared, spot }),
             None => unprobed += 1,
         }
@@ -567,8 +562,8 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
         audit.concern(concern);
     }
     audit.waiting = plan.waiting.iter().any(|slot| in_scope(&slot.0));
-    audit.allowed = allowed_keys(subject, &probes, persistence.then(|| spot(subject, &[PERSISTENCE.to_string()])), &baseline, &ids);
-    let context = Context { subject, plan: &plan, probes: &probes, baseline: &baseline, merged: &merged, persistence, corrected: &corrected.leaves };
+    audit.allowed = allowed_keys(subject, &probes, &baseline, &ids);
+    let context = Context { subject, plan: &plan, probes: &probes, baseline: &baseline, merged: &merged, corrected: &corrected.leaves };
     let mut accepted = Bundle::default();
     let mut current: Option<Rendered> = None;
     let mut leftovers = Leftovers::new();
@@ -576,7 +571,7 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
         let Some(slots) = targets.get(&check) else {
             continue;
         };
-        let (steps, mut uncovered) = context.steps(check, slots);
+        let (steps, mut uncovered, blocked) = context.steps(check, slots);
         for step in steps {
             let trial = accepted.merged(&step);
             match verify(&renderer, &context, &trial).await {
@@ -596,6 +591,13 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
             let fixed = Fixed { workload: workload.clone(), container: container.clone(), check };
             if current.as_ref().is_some_and(|after| after.holds(&fixed, &plan)) {
                 accepted.fixed.push(fixed);
+                continue;
+            }
+            let reasons = blocked.get(&(workload.clone(), container.clone())).filter(|_| matches!(subject.deployed.patching, Patching::Refused(_)));
+            if let Some(reasons) = reasons {
+                for reason in reasons {
+                    audit.concern(reason.clone());
+                }
                 continue;
             }
             leftovers.entry(workload).or_default().entry(container).or_default().insert(check);
@@ -646,11 +648,12 @@ struct Corrected {
 
 async fn corrections(renderer: &Renderer<'_>, subject: &Subject<'_>, audit: &mut Audit) -> Corrected {
     let mut corrected = Corrected::default();
-    let own: Vec<&Owned> = subject.owned.iter().filter(|owned| id_field(owned).is_some() && current(subject.release, owned) == Some(&owned.value)).collect();
+    let release = &subject.deployed.release;
+    let own: Vec<&Owned> = subject.owned.iter().filter(|owned| id_field(owned).is_some() && current(release, owned) == Some(&owned.value)).collect();
     if own.is_empty() {
         return corrected;
     }
-    let bare = match renderer.rendered(&restored(subject.release, &own, None), &[]).await {
+    let bare = match renderer.rendered(&restored(release, &own, None), &[]).await {
         Ok(bare) => bare,
         Err(error) => {
             audit.notes.push(format!("No run-as id an earlier pull request set is corrected because the chart could not be rendered without them: {}", clip(&format!("{error:#}"), ERROR_LIMIT)));
@@ -660,11 +663,17 @@ async fn corrections(renderer: &Renderer<'_>, subject: &Subject<'_>, audit: &mut
     let ids = derive_ids(&bare, subject.images).await;
     for (index, owned) in own.iter().enumerate() {
         let field = id_field(owned).unwrap_or_default();
-        let spot = owned_spot(subject, owned);
+        let written = source_place(release, &owned.file);
+        let spot = Spot::at(written, subject.files, &owned.path);
         let from = scalar(&owned.value);
-        let shown = spot.key.strip_prefix("spec.values.").unwrap_or(&spot.key).to_string();
+        let shown = dotted(&owned.path);
         let kept = |reason: String| format!("{shown} keeps {from}, which PR #{} set, because {reason}", owned.pull);
-        let alone = match renderer.rendered(&restored(subject.release, &own, Some(index)), &[]).await {
+        let readers = subject.deployed.readers_of(written);
+        if !readers.is_empty() {
+            audit.notes.push(kept(format!("{} {}, too", read_by(&readers), written.file)));
+            continue;
+        }
+        let alone = match renderer.rendered(&restored(release, &own, Some(index)), &[]).await {
             Ok(alone) => alone,
             Err(error) => {
                 audit.notes.push(kept(format!("the chart could not be rendered with it alone: {}", clip(&format!("{error:#}"), ERROR_LIMIT))));
@@ -710,14 +719,14 @@ fn scalar(value: &Value) -> String {
 }
 
 fn current<'r>(release: &'r Release, owned: &Owned) -> Option<&'r Value> {
-    release.sources.iter().rev().find(|source| source.path == owned.file)?.values.pointer(&pointer(&owned.path))
+    release.sources.iter().rev().find(|source| source.place.file == owned.file)?.values.pointer(&pointer(&owned.path))
 }
 
 fn restored(release: &Release, own: &[&Owned], keep: Option<usize>) -> Value {
     let mut merged = Value::Object(Map::new());
     for source in &release.sources {
         let mut values = source.values.clone();
-        for (_, owned) in own.iter().enumerate().filter(|(index, owned)| keep != Some(*index) && owned.file == source.path) {
+        for (_, owned) in own.iter().enumerate().filter(|(index, owned)| keep != Some(*index) && owned.file == source.place.file) {
             match &owned.before {
                 Some(before) => set_at(&mut values, &owned.path, before.clone()),
                 None => remove_at(&mut values, &owned.path),
@@ -737,12 +746,8 @@ fn remove_at(values: &mut Value, path: &[String]) {
     }
 }
 
-fn owned_spot(subject: &Subject<'_>, owned: &Owned) -> Spot {
-    if owned.file == subject.release.overrides {
-        Spot { file: owned.file.clone(), document: subject.document.clone(), key: format!("spec.values.{}", dotted(&owned.path)) }
-    } else {
-        Spot { file: owned.file.clone(), document: None, key: dotted(&owned.path) }
-    }
+fn source_place<'r>(release: &'r Release, file: &str) -> &'r Place {
+    release.sources.iter().rev().map(|source| &source.place).find(|place| place.file == file).unwrap_or(&release.overrides)
 }
 
 fn id_value(field: &str, posture: &Posture) -> Option<i64> {
@@ -803,7 +808,7 @@ fn missing_id(ids: &BTreeMap<Slot, Ids>, slots: &BTreeSet<Slot>) -> String {
     "the containers it reaches have different ids".into()
 }
 
-fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, api: Option<&[String]>, seccomp_default: bool, tried: bool) -> Plan {
+fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, seccomp_default: bool, tried: bool) -> Plan {
     let mut plan = Plan::default();
     for workload in &rendered.workloads {
         let key = workload.key();
@@ -843,7 +848,7 @@ fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, api: Option<&[String]
         }
         if workload.automount(&rendered.accounts) {
             let slot = (key.clone(), None);
-            match token_verdict(workload, &seen, api) {
+            match token_verdict(workload, &seen) {
                 Ok(()) => {
                     plan.safe.entry(Check::ServiceAccountToken).or_default().insert(slot);
                 }
@@ -904,7 +909,7 @@ fn verdict(check: Check, who: &str, posture: &Posture, evidence: Option<&Contain
                 return Err(Refusal::because(format!("{who} adds SYS_ADMIN")));
             }
             let found = complete(who, evidence)?;
-            if let Some(tool) = setuid_tool(found) {
+            if let Some(tool) = setuid_tool(&found.execs) {
                 return Err(Refusal::because(format!("{who} runs {tool}, which needs to gain privileges")));
             }
             let non_root = posture.run_as_user.is_some_and(|user| user > 0) || posture.run_as_non_root == Some(true);
@@ -952,18 +957,17 @@ fn verdict(check: Check, who: &str, posture: &Posture, evidence: Option<&Contain
     }
 }
 
-fn token_verdict(workload: &Workload, containers: &[(String, Option<&ContainerEvidence>)], api: Option<&[String]>) -> Result<(), Refusal> {
+fn token_verdict(workload: &Workload, containers: &[(String, Option<&ContainerEvidence>)]) -> Result<(), Refusal> {
     let key = workload.key();
-    let Some(addresses) = api else {
-        return Err(Refusal::because("the Kubernetes API addresses could not be read".into()));
-    };
     for (name, evidence) in containers {
         let found = complete(&format!("{name} in {key}"), *evidence)?;
         if found.token {
             return Err(Refusal::because(format!("{name} in {key} reads its service account token")));
         }
-        if reaches_api(&found.egress, addresses) {
-            return Err(Refusal::because(format!("{name} in {key} talks to the Kubernetes API")));
+        match found.calls_api {
+            Some(false) => {}
+            Some(true) => return Err(Refusal::because(format!("{name} in {key} talks to the Kubernetes API"))),
+            None => return Err(Refusal::because("the Kubernetes API addresses could not be read".into())),
         }
     }
     Ok(())
@@ -1066,14 +1070,6 @@ fn leaf_container(leaf: &str) -> Option<&str> {
 
 fn inert(posture: &Posture) -> bool {
     posture.run_as_user.is_some_and(|user| user > 0) && posture.allow_privilege_escalation == Some(false) && !posture.privileged
-}
-
-fn setuid_tool(evidence: &ContainerEvidence) -> Option<&str> {
-    evidence.execs.iter().find_map(|exec| {
-        let program = exec.split_whitespace().next()?;
-        let name = program.rsplit('/').next()?;
-        SETUID_TOOLS.contains(&name).then_some(name)
-    })
 }
 
 fn on_volume(path: &str, mounts: &[String]) -> bool {
@@ -1324,22 +1320,6 @@ async fn probe(renderer: &mut Renderer<'_>, values: &Value, baseline: &Rendered,
     }
 }
 
-async fn persistence_probe(renderer: &mut Renderer<'_>, values: &Value, baseline: &Rendered, defaults: &Value) -> bool {
-    if !defaults.get(PERSISTENCE).is_some_and(Value::is_object) {
-        return false;
-    }
-    let path = [PERSISTENCE.to_string(), PROBE_VOLUME.to_string(), "type".to_string()];
-    let mut probed = values.clone();
-    set_at(&mut probed, &path, json!(EMPTY_DIR));
-    let Some(Ok(rendered)) = renderer.probe(&probed).await else {
-        return false;
-    };
-    let mount = format!("/{PROBE_VOLUME}");
-    rendered.workloads.iter().any(|workload| {
-        baseline.workload(&workload.key()).is_some() && workload.containers().iter().any(|container| posture::posture(&workload.pod, container.spec).mounts.contains(&mount))
-    })
-}
-
 fn check_value(check: Check, posture: &Posture) -> String {
     match check {
         Check::Seccomp => format!("{:?}", posture.seccomp),
@@ -1519,36 +1499,43 @@ fn effect(baseline: &Rendered, probed: &Rendered) -> Effect {
     effect
 }
 
-fn spot(subject: &Subject<'_>, path: &[String]) -> Spot {
-    let release = subject.release;
-    let file = (1..=path.len()).rev().find_map(|depth| release.defining(&pointer(&path[..depth]))).unwrap_or(&release.fallback).to_string();
-    if file == release.overrides {
-        Spot { file, document: subject.document.clone(), key: format!("spec.values.{}", dotted(path)) }
-    } else {
-        Spot { file, document: None, key: dotted(path) }
+fn place<'r>(deployed: &'r Deployed, path: &[String]) -> Result<&'r Place, String> {
+    let release = &deployed.release;
+    let wanted = (1..=path.len()).rev().find_map(|depth| release.defining(&pointer(&path[..depth]))).unwrap_or_else(|| release.fallback());
+    let readers = deployed.readers_of(wanted);
+    if readers.is_empty() {
+        return Ok(wanted);
     }
+    let after = release.sources.iter().rposition(|source| &source.place == wanted).map_or(release.sources.len(), |index| index + 1);
+    let later = release.sources[after..].iter().rev().map(|source| &source.place).find(|place| deployed.readers_of(place).is_empty());
+    let own = release.own.as_ref().filter(|place| deployed.readers_of(place).is_empty());
+    later.or(own).ok_or_else(|| format!("{} can only be set in {}, which {}, too", dotted(path), wanted.file, read_by(&readers)))
 }
 
-fn document_node<'n>(documents: &'n [Node], release: &Release, overrides: bool) -> Option<&'n Node> {
-    if !overrides {
-        return documents.first();
-    }
-    documents.iter().find(|document| {
-        document.get("kind").and_then(Node::text) == Some("HelmRelease") && document.get("metadata").and_then(|metadata| metadata.get("name")).and_then(Node::text) == Some(release.owner.name.as_str())
-    })
+fn spot(subject: &Subject<'_>, path: &[String]) -> Result<Spot, String> {
+    place(subject.deployed, path).map(|place| Spot::at(place, subject.files, path))
 }
 
-fn shared(files: &Files, release: &Release, spot: &Spot) -> bool {
-    let Some(documents) = files.get(&spot.file).and_then(|text| parse_documents(text).ok()) else {
+fn named(document: &Node, object: &str) -> bool {
+    let text = |key: &str| document.at(key).and_then(Node::text).unwrap_or_default();
+    format!("{}/{}", text("kind"), text("metadata.name")) == object
+}
+
+fn shared(files: &Files, place: &Place, key: &str) -> bool {
+    let Some(documents) = files.get(&place.file).and_then(|text| parse_documents(text).ok()) else {
         return false;
     };
-    document_node(&documents, release, spot.file == release.overrides).is_some_and(|node| node.shared_along(&spot.key))
+    let document = match &place.object {
+        Some(object) => documents.iter().find(|document| named(document, object)),
+        None => documents.first(),
+    };
+    document.is_some_and(|document| document.shared_along(key))
 }
 
-fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], persistence: Option<Spot>, baseline: &Rendered, ids: &BTreeMap<Slot, Ids>) -> Vec<AllowedKey> {
+fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], baseline: &Rendered, ids: &BTreeMap<Slot, Ids>) -> Vec<AllowedKey> {
     let touches = |effect: &Effect| subject.scope.is_none_or(|scope| effect.workloads.contains(scope));
     let mut scoped = Vec::new();
-    for probed in probes {
+    for probed in probes.iter().filter(|probed| probed.spot.is_ok()) {
         let Some(effect) = probed.effect.as_ref().filter(|effect| touches(effect) || effect.policies) else {
             continue;
         };
@@ -1571,6 +1558,9 @@ fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], persistence: Option<Sp
     };
     let mut allowed = BTreeSet::new();
     for (probed, effect, scope) in &scoped {
+        let Ok(spot) = &probed.spot else {
+            continue;
+        };
         let wanted = match scope {
             KeyScope::CommonSecurityContext => vec![KeyScope::PodSecurityContext, KeyScope::ContainerSecurityContext],
             other => vec![*other],
@@ -1580,11 +1570,8 @@ fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], persistence: Option<Sp
         if !replaced {
             let contexts = matches!(scope, KeyScope::PodSecurityContext | KeyScope::ContainerSecurityContext | KeyScope::CommonSecurityContext);
             let run_as_id = common_id(ids, &effect.contexts).filter(|_| contexts && (!effect.pod || effect.contexts.iter().all(pod_user)));
-            allowed.insert(AllowedKey { file: probed.spot.file.clone(), document: probed.spot.document.clone(), key: probed.spot.key.clone(), scope: *scope, run_as_id });
+            allowed.insert(AllowedKey { file: spot.file.clone(), document: spot.document.clone(), key: spot.key.clone(), scope: *scope, run_as_id });
         }
-    }
-    if let Some(spot) = persistence {
-        allowed.insert(AllowedKey { file: spot.file, document: spot.document, key: spot.key, scope: KeyScope::Persistence, run_as_id: None });
     }
     allowed.into_iter().collect()
 }
@@ -1595,17 +1582,12 @@ struct Context<'a> {
     probes: &'a [Probed],
     baseline: &'a Rendered,
     merged: &'a Value,
-    persistence: bool,
     corrected: &'a BTreeMap<(String, String), String>,
 }
 
 impl Context<'_> {
     fn in_scope(&self, slot: &Slot) -> bool {
         self.subject.scope.is_none_or(|scope| scope == slot.0)
-    }
-
-    fn tmp_by_values(&self) -> bool {
-        self.persistence && self.merged.pointer(&pointer(&[PERSISTENCE, TMP_VOLUME])).is_none()
     }
 
     fn usable(&self, probed: &Probed, check: Check, uncovered: &BTreeSet<Slot>) -> Option<BTreeSet<Slot>> {
@@ -1622,60 +1604,71 @@ impl Context<'_> {
             return None;
         }
         let needs_tmp = changed.iter().any(|slot| self.plan.tmp.contains(slot) && !effect.tmp_mounts.contains(slot));
-        if check == Check::ReadOnlyRoot && needs_tmp && !self.tmp_by_values() {
+        if check == Check::ReadOnlyRoot && needs_tmp {
             return None;
         }
         changed.iter().any(|slot| uncovered.contains(slot)).then_some(changed)
     }
 
-    fn steps(&self, check: Check, targets: &BTreeSet<Slot>) -> (Vec<Bundle>, BTreeSet<Slot>) {
+    fn steps(&self, check: Check, targets: &BTreeSet<Slot>) -> (Vec<Bundle>, BTreeSet<Slot>, BTreeMap<Slot, Vec<String>>) {
         let mut uncovered: BTreeSet<Slot> = targets.iter().filter(|slot| self.in_scope(slot)).cloned().collect();
         let mut steps = Vec::new();
+        let mut blocked: BTreeMap<Slot, Vec<String>> = BTreeMap::new();
         loop {
-            let best = self.probes.iter().filter_map(|probed| self.usable(probed, check, &uncovered).map(|changed| (probed, changed))).min_by_key(|(probed, changed)| {
+            let mut usable: Vec<(&Probed, BTreeSet<Slot>)> = self.probes.iter().filter_map(|probed| self.usable(probed, check, &uncovered).map(|changed| (probed, changed))).collect();
+            usable.sort_by_key(|(probed, changed)| {
                 let pod_level = probed.effect.as_ref().is_some_and(|effect| effect.pod && !effect.container);
                 let covered = changed.intersection(&uncovered).count();
                 (check.pod_capable() && !pod_level, probed.shared, probed.candidate.origin, Reverse(covered), probed.candidate.path.len(), probed.candidate.path.clone())
             });
-            let Some((probed, changed)) = best else {
+            let mut chosen = None;
+            for (probed, changed) in usable {
+                let mut step = Bundle::default();
+                match self.key_changes(&mut step, probed, check, &changed) {
+                    Ok(()) => {
+                        chosen = Some((step, changed));
+                        break;
+                    }
+                    Err(reason) => {
+                        for slot in &changed {
+                            let reasons = blocked.entry(slot.clone()).or_default();
+                            if !reasons.contains(&reason) {
+                                reasons.push(reason.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((mut step, changed)) = chosen else {
                 break;
             };
-            let mut step = Bundle::default();
-            self.key_changes(&mut step, probed, check, &changed);
             for slot in &changed {
                 uncovered.remove(slot);
                 step.fixed.push(Fixed { workload: slot.0.clone(), container: slot.1.clone(), check });
             }
             steps.push(step);
         }
-        (steps, uncovered)
+        blocked.retain(|slot, _| uncovered.contains(slot));
+        (steps, uncovered, blocked)
     }
 
     fn change(&self, spot: Spot, value: String, check: Check) -> ValueChange {
         ValueChange { file: spot.file, document: spot.document, key: spot.key, value, reason: format!("{} in the values audit", check.title()) }
     }
 
-    fn key_changes(&self, step: &mut Bundle, probed: &Probed, check: Check, changed: &BTreeSet<Slot>) {
+    fn key_changes(&self, step: &mut Bundle, probed: &Probed, check: Check, changed: &BTreeSet<Slot>) -> Result<(), String> {
         let path = &probed.candidate.path;
-        let at = |leaf: &[&str]| -> Spot {
+        let at = |leaf: &[&str]| -> Result<Spot, String> {
             let full: Vec<String> = path.iter().cloned().chain(leaf.iter().map(|part| part.to_string())).collect();
             spot(self.subject, &full)
         };
         match check {
-            Check::Seccomp => step.push(self.change(at(&["seccompProfile", "type"]), RUNTIME_DEFAULT.into(), check)),
-            Check::RunAsNonRoot => step.push(self.change(at(&["runAsNonRoot"]), "true".into(), check)),
-            Check::PrivilegeEscalation => step.push(self.change(at(&["allowPrivilegeEscalation"]), "false".into(), check)),
-            Check::ReadOnlyRoot => {
-                step.push(self.change(at(&["readOnlyRootFilesystem"]), "true".into(), check));
-                let tmp_mounts = probed.effect.as_ref().map(|effect| &effect.tmp_mounts);
-                let needs_tmp = changed.iter().any(|slot| self.plan.tmp.contains(slot) && !tmp_mounts.is_some_and(|mounts| mounts.contains(slot)));
-                if needs_tmp {
-                    let tmp = spot(self.subject, &[PERSISTENCE.to_string(), TMP_VOLUME.to_string(), "type".to_string()]);
-                    step.push(self.change(tmp, EMPTY_DIR.into(), check));
-                }
-            }
+            Check::Seccomp => step.push(self.change(at(&["seccompProfile", "type"])?, RUNTIME_DEFAULT.into(), check)),
+            Check::RunAsNonRoot => step.push(self.change(at(&["runAsNonRoot"])?, "true".into(), check)),
+            Check::PrivilegeEscalation => step.push(self.change(at(&["allowPrivilegeEscalation"])?, "false".into(), check)),
+            Check::ReadOnlyRoot => step.push(self.change(at(&["readOnlyRootFilesystem"])?, "true".into(), check)),
             Check::Capabilities => {
-                step.push(self.change(at(&["capabilities", "drop"]), "[ALL]".into(), check));
+                step.push(self.change(at(&["capabilities", "drop"])?, "[ALL]".into(), check));
                 let needed: BTreeSet<String> = changed.iter().filter_map(|slot| self.plan.add_back.get(slot)).flatten().cloned().collect();
                 if !needed.is_empty() {
                     let existing: Vec<String> = self
@@ -1689,13 +1682,14 @@ impl Context<'_> {
                         .collect();
                     let mut all = existing.clone();
                     all.extend(needed.into_iter().filter(|capability| !existing.contains(capability)));
-                    step.push(self.change(at(&["capabilities", "add"]), format!("[{}]", all.join(", ")), check));
+                    step.push(self.change(at(&["capabilities", "add"])?, format!("[{}]", all.join(", ")), check));
                 }
             }
-            Check::AddedCapabilities => step.push(self.change(at(&["capabilities", "add"]), "[]".into(), check)),
-            Check::ServiceAccountToken => step.push(self.change(spot(self.subject, path), "false".into(), check)),
+            Check::AddedCapabilities => step.push(self.change(at(&["capabilities", "add"])?, "[]".into(), check)),
+            Check::ServiceAccountToken => step.push(self.change(spot(self.subject, path)?, "false".into(), check)),
             _ => {}
         }
+        Ok(())
     }
 
     fn patches(&self, leftovers: Leftovers) -> (Bundle, Vec<String>) {
@@ -1709,10 +1703,13 @@ impl Context<'_> {
                     None => format!("no values key of the chart sets {} for {key}", names.join(", ")),
                 }
             };
-            if let Patching::Refused(reason) = &self.subject.patching {
-                uncovered.extend(containers.iter().map(|(container, checks)| format!("{} and {reason}", describe(container, checks))));
-                continue;
-            }
+            let place = match &self.subject.deployed.patching {
+                Patching::Allowed(place) => place,
+                Patching::Refused(reason) => {
+                    uncovered.extend(containers.iter().map(|(container, checks)| format!("{} and {reason}", describe(container, checks))));
+                    continue;
+                }
+            };
             let Some(workload) = self.baseline.workload(&key) else {
                 continue;
             };
@@ -1720,9 +1717,9 @@ impl Context<'_> {
                 Ok(values) => {
                     for value in values {
                         bundle.changes.push(ValueChange {
-                            file: self.subject.release.overrides.clone(),
-                            document: self.subject.document.clone(),
-                            key: POST_RENDERERS.into(),
+                            file: place.file.clone(),
+                            document: place.selector(self.subject.files),
+                            key: place.root.clone(),
                             value,
                             reason: format!("{key} has no values key for these settings"),
                         });
@@ -1749,6 +1746,9 @@ impl Context<'_> {
                     }
                 }
                 Some(name) => {
+                    if Builtin::of(&workload.api_version, &workload.kind).is_none() {
+                        return Err(format!("a post-renderer patch would replace all containers of the custom resource {key}"));
+                    }
                     let found = workload.containers().into_iter().find(|found| &found.name == name).ok_or_else(|| format!("{name} is not in the rendered {key}"))?;
                     let slot = (key.clone(), Some(name.clone()));
                     let posture = posture::posture(&workload.pod, found.spec);
@@ -1814,7 +1814,7 @@ impl Context<'_> {
 
 fn patch_value(workload: &Workload, pod: Map<String, Value>) -> Option<String> {
     let mut spec = Value::Object(pod);
-    for step in posture::pod_path(&workload.kind).iter().rev() {
+    for step in workload.path.iter().rev() {
         let mut wrapper = Map::new();
         wrapper.insert((*step).to_string(), spec);
         spec = Value::Object(wrapper);
@@ -1864,11 +1864,11 @@ async fn verify(renderer: &Renderer<'_>, context: &Context<'_>, bundle: &Bundle)
             Err(error) => return Err(vec![format!("{} cannot be written in {}: {error:#}", change.key, change.file)]),
         }
     }
-    let Some(loaded) = (subject.reload)(&files) else {
-        return Err(vec!["the changed HelmRelease values could not be read".into()]);
+    let Some(changed) = subject.deployed.read(&files) else {
+        return Err(vec!["the changed values could not be read".into()]);
     };
-    let added: Vec<Value> = bundle.changes.iter().filter(|change| change.key == POST_RENDERERS).filter_map(|change| serde_saphyr::from_str::<Value>(&change.value).ok()).collect();
-    let after = match renderer.rendered(&loaded.values, &added).await {
+    let added: Vec<Value> = bundle.changes.iter().filter(|change| is_patch(change)).filter_map(|change| serde_saphyr::from_str::<Value>(&change.value).ok()).collect();
+    let after = match renderer.rendered(&changed.merged(), &added).await {
         Ok(after) => after,
         Err(error) => return Err(vec![format!("the chart could not be rendered with the proposed values: {error:#}")]),
     };
@@ -1940,9 +1940,8 @@ pub fn rewrite_patch(value: &str, edit: impl FnOnce(&mut Map<String, Value>) -> 
     let renderer: Value = serde_saphyr::from_str(value).ok()?;
     let patch = renderer.pointer("/kustomize/patches/0")?;
     let target = patch.get("target")?;
-    let kind = target.get("kind")?.as_str()?;
     let mut body: Value = serde_json::from_str(patch.get("patch")?.as_str()?).ok()?;
-    let pod = posture::pod_path(kind).iter().try_fold(&mut body, |node, step| node.get_mut(*step))?.as_object_mut()?;
+    let pod = workload::pod_path(&body)?.iter().try_fold(&mut body, |node, step| node.get_mut(*step))?.as_object_mut()?;
     if !edit(pod) {
         return None;
     }
@@ -1952,13 +1951,17 @@ pub fn rewrite_patch(value: &str, edit: impl FnOnce(&mut Map<String, Value>) -> 
     (value.chars().count() <= PATCH_LIMIT && !text.contains('\'')).then_some(value)
 }
 
+pub fn is_patch(change: &ValueChange) -> bool {
+    describe_patch(&change.value).is_some()
+}
+
 pub fn describe_patch(value: &str) -> Option<(String, String, Vec<String>)> {
     let renderer: Value = serde_saphyr::from_str(value).ok()?;
     let patch = renderer.pointer("/kustomize/patches/0")?;
     let kind = patch.pointer("/target/kind")?.as_str()?.to_string();
     let name = patch.pointer("/target/name")?.as_str()?.to_string();
     let body: Value = serde_json::from_str(patch.get("patch")?.as_str()?).ok()?;
-    let pod = posture::pod_path(&kind).iter().try_fold(&body, |node, step| node.get(step))?;
+    let pod = workload::pod_path(&body)?.iter().try_fold(&body, |node, step| node.get(step))?;
     let mut settings = Vec::new();
     if pod.get("automountServiceAccountToken").and_then(Value::as_bool) == Some(false) {
         settings.push("automountServiceAccountToken to false".to_string());
@@ -2004,15 +2007,15 @@ fn flatten_leaves(prefix: &str, value: Option<&Value>, leaves: &mut BTreeMap<Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::RemediationOption;
-    use crate::modules::analysts::prompt;
+    use crate::api::{ObjectRef, RemediationOption};
+    use crate::modules::analysts::prompt::tests as prompt;
     use crate::modules::forges::{Merged, MergedFile};
-    use crate::modules::platforms::flux::flux_release;
+    use crate::modules::platforms::flux;
 
     type Template = dyn Fn(&Value) -> Result<Vec<Value>> + Send + Sync;
 
     const RELEASE_FILE: &str = "apps/example/helmrelease.yaml";
-    const KEDA: [(&str, &str); 3] = [("operator", "keda-operator"), ("metricServer", "keda-operator-metrics-apiserver"), ("webhooks", "keda-admission-webhooks")];
+    const SCALER: [(&str, &str); 3] = [("operator", "scaler-operator"), ("metricServer", "scaler-operator-metrics-apiserver"), ("webhooks", "scaler-admission-webhooks")];
 
     struct Fake {
         defaults: Value,
@@ -2095,7 +2098,8 @@ mod tests {
     }
 
     fn profile() -> ContainerEvidence {
-        ContainerEvidence { complete: true, syscalls: ["read", "write", "openat", "epoll_wait"].into_iter().map(String::from).collect(), ..ContainerEvidence::default() }
+        let syscalls = ["read", "write", "openat", "epoll_wait"].into_iter().map(String::from).collect();
+        ContainerEvidence { complete: true, syscalls, calls_api: Some(false), ..ContainerEvidence::default() }
     }
 
     fn evidence(entries: Vec<(&str, &str, ContainerEvidence)>) -> RuntimeEvidence {
@@ -2160,19 +2164,16 @@ mod tests {
     }
 
     async fn set_up(chart: &Fake, files: &Files, name: &str, setup: Setup<'_>) -> Audit {
-        let live = live(name);
-        let release = flux_release(files, None, &live).expect("the release resolves").release;
-        let reload = |files: &Files| flux_release(files, None, &live).map(|found| Loaded { values: found.release.merged(), renderers: Vec::new() });
-        let addresses = vec!["api-address".to_string()];
+        let mut deployed = flux::deployed(files, None, live(name)).expect("the release resolves");
+        deployed.patching = setup.patching.clone();
+        examine(chart, files, &deployed, setup).await
+    }
+
+    async fn examine(chart: &Fake, files: &Files, deployed: &Deployed, setup: Setup<'_>) -> Audit {
         let subject = Subject {
             files,
-            release: &release,
-            document: None,
-            reload: &reload,
-            live_renderers: Some(&[]),
-            patching: setup.patching,
+            deployed,
             evidence: setup.evidence,
-            api_addresses: Some(&addresses),
             scope: None,
             seccomp_default: setup.seccomp_default,
             trial: true,
@@ -2198,7 +2199,7 @@ mod tests {
         ValueChange { file: RELEASE_FILE.into(), document: None, key: key.into(), value: value.into(), reason: "analyst".into() }
     }
 
-    fn keda() -> Fake {
+    fn scaler() -> Fake {
         let hardened = json!({"capabilities": {"drop": ["ALL"]}, "allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "seccompProfile": {"type": "RuntimeDefault"}});
         let defaults = json!({
             "securityContext": {"operator": hardened, "metricServer": hardened, "webhooks": hardened},
@@ -2206,13 +2207,13 @@ mod tests {
             "serviceAccount": {"automountServiceAccountToken": true},
         });
         let template = |values: &Value| -> Result<Vec<Value>> {
-            Ok(KEDA
+            Ok(SCALER
                 .iter()
                 .map(|(component, name)| {
                     let pod = json!({
                         "automountServiceAccountToken": values["serviceAccount"]["automountServiceAccountToken"],
                         "securityContext": picked(values, "podSecurityContext", component),
-                        "containers": [{"name": name, "image": "keda", "securityContext": picked(values, "securityContext", component), "resources": resources()}],
+                        "containers": [{"name": name, "image": "scaler", "securityContext": picked(values, "securityContext", component), "resources": resources()}],
                     });
                     workload("Deployment", name, pod)
                 })
@@ -2221,11 +2222,11 @@ mod tests {
         Fake { defaults, template: Box::new(template) }
     }
 
-    fn loki() -> Fake {
+    fn logstore() -> Fake {
         let pod = |id: u32| json!({"runAsUser": id, "runAsGroup": id, "runAsNonRoot": true, "fsGroup": id});
         let container = json!({"readOnlyRootFilesystem": true, "capabilities": {"drop": ["ALL"]}, "allowPrivilegeEscalation": false});
         let defaults = json!({
-            "loki": {"podSecurityContext": pod(10001), "containerSecurityContext": container},
+            "logstore": {"podSecurityContext": pod(10001), "containerSecurityContext": container},
             "gateway": {"podSecurityContext": pod(101), "containerSecurityContext": container},
             "serviceAccount": {"automountServiceAccountToken": true},
         });
@@ -2234,19 +2235,19 @@ mod tests {
                 json!({
                     "automountServiceAccountToken": values["serviceAccount"]["automountServiceAccountToken"],
                     "securityContext": values[component]["podSecurityContext"],
-                    "containers": [{"name": name, "image": "loki", "securityContext": values[component]["containerSecurityContext"], "resources": resources()}],
+                    "containers": [{"name": name, "image": "logstore", "securityContext": values[component]["containerSecurityContext"], "resources": resources()}],
                 })
             };
             Ok(vec![
-                workload("Deployment", "loki-read", spec("loki", "loki")),
-                workload("StatefulSet", "loki-backend", spec("loki", "loki")),
-                workload("Deployment", "loki-gateway", spec("gateway", "nginx")),
+                workload("Deployment", "logstore-read", spec("logstore", "logstore")),
+                workload("StatefulSet", "logstore-backend", spec("logstore", "logstore")),
+                workload("Deployment", "logstore-gateway", spec("gateway", "nginx")),
             ])
         };
         Fake { defaults, template: Box::new(template) }
     }
 
-    fn promtail() -> Fake {
+    fn collector() -> Fake {
         let defaults = json!({
             "podSecurityContext": {"runAsUser": 0, "runAsGroup": 0},
             "containerSecurityContext": {"readOnlyRootFilesystem": true, "capabilities": {"drop": ["ALL"]}, "allowPrivilegeEscalation": false},
@@ -2254,17 +2255,16 @@ mod tests {
         let template = |values: &Value| -> Result<Vec<Value>> {
             let pod = json!({
                 "securityContext": values["podSecurityContext"],
-                "containers": [{"name": "promtail", "image": "promtail", "securityContext": values["containerSecurityContext"], "resources": resources()}],
+                "containers": [{"name": "collector", "image": "collector", "securityContext": values["containerSecurityContext"], "resources": resources()}],
             });
-            Ok(vec![workload("DaemonSet", "promtail", pod)])
+            Ok(vec![workload("DaemonSet", "collector", pod)])
         };
         Fake { defaults, template: Box::new(template) }
     }
 
-    fn app_template() -> Fake {
-        let defaults = json!({"defaultPodOptions": {"securityContext": {}}, "controllers": {}, "persistence": {}});
+    fn common_chart() -> Fake {
+        let defaults = json!({"defaultPodOptions": {"securityContext": {}}, "controllers": {}});
         let template = |values: &Value| -> Result<Vec<Value>> {
-            let volumes: Vec<&String> = values["persistence"].as_object().into_iter().flatten().filter(|(_, volume)| volume["type"] == "emptyDir").map(|(name, _)| name).collect();
             let mut documents = Vec::new();
             for (controller, spec) in values["controllers"].as_object().into_iter().flatten() {
                 let mut context = values["defaultPodOptions"]["securityContext"].clone();
@@ -2280,12 +2280,10 @@ mod tests {
                     .flatten()
                     .map(|(name, container)| {
                         let image = format!("{}:{}", container["image"]["repository"].as_str().unwrap_or_default(), container["image"]["tag"].as_str().unwrap_or_default());
-                        let mounts: Vec<Value> = volumes.iter().map(|volume| json!({"name": volume, "mountPath": format!("/{volume}")})).collect();
-                        json!({"name": name, "image": image, "securityContext": container["securityContext"], "volumeMounts": mounts, "resources": resources()})
+                        json!({"name": name, "image": image, "securityContext": container["securityContext"], "resources": resources()})
                     })
                     .collect();
-                let sources: Vec<Value> = volumes.iter().map(|volume| json!({"name": volume, "emptyDir": {}})).collect();
-                documents.push(workload("Deployment", &format!("tqm-{controller}"), json!({"securityContext": context, "containers": containers, "volumes": sources})));
+                documents.push(workload("Deployment", &format!("janitor-{controller}"), json!({"securityContext": context, "containers": containers})));
             }
             Ok(documents)
         };
@@ -2332,7 +2330,7 @@ mod tests {
         Fake { defaults, template: Box::new(template) }
     }
 
-    fn cert_manager() -> Fake {
+    fn issuer() -> Fake {
         let pod = json!({"runAsNonRoot": true, "seccompProfile": {"type": RUNTIME_DEFAULT}});
         let container = json!({"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": true});
         let mut defaults = json!({"securityContext": pod, "containerSecurityContext": container});
@@ -2351,16 +2349,16 @@ mod tests {
         charted(
             defaults,
             vec![
-                part("Deployment", "cert-manager", "", "cert-manager-controller", "quay.io/jetstack/cert-manager-controller:v1.21.3"),
-                part("Deployment", "cert-manager-webhook", "webhook", "cert-manager-webhook", "quay.io/jetstack/cert-manager-webhook:v1.21.3"),
-                part("Deployment", "cert-manager-cainjector", "cainjector", "cert-manager-cainjector", "quay.io/jetstack/cert-manager-cainjector:v1.21.3"),
-                part("Job", "cert-manager-startupapicheck", "startupapicheck", "cert-manager-startupapicheck", "quay.io/jetstack/cert-manager-startupapicheck:v1.21.3"),
+                part("Deployment", "issuer", "", "issuer-controller", "quay.io/example/issuer-controller:v1.21.3"),
+                part("Deployment", "issuer-webhook", "webhook", "issuer-webhook", "quay.io/example/issuer-webhook:v1.21.3"),
+                part("Deployment", "issuer-cainjector", "cainjector", "issuer-cainjector", "quay.io/example/issuer-cainjector:v1.21.3"),
+                part("Job", "issuer-startupapicheck", "startupapicheck", "issuer-startupapicheck", "quay.io/example/issuer-startupapicheck:v1.21.3"),
             ],
         )
     }
 
-    const SNMP_IMAGE: &str = "quay.io/prometheus/snmp-exporter:v0.29.0";
-    const SNMP_HARDENING: [(&str, &str); 8] = [
+    const SENSOR_IMAGE: &str = "quay.io/prometheus/sensor:v0.29.0";
+    const SENSOR_HARDENING: [(&str, &str); 8] = [
         ("allowPrivilegeEscalation", "false"),
         ("privileged", "false"),
         ("capabilities.drop", "[ALL]"),
@@ -2372,11 +2370,11 @@ mod tests {
     ];
     const CONTAINER_ONLY: [&str; 4] = ["allowPrivilegeEscalation", "privileged", "capabilities", "readOnlyRootFilesystem"];
 
-    fn snmp_exporter() -> Fake {
+    fn sensor() -> Fake {
         let defaults = json!({"securityContext": {}, "containerSecurityContext": {"runAsNonRoot": true, "runAsUser": 1000, "readOnlyRootFilesystem": true}});
         let filled = |value: &Value| value.as_object().is_some_and(|map| !map.is_empty());
         let template = move |values: &Value| -> Result<Vec<Value>> {
-            let mut container = json!({"name": "snmp-exporter", "image": SNMP_IMAGE, "resources": resources()});
+            let mut container = json!({"name": "sensor", "image": SENSOR_IMAGE, "resources": resources()});
             if filled(&values["containerSecurityContext"]) {
                 container["securityContext"] = values["containerSecurityContext"].clone();
             }
@@ -2384,18 +2382,18 @@ mod tests {
             if filled(&values["securityContext"]) {
                 pod["securityContext"] = values["securityContext"].clone();
             }
-            let labels = json!({"app.kubernetes.io/name": "prometheus-snmp-exporter"});
-            Ok(vec![json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "snmp-exporter"}, "spec": {"selector": {"matchLabels": labels}, "template": {"metadata": {"labels": labels}, "spec": pod}}})])
+            let labels = json!({"app.kubernetes.io/name": "fleet-sensor"});
+            Ok(vec![json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "sensor"}, "spec": {"selector": {"matchLabels": labels}, "template": {"metadata": {"labels": labels}, "spec": pod}}})])
         };
         Fake { defaults, template: Box::new(template) }
     }
 
     #[tokio::test]
-    async fn container_only_fields_of_snmp_exporter_go_to_its_container_security_context() {
-        let runtime = evidence(vec![("Deployment/snmp-exporter", "snmp-exporter", profile())]);
-        let files = release_file("snmp-exporter", "    replicas: 1\n");
-        let users = Users::of(&[(SNMP_IMAGE, "65534")]);
-        let found = examined(&snmp_exporter(), &files, "snmp-exporter", &runtime, Patching::Refused("patches are off".into()), false, &users).await;
+    async fn container_only_fields_of_sensor_go_to_its_container_security_context() {
+        let runtime = evidence(vec![("Deployment/sensor", "sensor", profile())]);
+        let files = release_file("sensor", "    replicas: 1\n");
+        let users = Users::of(&[(SENSOR_IMAGE, "65534")]);
+        let found = examined(&sensor(), &files, "sensor", &runtime, Patching::Refused("patches are off".into()), false, &users).await;
         let keys = allowed(&found);
         assert!(keys.contains(&("spec.values.securityContext".to_string(), KeyScope::PodSecurityContext)), "{keys:?}");
         assert!(keys.contains(&("spec.values.containerSecurityContext".to_string(), KeyScope::ContainerSecurityContext)), "{keys:?}");
@@ -2409,29 +2407,29 @@ mod tests {
         }
         assert!(found.concerns.iter().all(|concern| !concern.contains("Kubernetes rejects")), "{:?}", found.concerns);
         let option = RemediationOption { requires_analyst: true, allowed_keys: found.allowed.clone(), ..RemediationOption::default() };
-        for (field, value) in SNMP_HARDENING {
+        for (field, value) in SENSOR_HARDENING {
             let pod = proposed(&format!("spec.values.securityContext.{field}"), value);
             let container = proposed(&format!("spec.values.containerSecurityContext.{field}"), value);
             let only = CONTAINER_ONLY.iter().any(|only| field.starts_with(only));
             if only {
                 let error = prompt::check_change(&pod, &option).expect_err(field);
-                assert!(error.to_string().contains("is not a security context or persistence setting"), "{field}: {error}");
+                assert!(error.to_string().contains("is not a security context setting"), "{field}: {error}");
             }
             if !field.starts_with("runAs") || field == "runAsNonRoot" {
                 prompt::check_change(&container, &option).unwrap_or_else(|error| panic!("{field}: {error:#}"));
             }
         }
         let mut misplaced = json!({"replicas": 1, "securityContext": {}});
-        for (field, value) in SNMP_HARDENING {
+        for (field, value) in SENSOR_HARDENING {
             let path: Vec<String> = field.split('.').map(String::from).collect();
             set_at(&mut misplaced["securityContext"], &path, serde_saphyr::from_str::<Value>(value).expect("a YAML value"));
         }
-        let manifests = snmp_exporter().render(&misplaced).await.expect("the chart renders");
+        let manifests = sensor().render(&misplaced).await.expect("the chart renders");
         assert_eq!(
             schema::problems(&manifests),
-            vec!["Deployment/snmp-exporter: /spec/template/spec/securityContext has unknown fields allowPrivilegeEscalation, capabilities, privileged, readOnlyRootFilesystem".to_string()]
+            vec!["Deployment/sensor: /spec/template/spec/securityContext has unknown fields allowPrivilegeEscalation, capabilities, privileged, readOnlyRootFilesystem".to_string()]
         );
-        let defaults = snmp_exporter().render(&json!({"replicas": 1})).await.expect("the chart renders");
+        let defaults = sensor().render(&json!({"replicas": 1})).await.expect("the chart renders");
         assert!(schema::problems(&defaults).is_empty());
         let template = |manifests: &str| posture::documents(manifests)[0].pointer("/spec/template/spec").cloned().expect("a pod template");
         let pod = template(&manifests);
@@ -2461,62 +2459,62 @@ mod tests {
 
     #[tokio::test]
     async fn per_component_security_context_maps_become_allowed_keys() {
-        let entries = KEDA.iter().map(|(_, name)| (format!("Deployment/{name}"), *name)).collect::<Vec<_>>();
+        let entries = SCALER.iter().map(|(_, name)| (format!("Deployment/{name}"), *name)).collect::<Vec<_>>();
         let runtime = evidence(entries.iter().map(|(workload, name)| (workload.as_str(), *name, ContainerEvidence { token: true, ..profile() })).collect());
-        let found = run(&keda(), &release_file("keda", "    enableServiceLinks: false\n"), "keda", &runtime, Patching::Refused("no patches in this test".into())).await;
+        let found = run(&scaler(), &release_file("scaler", "    enableServiceLinks: false\n"), "scaler", &runtime, Patching::Refused("no patches in this test".into())).await;
         assert!(found.changes.is_empty(), "{:?}", found.changes);
         let keys = allowed(&found);
-        for (component, _) in KEDA {
+        for (component, _) in SCALER {
             assert!(keys.contains(&(format!("spec.values.securityContext.{component}"), KeyScope::ContainerSecurityContext)), "{keys:?}");
             assert!(keys.contains(&(format!("spec.values.podSecurityContext.{component}"), KeyScope::PodSecurityContext)), "{keys:?}");
         }
         assert!(!keys.iter().any(|(key, _)| key == "spec.values.securityContext" || key == "spec.values.podSecurityContext"), "{keys:?}");
-        assert!(found.concerns.iter().any(|concern| concern.contains("keda-operator in Deployment/keda-operator reads its service account token")), "{:?}", found.concerns);
-        let option = analyst("keda", &found);
+        assert!(found.concerns.iter().any(|concern| concern.contains("scaler-operator in Deployment/scaler-operator reads its service account token")), "{:?}", found.concerns);
+        let option = analyst("scaler", &found);
         for key in ["spec.values.securityContext.operator.runAsGroup", "spec.values.securityContext.metricServer.runAsGroup", "spec.values.podSecurityContext.webhooks.runAsGroup"] {
             let error = prompt::check_change(&proposed(key, "1000"), &option).unwrap_err();
             assert!(error.to_string().contains("the evidence gives none for this key"), "{key}: {error}");
         }
-        let users = Users::of(&[("keda", "1000")]);
-        let found = examined(&keda(), &release_file("keda", "    enableServiceLinks: false\n"), "keda", &runtime, Patching::Refused("no patches in this test".into()), false, &users).await;
-        let option = analyst("keda", &found);
+        let users = Users::of(&[("scaler", "1000")]);
+        let found = examined(&scaler(), &release_file("scaler", "    enableServiceLinks: false\n"), "scaler", &runtime, Patching::Refused("no patches in this test".into()), false, &users).await;
+        let option = analyst("scaler", &found);
         for key in ["spec.values.securityContext.operator.runAsGroup", "spec.values.securityContext.metricServer.runAsGroup", "spec.values.podSecurityContext.webhooks.runAsGroup"] {
             prompt::check_change(&proposed(key, "1000"), &option).unwrap_or_else(|error| panic!("{key}: {error:#}"));
         }
-        assert_eq!(users.asked(), vec!["keda".to_string()]);
+        assert_eq!(users.asked(), vec!["scaler".to_string()]);
         let error = prompt::check_change(&proposed("spec.values.securityContext.webhooks.privileged", "true"), &option).unwrap_err();
         assert!(error.to_string().contains("accepts only"), "{error}");
         let error = prompt::check_change(&proposed("spec.values.securityContext.operator.runAsGroup", "0"), &option).unwrap_err();
         assert!(error.to_string().contains("accepts only"), "{error}");
-        let error = prompt::check_change(&proposed("spec.values.image.keda.tag", "latest"), &option).unwrap_err();
+        let error = prompt::check_change(&proposed("spec.values.image.scaler.tag", "latest"), &option).unwrap_err();
         assert!(error.to_string().contains("is not a security context"), "{error}");
     }
 
     fn ids_of(found: &Audit) -> Vec<(String, Option<u32>)> {
-        found.allowed.iter().filter(|allowed| allowed.scope != KeyScope::Persistence).map(|allowed| (allowed.key.clone(), allowed.run_as_id)).collect()
+        found.allowed.iter().map(|allowed| (allowed.key.clone(), allowed.run_as_id)).collect()
     }
 
     #[tokio::test]
-    async fn cert_manager_ids_come_from_its_image_user() {
+    async fn issuer_ids_come_from_its_image_user() {
         let users = Users::of(&[
-            ("quay.io/jetstack/cert-manager-controller:v1.21.3", "65532"),
-            ("quay.io/jetstack/cert-manager-webhook:v1.21.3", "65532"),
-            ("quay.io/jetstack/cert-manager-cainjector:v1.21.3", "65532"),
-            ("quay.io/jetstack/cert-manager-startupapicheck:v1.21.3", "65532"),
+            ("quay.io/example/issuer-controller:v1.21.3", "65532"),
+            ("quay.io/example/issuer-webhook:v1.21.3", "65532"),
+            ("quay.io/example/issuer-cainjector:v1.21.3", "65532"),
+            ("quay.io/example/issuer-startupapicheck:v1.21.3", "65532"),
         ]);
-        let files = release_file("cert-manager", "    installCRDs: true\n    replicaCount: 1\n");
-        let found = examined(&cert_manager(), &files, "cert-manager", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &users).await;
+        let files = release_file("issuer", "    installCRDs: true\n    replicaCount: 1\n");
+        let found = examined(&issuer(), &files, "issuer", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &users).await;
         let keys = ids_of(&found);
         for key in ["securityContext", "containerSecurityContext", "webhook.containerSecurityContext", "cainjector.containerSecurityContext", "startupapicheck.containerSecurityContext"] {
             assert!(keys.contains(&(format!("spec.values.{key}"), Some(65532))), "{key}: {keys:?}");
         }
         assert!(keys.iter().all(|(_, id)| *id == Some(65532)), "{keys:?}");
         assert!(
-            found.notes.contains(&"cert-manager-controller in Deployment/cert-manager: runAsUser and runAsGroup may only be 65532, the numeric USER of its image; set both together".to_string()),
+            found.notes.contains(&"issuer-controller in Deployment/issuer: runAsUser and runAsGroup may only be 65532, the numeric USER of its image; set both together".to_string()),
             "{:?}",
             found.notes
         );
-        let option = analyst("cert-manager", &found);
+        let option = analyst("issuer", &found);
         for key in ["spec.values.containerSecurityContext.runAsGroup", "spec.values.webhook.containerSecurityContext.runAsGroup", "spec.values.cainjector.containerSecurityContext.runAsGroup", "spec.values.startupapicheck.containerSecurityContext.runAsGroup"] {
             let error = prompt::check_change(&proposed(key, "1000"), &option).unwrap_err();
             assert_eq!(error.to_string(), format!("{key} accepts only 65532, the id the evidence gives for this key, not 1000"));
@@ -2530,7 +2528,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_rendered_run_as_user_decides_the_group_of_toolhive_operator() {
+    async fn a_rendered_run_as_user_decides_the_group_of_tools_operator() {
         let defaults = json!({"operator": {
             "podSecurityContext": {"runAsNonRoot": true},
             "containerSecurityContext": {"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": true, "runAsNonRoot": true, "runAsUser": 1000, "seccompProfile": {"type": RUNTIME_DEFAULT}},
@@ -2539,18 +2537,18 @@ mod tests {
             defaults,
             vec![Part {
                 kind: "Deployment",
-                name: "toolhive-operator",
+                name: "tools-operator",
                 pod: "operator.podSecurityContext",
-                containers: vec![("containers", "manager", "ghcr.io/stacklok/toolhive/operator:v0.80.0", "operator.containerSecurityContext")],
+                containers: vec![("containers", "manager", "ghcr.io/example/tools/operator:v0.80.0", "operator.containerSecurityContext")],
             }],
         );
-        let users = Users::of(&[("ghcr.io/stacklok/toolhive/operator:v0.80.0", "65532")]);
-        let files = release_file("toolhive-operator", "    operator:\n      replicaCount: 1\n");
-        let found = examined(&chart, &files, "toolhive-operator", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &users).await;
+        let users = Users::of(&[("ghcr.io/example/tools/operator:v0.80.0", "65532")]);
+        let files = release_file("tools-operator", "    operator:\n      replicaCount: 1\n");
+        let found = examined(&chart, &files, "tools-operator", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &users).await;
         assert_eq!(ids_of(&found), vec![("spec.values.operator.containerSecurityContext".to_string(), Some(1000)), ("spec.values.operator.podSecurityContext".to_string(), None)]);
-        assert!(found.notes.contains(&"manager in Deployment/toolhive-operator: runAsGroup may only be 1000, its runAsUser; set it next to that runAsUser".to_string()), "{:?}", found.notes);
+        assert!(found.notes.contains(&"manager in Deployment/tools-operator: runAsGroup may only be 1000, its runAsUser; set it next to that runAsUser".to_string()), "{:?}", found.notes);
         assert!(users.asked().is_empty(), "{:?}", users.asked());
-        let option = analyst("toolhive-operator", &found);
+        let option = analyst("tools-operator", &found);
         let error = prompt::check_change(&proposed("spec.values.operator.containerSecurityContext.runAsGroup", "65532"), &option).unwrap_err();
         assert_eq!(error.to_string(), "spec.values.operator.containerSecurityContext.runAsGroup accepts only 1000, the id the evidence gives for this key, not 65532");
         prompt::check_change(&proposed("spec.values.operator.containerSecurityContext.runAsGroup", "1000"), &option).expect("the group of the rendered user");
@@ -2562,12 +2560,12 @@ mod tests {
         for (pod, id) in [(json!({"runAsNonRoot": true}), None), (json!({"runAsNonRoot": true, "runAsUser": 1000}), Some(1000))] {
             let chart = charted(
                 json!({"securityContext": pod, "containerSecurityContext": container}),
-                vec![Part { kind: "Deployment", name: "snmp-exporter", pod: "securityContext", containers: vec![("containers", "snmp-exporter", "example:1", "containerSecurityContext")] }],
+                vec![Part { kind: "Deployment", name: "sensor", pod: "securityContext", containers: vec![("containers", "sensor", "example:1", "containerSecurityContext")] }],
             );
-            let files = release_file("snmp-exporter", "    replicas: 1\n");
-            let found = examined(&chart, &files, "snmp-exporter", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &Users::default()).await;
+            let files = release_file("sensor", "    replicas: 1\n");
+            let found = examined(&chart, &files, "sensor", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &Users::default()).await;
             assert_eq!(ids_of(&found), vec![("spec.values.containerSecurityContext".to_string(), Some(1000)), ("spec.values.securityContext".to_string(), id)]);
-            let option = analyst("snmp-exporter", &found);
+            let option = analyst("sensor", &found);
             assert_eq!(prompt::check_change(&proposed("spec.values.securityContext.runAsGroup", "1000"), &option).is_ok(), id.is_some());
             prompt::check_change(&proposed("spec.values.containerSecurityContext.runAsGroup", "1000"), &option).expect("the group next to its user");
         }
@@ -2575,22 +2573,22 @@ mod tests {
 
     #[tokio::test]
     async fn groups_that_match_the_image_user_stay_allowed() {
-        let litellm = charted(
+        let proxy = charted(
             json!({
                 "podSecurityContext": {"runAsNonRoot": true, "seccompProfile": {"type": RUNTIME_DEFAULT}},
                 "securityContext": {"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": true},
             }),
             vec![Part {
                 kind: "Deployment",
-                name: "litellm-operator",
+                name: "proxy-operator",
                 pod: "podSecurityContext",
-                containers: vec![("containers", "manager", "ghcr.io/home-operations/litellm-operator@sha256:64772ce7edef35bc843ea4c00140eaf37fa524b15a988a3a5320dacf77aa59be", "securityContext")],
+                containers: vec![("containers", "manager", "ghcr.io/example/proxy-operator@sha256:64772ce7edef35bc843ea4c00140eaf37fa524b15a988a3a5320dacf77aa59be", "securityContext")],
             }],
         );
-        let users = Users::of(&[("ghcr.io/home-operations/litellm-operator@sha256:64772ce7edef35bc843ea4c00140eaf37fa524b15a988a3a5320dacf77aa59be", "65532")]);
-        let found = examined(&litellm, &release_file("litellm-operator", "    webhook:\n      enabled: true\n"), "litellm-operator", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &users).await;
+        let users = Users::of(&[("ghcr.io/example/proxy-operator@sha256:64772ce7edef35bc843ea4c00140eaf37fa524b15a988a3a5320dacf77aa59be", "65532")]);
+        let found = examined(&proxy, &release_file("proxy-operator", "    webhook:\n      enabled: true\n"), "proxy-operator", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &users).await;
         assert_eq!(ids_of(&found), vec![("spec.values.podSecurityContext".to_string(), Some(65532)), ("spec.values.securityContext".to_string(), Some(65532))]);
-        let option = analyst("litellm-operator", &found);
+        let option = analyst("proxy-operator", &found);
         prompt::check_change(&proposed("spec.values.securityContext.runAsGroup", "65532"), &option).expect("the group the process already has");
 
         let hardened = json!({"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": true, "runAsNonRoot": true, "seccompProfile": {"type": RUNTIME_DEFAULT}});
@@ -2598,16 +2596,16 @@ mod tests {
             json!({"podSecurityContext": {}, "defaultPackage": {"securityContext": hardened}, "app": {"securityContext": hardened}}),
             vec![Part {
                 kind: "Deployment",
-                name: "trust-manager",
+                name: "bundles",
                 pod: "podSecurityContext",
                 containers: vec![
-                    ("initContainers", "cert-manager-package-debian", "quay.io/jetstack/trust-pkg-debian-trixie:20250419-deb13u1.1", "defaultPackage.securityContext"),
-                    ("containers", "trust-manager", "quay.io/jetstack/trust-manager:v0.26.0", "app.securityContext"),
+                    ("initContainers", "issuer-package-debian", "quay.io/example/trust-pkg-debian-trixie:20250419-deb13u1.1", "defaultPackage.securityContext"),
+                    ("containers", "bundles", "quay.io/example/bundles:v0.26.0", "app.securityContext"),
                 ],
             }],
         );
-        let users = Users::of(&[("quay.io/jetstack/trust-pkg-debian-trixie:20250419-deb13u1.1", "65532"), ("quay.io/jetstack/trust-manager:v0.26.0", "65532")]);
-        let found = examined(&trust, &release_file("trust-manager", "    replicaCount: 1\n"), "trust-manager", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &users).await;
+        let users = Users::of(&[("quay.io/example/trust-pkg-debian-trixie:20250419-deb13u1.1", "65532"), ("quay.io/example/bundles:v0.26.0", "65532")]);
+        let found = examined(&trust, &release_file("bundles", "    replicaCount: 1\n"), "bundles", &RuntimeEvidence::new(), Patching::Refused("patches are off".into()), false, &users).await;
         assert_eq!(
             ids_of(&found),
             vec![
@@ -2616,7 +2614,7 @@ mod tests {
                 ("spec.values.podSecurityContext".to_string(), Some(65532)),
             ]
         );
-        let option = analyst("trust-manager", &found);
+        let option = analyst("bundles", &found);
         prompt::check_change(&proposed("spec.values.app.securityContext.runAsGroup", "65532"), &option).expect("the group the process already has");
         assert!(prompt::check_change(&proposed("spec.values.app.securityContext.runAsGroup", "1000"), &option).is_err());
     }
@@ -2636,11 +2634,11 @@ mod tests {
         assert_eq!(found.notes, vec!["app in Deployment/single: no runAsUser, runAsGroup or fsGroup is proposed because its image config could not be read: example:1 is not in this test registry".to_string()]);
     }
 
-    const CERT_MANAGER_VALUES: &str = "    installCRDs: true\n    webhook:\n      containerSecurityContext:\n        runAsGroup: 1000\n    cainjector:\n      containerSecurityContext:\n        runAsGroup: 1000\n    containerSecurityContext:\n      runAsGroup: 1000\n    startupapicheck:\n      containerSecurityContext:\n        runAsGroup: 1000\n";
-    const CERT_MANAGER_KEYS: [&str; 4] = ["webhook.containerSecurityContext.runAsGroup", "cainjector.containerSecurityContext.runAsGroup", "containerSecurityContext.runAsGroup", "startupapicheck.containerSecurityContext.runAsGroup"];
+    const ISSUER_VALUES: &str = "    installCRDs: true\n    webhook:\n      containerSecurityContext:\n        runAsGroup: 1000\n    cainjector:\n      containerSecurityContext:\n        runAsGroup: 1000\n    containerSecurityContext:\n      runAsGroup: 1000\n    startupapicheck:\n      containerSecurityContext:\n        runAsGroup: 1000\n";
+    const ISSUER_KEYS: [&str; 4] = ["webhook.containerSecurityContext.runAsGroup", "cainjector.containerSecurityContext.runAsGroup", "containerSecurityContext.runAsGroup", "startupapicheck.containerSecurityContext.runAsGroup"];
 
-    fn cert_manager_users(user: &str) -> Users {
-        let images: Vec<String> = ["controller", "webhook", "cainjector", "startupapicheck"].iter().map(|part| format!("quay.io/jetstack/cert-manager-{part}:v1.21.3")).collect();
+    fn issuer_users(user: &str) -> Users {
+        let images: Vec<String> = ["controller", "webhook", "cainjector", "startupapicheck"].iter().map(|part| format!("quay.io/example/issuer-{part}:v1.21.3")).collect();
         Users::of(&images.iter().map(|image| (image.as_str(), user)).collect::<Vec<_>>())
     }
 
@@ -2654,10 +2652,10 @@ mod tests {
 
     #[tokio::test]
     async fn own_run_as_groups_are_corrected_to_the_id_of_the_image_user() {
-        let files = release_file("cert-manager", CERT_MANAGER_VALUES);
-        let owned = owned_by(5077, &CERT_MANAGER_KEYS, json!(1000));
-        let found = corrected(&cert_manager(), &files, "cert-manager", &cert_manager_users("65532"), &owned).await;
-        let expected: Vec<Correction> = CERT_MANAGER_KEYS
+        let files = release_file("issuer", ISSUER_VALUES);
+        let owned = owned_by(5077, &ISSUER_KEYS, json!(1000));
+        let found = corrected(&issuer(), &files, "issuer", &issuer_users("65532"), &owned).await;
+        let expected: Vec<Correction> = ISSUER_KEYS
             .iter()
             .map(|key| Correction { pull: 5077, file: RELEASE_FILE.into(), key: format!("spec.values.{key}"), from: "1000".into(), to: 65532 })
             .collect();
@@ -2667,16 +2665,16 @@ mod tests {
         }
         assert!(found.concerns.is_empty(), "{:?}", found.concerns);
         let labels: BTreeSet<(String, String, String)> = found.changes.iter().map(|change| (change.key.clone(), change.value.clone(), change.reason.clone())).collect();
-        let wanted: BTreeSet<(String, String, String)> = CERT_MANAGER_KEYS.iter().map(|key| (format!("spec.values.{key}"), "65532".to_string(), "correction of PR #5077".to_string())).collect();
+        let wanted: BTreeSet<(String, String, String)> = ISSUER_KEYS.iter().map(|key| (format!("spec.values.{key}"), "65532".to_string(), "correction of PR #5077".to_string())).collect();
         assert_eq!(labels, wanted);
-        let option = super::super::audit_options("cert-manager", &found).into_iter().find(|option| !option.requires_analyst).expect("a deterministic option");
+        let option = super::super::audit_options("issuer", &found).into_iter().find(|option| !option.requires_analyst).expect("a deterministic option");
         assert_eq!(option.id, "harden:corrected-ids");
         assert!(option.notes.contains(&"Sets webhook.containerSecurityContext.runAsGroup from 1000 to 65532, the id its evidence gives, as a correction of PR #5077".to_string()), "{:?}", option.notes);
-        let (title, body) = super::super::preview("cert-manager", &option).expect("the correction renders");
-        assert_eq!(title, "Correct the run-as ids of cert-manager");
-        assert!(body.starts_with("Issue:\n- PR #5077 set run-as ids for cert-manager that differ from the ids its evidence gives\n\nSolution:\n- Set `"), "{body}");
+        let (title, body) = super::super::preview("issuer", &option, &Default::default()).expect("the correction renders");
+        assert_eq!(title, "Correct the run-as ids of issuer");
+        assert!(body.starts_with("Issue:\n- PR #5077 set run-as ids for issuer that differ from the ids its evidence gives\n\nSolution:\n- Set `"), "{body}");
         assert!(body.ends_with("to `65532` as a correction of PR #5077"), "{body}");
-        for key in CERT_MANAGER_KEYS {
+        for key in ISSUER_KEYS {
             assert!(body.contains(&format!("`{key}`")), "{key}: {body}");
         }
         let mut written = files.clone();
@@ -2689,7 +2687,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_rendered_run_as_user_corrects_the_own_group_of_toolhive_operator() {
+    async fn a_rendered_run_as_user_corrects_the_own_group_of_tools_operator() {
         let defaults = json!({"operator": {
             "podSecurityContext": {"runAsNonRoot": true},
             "containerSecurityContext": {"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": true, "runAsNonRoot": true, "runAsUser": 1000, "seccompProfile": {"type": RUNTIME_DEFAULT}},
@@ -2698,20 +2696,20 @@ mod tests {
             defaults,
             vec![Part {
                 kind: "Deployment",
-                name: "toolhive-operator",
+                name: "tools-operator",
                 pod: "operator.podSecurityContext",
-                containers: vec![("containers", "manager", "ghcr.io/stacklok/toolhive/operator:v0.80.0", "operator.containerSecurityContext")],
+                containers: vec![("containers", "manager", "ghcr.io/example/tools/operator:v0.80.0", "operator.containerSecurityContext")],
             }],
         );
         let before = "    operator:\n      replicaCount: 1\n";
         let after = "    operator:\n      replicaCount: 1\n      containerSecurityContext:\n        runAsGroup: 65532\n        allowPrivilegeEscalation: false\n        capabilities:\n          drop:\n            - ALL\n        seccompProfile:\n          type: RuntimeDefault\n";
-        let files = release_file("toolhive-operator", after);
-        let release = flux_release(&files, None, &live("toolhive-operator")).expect("the release resolves").release;
-        let merged = Merged { number: 5076, merged_at: "2026-12-15T00:34:16+00:00".into(), files: vec![MergedFile { path: RELEASE_FILE.into(), before: Some(release_file("toolhive-operator", before)[RELEASE_FILE].clone()), after: Some(files[RELEASE_FILE].clone()) }] };
+        let files = release_file("tools-operator", after);
+        let release = flux::deployed(&files, None, live("tools-operator")).expect("the release resolves").release;
+        let merged = Merged { number: 5076, merged_at: "2026-12-15T00:34:16+00:00".into(), files: vec![MergedFile { path: RELEASE_FILE.into(), before: Some(release_file("tools-operator", before)[RELEASE_FILE].clone()), after: Some(files[RELEASE_FILE].clone()) }] };
         let owned = super::super::provenance::owned(&release, &[merged]);
         assert_eq!(owned.len(), 4, "{owned:?}");
-        let users = Users::of(&[("ghcr.io/stacklok/toolhive/operator:v0.80.0", "65532")]);
-        let found = corrected(&chart, &files, "toolhive-operator", &users, &owned).await;
+        let users = Users::of(&[("ghcr.io/example/tools/operator:v0.80.0", "65532")]);
+        let found = corrected(&chart, &files, "tools-operator", &users, &owned).await;
         assert_eq!(found.corrections, vec![Correction { pull: 5076, file: RELEASE_FILE.into(), key: "spec.values.operator.containerSecurityContext.runAsGroup".into(), from: "65532".into(), to: 1000 }]);
         assert_eq!(changes(&found), [("spec.values.operator.containerSecurityContext.runAsGroup".to_string(), "1000".to_string())].into());
         assert!(users.asked().is_empty(), "{:?}", users.asked());
@@ -2719,37 +2717,37 @@ mod tests {
 
     #[tokio::test]
     async fn ids_the_owner_set_or_changed_stay() {
-        let files = release_file("cert-manager", CERT_MANAGER_VALUES);
-        let users = cert_manager_users("65532");
-        let found = corrected(&cert_manager(), &files, "cert-manager", &users, &[]).await;
+        let files = release_file("issuer", ISSUER_VALUES);
+        let users = issuer_users("65532");
+        let found = corrected(&issuer(), &files, "issuer", &users, &[]).await;
         assert!(found.corrections.is_empty() && found.changes.is_empty(), "{:?}", found.changes);
         assert!(users.asked().is_empty(), "{:?}", users.asked());
-        let changed = owned_by(5077, &CERT_MANAGER_KEYS, json!(2000));
-        let found = corrected(&cert_manager(), &files, "cert-manager", &users, &changed).await;
+        let changed = owned_by(5077, &ISSUER_KEYS, json!(2000));
+        let found = corrected(&issuer(), &files, "issuer", &users, &changed).await;
         assert!(found.corrections.is_empty() && found.changes.is_empty(), "{:?}", found.changes);
         let elsewhere = owned_by(5077, &["webhook.replicaCount", "webhook.securityContext.runAsGroup"], json!(1000));
-        let found = corrected(&cert_manager(), &files, "cert-manager", &users, &elsewhere).await;
+        let found = corrected(&issuer(), &files, "issuer", &users, &elsewhere).await;
         assert!(found.corrections.is_empty() && found.changes.is_empty(), "{:?}", found.changes);
         assert!(found.notes.is_empty(), "{:?}", found.notes);
-        let right = owned_by(5077, &CERT_MANAGER_KEYS, json!(65532));
-        let files = release_file("cert-manager", &CERT_MANAGER_VALUES.replace("1000", "65532"));
-        let found = corrected(&cert_manager(), &files, "cert-manager", &users, &right).await;
+        let right = owned_by(5077, &ISSUER_KEYS, json!(65532));
+        let files = release_file("issuer", &ISSUER_VALUES.replace("1000", "65532"));
+        let found = corrected(&issuer(), &files, "issuer", &users, &right).await;
         assert!(found.corrections.is_empty() && found.changes.is_empty(), "{:?}", found.changes);
         assert!(found.notes.is_empty(), "{:?}", found.notes);
     }
 
     #[tokio::test]
     async fn no_evidence_means_no_correction() {
-        let files = release_file("cert-manager", CERT_MANAGER_VALUES);
-        let owned = owned_by(5077, &CERT_MANAGER_KEYS, json!(1000));
-        let found = corrected(&cert_manager(), &files, "cert-manager", &cert_manager_users("nonroot"), &owned).await;
+        let files = release_file("issuer", ISSUER_VALUES);
+        let owned = owned_by(5077, &ISSUER_KEYS, json!(1000));
+        let found = corrected(&issuer(), &files, "issuer", &issuer_users("nonroot"), &owned).await;
         assert!(found.corrections.is_empty() && found.changes.is_empty(), "{:?}", found.changes);
         assert!(
-            found.notes.contains(&"webhook.containerSecurityContext.runAsGroup keeps 1000, which PR #5077 set, because the evidence gives no id for cert-manager-webhook in Deployment/cert-manager-webhook: its image sets USER nonroot, which is not a numeric user and group".to_string()),
+            found.notes.contains(&"webhook.containerSecurityContext.runAsGroup keeps 1000, which PR #5077 set, because the evidence gives no id for issuer-webhook in Deployment/issuer-webhook: its image sets USER nonroot, which is not a numeric user and group".to_string()),
             "{:?}",
             found.notes
         );
-        let found = corrected(&cert_manager(), &files, "cert-manager", &Users::default(), &owned).await;
+        let found = corrected(&issuer(), &files, "issuer", &Users::default(), &owned).await;
         assert!(found.corrections.is_empty() && found.changes.is_empty(), "{:?}", found.changes);
         assert_eq!(found.notes.len(), 4, "{:?}", found.notes);
         assert!(found.notes.iter().all(|note| note.contains("its image config could not be read")), "{:?}", found.notes);
@@ -2790,46 +2788,75 @@ mod tests {
         assert_eq!(common_id(&ids, &BTreeSet::new()), None);
     }
 
+    #[test]
+    fn privilege_escalation_stays_for_a_program_that_gains_privileges() {
+        let refused = |program: &str| {
+            let found = ContainerEvidence { execs: ["/bin/sh".to_string(), program.to_string()].into(), ..profile() };
+            verdict(Check::PrivilegeEscalation, "app", &Posture::default(), Some(&found)).err().map(|refusal| (refusal.waiting, refusal.reason))
+        };
+        assert_eq!(refused("/usr/bin/sudo"), Some((false, "app runs sudo, which needs to gain privileges".to_string())));
+        assert_eq!(refused("/usr/bin/sum"), None);
+    }
+
+    #[test]
+    fn the_token_goes_only_without_any_sign_of_api_use() {
+        let pod = json!({"containers": [{"name": "app"}, {"name": "sidecar"}]});
+        let workload = Workload::from_document(&json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web"}, "spec": {"template": {"spec": pod}}})).unwrap();
+        let cases = [
+            (Some(profile()), None),
+            (None, Some((true, "no runtime profile of sidecar in Deployment/web exists yet"))),
+            (Some(ContainerEvidence { complete: false, ..profile() }), Some((true, "the runtime profile of sidecar in Deployment/web is not complete yet"))),
+            (Some(ContainerEvidence { token: true, ..profile() }), Some((false, "sidecar in Deployment/web reads its service account token"))),
+            (Some(ContainerEvidence { calls_api: Some(true), ..profile() }), Some((false, "sidecar in Deployment/web talks to the Kubernetes API"))),
+            (Some(ContainerEvidence { calls_api: None, ..profile() }), Some((false, "the Kubernetes API addresses could not be read"))),
+        ];
+        let app = profile();
+        for (sidecar, expected) in cases {
+            let refused = token_verdict(&workload, &[("app".to_string(), Some(&app)), ("sidecar".to_string(), sidecar.as_ref())]).err();
+            assert_eq!(refused.as_ref().map(|refusal| (refusal.waiting, refusal.reason.as_str())), expected);
+        }
+    }
+
     #[tokio::test]
     async fn component_and_top_level_layouts_prefer_pod_keys() {
-        let backend = ContainerEvidence { egress: vec!["api-address:443".into()], ..profile() };
-        let runtime = evidence(vec![("Deployment/loki-read", "loki", profile()), ("StatefulSet/loki-backend", "loki", backend), ("Deployment/loki-gateway", "nginx", profile())]);
-        let found = run(&loki(), &release_file("loki", "    deploymentMode: SimpleScalable\n"), "loki", &runtime, Patching::Refused("patches are off".into())).await;
-        let expected: BTreeSet<(String, String)> = ["spec.values.loki.podSecurityContext.seccompProfile.type", "spec.values.gateway.podSecurityContext.seccompProfile.type"]
+        let backend = ContainerEvidence { calls_api: Some(true), ..profile() };
+        let runtime = evidence(vec![("Deployment/logstore-read", "logstore", profile()), ("StatefulSet/logstore-backend", "logstore", backend), ("Deployment/logstore-gateway", "nginx", profile())]);
+        let found = run(&logstore(), &release_file("logstore", "    deploymentMode: SimpleScalable\n"), "logstore", &runtime, Patching::Refused("patches are off".into())).await;
+        let expected: BTreeSet<(String, String)> = ["spec.values.logstore.podSecurityContext.seccompProfile.type", "spec.values.gateway.podSecurityContext.seccompProfile.type"]
             .into_iter()
             .map(|key| (key.to_string(), RUNTIME_DEFAULT.to_string()))
             .collect();
         assert_eq!(changes(&found), expected);
         let keys = allowed(&found);
         for (key, scope) in [
-            ("spec.values.loki.containerSecurityContext", KeyScope::ContainerSecurityContext),
+            ("spec.values.logstore.containerSecurityContext", KeyScope::ContainerSecurityContext),
             ("spec.values.gateway.containerSecurityContext", KeyScope::ContainerSecurityContext),
-            ("spec.values.loki.podSecurityContext", KeyScope::PodSecurityContext),
+            ("spec.values.logstore.podSecurityContext", KeyScope::PodSecurityContext),
             ("spec.values.gateway.podSecurityContext", KeyScope::PodSecurityContext),
             ("spec.values.serviceAccount.automountServiceAccountToken", KeyScope::PodField),
         ] {
             assert!(keys.contains(&(key.to_string(), scope)), "{key}: {keys:?}");
         }
-        assert!(found.concerns.iter().any(|concern| concern.contains("loki in StatefulSet/loki-backend talks to the Kubernetes API")), "{:?}", found.concerns);
+        assert!(found.concerns.iter().any(|concern| concern.contains("logstore in StatefulSet/logstore-backend talks to the Kubernetes API")), "{:?}", found.concerns);
         assert!(
-            found.concerns.iter().any(|concern| concern.contains("no values key of the chart sets automountServiceAccountToken for Deployment/loki-read and patches are off")),
+            found.concerns.iter().any(|concern| concern.contains("no values key of the chart sets automountServiceAccountToken for Deployment/logstore-read and patches are off")),
             "{:?}",
             found.concerns
         );
-        let option = analyst("loki", &found);
-        for key in ["spec.values.loki.containerSecurityContext.seccompProfile.type", "spec.values.gateway.containerSecurityContext.seccompProfile.type"] {
+        let option = analyst("logstore", &found);
+        for key in ["spec.values.logstore.containerSecurityContext.seccompProfile.type", "spec.values.gateway.containerSecurityContext.seccompProfile.type"] {
             prompt::check_change(&proposed(key, RUNTIME_DEFAULT), &option).unwrap_or_else(|error| panic!("{key}: {error:#}"));
         }
 
-        let runtime = evidence(vec![("DaemonSet/promtail", "promtail", ContainerEvidence { egress: vec!["api-address:443".into()], ..profile() })]);
-        let found = run(&promtail(), &release_file("promtail", "    config:\n      clients: []\n"), "promtail", &runtime, Patching::Refused("patches are off".into())).await;
+        let runtime = evidence(vec![("DaemonSet/collector", "collector", ContainerEvidence { calls_api: Some(true), ..profile() })]);
+        let found = run(&collector(), &release_file("collector", "    config:\n      clients: []\n"), "collector", &runtime, Patching::Refused("patches are off".into())).await;
         let expected: BTreeSet<(String, String)> = [("spec.values.podSecurityContext.seccompProfile.type".to_string(), RUNTIME_DEFAULT.to_string())].into();
         assert_eq!(changes(&found), expected);
         let keys = allowed(&found);
         assert!(keys.contains(&("spec.values.podSecurityContext".to_string(), KeyScope::PodSecurityContext)), "{keys:?}");
         assert!(keys.contains(&("spec.values.containerSecurityContext".to_string(), KeyScope::ContainerSecurityContext)), "{keys:?}");
-        assert!(found.concerns.iter().any(|concern| concern.contains("promtail in DaemonSet/promtail runs as user 0")), "{:?}", found.concerns);
-        let option = analyst("promtail", &found);
+        assert!(found.concerns.iter().any(|concern| concern.contains("collector in DaemonSet/collector runs as user 0")), "{:?}", found.concerns);
+        let option = analyst("collector", &found);
         prompt::check_change(&proposed("spec.values.containerSecurityContext.seccompProfile.type", RUNTIME_DEFAULT), &option).expect("the top-level container context");
         let error = prompt::check_change(&proposed("spec.values.podSecurityContext.runAsUser", "0"), &option).unwrap_err();
         assert!(error.to_string().contains("accepts only"), "{error}");
@@ -2837,16 +2864,16 @@ mod tests {
 
     #[tokio::test]
     async fn anchored_values_get_local_overrides_and_pod_keys_come_first() {
-        let values = "    defaultPodOptions:\n      securityContext:\n        runAsUser: 568\n        runAsGroup: 568\n    controllers:\n      tqm: &controller\n        containers:\n          app:\n            image:\n              repository: ghcr.io/example/tqm\n              tag: v1\n            securityContext:\n              allowPrivilegeEscalation: false\n      orphaned:\n        <<: *controller\n";
-        let runtime = evidence(vec![("Deployment/tqm-tqm", "app", profile()), ("Deployment/tqm-orphaned", "app", profile())]);
-        let files = release_file("tqm", values);
-        let found = run(&app_template(), &files, "tqm", &runtime, Patching::Refused("patches are off".into())).await;
-        assert_eq!(found.workloads, vec!["Deployment/tqm-orphaned".to_string(), "Deployment/tqm-tqm".to_string()]);
+        let values = "    defaultPodOptions:\n      securityContext:\n        runAsUser: 568\n        runAsGroup: 568\n    controllers:\n      janitor: &controller\n        containers:\n          app:\n            image:\n              repository: ghcr.io/example/janitor\n              tag: v1\n            securityContext:\n              allowPrivilegeEscalation: false\n      orphaned:\n        <<: *controller\n";
+        let runtime = evidence(vec![("Deployment/janitor-janitor", "app", profile()), ("Deployment/janitor-orphaned", "app", profile())]);
+        let files = release_file("janitor", values);
+        let found = run(&common_chart(), &files, "janitor", &runtime, Patching::Refused("patches are off".into())).await;
+        assert_eq!(found.workloads, vec!["Deployment/janitor-janitor".to_string(), "Deployment/janitor-orphaned".to_string()]);
         let changed = changes(&found);
         assert!(changed.contains(&("spec.values.defaultPodOptions.securityContext.seccompProfile.type".into(), RUNTIME_DEFAULT.into())), "{changed:?}");
         assert!(changed.contains(&("spec.values.defaultPodOptions.securityContext.runAsNonRoot".into(), "true".into())), "{changed:?}");
         assert!(!changed.iter().any(|(key, _)| key.starts_with("spec.values.controllers") && (key.contains("seccompProfile") || key.contains("runAsNonRoot"))), "{changed:?}");
-        for workload in ["Deployment/tqm-tqm", "Deployment/tqm-orphaned"] {
+        for workload in ["Deployment/janitor-janitor", "Deployment/janitor-orphaned"] {
             for check in [Check::Seccomp, Check::RunAsNonRoot, Check::Capabilities, Check::ReadOnlyRoot] {
                 let fixed = Fixed { workload: workload.into(), container: Some("app".into()), check };
                 assert!(found.fixed.contains(&fixed), "{workload} {check:?}: {:?} {:?}", found.fixed, found.concerns);
@@ -2858,22 +2885,21 @@ mod tests {
         }
         assert!(content.contains("<<: *controller"), "{content}");
         assert!(allowed(&found).contains(&("spec.values.defaultPodOptions.securityContext".into(), KeyScope::PodSecurityContext)), "{:?}", found.allowed);
-        assert!(allowed(&found).contains(&("spec.values.persistence".into(), KeyScope::Persistence)), "{:?}", found.allowed);
     }
 
     #[tokio::test]
     async fn non_root_containers_without_escalation_need_no_capabilities() {
-        let searxng = json!({"runAsUser": 977, "runAsGroup": 977, "runAsNonRoot": true, "allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "seccompProfile": {"type": RUNTIME_DEFAULT}, "capabilities": {"drop": ["ALL"], "add": ["CHOWN", "DAC_OVERRIDE", "SETGID", "SETUID"]}});
+        let search = json!({"runAsUser": 977, "runAsGroup": 977, "runAsNonRoot": true, "allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "seccompProfile": {"type": RUNTIME_DEFAULT}, "capabilities": {"drop": ["ALL"], "add": ["CHOWN", "DAC_OVERRIDE", "SETGID", "SETUID"]}});
         let used = ContainerEvidence { capabilities: ["CHOWN", "SETGID", "SETUID"].into_iter().map(String::from).collect(), ..profile() };
         let runtime = evidence(vec![("Deployment/single", "app", used.clone())]);
-        let found = run(&single(searxng), &release_file("searxng", "    replicas: 1\n"), "searxng", &runtime, Patching::Refused("patches are off".into())).await;
+        let found = run(&single(search), &release_file("search", "    replicas: 1\n"), "search", &runtime, Patching::Refused("patches are off".into())).await;
         let expected: BTreeSet<(String, String)> = [("spec.values.securityContext.capabilities.add".to_string(), "[]".to_string())].into();
         assert_eq!(changes(&found), expected, "{:?}", found.concerns);
         assert!(found.fixed.contains(&Fixed { workload: "Deployment/single".into(), container: Some("app".into()), check: Check::AddedCapabilities }));
 
         let valkey = json!({"runAsUser": 1000, "runAsGroup": 1000, "runAsNonRoot": true, "allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "seccompProfile": {"type": RUNTIME_DEFAULT}});
         let runtime = evidence(vec![("Deployment/single", "app", used)]);
-        let found = run(&single(valkey), &release_file("ghostfolio", "    replicas: 1\n"), "ghostfolio", &runtime, Patching::Refused("patches are off".into())).await;
+        let found = run(&single(valkey), &release_file("ledger", "    replicas: 1\n"), "ledger", &runtime, Patching::Refused("patches are off".into())).await;
         let expected: BTreeSet<(String, String)> = [("spec.values.securityContext.capabilities.drop".to_string(), "[ALL]".to_string())].into();
         assert_eq!(changes(&found), expected, "{:?}", found.concerns);
 
@@ -2887,15 +2913,15 @@ mod tests {
     #[tokio::test]
     async fn node_seccomp_default_leaves_seccomp_alone() {
         let runtime = evidence(vec![
-            ("Deployment/loki-read", "loki", profile()),
-            ("StatefulSet/loki-backend", "loki", ContainerEvidence { egress: vec!["api-address:443".into()], ..profile() }),
-            ("Deployment/loki-gateway", "nginx", profile()),
+            ("Deployment/logstore-read", "logstore", profile()),
+            ("StatefulSet/logstore-backend", "logstore", ContainerEvidence { calls_api: Some(true), ..profile() }),
+            ("Deployment/logstore-gateway", "nginx", profile()),
         ]);
-        let files = release_file("loki", "    deploymentMode: SimpleScalable\n");
-        let found = audited(&loki(), &files, "loki", &runtime, Patching::Refused("patches are off".into()), true).await;
+        let files = release_file("logstore", "    deploymentMode: SimpleScalable\n");
+        let found = audited(&logstore(), &files, "logstore", &runtime, Patching::Refused("patches are off".into()), true).await;
         assert!(found.changes.is_empty(), "{:?}", found.changes);
         assert!(!found.gaps.iter().any(|item| item.gap.check == Check::Seccomp), "{:?}", found.gaps);
-        assert!(super::super::audit_options("loki", &found).iter().all(|option| option.requires_analyst));
+        assert!(super::super::audit_options("logstore", &found).iter().all(|option| option.requires_analyst));
     }
 
     #[tokio::test]
@@ -2903,11 +2929,12 @@ mod tests {
         let app = ContainerEvidence { capabilities: ["NET_BIND_SERVICE".to_string()].into(), writes: ["/tmp/cache/data".to_string()].into(), ..profile() };
         let runtime = evidence(vec![("Deployment/plain", "app", app)]);
         let files = release_file("plain", "    image:\n      tag: '2'\n");
-        let found = run(&plain(false), &files, "plain", &runtime, Patching::Allowed).await;
+        let renderers = Place { file: RELEASE_FILE.into(), object: Some("HelmRelease/plain".into()), root: "spec.postRenderers[+]".into() };
+        let found = run(&plain(false), &files, "plain", &runtime, Patching::Allowed(renderers)).await;
         assert!(!found.changes.is_empty() && found.changes.len() <= 2, "{:?} {:?}", found.changes, found.concerns);
         let mut settings = Vec::new();
         for change in &found.changes {
-            assert_eq!((change.file.as_str(), change.key.as_str()), (RELEASE_FILE, POST_RENDERERS));
+            assert_eq!((change.file.as_str(), change.key.as_str()), (RELEASE_FILE, "spec.postRenderers[+]"));
             assert!(change.value.chars().count() <= PATCH_LIMIT, "{}", change.value);
             let (kind, name, described) = describe_patch(&change.value).expect("the patch is described");
             assert_eq!((kind.as_str(), name.as_str()), ("Deployment", "plain"));
@@ -2927,31 +2954,106 @@ mod tests {
         }
         assert_eq!(found.fixed.len(), 5, "{:?}", found.fixed);
         assert!(found.concerns.iter().any(|concern| concern.contains("app in Deployment/plain sets no runAsUser")), "{:?}", found.concerns);
-        let written = yamledit::set(&files[RELEASE_FILE], None, POST_RENDERERS, &change.value).expect("the post-renderer is written");
+        let written = yamledit::set(&files[RELEASE_FILE], None, &change.key, &change.value).expect("the post-renderer is written");
         let document: Value = serde_saphyr::from_str(&written).expect("the file stays YAML");
         assert_eq!(document.pointer("/spec/values/image/tag"), Some(&json!("2")));
         let patch = document.pointer("/spec/postRenderers/0/kustomize/patches/0/patch").and_then(Value::as_str).expect("the patch is a string");
         assert!(serde_json::from_str::<Value>(patch).is_ok(), "{patch}");
         let option = super::super::audit_options("plain", &found).into_iter().find(|option| !option.requires_analyst).expect("a deterministic option");
-        let (title, body) = super::super::preview("plain", &option).expect("the proposal renders");
+        let (title, body) = super::super::preview("plain", &option, &Default::default()).expect("the proposal renders");
         assert_eq!(title, "Harden the Helm values of plain");
         assert!(body.contains("- Patch Deployment `plain` with a post-renderer that sets"), "{body}");
         assert!(!body.contains("postRenderers"), "{body}");
     }
 
     #[tokio::test]
+    async fn a_container_that_writes_to_tmp_gets_its_volume_with_the_read_only_root() {
+        let writing = ContainerEvidence { writes: ["/tmp/upload".to_string()].into(), ..profile() };
+        let runtime = evidence(vec![("Deployment/single", "app", writing)]);
+        let files = release_file("single", "    replicas: 1\n");
+        let renderers = Place { file: RELEASE_FILE.into(), object: Some("HelmRelease/single".into()), root: "spec.postRenderers[+]".into() };
+        let expected = vec!["readOnlyRootFilesystem to true for app".to_string(), "an emptyDir on /tmp for app".to_string()];
+        for (patching, settings, reason) in [(Patching::Allowed(renderers), expected, None), (Patching::Refused("patches are off".into()), Vec::new(), Some("and patches are off"))] {
+            let found = run(&single(json!({})), &files, "single", &runtime, patching).await;
+            assert!(changes(&found).contains(&("spec.values.securityContext.allowPrivilegeEscalation".into(), "false".into())), "{:?}", found.changes);
+            assert!(found.changes.iter().all(|change| !change.key.ends_with("readOnlyRootFilesystem")), "{:?}", found.changes);
+            assert_eq!(found.changes.iter().filter_map(|change| describe_patch(&change.value)).flat_map(|(_, _, settings)| settings).collect::<Vec<_>>(), settings, "{:?}", found.changes);
+            assert_eq!(found.concerns.iter().any(|concern| reason.is_some_and(|reason| concern.ends_with(reason))), reason.is_some(), "{:?}", found.concerns);
+            assert!(found.concerns.iter().all(|concern| !concern.contains("did not set")), "{:?}", found.concerns);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_application_is_hardened_in_the_values_that_win() {
+        let manifest = |inline: &str| format!("apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: web\n  namespace: shop\nspec:\n  sources:\n    - repoURL: registry.example.com/charts\n      chart: generic\n      targetRevision: 1.0.0\n      helm:\n        valueFiles:\n          - $values/values.yaml\n{inline}    - repoURL: https://example.com/example/gitops\n      ref: values\n");
+        let inline = "        valuesObject:\n          replicas: 2\n";
+        let beside = format!("kind: AppProject\nmetadata:\n  name: shop\n---\n{}", manifest(inline));
+        let repository = crate::api::RepositorySpec { owner: "example".into(), name: "gitops".into(), ..crate::api::RepositorySpec::default() };
+        let cases = [(manifest(""), ("values.yaml", None, "")), (manifest(inline), ("web.yaml", None, "spec.sources[0].helm.valuesObject.")), (beside, ("web.yaml", Some("Application/web"), "spec.sources[0].helm.valuesObject."))];
+        for (content, (file, document, root)) in cases {
+            let files = Files::from([("values.yaml".to_string(), "replicas: 1\n".to_string()), ("web.yaml".to_string(), content.clone())]);
+            let deployed = crate::modules::platforms::named(None, &repository, &files, "shop", "web").await.expect("the application is read").expect("the application is in the repository");
+            let runtime = evidence(vec![("Deployment/single", "app", profile()), ("Deployment/plain", "app", profile())]);
+            let users = Users::default();
+            let setup = || Setup { evidence: &runtime, patching: deployed.patching.clone(), seccomp_default: false, images: &users, owned: &[] };
+            let found = examine(&single(json!({})), &files, &deployed, setup()).await;
+            let expected = BTreeSet::from(
+                [("allowPrivilegeEscalation", "false"), ("capabilities.drop", "[ALL]"), ("readOnlyRootFilesystem", "true"), ("seccompProfile.type", "RuntimeDefault")]
+                    .map(|(field, value)| (format!("{root}securityContext.{field}"), value.to_string())),
+            );
+            assert_eq!(changes(&found), expected, "{content}");
+            assert!(found.changes.iter().all(|change| (change.file.as_str(), change.document.as_deref()) == (file, document)), "{content}: {:?}", found.changes);
+            assert_eq!(found.fixed.len(), 4, "{content}: {:?}", found.fixed);
+            let without_key = examine(&plain(false), &files, &deployed, setup()).await;
+            assert!(without_key.changes.is_empty(), "{content}: {:?}", without_key.changes);
+            assert!(without_key.concerns.iter().any(|concern| concern.ends_with("and Argo CD runs no post-renderers")), "{content}: {:?}", without_key.concerns);
+        }
+    }
+
+    #[tokio::test]
+    async fn containers_of_custom_kinds_get_no_post_renderer_patch() {
+        let chart = |escalation: Value| {
+            let template = move |_: &Value| -> Result<Vec<Value>> {
+                let sound = json!({
+                    "allowPrivilegeEscalation": escalation,
+                    "runAsNonRoot": true,
+                    "runAsUser": 1000,
+                    "runAsGroup": 1000,
+                    "readOnlyRootFilesystem": true,
+                    "capabilities": {"drop": ["ALL"]},
+                    "seccompProfile": {"type": RUNTIME_DEFAULT}
+                });
+                let pod = json!({"containers": [{"name": "app", "image": "example/app:1", "resources": resources(), "securityContext": sound}]});
+                let mut worker = workload("Worker", "web", pod);
+                worker["apiVersion"] = json!("example.com/v1");
+                Ok(vec![worker])
+            };
+            Fake { defaults: json!({}), template: Box::new(template) }
+        };
+        let runtime = evidence(vec![("Worker/web", "app", profile())]);
+        let files = release_file("web", "    replicas: 1\n");
+        let renderers = Place { file: RELEASE_FILE.into(), object: Some("HelmRelease/web".into()), root: "spec.postRenderers[+]".into() };
+        let found = run(&chart(json!(false)), &files, "web", &runtime, Patching::Allowed(renderers.clone())).await;
+        let described: Vec<_> = found.changes.iter().filter_map(|change| describe_patch(&change.value)).collect();
+        assert_eq!(described, vec![("Worker".to_string(), "web".to_string(), vec!["automountServiceAccountToken to false".to_string()])], "{:?}", found.concerns);
+        let found = run(&chart(Value::Null), &files, "web", &runtime, Patching::Allowed(renderers.clone())).await;
+        assert!(found.changes.is_empty(), "{:?}", found.changes);
+        assert!(found.concerns.iter().any(|concern| concern.ends_with("a post-renderer patch would replace all containers of the custom resource Worker/web")), "{:?}", found.concerns);
+    }
+
+    #[tokio::test]
     async fn incomplete_profiles_wait_and_keys_with_side_effects_are_refused() {
         let runtime = evidence(vec![
-            ("Deployment/loki-read", "loki", ContainerEvidence { complete: false, ..profile() }),
-            ("StatefulSet/loki-backend", "loki", profile()),
-            ("Deployment/loki-gateway", "nginx", profile()),
+            ("Deployment/logstore-read", "logstore", ContainerEvidence { complete: false, ..profile() }),
+            ("StatefulSet/logstore-backend", "logstore", profile()),
+            ("Deployment/logstore-gateway", "nginx", profile()),
         ]);
-        let found = run(&loki(), &release_file("loki", "    deploymentMode: SimpleScalable\n"), "loki", &runtime, Patching::Refused("patches are off".into())).await;
+        let found = run(&logstore(), &release_file("logstore", "    deploymentMode: SimpleScalable\n"), "logstore", &runtime, Patching::Refused("patches are off".into())).await;
         assert!(found.waiting);
-        assert!(found.concerns.iter().any(|concern| concern == "the runtime profile of loki in Deployment/loki-read is not complete yet"), "{:?}", found.concerns);
+        assert!(found.concerns.iter().any(|concern| concern == "the runtime profile of logstore in Deployment/logstore-read is not complete yet"), "{:?}", found.concerns);
         let expected: BTreeSet<(String, String)> = [("spec.values.gateway.podSecurityContext.seccompProfile.type".to_string(), RUNTIME_DEFAULT.to_string())].into();
         assert_eq!(changes(&found), expected);
-        let option = analyst("loki", &found);
+        let option = analyst("logstore", &found);
         assert!(option.notes.iter().any(|note| note.contains("waiting lets the research decide")), "{:?}", option.notes);
 
         let runtime = evidence(vec![("Deployment/plain", "app", profile())]);
@@ -2959,5 +3061,50 @@ mod tests {
         assert!(found.changes.is_empty(), "{:?}", found.changes);
         assert!(!found.allowed.iter().any(|allowed| allowed.key == "spec.values.securityContext"), "{:?}", found.allowed);
         assert!(found.concerns.iter().any(|concern| concern.contains("no values key of the chart sets") && concern.contains("for app in Deployment/plain")), "{:?}", found.concerns);
+    }
+
+    #[tokio::test]
+    async fn a_values_file_that_another_release_reads_is_left_alone() {
+        let chart = charted(json!({"securityContext": {}, "containerSecurityContext": {}}), vec![Part { kind: "Deployment", name: "web", pod: "securityContext", containers: vec![("containers", "web", "registry.example/web:1", "containerSecurityContext")] }]);
+        let runtime = evidence(vec![("Deployment/web", "web", profile())]);
+        let users = Users::default();
+        let shared = "apps/shared/values.yaml";
+        let release = |inline: &str| format!("apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: web\nspec:\n  valuesFrom:\n    - kind: ConfigMap\n      name: web-values\n{inline}");
+        let files = |inline: &str| {
+            Files::from([
+                (RELEASE_FILE.to_string(), release(inline)),
+                ("apps/example/kustomization.yaml".to_string(), "configMapGenerator:\n  - name: web-values\n    files:\n      - values.yaml=../shared/values.yaml\n".to_string()),
+                (shared.to_string(), "containerSecurityContext:\n  readOnlyRootFilesystem: false\n  runAsUser: 1000\n".to_string()),
+            ])
+        };
+        let worker = ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: "HelmRelease".into(), namespace: Some("apps".into()), name: "worker".into() };
+        let owned = [Owned { pull: 7, file: shared.into(), path: vec!["containerSecurityContext".into(), "runAsUser".into()], value: json!(1000), before: None }];
+        let setup = || Setup { evidence: &runtime, patching: Patching::Refused("patches are off".into()), seccomp_default: false, images: &users, owned: &owned };
+        let written = |found: &Audit| found.changes.iter().map(|change| (change.file.clone(), change.key.clone())).collect::<BTreeSet<_>>();
+        for inline in ["  values:\n    replicas: 1\n", ""] {
+            let files = files(inline);
+            let mut deployed = flux::deployed(&files, None, live("web")).expect("the release resolves");
+            let alone = examine(&chart, &files, &deployed, setup()).await;
+            assert!(written(&alone).contains(&(shared.to_string(), "containerSecurityContext.allowPrivilegeEscalation".to_string())), "{:?}", alone.changes);
+            assert!(!alone.notes.iter().any(|note| note.contains("apps/worker")), "{:?}", alone.notes);
+            deployed.readers = vec![(Place::whole(shared), worker.clone())];
+            let found = examine(&chart, &files, &deployed, setup()).await;
+            assert!(written(&found).contains(&(RELEASE_FILE.to_string(), "spec.values.containerSecurityContext.allowPrivilegeEscalation".to_string())), "{:?}", found.changes);
+            assert!(found.changes.iter().all(|change| change.file == RELEASE_FILE), "{:?}", found.changes);
+            assert_eq!(found.fixed, alone.fixed, "{inline}");
+            assert!(found.notes.contains(&"containerSecurityContext.runAsUser keeps 1000, which PR #7 set, because HelmRelease apps/worker reads apps/shared/values.yaml, too".to_string()), "{:?}", found.notes);
+            if inline.is_empty() {
+                deployed.release.own = None;
+                let patched = examine(&chart, &files, &deployed, setup()).await;
+                assert!(!patched.changes.is_empty() && patched.changes.iter().all(|change| change.file == RELEASE_FILE && change.key.starts_with("spec.postRenderers")), "{:?}", patched.changes);
+                deployed.patching = Patching::Refused("patches are off".into());
+                let blocked = examine(&chart, &files, &deployed, setup()).await;
+                assert!(blocked.changes.iter().all(|change| change.file != shared), "{:?}", blocked.changes);
+                let reason = "containerSecurityContext.allowPrivilegeEscalation can only be set in apps/shared/values.yaml, which HelmRelease apps/worker reads, too";
+                assert!(blocked.concerns.iter().any(|concern| concern == reason), "{:?}", blocked.concerns);
+                assert!(!blocked.fixed.iter().any(|fixed| fixed.check == Check::PrivilegeEscalation), "{:?}", blocked.fixed);
+                assert!(!blocked.allowed.iter().any(|allowed| allowed.file == shared), "{:?}", blocked.allowed);
+            }
+        }
     }
 }

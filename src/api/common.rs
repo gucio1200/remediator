@@ -171,12 +171,22 @@ impl std::fmt::Display for WorkloadRef {
     }
 }
 
+impl std::fmt::Display for ObjectRef {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.namespace {
+            Some(namespace) => write!(formatter, "{} {namespace}/{}", self.kind, self.name),
+            None => write!(formatter, "{} {}", self.kind, self.name),
+        }
+    }
+}
+
 impl std::fmt::Display for Target {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match (&self.image, &self.workload) {
-            (Some(image), _) => write!(formatter, "{image}"),
-            (None, Some(workload)) => write!(formatter, "{workload}"),
-            (None, None) => formatter.write_str("unknown target"),
+        match (&self.image, &self.workload, &self.release) {
+            (Some(image), _, _) => write!(formatter, "{image}"),
+            (None, Some(workload), _) => write!(formatter, "{workload}"),
+            (None, None, Some(release)) => write!(formatter, "{release}"),
+            (None, None, None) => formatter.write_str("unknown target"),
         }
     }
 }

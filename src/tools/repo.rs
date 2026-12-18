@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
@@ -72,8 +72,10 @@ pub fn from_tarball(bytes: &[u8], prefix: &str) -> Result<Files> {
 }
 
 pub fn from_directory(root: &Path, prefix: &str) -> Result<Files> {
+    let start = root.join(prefix);
+    ensure!(start.is_dir(), "{} is not a directory: --prefix names the directory of the checkout that holds the manifests", start.display());
     let mut files = Files::new();
-    let mut pending = vec![root.join(prefix)];
+    let mut pending = vec![start];
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(&directory).with_context(|| format!("read {}", directory.display()))? {
             let entry = entry?;
@@ -256,7 +258,7 @@ mod tests {
         entries.iter().map(|(path, text)| (path.to_string(), text.to_string())).collect()
     }
 
-    const APP_TEMPLATE: &str = "spec:\n  values:\n    controllers:\n      prowlarr:\n        containers:\n          app:\n            image:\n              repository: ghcr.io/home-operations/prowlarr\n              tag: 3.1.0.5799\n            env:\n              TZ: Europe/Warsaw\n";
+    const SPLIT_IMAGE: &str = "spec:\n  values:\n    controllers:\n      catalog:\n        containers:\n          app:\n            image:\n              repository: ghcr.io/example/catalog\n              tag: 3.1.0.5799\n            env:\n              TZ: Europe/Warsaw\n";
 
     #[test]
     fn fingerprints_follow_the_files_beside_a_path() {
@@ -274,13 +276,13 @@ mod tests {
     }
 
     #[test]
-    fn finds_split_app_template_images() {
-        let repo = files(&[("k8s/apps/downloads/prowlarr/app/helmrelease.yaml", APP_TEMPLATE)]);
-        let image = ImageRef::parse(&format!("ghcr.io/home-operations/prowlarr:3.1.0.5799@{OLD}")).unwrap();
+    fn finds_split_images() {
+        let repo = files(&[("k8s/apps/depot/catalog/app/helmrelease.yaml", SPLIT_IMAGE)]);
+        let image = ImageRef::parse(&format!("ghcr.io/example/catalog:3.1.0.5799@{OLD}")).unwrap();
         let found = locate(&repo, &image);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].tag.as_deref(), Some("3.1.0.5799"));
-        assert_eq!(found[0].path, "k8s/apps/downloads/prowlarr/app/helmrelease.yaml");
+        assert_eq!(found[0].path, "k8s/apps/depot/catalog/app/helmrelease.yaml");
     }
 
     #[test]
@@ -313,11 +315,22 @@ mod tests {
 
     #[test]
     fn list_item_siblings_do_not_leak() {
-        let text = "images:\n  - repository: ghcr.io/home-operations/prowlarr\n    tag: 3.1.0.5799\n  - repository: ghcr.io/home-operations/sonarr\n    tag: 4.0.0\n";
+        let text = "images:\n  - repository: ghcr.io/example/catalog\n    tag: 3.1.0.5799\n  - repository: ghcr.io/example/shop\n    tag: 4.0.0\n";
         let repo = files(&[("k8s/z.yaml", text)]);
-        let image = ImageRef::parse("ghcr.io/home-operations/sonarr:3.1.0.5799").unwrap();
+        let image = ImageRef::parse("ghcr.io/example/shop:3.1.0.5799").unwrap();
         assert!(locate(&repo, &image).is_empty());
-        let image = ImageRef::parse("ghcr.io/home-operations/prowlarr:3.1.0.5799").unwrap();
+        let image = ImageRef::parse("ghcr.io/example/catalog:3.1.0.5799").unwrap();
         assert_eq!(locate(&repo, &image).len(), 1);
+    }
+
+    #[test]
+    fn a_checkout_is_read_below_its_prefix() {
+        let checkout = tempfile::tempdir().expect("a directory for the checkout");
+        std::fs::create_dir_all(checkout.path().join("deploy/web")).expect("the manifest directory");
+        std::fs::write(checkout.path().join("deploy/web/values.yaml"), "replicas: 1\n").expect("a manifest");
+        let files = from_directory(checkout.path(), "deploy/").expect("the prefix exists");
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["deploy/web/values.yaml"]);
+        let error = from_directory(checkout.path(), "k8s/").expect_err("the default prefix is missing");
+        assert_eq!(format!("{error:#}"), format!("{}/k8s/ is not a directory: --prefix names the directory of the checkout that holds the manifests", checkout.path().display()));
     }
 }

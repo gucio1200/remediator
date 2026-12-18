@@ -1,5 +1,6 @@
 pub mod chart;
 pub mod copa;
+pub mod dependents;
 pub mod endpoint;
 pub mod engine;
 pub mod image;
@@ -14,6 +15,8 @@ pub mod sanitize;
 pub mod scan;
 pub mod schema;
 pub mod trial;
+pub mod unavailable;
 pub mod version;
 pub mod work;
+pub mod workload;
 pub mod yamledit;

@@ -3,10 +3,11 @@ mod exception;
 pub mod hardening;
 mod image_bump;
 mod image_patch;
-mod network_policy;
+pub mod network_policy;
 mod values_image_override;
 mod wait;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -19,6 +20,7 @@ use crate::context::Context;
 use crate::flow;
 use crate::research::baseline;
 use crate::tools::image::ImageRef;
+use crate::tools::sanitize;
 use crate::tools::scan::Report;
 
 pub struct Input<'a> {
@@ -82,6 +84,33 @@ pub fn all() -> Vec<Box<dyn ActionModule>> {
     ]
 }
 
+pub fn names(option: &RemediationOption) -> Vec<String> {
+    let images = [&option.base, &option.target].into_iter().flatten().map(|image| image.name.clone());
+    let groups = option.changes.iter().flat_map(|change| sanitize::qualifiers(&change.value));
+    images.chain(groups).collect::<BTreeSet<_>>().into_iter().collect()
+}
+
 pub fn find(kind: ActionKind) -> Option<Box<dyn ActionModule>> {
     all().into_iter().find(|module| module.kind() == kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::ImageTarget;
+
+    #[test]
+    fn the_names_of_a_change_are_its_images_and_the_groups_and_key_prefixes_it_writes() {
+        let image = |name: &str| Some(ImageTarget { name: name.into(), tag: Some("1.2.3".into()), digest: None });
+        let change = |value: &str| ValueChange { key: "spec.values.url".into(), value: value.into(), ..ValueChange::default() };
+        let option = RemediationOption {
+            base: image("ghcr.io/example/web"),
+            target: image("registry.example/patched/ghcr.io/example/web"),
+            changes: vec![change("shop.example.org"), change("{apiVersion: operator.example/v1, metadata: {name: web.shop}}"), change("{example.net/team: web.shop/a}")],
+            notes: vec!["web talks to web.shop/a".into()],
+            ..RemediationOption::default()
+        };
+        assert_eq!(names(&option), ["example.net", "ghcr.io/example/web", "operator.example", "registry.example/patched/ghcr.io/example/web"]);
+        assert!(names(&RemediationOption::default()).is_empty());
+    }
 }

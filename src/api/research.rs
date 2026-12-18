@@ -128,8 +128,10 @@ pub enum KeyScope {
     PodSecurityContext,
     CommonSecurityContext,
     PodField,
-    Persistence,
     NetworkPolicy,
+    #[serde(other)]
+    #[schemars(skip)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -238,4 +240,31 @@ pub struct WorkloadFacts {
     pub privileged: bool,
     #[serde(default)]
     pub host_access: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use kube::CustomResourceExt;
+    use kube::api::ObjectList;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_key_scope_of_another_version_does_not_make_the_stored_research_unreadable() {
+        let key = |scope: &str| json!({"file": "apps/web.yaml", "key": "spec.values.persistence", "scope": scope});
+        let stored = json!({
+            "apiVersion": "remediation.gucio1200.github.io/v1alpha1",
+            "kind": "Research",
+            "metadata": {"name": "web"},
+            "spec": {"remediation": "web", "target": {"type": "Image"}, "seed": "a"},
+            "status": {"phase": "Completed", "options": [{"id": "harden", "action": "Hardening", "allowedKeys": [key("Persistence"), key("PodField")]}]}
+        });
+        let list: ObjectList<Research> = serde_json::from_value(json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": [stored]})).unwrap();
+        let options = list.items[0].status.clone().unwrap_or_default().options;
+        let scopes: Vec<KeyScope> = options[0].allowed_keys.iter().map(|allowed| allowed.scope).collect();
+        assert_eq!(scopes, [KeyScope::Unknown, KeyScope::PodField]);
+        let schema = serde_json::to_string(&Research::crd()).unwrap();
+        assert!(schema.contains("PodSecurityContext") && !schema.contains("Unknown"), "{schema}");
+    }
 }

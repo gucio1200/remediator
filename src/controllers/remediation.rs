@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::api::*;
-use crate::context::{Context, Error, child_meta, current, now};
+use crate::context::{Context, Error, HOSTS_UNKNOWN, child_meta, current, now, unpublishable};
 use crate::controllers::proposal;
 use crate::controllers::proposal::trials::{self, Outcome};
 use crate::controllers::rejections::{self, Closing};
@@ -75,9 +75,23 @@ fn by_target(finding: Finding) -> Option<ObjectRef<Remediation>> {
 }
 
 async fn reconcile(remediation: Arc<Remediation>, ctx: Arc<Context>) -> Result<Action, Error> {
-    let result = Orchestrator::new(&ctx, &remediation).step().await;
+    let result = advance(&ctx, &remediation).await;
     ctx.metrics.reconciled("remediation", result.is_ok());
     Ok(result?)
+}
+
+async fn advance(ctx: &Context, remediation: &Remediation) -> Result<Action> {
+    let result = Orchestrator::new(ctx, remediation).step().await;
+    if let Some(reason) = result.as_ref().err().and_then(unpublishable) {
+        let mut held = Orchestrator::new(ctx, remediation);
+        held.note(&reason);
+        held.save(None, None).await?;
+    }
+    result
+}
+
+fn plain(message: String) -> Option<String> {
+    if message.starts_with(HOSTS_UNKNOWN) { message.split_once("; ").map(|(_, rest)| rest.to_string()) } else { Some(message) }
 }
 
 pub fn seed(findings: &[Finding], rejected: &[String]) -> String {
@@ -224,8 +238,9 @@ struct Orchestrator<'a> {
 
 impl<'a> Orchestrator<'a> {
     fn new(ctx: &'a Context, remediation: &'a Remediation) -> Orchestrator<'a> {
-        let status = remediation.status.clone().unwrap_or_default();
-        Orchestrator { ctx, remediation, name: remediation.name_any(), before: status.clone(), status, notice: None }
+        let before = remediation.status.clone().unwrap_or_default();
+        let status = RemediationStatus { message: before.message.clone().and_then(plain), ..before.clone() };
+        Orchestrator { ctx, remediation, name: remediation.name_any(), before, status, notice: None }
     }
 
     fn phase(&self) -> Phase {
@@ -736,6 +751,11 @@ impl<'a> Orchestrator<'a> {
                     None => self.settle(policy, Phase::Failed, status.message.unwrap_or_else(|| "Analysis failed".into())),
                 }
             }
+            (StepPhase::Pending, _) => {
+                if let Some(reason) = status.message {
+                    self.note(&reason);
+                }
+            }
             _ => {}
         }
         Ok(None)
@@ -854,6 +874,7 @@ impl<'a> Orchestrator<'a> {
             self.settle(policy, Phase::Failed, format!("No module handles {:?}", option.action));
             return Ok(());
         };
+        self.ctx.ready_to_publish().await?;
         let mut withdrawn = None;
         if let Some(number) = self.status.pull_request.filter(|_| self.status.refreshing) {
             let state = self.ctx.forge(policy).await?.pull_request(number).await?.state;
@@ -912,6 +933,7 @@ impl<'a> Orchestrator<'a> {
                 replacements: rendered.replacements,
                 changes: rendered.changes,
                 files: rendered.files,
+                names: actions::names(&option),
                 labels: Vec::new(),
                 revert_of: None,
                 dry_run,
@@ -1013,6 +1035,7 @@ impl<'a> Orchestrator<'a> {
             {
                 self.transition(Phase::Proposed, reason)
             }
+            ProposalPhase::Blocked if status.blocked_by_hostnames => self.held(policy, Phase::Waiting, format!("{NO_PULL}{reason}")),
             ProposalPhase::Blocked => {
                 self.reject(&self.chosen());
                 return self.restart(format!("The change did not pass the checks: {reason}")).await;
@@ -1169,6 +1192,7 @@ impl<'a> Orchestrator<'a> {
             Choice::Analyst(decision, _) => Some(*decision),
             Choice::Fallback(_) => None,
         };
+        self.ctx.ready_to_publish().await?;
         let snapshot = self.ctx.snapshot(policy).await?;
         let status = research.status.clone().unwrap_or_default();
         let input = Input {
@@ -1194,6 +1218,7 @@ impl<'a> Orchestrator<'a> {
             replacements: rendered.replacements,
             changes: rendered.changes,
             files: rendered.files,
+            names: actions::names(&option),
             candidate: rendered.candidate,
             fallbacks: rendered.fallbacks,
             ..spec.clone()
@@ -1248,6 +1273,7 @@ impl<'a> Orchestrator<'a> {
                 _ if status.pull_request.is_some() => false,
                 ProposalPhase::Failed | ProposalPhase::Inconclusive | ProposalPhase::Unneeded | ProposalPhase::Repeated => true,
                 ProposalPhase::DryRun => !existing.spec.dry_run,
+                ProposalPhase::Blocked => status.blocked_by_hostnames,
                 _ => false,
             });
             if stale {
@@ -1312,6 +1338,10 @@ impl<'a> Orchestrator<'a> {
             let decision = status.decision.filter(|decision| decision.option == decided.option && decision.action == decided.action)?;
             Some((research, option, Choice::Analyst(Box::new(decision), status.analyst)))
         }))
+    }
+
+    fn note(&mut self, reason: &str) {
+        self.status.message = Some(self.status.message.take().map_or_else(|| reason.to_string(), |message| format!("{reason}; {message}")));
     }
 
     fn explain(&mut self, note: &str) {
@@ -1518,8 +1548,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::api::AllowedKey;
     use crate::context::Settings;
-    use crate::context::tests::{context, with_forge};
+    use crate::context::tests::{context, with_forge, with_hosts};
     use crate::controllers::proposal::{self, Gate, tests::submit};
     use crate::flow::tests::{captured, named};
     use crate::modules::forges::{Checks, Closed, Draft, Forge, MergedFile, PullRequestState};
@@ -1527,7 +1558,7 @@ mod tests {
 
     const NAMESPACE: &str = "remediator";
     const HARDENING: &str = "harden:C-0016+C-0013";
-    const IMAGE: &str = "ghcr.io/home-operations/prowlarr";
+    const IMAGE: &str = "ghcr.io/example/catalog";
     const PATCHED: &str = "ghcr.io/gucio1200/patched";
     const OLD: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
     const NEW: &str = "sha256:736df3c558c88ead5bcb132e7325855c58434ff3254a9dbc514a3501788a7a3c";
@@ -1596,22 +1627,22 @@ mod tests {
     #[test]
     fn findings_map_to_their_target() {
         let mut item = finding("a", 1);
-        item.metadata.labels = Some([(LABEL_TARGET.to_string(), "prowlarr-0a1b2c3d4e".to_string())].into());
+        item.metadata.labels = Some([(LABEL_TARGET.to_string(), "catalog-0a1b2c3d4e".to_string())].into());
         let reference = by_target(item).expect("target");
-        assert_eq!(reference.name, "prowlarr-0a1b2c3d4e");
+        assert_eq!(reference.name, "catalog-0a1b2c3d4e");
         assert_eq!(reference.namespace.as_deref(), Some("remediator"));
     }
 
     #[test]
     fn target_slugs_are_readable_and_stable() {
-        let image = Target::image("ghcr.io/home-operations/prowlarr");
+        let image = Target::image("ghcr.io/example/catalog");
         let slug = image.slug();
-        assert!(slug.starts_with("prowlarr-"));
-        assert_eq!(slug, Target::image("ghcr.io/home-operations/prowlarr").slug());
-        assert_ne!(slug, Target::image("docker.io/home-operations/prowlarr").slug());
-        let workload = Target::workload(WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "media".into(), name: "Sonarr_App".into(), container: Some("app".into()) });
+        assert!(slug.starts_with("catalog-"));
+        assert_eq!(slug, Target::image("ghcr.io/example/catalog").slug());
+        assert_ne!(slug, Target::image("docker.io/example/catalog").slug());
+        let workload = Target::workload(WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "store".into(), name: "Shop_App".into(), container: Some("app".into()) });
         let slug = workload.slug();
-        assert!(slug.starts_with("media-sonarr-app-"), "{slug}");
+        assert!(slug.starts_with("store-shop-app-"), "{slug}");
         assert!(slug.len() <= 63);
     }
 
@@ -1845,9 +1876,9 @@ mod tests {
 
     fn change(field: &str, value: &str) -> ValueChange {
         ValueChange {
-            file: "k8s/apps/media/sonarr/app/helmrelease.yaml".into(),
-            document: Some("HelmRelease/sonarr".into()),
-            key: format!("spec.values.controllers.sonarr.containers.app.securityContext.{field}"),
+            file: "k8s/apps/store/shop/app/helmrelease.yaml".into(),
+            document: Some("HelmRelease/shop".into()),
+            key: format!("spec.values.controllers.shop.containers.app.securityContext.{field}"),
             value: value.into(),
             reason: String::new(),
         }
@@ -1885,7 +1916,7 @@ mod tests {
                 status: Some(AnalysisStatus {
                     observed_generation: Some(1),
                     phase: StepPhase::Completed,
-                    analyst: Some("litellm".into()),
+                    analyst: Some("proxy".into()),
                     decision: Some(decision.clone()),
                     attempts: 1,
                     ..AnalysisStatus::default()
@@ -1895,7 +1926,7 @@ mod tests {
                 seed: Some(seeded),
                 research: Some(name.clone()),
                 analysis: Some(name.clone()),
-                decision: Some(DecisionSummary { action: option.action, option: option.id.clone(), risk: decision.risk, target: None, analyst: Some("litellm".into()) }),
+                decision: Some(DecisionSummary { action: option.action, option: option.id.clone(), risk: decision.risk, target: None, analyst: Some("proxy".into()) }),
                 next_evaluation: Some((Utc::now() + chrono::Duration::hours(20)).to_rfc3339_opts(SecondsFormat::Secs, true)),
                 ..RemediationStatus::default()
             };
@@ -1910,8 +1941,14 @@ mod tests {
         }
 
         fn hardening() -> Case {
-            let target = Target::workload(WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "media".into(), name: "sonarr".into(), container: None });
-            let option = RemediationOption { id: HARDENING.into(), action: ActionKind::Hardening, requires_analyst: true, rank: 40, ..RemediationOption::default() };
+            let target = Target::workload(WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "store".into(), name: "shop".into(), container: None });
+            let allowed = AllowedKey {
+                file: SHOP.into(),
+                document: Some("HelmRelease/shop".into()),
+                key: "spec.values.controllers.shop.containers.app.securityContext".into(),
+                ..AllowedKey::default()
+            };
+            let option = RemediationOption { id: HARDENING.into(), action: ActionKind::Hardening, requires_analyst: true, rank: 40, allowed_keys: vec![allowed], ..RemediationOption::default() };
             let decision = Decision {
                 option: HARDENING.into(),
                 action: ActionKind::Hardening,
@@ -1951,7 +1988,7 @@ mod tests {
             let decision = Decision { option: option.id.clone(), action: ActionKind::ImagePatch, ..Decision::default() };
             let spec = FindingSpec { source: "kubescape".into(), image: Some(running.clone()), ..FindingSpec::default() };
             let mut case = Case::found(Target::image(IMAGE), spec, option, decision, Evidence::default());
-            case.files = [("k8s/apps/default/prowlarr/app/helmrelease.yaml".to_string(), format!("image: {IMAGE}:1.0.0@{OLD}\n"))].into();
+            case.files = [("k8s/apps/default/catalog/app/helmrelease.yaml".to_string(), format!("image: {IMAGE}:1.0.0@{OLD}\n"))].into();
             let built = ImageTarget { name: format!("{PATCHED}/{IMAGE}"), tag: Some("1.0.0-patched".into()), digest: Some(NEW.into()) };
             let status = PatchStatus { observed_generation: Some(1), phase: PatchPhase::Succeeded, patched: Some(built), ..PatchStatus::default() };
             let spec = PatchSpec { remediation: case.name.clone(), base: running, target: format!("{PATCHED}/{IMAGE}:1.0.0-patched") };
@@ -1972,8 +2009,8 @@ mod tests {
             let spec = ProposalSpec {
                 remediation: self.name.clone(),
                 action: self.decision.action,
-                title: "Set the security context of sonarr".into(),
-                body: "Issue:\n- sonarr has security context settings to update\n".into(),
+                title: "Set the security context of shop".into(),
+                body: "Issue:\n- shop has security context settings to update\n".into(),
                 branch: format!("remediation/{}", self.name),
                 changes: self.decision.changes.clone(),
                 dry_run,
@@ -2000,6 +2037,7 @@ mod tests {
             let settings = Settings { build: self.build.clone(), kustomize: self.kustomize.clone(), ..base.settings.clone() };
             let ctx = Context::new(serve(self.cluster.clone()).await, settings, base.metrics.clone());
             with_forge(&ctx, policy, forge).await;
+            with_hosts(&ctx, Some(Default::default())).await;
             (ctx, root)
         }
 
@@ -2086,7 +2124,7 @@ mod tests {
         fn analysed(&self, decision: Decision) {
             let mut analysis: Analysis = self.cluster.get(&self.name);
             let status = AnalysisStatus { observed_generation: analysis.metadata.generation, phase: StepPhase::Completed, decision: Some(decision), attempts: 1, ..AnalysisStatus::default() };
-            analysis.status = Some(AnalysisStatus { analyst: Some("litellm".into()), ..status });
+            analysis.status = Some(AnalysisStatus { analyst: Some("proxy".into()), ..status });
             self.cluster.put(&analysis);
         }
 
@@ -2104,12 +2142,12 @@ mod tests {
 
     fn analysed() -> RemediationPolicy {
         let mut allowed = policy(false, |_| {});
-        allowed.spec.analysts = vec![AnalystSpec { name: "litellm".into(), endpoint: "http://litellm.ai.svc:4000".into(), ..AnalystSpec::default() }];
+        allowed.spec.analysts = vec![AnalystSpec { name: "proxy".into(), endpoint: "http://proxy.ai.svc:4000".into(), ..AnalystSpec::default() }];
         allowed
     }
 
     fn completed(clean: bool, options: Vec<RemediationOption>, evidence_hash: &str) -> ResearchStatus {
-        let location = Location { platform: "flux".into(), path: SONARR.into(), ..Location::default() };
+        let location = Location { platform: "flux".into(), path: SHOP.into(), ..Location::default() };
         let option_count = u32::try_from(options.len()).unwrap_or_default();
         ResearchStatus { phase: StepPhase::Completed, clean, evidence_hash: Some(evidence_hash.into()), locations: vec![location], options, option_count, ..ResearchStatus::default() }
     }
@@ -2117,14 +2155,14 @@ mod tests {
     #[tokio::test]
     async fn a_dry_run_opens_its_pull_request_once_the_policy_allows_it() {
         let case = Case::hardening();
-        case.settle(Phase::DryRun, "Would open: Set the security context of sonarr");
+        case.settle(Phase::DryRun, "Would open: Set the security context of shop");
         case.propose(true, 1, ProposalStatus { phase: ProposalPhase::DryRun, ..ProposalStatus::default() });
         let before = case.remediation().status.unwrap_or_default();
         let (status, forge) = case.reconcile(&policy(false, |_| {})).await;
         let proposal = case.proposal();
         assert!(!proposal.spec.dry_run);
         assert_eq!(proposal.spec.changes, case.decision.changes);
-        assert_eq!(proposal.spec.title, "Set the security context of sonarr");
+        assert_eq!(proposal.spec.title, "Set the security context of shop");
         assert_eq!(proposal.spec.branch, format!("remediation/{}", case.name));
         assert_eq!(proposal.metadata.generation, Some(2));
         let message = "Policy now allows Hardening pull requests; Checking the change before opening a pull request";
@@ -2151,7 +2189,7 @@ mod tests {
         let dry_runs = [policy(true, |_| {}), policy(false, |actions| actions.hardening = Mode::DryRun)];
         for policy in &dry_runs {
             let case = Case::hardening();
-            case.settle(Phase::DryRun, "Would open: Set the security context of sonarr");
+            case.settle(Phase::DryRun, "Would open: Set the security context of shop");
             case.propose(true, 1, ProposalStatus { phase: ProposalPhase::DryRun, ..ProposalStatus::default() });
             let before = case.remediation().status;
             case.reconcile(policy).await;
@@ -2178,7 +2216,7 @@ mod tests {
                 policy(true, |_| {}),
                 "Policy no longer allows Hardening pull requests, checking the change as a dry run",
                 Phase::DryRun,
-                "Would open: Set the security context of sonarr",
+                "Would open: Set the security context of shop",
             ),
             (
                 policy(false, |actions| actions.hardening = Mode::Disabled),
@@ -2199,7 +2237,7 @@ mod tests {
             assert!(proposal.spec.dry_run);
             assert_eq!(proposal.metadata.generation, Some(3));
             assert_eq!(serde_json::to_value(ProposalSpec { dry_run: false, ..proposal.spec.clone() }).unwrap(), serde_json::to_value(&waiting.spec).unwrap());
-            let gate = Gate { checks: Vec::new(), changed: Files::new(), diff: None, notes: Vec::new() };
+            let gate = Gate { checks: Vec::new(), changed: Files::new(), diff: None, notes: Vec::new(), hostnames: false };
             let mut evaluated = ProposalStatus { observed_generation: Some(3), ..ProposalStatus::default() };
             submit(&proposal.spec, &gate, "c0ffee", 5, forge.as_ref(), &mut evaluated).await.unwrap();
             assert_eq!(evaluated.phase, ProposalPhase::DryRun);
@@ -2251,7 +2289,7 @@ mod tests {
         assert_eq!(status.phase, Some(Phase::Excepted));
         let message = status.message.clone().unwrap_or_default();
         assert!(message.starts_with("Policy now allows Exception in the cluster; Exception until "), "{message}");
-        assert!(message.ends_with(" for prowlarr"), "{message}");
+        assert!(message.ends_with(" for catalog"), "{message}");
         assert_eq!(status.history.last().map(|last| last.phase.as_str()), Some("Excepted"));
         assert_eq!(status.next_evaluation, before.next_evaluation);
         let writes = case.cluster.writes();
@@ -2271,12 +2309,34 @@ mod tests {
             assert!(forge.proposed.lock().unwrap().is_empty());
             if dry_run.is_some() {
                 assert_eq!(status.phase, Some(Phase::Proposing));
-                assert_eq!(case.proposal().spec.title, "Update prowlarr 1.0.0 OS packages");
+                assert_eq!(case.proposal().spec.title, "Update catalog 1.0.0 OS packages");
             } else {
                 assert_eq!(status.phase, Some(Phase::Waiting));
                 assert_eq!(status.message.as_deref(), Some("ImagePatch is disabled in the policy"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_patch_in_a_registry_that_the_cluster_serves_opens_its_pull_request() {
+        let case = Case::patched();
+        let target = format!("registry.example/patched/{IMAGE}");
+        let mut patch: Patch = case.cluster.get(&case.name);
+        patch.status = Some(PatchStatus { observed_generation: Some(1), patched: Some(ImageTarget { name: target.clone(), ..built().patched.unwrap_or_default() }), ..built() });
+        case.cluster.put(&patch);
+        case.settle(Phase::Patching, "Building the patched image");
+        let mut allowed = policy(false, |actions| actions.image_patch = Mode::Propose);
+        allowed.spec.patching = Some(serde_json::from_value(json!({"registryPrefix": "registry.example/patched"})).unwrap());
+        let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
+        let (ctx, _root) = case.connect(&allowed, forge.clone()).await;
+        with_hosts(&ctx, Some(["registry.example", "ghcr.io", "web.shop"].into_iter().collect())).await;
+        case.step(&ctx).await;
+        assert_eq!(case.proposal().spec.names, [IMAGE, target.as_str()]);
+        proposal::step(&ctx, &case.proposal()).await.unwrap();
+        let status = case.proposal().status.unwrap_or_default();
+        assert_eq!(status.phase, ProposalPhase::Draft, "{:?}", status.message);
+        let drafts = forge.proposed.lock().unwrap().clone();
+        assert!(drafts.len() == 1 && drafts[0].body.contains(&target), "{drafts:?}");
     }
 
     #[tokio::test]
@@ -2289,7 +2349,7 @@ mod tests {
         let (status, forge) = case.reconcile(&dry_run).await;
         assert_eq!(status.phase, Some(Phase::Proposing));
         assert!(case.proposal().spec.dry_run);
-        let gate = Gate { checks: Vec::new(), changed: Files::new(), diff: None, notes: Vec::new() };
+        let gate = Gate { checks: Vec::new(), changed: Files::new(), diff: None, notes: Vec::new(), hostnames: false };
         let mut opened = ProposalStatus { observed_generation: in_flight.metadata.generation, ..ProposalStatus::default() };
         submit(&in_flight.spec, &gate, "c0ffee", 5, forge.as_ref(), &mut opened).await.unwrap();
         assert_eq!(forge.proposed.lock().unwrap().len(), 1);
@@ -2309,7 +2369,7 @@ mod tests {
 
         let mut changed = case.proposal();
         assert!(changed.spec.dry_run);
-        changed.spec.title = "Set the security context of sonarr again".into();
+        changed.spec.title = "Set the security context of shop again".into();
         changed.metadata.generation = Some(4);
         case.cluster.put(&changed);
         case.evaluate(&dry_run, forge.clone()).await;
@@ -2319,8 +2379,8 @@ mod tests {
         assert_eq!(forge.proposed.lock().unwrap().len(), 1);
     }
 
-    const SONARR: &str = "k8s/apps/media/sonarr/app/helmrelease.yaml";
-    const SONARR_RELEASE: &str = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: sonarr\nspec:\n  values:\n    controllers:\n      sonarr:\n        containers:\n          app:\n            securityContext:\n              readOnlyRootFilesystem: true\n";
+    const SHOP: &str = "k8s/apps/store/shop/app/helmrelease.yaml";
+    const SHOP_RELEASE: &str = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: shop\nspec:\n  values:\n    controllers:\n      shop:\n        containers:\n          app:\n            securityContext:\n              readOnlyRootFilesystem: true\n";
 
     fn opened() -> PullRequestRef {
         PullRequestRef { number: 7, url: "https://github.com/example/gitops/pull/7".into(), checks: "pending".into(), ..PullRequestRef::default() }
@@ -2341,7 +2401,7 @@ mod tests {
     async fn an_open_pull_request_gets_the_new_change_of_its_proposal() {
         for before in [followed(ProposalPhase::Draft, false), followed(ProposalPhase::Blocked, true)] {
             let mut case = Case::hardening();
-            case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+            case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
             let forge = superseded(&case, before);
             let allowed = policy(false, |_| {});
             case.evaluate(&allowed, forge.clone()).await;
@@ -2354,7 +2414,7 @@ mod tests {
             let drafts = forge.proposed.lock().unwrap().clone();
             assert_eq!(drafts.len(), 1);
             assert_eq!((drafts[0].branch.as_str(), drafts[0].title.as_str()), (proposal.spec.branch.as_str(), proposal.spec.title.as_str()));
-            let release = drafts[0].files.get(SONARR).cloned().flatten().unwrap_or_default();
+            let release = drafts[0].files.get(SHOP).cloned().flatten().unwrap_or_default();
             assert!(release.contains("readOnlyRootFilesystem: true") && release.contains("allowPrivilegeEscalation: false"), "{release}");
 
             let (remediation, _) = case.reconcile(&allowed).await;
@@ -2369,13 +2429,13 @@ mod tests {
         let cases = [
             (Files::new(), policy(false, |_| {}), ProposalPhase::Blocked, "PR #7 keeps the previous change: values: "),
             (
-                [(SONARR.to_string(), SONARR_RELEASE.to_string())].into(),
+                [(SHOP.to_string(), SHOP_RELEASE.to_string())].into(),
                 policy(true, |_| {}),
                 ProposalPhase::DryRun,
                 "PR #7 keeps the previous change: Dry run: the policy does not allow Hardening pull requests",
             ),
             (
-                [(SONARR.to_string(), SONARR_RELEASE.to_string())].into(),
+                [(SHOP.to_string(), SHOP_RELEASE.to_string())].into(),
                 policy(false, |_| {}),
                 ProposalPhase::Failed,
                 "PR #7 keeps the previous change: someone else committed to the branch of PR #7",
@@ -2415,15 +2475,15 @@ mod tests {
     #[tokio::test]
     async fn an_earlier_change_the_repository_already_has_closes_its_pull_request() {
         let allowed = policy(false, |_| {});
-        let bare = SONARR_RELEASE.replace("              readOnlyRootFilesystem: true\n", "              privileged: false\n");
-        let changes = vec![MergedFile { path: SONARR.into(), before: Some(bare.clone()), after: Some(SONARR_RELEASE.into()) }];
+        let bare = SHOP_RELEASE.replace("              readOnlyRootFilesystem: true\n", "              privileged: false\n");
+        let changes = vec![MergedFile { path: SHOP.into(), before: Some(bare.clone()), after: Some(SHOP_RELEASE.into()) }];
         let failing: fn(Option<u64>) -> Option<anyhow::Error> = |_| Some(anyhow::anyhow!("the forge answered 502"));
         let cases = [
-            (SONARR_RELEASE, true, PullState::Open, None, true),
+            (SHOP_RELEASE, true, PullState::Open, None, true),
             (bare.as_str(), true, PullState::Open, None, false),
-            (SONARR_RELEASE, false, PullState::Open, None, false),
-            (SONARR_RELEASE, true, PullState::Open, Some(failing), false),
-            (SONARR_RELEASE, true, PullState::Closed, None, false),
+            (SHOP_RELEASE, false, PullState::Open, None, false),
+            (SHOP_RELEASE, true, PullState::Open, Some(failing), false),
+            (SHOP_RELEASE, true, PullState::Closed, None, false),
         ];
         for (base, earlier, state, unreadable, closes) in cases {
             let case = Case::hardening();
@@ -2431,7 +2491,7 @@ mod tests {
             let message = "PR #7 keeps the previous change: Candidate strict could not be tried in the cluster: the pod uses the host network";
             let kept = ProposalStatus { observed_generation: Some(3), message: Some(message.into()), ..followed(ProposalPhase::Inconclusive, earlier) };
             case.propose(false, 3, kept);
-            let files = [(SONARR.to_string(), base.to_string())].into();
+            let files = [(SHOP.to_string(), base.to_string())].into();
             let forge = Arc::new(Repository { files, own: Some(opened()), changes: changes.clone(), unreadable, state: Some(state), ..Repository::default() });
             case.evaluate(&allowed, forge.clone()).await;
             let status = case.proposal().status.unwrap_or_default();
@@ -2625,7 +2685,7 @@ mod tests {
     #[tokio::test]
     async fn an_open_pull_request_is_checked_again_when_its_findings_change() {
         let mut case = Case::hardening();
-        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+        case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
         case.open_pull(None);
         let option = case.option();
         let mut finding: Finding = case.cluster.get(&format!("{}-kubescape", case.name));
@@ -2649,7 +2709,7 @@ mod tests {
         let drafts = forge.proposed.lock().unwrap().clone();
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].branch, format!("remediation/{}", case.name));
-        let release = drafts[0].files.get(SONARR).cloned().flatten().unwrap_or_default();
+        let release = drafts[0].files.get(SHOP).cloned().flatten().unwrap_or_default();
         assert!(release.contains("allowPrivilegeEscalation: false") && !release.contains("runAsUser"), "{release}");
 
         let (ctx, _root) = case.connect(&allowed, forge.clone()).await;
@@ -2670,7 +2730,7 @@ mod tests {
     #[tokio::test]
     async fn an_open_pull_request_is_checked_again_after_an_operator_update() {
         let mut case = Case::hardening();
-        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+        case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
         case.open_pull(Some("b0"));
         let option = case.option();
         let allowed = analysed();
@@ -2718,7 +2778,7 @@ mod tests {
 
     fn seccomp_only() -> Case {
         let mut case = Case::hardening();
-        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+        case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
         case.decision.changes = vec![change("seccompProfile.type", "RuntimeDefault")];
         case.analysed(case.decision.clone());
         case
@@ -2726,7 +2786,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_change_that_only_sets_a_seccomp_profile_opens_no_pull_request_once_the_nodes_apply_one() {
-        let queued = TrialResult { candidate: "change".into(), workload: "Deployment media/sonarr".into(), trial: "media-sonarr-0123456789".into(), phase: TrialPhase::Pending, reason: None, untested: None, start_only: None };
+        let queued = TrialResult { candidate: "change".into(), workload: "Deployment store/shop".into(), trial: "store-shop-0123456789".into(), phase: TrialPhase::Pending, reason: None, untested: None, start_only: None };
         let trialing = ProposalStatus { phase: ProposalPhase::Trialing, trials: vec![queued.clone()], ..ProposalStatus::default() };
         for (before, seccomp_default) in [(ProposalStatus::default(), true), (trialing, true), (ProposalStatus::default(), false)] {
             let case = seccomp_only();
@@ -2749,7 +2809,7 @@ mod tests {
             assert!(forge.closed.lock().unwrap().is_empty());
             if !seccomp_default {
                 assert_eq!((status.phase, drafts.len()), (ProposalPhase::Draft, 1));
-                let release = drafts[0].files.get(SONARR).cloned().flatten().unwrap_or_default();
+                let release = drafts[0].files.get(SHOP).cloned().flatten().unwrap_or_default();
                 assert!(release.contains("seccompProfile:"), "{release}");
                 assert_eq!((remediation.phase, remediation.pull_request), (Some(Phase::Proposed), Some(7)));
                 continue;
@@ -2765,7 +2825,7 @@ mod tests {
     #[tokio::test]
     async fn a_mixed_change_opens_its_pull_request_without_the_seccomp_profile() {
         let mut case = Case::hardening();
-        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+        case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
         case.decision.changes = vec![change("allowPrivilegeEscalation", "false"), change("seccompProfile.type", "RuntimeDefault")];
         case.settle(Phase::Proposing, "Checking the change before opening a pull request");
         case.propose(false, 1, ProposalStatus::default());
@@ -2777,11 +2837,111 @@ mod tests {
         assert!(status.diff.as_deref().is_some_and(|diff| diff.contains("allowPrivilegeEscalation") && !diff.contains("seccomp")), "{:?}", status.diff);
         let drafts = forge.proposed.lock().unwrap().clone();
         assert_eq!(drafts.len(), 1);
-        let release = drafts[0].files.get(SONARR).cloned().flatten().unwrap_or_default();
+        let release = drafts[0].files.get(SHOP).cloned().flatten().unwrap_or_default();
         assert!(release.contains("allowPrivilegeEscalation: false") && !release.contains("seccomp"), "{release}");
-        assert_eq!(drafts[0].body, "Issue:\n- sonarr has security context settings to update\n\nSolution:\n- Set `allowPrivilegeEscalation` to `false`");
+        assert_eq!(drafts[0].body, "Issue:\n- shop has security context settings to update\n\nSolution:\n- Set `allowPrivilegeEscalation` to `false`");
         let (remediation, _) = case.reconcile(&nodes).await;
         assert_eq!((remediation.phase, remediation.pull_request), (Some(Phase::Proposed), Some(7)));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_published_before_the_hostnames_of_the_cluster_are_known() {
+        let mut case = Case::hardening();
+        case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
+        case.settle(Phase::DryRun, "Would open: Set the security context of web");
+        case.propose(true, 1, ProposalStatus { phase: ProposalPhase::DryRun, ..ProposalStatus::default() });
+        let allowed = policy(false, |_| {});
+        let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
+        let (ctx, _root) = case.connect(&allowed, forge.clone()).await;
+        with_hosts(&ctx, None).await;
+        let before = case.remediation();
+        let reason = unpublishable(&advance(&ctx, &before).await.unwrap_err()).unwrap_or_default();
+        assert!(reason.starts_with(HOSTS_UNKNOWN), "{reason}");
+        assert!(case.proposal().spec.dry_run);
+        let (noted, known) = (case.remediation().status.unwrap_or_default(), before.status.unwrap_or_default());
+        assert_eq!(noted.message, Some(format!("{reason}; Would open: Set the security context of web")));
+        assert_eq!(RemediationStatus { message: known.message.clone(), updated_at: known.updated_at.clone(), ..noted }, known);
+        let writes = case.cluster.writes();
+        assert!(advance(&ctx, &case.remediation()).await.is_err());
+        assert_eq!(case.cluster.writes(), writes);
+
+        with_hosts(&ctx, Some(Default::default())).await;
+        case.step(&ctx).await;
+        assert!(!case.proposal().spec.dry_run);
+        let message = "Policy now allows Hardening pull requests; Checking the change before opening a pull request";
+        assert_eq!(case.remediation().status.unwrap_or_default().message.as_deref(), Some(message));
+        with_hosts(&ctx, None).await;
+        proposal::step(&ctx, &case.proposal()).await.unwrap();
+        let held = case.proposal().status.unwrap_or_default();
+        assert_eq!(held.phase, ProposalPhase::Pending);
+        assert!(held.message.as_deref().is_some_and(|message| message.starts_with(&format!("Retrying in 5 minutes: {reason}"))), "{held:?}");
+        assert!(forge.proposed.lock().unwrap().is_empty());
+
+        with_hosts(&ctx, Some(["web.shop"].into_iter().collect())).await;
+        case.report(ProposalStatus { retry_at: None, ..held });
+        proposal::step(&ctx, &case.proposal()).await.unwrap();
+        assert_eq!(case.proposal().status.unwrap_or_default().phase, ProposalPhase::Draft);
+        assert_eq!(forge.proposed.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_milder_change_is_written_before_the_hostnames_of_the_cluster_are_known() {
+        use crate::api::{DEFAULT_CANDIDATE, TrialPhase, TrialResult};
+        let mut case = Case::hardening();
+        case.files = [(SHOP.to_string(), UNHARDENED.to_string())].into();
+        case.analysed(Decision { changes: vec![change("capabilities.drop", "[ALL]"), change("allowPrivilegeEscalation", "false")], ..case.decision.clone() });
+        let mut research: Research = case.cluster.get(&case.name);
+        research.status.get_or_insert_default().options[0].base = Some(ImageTarget { name: "registry.example/team/web".into(), ..ImageTarget::default() });
+        case.cluster.put(&research);
+        case.settle(Phase::Proposed, "PR #7 waits for checks");
+        let failed = TrialResult { candidate: DEFAULT_CANDIDATE.into(), phase: TrialPhase::Failed, reason: Some("the candidate never became ready".into()), ..TrialResult::default() };
+        case.propose(false, 2, ProposalStatus { phase: ProposalPhase::Open, pull_request: Some(opened()), trials: vec![failed], ..ProposalStatus::default() });
+        let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
+        let (ctx, _root) = case.connect(&policy(false, |_| {}), forge).await;
+        with_hosts(&ctx, None).await;
+        let reason = unpublishable(&advance(&ctx, &case.remediation()).await.unwrap_err()).unwrap_or_default();
+        assert_eq!(case.remediation().status.unwrap_or_default().message, Some(format!("{reason}; PR #7 waits for checks")));
+        let kept = case.proposal();
+        assert!(kept.metadata.generation == Some(2) && kept.spec.candidate.is_empty() && kept.spec.failed_candidates.is_empty(), "{kept:?}");
+
+        with_hosts(&ctx, Some(Default::default())).await;
+        case.step(&ctx).await;
+        let milder = case.proposal().spec;
+        assert!(!milder.candidate.is_empty() && !milder.fallbacks.is_empty(), "{milder:?}");
+        assert_eq!(milder.failed_candidates, [DEFAULT_CANDIDATE]);
+        assert_eq!(milder.names, ["registry.example/team/web"]);
+    }
+
+    #[test]
+    fn a_note_about_unknown_hostnames_is_taken_off_the_message() {
+        let plain = |message: &str| super::plain(message.into());
+        assert_eq!(plain("Weighing 3 options; one is left").as_deref(), Some("Weighing 3 options; one is left"));
+        assert_eq!(plain(&format!("{HOSTS_UNKNOWN}: services could not be listed; Weighing 3 options; one is left")).as_deref(), Some("Weighing 3 options; one is left"));
+        assert_eq!(plain(&format!("{HOSTS_UNKNOWN}: services could not be listed")), None);
+    }
+
+    #[tokio::test]
+    async fn a_right_the_analysis_waits_for_shows_in_the_remediation_until_the_analyst_is_asked() {
+        let case = Case::hardening();
+        case.settle(Phase::Analyzing, "Weighing 1 options");
+        let before = case.remediation().status.unwrap_or_default();
+        let report = |observed_generation: Option<i64>, phase: StepPhase, message: &str| {
+            let mut analysis: Analysis = case.cluster.get(&case.name);
+            analysis.status = Some(AnalysisStatus { observed_generation, phase, message: Some(message.into()), ..AnalysisStatus::default() });
+            case.cluster.put(&analysis);
+        };
+        let reason = format!("{HOSTS_UNKNOWN}: the operator has no right to list services in all namespaces");
+        report(Some(1), StepPhase::Pending, &reason);
+        let (waiting, _) = case.reconcile(&analysed()).await;
+        assert_eq!(waiting.message, Some(format!("{reason}; Weighing 1 options")));
+        assert_eq!(RemediationStatus { message: before.message.clone(), updated_at: before.updated_at.clone(), ..waiting }, before);
+        let writes = case.cluster.writes();
+        case.reconcile(&analysed()).await;
+        assert_eq!(case.cluster.writes(), writes);
+
+        report(None, StepPhase::Running, "Asking proxy");
+        let (asking, _) = case.reconcile(&analysed()).await;
+        assert_eq!(RemediationStatus { updated_at: before.updated_at.clone(), ..asking }, before);
     }
 
     #[tokio::test]
@@ -2824,7 +2984,7 @@ mod tests {
     #[tokio::test]
     async fn an_open_pull_request_planned_before_the_nodes_applied_seccomp_drops_its_profile_on_its_own() {
         let mut case = Case::hardening();
-        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+        case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
         case.decision.changes = vec![change("allowPrivilegeEscalation", "false"), change("seccompProfile.type", "RuntimeDefault")];
         case.open_pull(Some("b1"));
         let nodes = nodes_apply_seccomp(policy(false, |_| {}));
@@ -2834,7 +2994,7 @@ mod tests {
         assert_eq!((status.phase, status.pull_request.as_ref().map(|pull| pull.number)), (ProposalPhase::Draft, Some(7)));
         assert_eq!(status.sources, Some(nodes.spec.sources.fingerprint()));
         let drafts = forge.proposed.lock().unwrap().clone();
-        let release = drafts.first().and_then(|draft| draft.files.get(SONARR).cloned().flatten()).unwrap_or_default();
+        let release = drafts.first().and_then(|draft| draft.files.get(SHOP).cloned().flatten()).unwrap_or_default();
         assert!(release.contains("allowPrivilegeEscalation: false") && !release.contains("seccomp"), "{release}");
 
         let followed = Arc::new(Repository { files: case.files.clone(), own: Some(opened()), ..Repository::default() });
@@ -2845,11 +3005,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_change_the_repository_already_has_opens_no_pull_request() {
-        let applied = SONARR_RELEASE.replace("readOnlyRootFilesystem: true\n", "readOnlyRootFilesystem: true\n              allowPrivilegeEscalation: false\n");
+        let applied = SHOP_RELEASE.replace("readOnlyRootFilesystem: true\n", "readOnlyRootFilesystem: true\n              allowPrivilegeEscalation: false\n");
         let allowed = policy(false, |_| {});
         for own in [None, Some(opened())] {
             let mut case = Case::hardening();
-            case.files = [(SONARR.to_string(), applied.clone())].into();
+            case.files = [(SHOP.to_string(), applied.clone())].into();
             case.settle(Phase::Proposing, "Checking the change before opening a pull request");
             let phase = if own.is_some() { ProposalPhase::Draft } else { ProposalPhase::Gated };
             case.propose(false, 2, ProposalStatus { observed_generation: own.as_ref().map(|_| 1), phase, pull_request: own.clone(), ..ProposalStatus::default() });
@@ -2886,7 +3046,7 @@ mod tests {
         for (state, ended) in [(PullState::Merged, ProposalPhase::Merged), (PullState::Closed, ProposalPhase::Closed)] {
             for (phase, planned_again) in [(ProposalPhase::Draft, true), (ProposalPhase::Pending, false), (ProposalPhase::Gated, false), (ProposalPhase::Trialing, false)] {
                 let mut case = Case::hardening();
-                case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+                case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
                 case.settle(Phase::Proposing, "Checking the change before opening a pull request");
                 let generation = if planned_again { 3 } else { 2 };
                 case.propose(false, generation, followed(phase, !planned_again));
@@ -2921,7 +3081,7 @@ mod tests {
 
     fn waiting_case(phase: ProposalPhase, own: Option<PullRequestRef>) -> (Case, RemediationPolicy) {
         let mut case = Case::hardening();
-        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+        case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
         case.build = Some("b1".into());
         let allowed = analysed();
         let planned = completed(false, vec![case.option()], EVIDENCE);
@@ -2938,7 +3098,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_outdated_plan_is_made_again_before_its_pull_request_opens() {
-        let moved = format!("{SONARR_RELEASE}    defaultPodOptions:\n      hostIPC: false\n");
+        let moved = format!("{SHOP_RELEASE}    defaultPodOptions:\n      hostIPC: false\n");
         for reason in ["scan-changed", "sources-changed", "operator-updated", "files-changed"] {
             for still_needed in [false, true] {
                 let (mut case, mut allowed) = waiting_case(ProposalPhase::Gated, None);
@@ -2951,7 +3111,7 @@ mod tests {
                     }
                     "sources-changed" => allowed = nodes_apply_seccomp(allowed),
                     "operator-updated" => case.build = Some("b2".into()),
-                    _ => case.files = [(SONARR.to_string(), moved.clone())].into(),
+                    _ => case.files = [(SHOP.to_string(), moved.clone())].into(),
                 }
                 let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
                 case.evaluate(&allowed, forge.clone()).await;
@@ -3110,7 +3270,7 @@ mod tests {
         allowed.spec.actions.image_patch = Mode::Propose;
         allowed.spec.patching = Some(serde_json::from_value(json!({"registryPrefix": PATCHED})).unwrap());
         let mut case = Case::hardening();
-        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+        case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
         case.open_pull(Some("b1"));
         case.build = Some("b2".into());
         case.check_again(&allowed, completed(false, vec![case.option(), patch.clone()], EVIDENCE)).await;
@@ -3195,7 +3355,7 @@ mod tests {
     async fn the_option_of_a_pull_request_is_kept_only_until_its_proposal_changes() {
         let allowed = analysed();
         let mut case = Case::hardening();
-        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+        case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
         case.open_pull(Some("b1"));
         case.change_status(|status| status.decision = Some(DecisionSummary { action: ActionKind::NetworkPolicy, option: NETPOL.into(), ..DecisionSummary::default() }));
         case.build = Some("b2".into());
@@ -3233,7 +3393,7 @@ mod tests {
                 case.cluster.put(&research);
                 case.change_status(|status| status.proposed_decision = Some(DecisionSummary { action, option: id.into(), ..DecisionSummary::default() }));
                 let replace = ImageTarget { digest: Some(contained.into()), ..newest.clone() }.to_string();
-                let mut replacements = vec![Replacement { file: SONARR.into(), find: format!("{IMAGE}:1.0.0@{OLD}"), replace, count: 1 }];
+                let mut replacements = vec![Replacement { file: SHOP.into(), find: format!("{IMAGE}:1.0.0@{OLD}"), replace, count: 1 }];
                 let mut changes = vec![ValueChange { key: "spec.values.image.tag".into(), value: format!("1.1.0@{contained}"), ..change("tag", "") }];
                 if action == ActionKind::ValuesImageOverride { replacements.clear() } else { changes.clear() }
                 let mut proposal = case.proposal();
@@ -3256,11 +3416,11 @@ mod tests {
     async fn a_check_that_turns_to_a_dry_run_keeps_or_closes_the_open_pull_request() {
         let image = |tag: &str, digest: &str| Some(ImageTarget { name: IMAGE.into(), tag: Some(tag.into()), digest: Some(digest.into()) });
         let bump = RemediationOption { id: "bump:1.1.0".into(), action: ActionKind::ImageBump, base: image("1.0.0", OLD), target: image("1.1.0", NEW), rank: 10, ..RemediationOption::default() };
-        let release = SONARR_RELEASE.replace("          app:\n", &format!("          app:\n            image: {IMAGE}:1.0.0@{OLD}\n"));
+        let release = SHOP_RELEASE.replace("          app:\n", &format!("          app:\n            image: {IMAGE}:1.0.0@{OLD}\n"));
         let allowed = analysed();
         for offered in [true, false] {
             let mut case = Case::hardening();
-            case.files = [(SONARR.to_string(), release.clone())].into();
+            case.files = [(SHOP.to_string(), release.clone())].into();
             case.open_pull(Some("b1"));
             case.build = Some("b2".into());
             let options = std::iter::once(bump.clone()).chain(offered.then(|| case.option())).collect();
@@ -3303,7 +3463,7 @@ mod tests {
         let allowed = analysed();
         for (state, ended, phase, rejected) in [(PullState::Merged, "merged", Phase::Verifying, Vec::new()), (PullState::Closed, "closed", Phase::Rejected, vec![HARDENING.to_string()])] {
             let mut case = Case::hardening();
-            case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+            case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
             case.open_pull(Some("b1"));
             case.build = Some("b2".into());
             case.check_again(&allowed, completed(false, vec![bump.clone()], EVIDENCE)).await;
@@ -3346,7 +3506,7 @@ mod tests {
         }
 
         let mut case = Case::hardening();
-        case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+        case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
         case.open_pull(Some("b1"));
         case.build = Some("b2".into());
         let option = case.option();
@@ -3371,7 +3531,7 @@ mod tests {
     #[tokio::test]
     async fn a_dry_run_the_policy_forced_is_proposed_again_once_the_policy_allows_it() {
         let case = Case::hardening();
-        case.settle(Phase::DryRun, "Would open: Set the security context of sonarr");
+        case.settle(Phase::DryRun, "Would open: Set the security context of shop");
         case.propose(false, 2, ProposalStatus { phase: ProposalPhase::DryRun, ..ProposalStatus::default() });
         let allowed = policy(false, |_| {});
         let (status, forge) = case.reconcile(&allowed).await;
@@ -3423,7 +3583,7 @@ mod tests {
     #[tokio::test]
     async fn a_policy_change_without_its_stored_decision_waits_for_the_next_evaluation() {
         let case = Case::hardening();
-        let dry_run = "Would open: Set the security context of sonarr";
+        let dry_run = "Would open: Set the security context of shop";
         case.settle(Phase::DryRun, dry_run);
         case.propose(true, 1, ProposalStatus { phase: ProposalPhase::DryRun, ..ProposalStatus::default() });
         case.cluster.remove::<Analysis>(&case.name);
@@ -3462,8 +3622,8 @@ mod tests {
             case.settle(Phase::Proposed, "PR #7 waits for checks");
             let failed = TrialResult {
                 candidate: "strict".into(),
-                workload: "Deployment media/sonarr".into(),
-                trial: "sonarr-0123456789".into(),
+                workload: "Deployment store/shop".into(),
+                trial: "shop-0123456789".into(),
                 phase,
                 reason: Some("the candidate never became ready while the current version became ready after 9 s".into()),
                 untested: None,
@@ -3490,8 +3650,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_proposal_whose_candidates_fail_or_prove_nothing_opens_no_pull_request() {
-        let failed = "No candidate passed its trial in the cluster (strict: Deployment media/sonarr: the candidate never became ready)";
-        let unproven = "Candidate strict could not be tried in the cluster: Deployment media/sonarr: the current version never became ready in a trial pod";
+        let failed = "No candidate passed its trial in the cluster (strict: Deployment store/shop: the candidate never became ready)";
+        let unproven = "Candidate strict could not be tried in the cluster: Deployment store/shop: the current version never became ready in a trial pod";
         let kept = format!("PR #7 keeps the previous change: {failed}");
         let cases = [
             (ProposalPhase::TrialFailed, None, failed.to_string(), Phase::Waiting, format!("No pull request: {failed}"), vec![HARDENING.to_string()]),
@@ -3519,14 +3679,14 @@ mod tests {
     }
 
     const REPEATED: &str = "The change repeats all of PR #5, which was closed without merging";
-    const UNHARDENED: &str = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: sonarr\nspec:\n  values:\n    controllers:\n      sonarr:\n        containers:\n          app:\n            securityContext:\n              capabilities:\n                add:\n                  - NET_BIND_SERVICE\n";
+    const UNHARDENED: &str = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: shop\nspec:\n  values:\n    controllers:\n      shop:\n        containers:\n          app:\n            securityContext:\n              capabilities:\n                add:\n                  - NET_BIND_SERVICE\n";
     const HARDENED: [(&str, &str); 2] = [("allowPrivilegeEscalation", "false"), ("capabilities.drop", "ALL")];
 
-    const NETPOL: &str = "netpol:media/sonarr";
+    const NETPOL: &str = "netpol:store/shop";
 
     fn unmerged(number: u64) -> BTreeMap<u64, Closed> {
         let after = format!("{UNHARDENED}                drop:\n                - ALL\n              allowPrivilegeEscalation: false\n");
-        let file = MergedFile { path: SONARR.into(), before: Some(UNHARDENED.into()), after: Some(after) };
+        let file = MergedFile { path: SHOP.into(), before: Some(UNHARDENED.into()), after: Some(after) };
         [(number, Closed { declined: true, files: vec![file] })].into()
     }
 
@@ -3540,7 +3700,7 @@ mod tests {
 
     fn hardening(changes: Vec<ValueChange>) -> Case {
         let mut case = Case::hardening();
-        case.files = [(SONARR.to_string(), UNHARDENED.to_string())].into();
+        case.files = [(SHOP.to_string(), UNHARDENED.to_string())].into();
         case.decision.changes = changes;
         case.settle(Phase::Proposing, "Checking the change before opening a pull request");
         case.propose(false, 2, ProposalStatus { observed_generation: Some(1), ..ProposalStatus::default() });
@@ -3548,7 +3708,7 @@ mod tests {
     }
 
     fn closed_elsewhere(case: &Case, rejections: Option<Vec<Rejection>>) -> String {
-        let release = crate::api::ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: "HelmRelease".into(), namespace: Some("media".into()), name: "sonarr".into() };
+        let release = crate::api::ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: "HelmRelease".into(), namespace: Some("store".into()), name: "shop".into() };
         let target = Target::release(release);
         let name = target.slug();
         let mut other = Remediation::new(&name, RemediationSpec { target, suspend: false });
@@ -3562,7 +3722,7 @@ mod tests {
     async fn a_closed_change_does_not_return_under_another_option() {
         let allowed = analysed();
         let mut case = Case::hardening();
-        case.files = [(SONARR.to_string(), UNHARDENED.to_string())].into();
+        case.files = [(SHOP.to_string(), UNHARDENED.to_string())].into();
         case.open_pull(None);
         let forge = Arc::new(Repository { files: case.files.clone(), state: Some(PullState::Closed), unmerged: unmerged(7), ..Repository::default() });
         case.evaluate(&allowed, forge.clone()).await;
@@ -3596,12 +3756,12 @@ mod tests {
     async fn closing_a_pull_request_rejects_its_change_and_not_the_dry_run_planned_since() {
         let allowed = analysed();
         let mut case = Case::hardening();
-        case.files = [(SONARR.to_string(), UNHARDENED.to_string())].into();
+        case.files = [(SHOP.to_string(), UNHARDENED.to_string())].into();
         case.open_pull(None);
         case.change_status(|status| status.decision = Some(DecisionSummary { action: ActionKind::NetworkPolicy, option: NETPOL.into(), ..DecisionSummary::default() }));
         let mut turned = case.proposal();
         turned.metadata.generation = Some(2);
-        turned.spec = ProposalSpec { action: ActionKind::NetworkPolicy, title: "Add a network policy for sonarr".into(), changes: Vec::new(), dry_run: true, ..turned.spec };
+        turned.spec = ProposalSpec { action: ActionKind::NetworkPolicy, title: "Add a network policy for shop".into(), changes: Vec::new(), dry_run: true, ..turned.spec };
         case.cluster.put(&turned);
         let open = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
         case.evaluate(&allowed, open.clone()).await;
@@ -3629,7 +3789,7 @@ mod tests {
     async fn a_pull_request_the_operator_closed_is_not_a_rejection() {
         let allowed = analysed();
         let mut case = Case::hardening();
-        case.files = [(SONARR.to_string(), UNHARDENED.to_string())].into();
+        case.files = [(SHOP.to_string(), UNHARDENED.to_string())].into();
         case.settle(Phase::Waiting, "No remediation option is available yet");
         case.change_status(|status| status.next_evaluation = None);
         let (option, decision) = (case.option(), Decision { changes: vec![change("allowPrivilegeEscalation", "false")], ..case.decision.clone() });
@@ -3656,7 +3816,7 @@ mod tests {
     #[tokio::test]
     async fn a_change_closed_in_one_remediation_is_not_proposed_by_another() {
         let allowed = policy(false, |_| {});
-        let passed = TrialResult { candidate: "change".into(), workload: "Deployment media/sonarr".into(), trial: "media-sonarr-0123456789".into(), phase: TrialPhase::Passed, reason: None, untested: None, start_only: None };
+        let passed = TrialResult { candidate: "change".into(), workload: "Deployment store/shop".into(), trial: "store-shop-0123456789".into(), phase: TrialPhase::Passed, reason: None, untested: None, start_only: None };
         for (recorded, tried) in [(true, false), (false, false), (true, true)] {
             let case = hardening(vec![change("capabilities.drop", "ALL"), change("allowPrivilegeEscalation", "false"), change("seccompProfile.type", "RuntimeDefault")]);
             if tried {
@@ -3691,7 +3851,7 @@ mod tests {
             let opened = case.proposal().status.unwrap_or_default();
             assert_eq!(opened.phase, ProposalPhase::Draft, "{:?}", opened.message);
             let drafts = forge.proposed.lock().unwrap().clone();
-            let release = drafts[0].files.get(SONARR).cloned().flatten().unwrap_or_default();
+            let release = drafts[0].files.get(SHOP).cloned().flatten().unwrap_or_default();
             assert!(drafts.len() == 1 && expected.iter().all(|text| release.contains(text)), "{release}");
         }
     }
@@ -3732,7 +3892,7 @@ mod tests {
     async fn a_rejection_its_closed_pull_request_never_contained_is_lifted() {
         let allowed = policy(false, |_| {});
         let closing = format!("PR #7 was closed, option {NETPOL} will not be proposed again");
-        let policy = MergedFile { path: "k8s/apps/media/sonarr/app/networkpolicy.yaml".into(), before: None, after: Some("kind: NetworkPolicy\nmetadata:\n  name: sonarr\n".into()) };
+        let policy = MergedFile { path: "k8s/apps/store/shop/app/networkpolicy.yaml".into(), before: None, after: Some("kind: NetworkPolicy\nmetadata:\n  name: shop\n".into()) };
         let cases = [
             (closing.clone(), unmerged(7), true),
             (format!("PR #7 was closed; {closing}"), unmerged(7), true),
@@ -3815,7 +3975,7 @@ mod tests {
         let cases = [(Vec::new(), kept.clone(), Phase::Proposed, kept, 0), (vec!["strict".to_string()], retired.clone(), Phase::Waiting, format!("No pull request: {retired}"), 1)];
         for (failed, message, phase, note, closed) in cases {
             let mut case = Case::hardening();
-            case.files = [(SONARR.to_string(), UNHARDENED.to_string())].into();
+            case.files = [(SHOP.to_string(), UNHARDENED.to_string())].into();
             case.decision.changes = vec![change("capabilities.drop", "ALL"), change("allowPrivilegeEscalation", "false")];
             let forge = superseded(&case, followed(ProposalPhase::Draft, false));
             let mut proposal = case.proposal();
@@ -3837,7 +3997,7 @@ mod tests {
     async fn a_pull_request_merged_just_before_the_operator_closes_it_is_verified() {
         let allowed = policy(false, |_| {});
         let mut case = Case::hardening();
-        case.files = [(SONARR.to_string(), UNHARDENED.to_string())].into();
+        case.files = [(SHOP.to_string(), UNHARDENED.to_string())].into();
         case.decision.changes = vec![change("capabilities.drop", "ALL"), change("allowPrivilegeEscalation", "false")];
         superseded(&case, followed(ProposalPhase::Draft, false));
         let mut proposal = case.proposal();
@@ -3856,11 +4016,11 @@ mod tests {
     #[tokio::test]
     async fn a_merge_just_before_closing_is_not_taken_for_a_plan_the_pull_request_never_had() {
         let allowed = policy(false, |_| {});
-        let applied = SONARR_RELEASE.replace("readOnlyRootFilesystem: true\n", "readOnlyRootFilesystem: true\n              allowPrivilegeEscalation: false\n");
+        let applied = SHOP_RELEASE.replace("readOnlyRootFilesystem: true\n", "readOnlyRootFilesystem: true\n              allowPrivilegeEscalation: false\n");
         let cases = [(3, followed(ProposalPhase::Draft, false), true), (2, followed(ProposalPhase::Pending, true), true), (2, followed(ProposalPhase::Pending, false), false)];
         for (generation, status, earlier) in cases {
             let mut case = Case::hardening();
-            case.files = [(SONARR.to_string(), applied.clone())].into();
+            case.files = [(SHOP.to_string(), applied.clone())].into();
             case.settle(Phase::Proposing, "Checking the change before opening a pull request");
             case.propose(false, generation, status);
             let forge = Arc::new(Repository { files: case.files.clone(), state: Some(PullState::Merged), ..Repository::default() });
@@ -3884,7 +4044,7 @@ mod tests {
         ];
         for (unmerged, phase, message, settled, rejections) in cases {
             let mut case = Case::hardening();
-            case.files = [(SONARR.to_string(), UNHARDENED.to_string())].into();
+            case.files = [(SHOP.to_string(), UNHARDENED.to_string())].into();
             case.decision.changes = vec![change("capabilities.drop", "ALL"), change("allowPrivilegeEscalation", "false")];
             superseded(&case, followed(ProposalPhase::Draft, false));
             let mut proposal = case.proposal();
@@ -3926,8 +4086,8 @@ mod tests {
     #[tokio::test]
     async fn a_pull_request_that_ends_while_its_change_is_rendered_is_closed_only_when_it_is_still_open() {
         use std::os::unix::fs::PermissionsExt;
-        let app = SONARR.trim_end_matches("/helmrelease.yaml");
-        let deployment = "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: sonarr, namespace: media}\nspec:\n  selector: {matchLabels: {app: sonarr}}\n  template:\n    metadata: {labels: {app: sonarr}}\n    spec:\n      containers:\n        - name: app\n          image: sonarr:1\n          securityContext:\n            readOnlyRootFilesystem: true\n";
+        let app = SHOP.trim_end_matches("/helmrelease.yaml");
+        let deployment = "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: shop, namespace: store}\nspec:\n  selector: {matchLabels: {app: shop}}\n  template:\n    metadata: {labels: {app: shop}}\n    spec:\n      containers:\n        - name: app\n          image: shop:1\n          securityContext:\n            readOnlyRootFilesystem: true\n";
         let scratch = tempfile::tempdir().unwrap();
         let kustomize = scratch.path().join("kustomize");
         std::fs::write(&kustomize, "#!/bin/sh\ncat \"$3/deployment.yaml\"\n").unwrap();
@@ -3974,7 +4134,7 @@ mod tests {
             (PullState::Closed, ProposalPhase::Closed, Phase::Pending, Some(vec![closed_with(7, &HARDENED)])),
         ] {
             let mut case = Case::hardening();
-            case.files = [(SONARR.to_string(), SONARR_RELEASE.to_string())].into();
+            case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
             superseded(&case, followed(ProposalPhase::Draft, false));
             let states = Mutex::new(vec![PullState::Open]);
             let forge = Arc::new(Repository { files: case.files.clone(), states, state: Some(state), unmerged: unmerged(7), ..Repository::default() });
@@ -3992,7 +4152,7 @@ mod tests {
         for dry_run in [false, true] {
             let case = Case::hardening();
             case.settle(Phase::Proposing, "Checking the change before opening a pull request");
-            let reason = "Candidate strict could not be tried in the cluster: DaemonSet media/sonarr: the pod cannot be tried safely";
+            let reason = "Candidate strict could not be tried in the cluster: DaemonSet store/shop: the pod cannot be tried safely";
             case.propose(dry_run, 2, ProposalStatus { phase: ProposalPhase::Inconclusive, message: Some(reason.into()), ..ProposalStatus::default() });
             let allowed = policy(dry_run, |_| {});
             let (waiting, _) = case.reconcile(&allowed).await;
@@ -4003,6 +4163,97 @@ mod tests {
             assert_eq!(case.remediation().status, before);
             assert_eq!(case.cluster.writes(), writes);
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_change_refused_for_hostnames_of_the_cluster_is_not_rejected() {
+        let reason = "public-text: the title has the internal hostname web.shop";
+        for (dry_run, blocked_by_hostnames) in [(false, true), (true, true), (false, false), (true, false)] {
+            let case = Case::hardening();
+            case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+            case.propose(dry_run, 2, ProposalStatus { phase: ProposalPhase::Blocked, message: Some(reason.into()), blocked_by_hostnames, ..ProposalStatus::default() });
+            let allowed = policy(dry_run, |_| {});
+            let (status, _) = case.reconcile(&allowed).await;
+            if blocked_by_hostnames {
+                assert_eq!((status.phase, status.message), (Some(Phase::Waiting), Some(format!("No pull request: {reason}"))));
+                assert!(status.rejected.is_empty() && status.next_evaluation.is_some(), "{:?}", status.rejected);
+                let writes = case.cluster.writes();
+                case.reconcile(&allowed).await;
+                assert_eq!(case.cluster.writes(), writes);
+            } else {
+                assert_eq!((status.phase, status.rejected), (Some(Phase::Pending), vec![HARDENING.to_string()]));
+            }
+            let (ctx, _root) = case.connect(&allowed, Arc::new(Repository::default())).await;
+            Orchestrator::new(&ctx, &case.remediation()).clear_stale_proposal(&case.name).await.unwrap();
+            assert_eq!(case.cluster.has::<Proposal>(&case.name), !blocked_by_hostnames, "dry run {dry_run}");
+        }
+    }
+
+    async fn evaluate_again(case: &Case, ctx: &Context, options: Vec<RemediationOption>) {
+        case.change_status(|status| status.next_evaluation = Some("2026-12-01T10:00:00Z".into()));
+        case.step(ctx).await;
+        assert_eq!(case.remediation().status.unwrap_or_default().phase, Some(Phase::Researching));
+        case.researched(completed(false, options, EVIDENCE));
+        case.step(ctx).await;
+        assert_eq!(case.remediation().status.unwrap_or_default().phase, Some(Phase::Analyzing));
+        case.step(ctx).await;
+    }
+
+    #[tokio::test]
+    async fn a_change_refused_for_a_hostname_is_proposed_once_the_cluster_no_longer_has_it() {
+        let template = Case::hardening();
+        let target = Target::workload(WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "shop".into(), name: "web.shop".into(), container: None });
+        let mut case = Case::new(target, template.option(), template.decision.clone(), Evidence::default());
+        case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
+        case.settle(Phase::Analyzing, "Weighing 1 options");
+        let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
+        let (ctx, _root) = case.connect(&analysed(), forge.clone()).await;
+        let asked: Analysis = case.cluster.get(&case.name);
+        with_hosts(&ctx, Some(["web.shop"].into_iter().collect())).await;
+        case.step(&ctx).await;
+        for round in 0..2 {
+            proposal::step(&ctx, &case.proposal()).await.unwrap();
+            case.step(&ctx).await;
+            let status = case.remediation().status.unwrap_or_default();
+            assert_eq!(status.phase, Some(Phase::Waiting), "{round}: {:?}", status.message);
+            assert!(status.message.as_deref().is_some_and(|message| message.starts_with(NO_PULL) && message.contains("the internal hostname web.shop")), "{:?}", status.message);
+            assert!(status.rejected.is_empty() && forge.proposed.lock().unwrap().is_empty());
+            if round == 1 {
+                with_hosts(&ctx, Some(["web.other"].into_iter().collect())).await;
+            }
+            evaluate_again(&case, &ctx, vec![template.option()]).await;
+            assert!(case.proposal().status.is_none(), "{:?}", case.proposal().status);
+        }
+        proposal::step(&ctx, &case.proposal()).await.unwrap();
+        case.step(&ctx).await;
+        let status = case.remediation().status.unwrap_or_default();
+        assert_eq!((status.phase, status.pull_request), (Some(Phase::Proposed), Some(7)), "{:?}", status.message);
+        assert_eq!(forge.proposed.lock().unwrap().len(), 1);
+        let kept: Analysis = case.cluster.get(&case.name);
+        assert_eq!((kept.metadata.generation, kept.status), (asked.metadata.generation, asked.status));
+    }
+
+    #[tokio::test]
+    async fn a_patch_refused_for_a_hostname_is_not_built_again() {
+        let case = Case::patched();
+        let mut allowed = analysed();
+        allowed.spec.actions.image_patch = Mode::Propose;
+        allowed.spec.patching = Some(serde_json::from_value(json!({"registryPrefix": PATCHED})).unwrap());
+        case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+        let reason = "public-files: the added lines have the internal hostname web.shop".to_string();
+        case.propose(false, 1, ProposalStatus { phase: ProposalPhase::Blocked, message: Some(reason), blocked_by_hostnames: true, ..ProposalStatus::default() });
+        let built: Patch = case.cluster.get(&case.name);
+        let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
+        let (ctx, _root) = case.connect(&allowed, forge.clone()).await;
+        case.step(&ctx).await;
+        evaluate_again(&case, &ctx, vec![case.option()]).await;
+        assert_eq!(case.remediation().status.unwrap_or_default().phase, Some(Phase::Patching));
+        let kept: Patch = case.cluster.get(&case.name);
+        assert_eq!((kept.metadata.generation, kept.status), (built.metadata.generation, built.status));
+        case.step(&ctx).await;
+        proposal::step(&ctx, &case.proposal()).await.unwrap();
+        let status = case.proposal().status.unwrap_or_default();
+        assert_eq!(status.phase, ProposalPhase::Draft, "{:?}", status.message);
     }
 
     fn verified(case: &Case, phase: VerificationPhase, message: &str) -> Verification {
@@ -4030,7 +4281,7 @@ mod tests {
     #[tokio::test]
     async fn an_inconclusive_verification_settles_unverified_without_a_revert() {
         let case = merged_case();
-        let reason = "the change never became live within 30 minutes: flux rollout: Kustomization flux-system/sonarr is applying 0748786";
+        let reason = "the change never became live within 30 minutes: flux rollout: Kustomization flux-system/shop is applying 0748786";
         case.cluster.put(&verified(&case, VerificationPhase::Inconclusive, reason));
         let (status, forge) = case.reconcile(&policy(false, |_| {})).await;
         assert_eq!(status.phase, Some(Phase::Unverified));
@@ -4049,7 +4300,7 @@ mod tests {
         assert_eq!(status.phase, Some(Phase::Reverting));
         assert_eq!(status.rejected, [HARDENING]);
         let revert: Proposal = case.cluster.get(&format!("{}-revert", case.name));
-        assert_eq!((revert.spec.revert_of, revert.spec.title.as_str()), (Some(7), "Revert \"Set the security context of sonarr\""));
+        assert_eq!((revert.spec.revert_of, revert.spec.title.as_str()), (Some(7), "Revert \"Set the security context of shop\""));
         assert_eq!(status.message.as_deref(), Some(format!("Rollout failed ({reason}), opening a revert").as_str()));
     }
 
@@ -4130,7 +4381,7 @@ mod tests {
         }
     }
 
-    const STALE: &str = "flux rollout still failing after 30 minutes: Kustomization flux-system/sonarr is applying 86c7cec";
+    const STALE: &str = "flux rollout still failing after 30 minutes: Kustomization flux-system/shop is applying 86c7cec";
 
     fn reverted_earlier(case: &Case, phase: Phase, decision: &str) {
         let mut remediation = case.remediation();
@@ -4166,44 +4417,44 @@ mod tests {
         finding.spec.workloads = case.remediation().spec.target.workload.into_iter().collect();
         case.cluster.put(&finding);
         let (ready, state) = if crashing { ("False", json!({"waiting": {"reason": "CrashLoopBackOff"}})) } else { ("True", json!({"running": {}})) };
-        let owner = json!({"kustomize.toolkit.fluxcd.io/name": "sonarr", "kustomize.toolkit.fluxcd.io/namespace": "flux-system"});
+        let owner = json!({"kustomize.toolkit.fluxcd.io/name": "shop", "kustomize.toolkit.fluxcd.io/namespace": "flux-system"});
         let objects = [
             (
-                "/apis/apps/v1/namespaces/media/deployments/sonarr",
+                "/apis/apps/v1/namespaces/store/deployments/shop",
                 json!({
                     "apiVersion": "apps/v1",
                     "kind": "Deployment",
-                    "metadata": {"name": "sonarr", "namespace": "media", "generation": 1, "labels": owner},
-                    "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "sonarr"}}, "template": {"metadata": {"labels": {"app": "sonarr"}}, "spec": {"containers": [{"name": "app", "image": "sonarr:4"}]}}},
+                    "metadata": {"name": "shop", "namespace": "store", "generation": 1, "labels": owner},
+                    "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "shop"}}, "template": {"metadata": {"labels": {"app": "shop"}}, "spec": {"containers": [{"name": "app", "image": "shop:4"}]}}},
                     "status": {"observedGeneration": 1, "replicas": 1, "updatedReplicas": 1, "readyReplicas": 1, "availableReplicas": 1}
                 }),
             ),
             (
-                "/api/v1/namespaces/media/pods/sonarr-6d9f7c9b8-x2k4p",
+                "/api/v1/namespaces/store/pods/shop-6d9f7c9b8-x2k4p",
                 json!({
                     "apiVersion": "v1",
                     "kind": "Pod",
-                    "metadata": {"name": "sonarr-6d9f7c9b8-x2k4p", "namespace": "media"},
-                    "spec": {"containers": [{"name": "app", "image": "sonarr:4"}]},
+                    "metadata": {"name": "shop-6d9f7c9b8-x2k4p", "namespace": "store"},
+                    "spec": {"containers": [{"name": "app", "image": "shop:4"}]},
                     "status": {
                         "conditions": [{"type": "Ready", "status": ready}],
-                        "containerStatuses": [{"name": "app", "image": "sonarr", "imageID": "", "ready": !crashing, "restartCount": 0, "state": state}]
+                        "containerStatuses": [{"name": "app", "image": "shop", "imageID": "", "ready": !crashing, "restartCount": 0, "state": state}]
                     }
                 }),
             ),
             (
-                "/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/flux-system/kustomizations/sonarr",
+                "/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/flux-system/kustomizations/shop",
                 json!({
                     "apiVersion": "kustomize.toolkit.fluxcd.io/v1",
                     "kind": "Kustomization",
-                    "metadata": {"name": "sonarr", "namespace": "flux-system"},
-                    "spec": {"sourceRef": {"kind": "ExternalArtifact", "name": "media-sonarr"}},
+                    "metadata": {"name": "shop", "namespace": "flux-system"},
+                    "spec": {"sourceRef": {"kind": "ExternalArtifact", "name": "store-shop"}},
                     "status": {"lastAppliedRevision": applied, "lastAttemptedRevision": applied, "conditions": [{"type": "Ready", "status": "True"}]}
                 }),
             ),
             (
-                "/apis/source.toolkit.fluxcd.io/v1/namespaces/flux-system/externalartifacts/media-sonarr",
-                json!({"apiVersion": "source.toolkit.fluxcd.io/v1", "kind": "ExternalArtifact", "metadata": {"name": "media-sonarr", "namespace": "flux-system"}, "status": {"artifact": {"revision": DIGEST}}}),
+                "/apis/source.toolkit.fluxcd.io/v1/namespaces/flux-system/externalartifacts/store-shop",
+                json!({"apiVersion": "source.toolkit.fluxcd.io/v1", "kind": "ExternalArtifact", "metadata": {"name": "store-shop", "namespace": "flux-system"}, "status": {"artifact": {"revision": DIGEST}}}),
             ),
         ];
         let mut stored = case.cluster.objects.lock().unwrap();
@@ -4269,7 +4520,7 @@ mod tests {
         status.history.truncate(2);
         status.rejected = vec![HARDENING.into(), "harden:seccomp".into()];
         case.cluster.put(&remediation);
-        let revert = ProposalSpec { remediation: case.name.clone(), title: "Revert \"Set the security context of sonarr\"".into(), revert_of: Some(7), ..ProposalSpec::default() };
+        let revert = ProposalSpec { remediation: case.name.clone(), title: "Revert \"Set the security context of shop\"".into(), revert_of: Some(7), ..ProposalSpec::default() };
         let open = ProposalStatus { observed_generation: Some(1), phase: ProposalPhase::Open, message: Some("PR #8 reverts PR #7".into()), pull_request: Some(opened()), ..ProposalStatus::default() };
         case.cluster.put(&Proposal { metadata: meta(&format!("{}-revert", case.name), 1), spec: revert, status: Some(open) });
         deploy(&case, DIGEST, false);
@@ -4299,7 +4550,7 @@ mod tests {
         let mut remediation = case.remediation();
         remediation.status.get_or_insert_default().rejected = vec![HARDENING.into()];
         case.cluster.put(&remediation);
-        let revert = ProposalSpec { remediation: case.name.clone(), title: "Revert \"Set the security context of sonarr\"".into(), revert_of: Some(7), ..ProposalSpec::default() };
+        let revert = ProposalSpec { remediation: case.name.clone(), title: "Revert \"Set the security context of shop\"".into(), revert_of: Some(7), ..ProposalSpec::default() };
         let closed = ProposalStatus { observed_generation: Some(1), phase: ProposalPhase::Closed, message: Some("PR #7 was closed without merging".into()), pull_request: Some(opened()), ..ProposalStatus::default() };
         case.cluster.put(&Proposal { metadata: meta(&format!("{}-revert", case.name), 1), spec: revert, status: Some(closed) });
         let (status, _) = case.reconcile(&policy(false, |_| {})).await;
@@ -4311,7 +4562,7 @@ mod tests {
     #[tokio::test]
     async fn open_reverts_are_followed_every_minute() {
         let case = merged_case();
-        let revert = ProposalSpec { remediation: case.name.clone(), title: "Revert \"Set the security context of sonarr\"".into(), branch: format!("remediation/{}-revert", case.name), revert_of: Some(7), ..ProposalSpec::default() };
+        let revert = ProposalSpec { remediation: case.name.clone(), title: "Revert \"Set the security context of shop\"".into(), branch: format!("remediation/{}-revert", case.name), revert_of: Some(7), ..ProposalSpec::default() };
         let open = ProposalStatus { observed_generation: Some(1), phase: ProposalPhase::Open, message: Some("PR #7 reverts PR #7".into()), pull_request: Some(opened()), ..ProposalStatus::default() };
         let revert = Proposal { metadata: meta(&format!("{}-revert", case.name), 1), spec: revert, status: Some(open) };
         case.cluster.put(&revert);

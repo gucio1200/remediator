@@ -370,13 +370,13 @@ spec:
                 type: object
               trial:
                 default:
-                  cephfsCloneLimitGi: 10
+                  copyLimitGi: 10
                   enabled: true
                   maxConcurrent: 1
                   readySeconds: 30
                   timeoutSeconds: 300
                 properties:
-                  cephfsCloneLimitGi:
+                  copyLimitGi:
                     default: 10
                     minimum: 0.0
                     type: integer
@@ -391,6 +391,11 @@ spec:
                     default: 30
                     minimum: 0.0
                     type: integer
+                  storageClassCopyLimitsGi:
+                    additionalProperties:
+                      minimum: 0.0
+                      type: integer
+                    type: object
                   timeoutSeconds:
                     default: 300
                     minimum: 0.0
@@ -1393,7 +1398,6 @@ spec:
                             - PodSecurityContext
                             - CommonSecurityContext
                             - PodField
-                            - Persistence
                             - NetworkPolicy
                             type: string
                         required:
@@ -1553,6 +1557,10 @@ spec:
       type: string
     - jsonPath: .status.analyst
       name: Analyst
+      type: string
+    - jsonPath: .status.message
+      name: Message
+      priority: 1
       type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
@@ -2042,6 +2050,10 @@ spec:
                 items:
                   type: string
                 type: array
+              names:
+                items:
+                  type: string
+                type: array
               remediation:
                 type: string
               replacements:
@@ -2080,6 +2092,8 @@ spec:
           status:
             nullable: true
             properties:
+              blockedByHostnames:
+                type: boolean
               candidate:
                 nullable: true
                 type: string
@@ -2266,13 +2280,13 @@ spec:
               candidatePod:
                 type: object
                 x-kubernetes-preserve-unknown-fields: true
-              cephfsCloneLimitGi:
-                default: 0
-                minimum: 0.0
-                type: integer
               controlPod:
                 type: object
                 x-kubernetes-preserve-unknown-fields: true
+              copyLimitGi:
+                default: 10
+                minimum: 0.0
+                type: integer
               copyVolumes:
                 default: false
                 type: boolean
@@ -2283,6 +2297,11 @@ spec:
                 type: integer
               remediation:
                 type: string
+              storageClassCopyLimitsGi:
+                additionalProperties:
+                  minimum: 0.0
+                  type: integer
+                type: object
               timeoutSeconds:
                 minimum: 0.0
                 type: integer
@@ -2720,12 +2739,64 @@ spec:
                     items:
                       type: string
                     type: array
+                  recordsChecks:
+                    items:
+                      type: string
+                    type: array
                   rendered:
                     type: string
+                  survey:
+                    nullable: true
+                    properties:
+                      accounts:
+                        items:
+                          type: string
+                        type: array
+                      kinds:
+                        items:
+                          properties:
+                            foreign:
+                              items:
+                                type: string
+                              type: array
+                            group:
+                              type: string
+                            home:
+                              type: string
+                            kind:
+                              type: string
+                            namespace:
+                              nullable: true
+                              type: string
+                            plural:
+                              type: string
+                          required:
+                          - group
+                          - home
+                          - kind
+                          - plural
+                          type: object
+                        type: array
+                      notes:
+                        items:
+                          type: string
+                        type: array
+                      renewAt:
+                        nullable: true
+                        type: string
+                    type: object
                   templates:
                     items:
                       type: string
                     type: array
+                  unread:
+                    items:
+                      type: string
+                    type: array
+                  unsteady:
+                    additionalProperties:
+                      type: string
+                    type: object
                   webhooks:
                     items:
                       type: string
@@ -2799,6 +2870,10 @@ spec:
                 - Failed
                 - Inconclusive
                 type: string
+              reported:
+                additionalProperties:
+                  type: string
+                type: object
               restarts:
                 additionalProperties:
                   format: int32
@@ -2816,6 +2891,10 @@ spec:
               startedAt:
                 nullable: true
                 type: string
+              unready:
+                additionalProperties:
+                  type: string
+                type: object
               webhookFailures:
                 additionalProperties:
                   format: int32

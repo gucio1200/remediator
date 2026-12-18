@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use axum::http::header::ACCEPT;
 use axum::http::{HeaderMap, HeaderValue};
-use chrono::Utc;
+use chrono::{DateTime, SecondsFormat, Utc};
 use octocrab::models::pulls::PullRequest;
 use octocrab::models::repos::Object;
 use octocrab::models::{AppId, InstallationId, IssueState};
@@ -22,6 +22,7 @@ use super::{Checks, Closed, Draft, Forge, Merged, MergedFile, PullRequestState, 
 use crate::api::{PullRequestRef, RepositorySpec};
 use crate::context::Context;
 use crate::tools::repo::{self, Files};
+use crate::tools::unavailable::Unavailable;
 use crate::tools::work;
 
 const MAX_ARCHIVE: usize = 256 * 1024 * 1024;
@@ -33,6 +34,8 @@ const REFUSING_GRAPHQL_ERRORS: [&str; 3] = ["FORBIDDEN", "NOT_FOUND", "UNPROCESS
 const ATTEMPTS: u32 = 4;
 const BACKOFF: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
+const SHORTEST_PAUSE: Duration = Duration::from_secs(60);
+const LONGEST_PAUSE: Duration = Duration::from_secs(60 * 60);
 const PULL_PAGES: u32 = 10;
 const PULLS_PER_PAGE: u8 = 100;
 const FILE_PAGES: u32 = 30;
@@ -693,15 +696,27 @@ fn backoff(attempt: u32) -> Option<Duration> {
     (attempt < ATTEMPTS).then(|| BACKOFF * 2u32.pow(attempt.saturating_sub(1)))
 }
 
+fn limited(status: u16, message: &str, limits: Limits) -> bool {
+    status == 429 || (status == 403 && (limits.retry_after.is_some() || limits.remaining == Some(0) || message.to_ascii_lowercase().contains("rate limit")))
+}
+
+fn limit_wait(limits: Limits, now: u64) -> Option<Duration> {
+    match (limits.retry_after, limits.reset) {
+        (Some(seconds), _) => Some(Duration::from_secs(seconds)),
+        (None, Some(reset)) if limits.remaining == Some(0) => Some(Duration::from_secs(reset.saturating_sub(now) + 1)),
+        _ => None,
+    }
+}
+
+fn used_up(action: impl Display, limits: Limits, now: DateTime<Utc>) -> Unavailable {
+    let wait = limit_wait(limits, now.timestamp().max(0) as u64).unwrap_or_default().clamp(SHORTEST_PAUSE, LONGEST_PAUSE);
+    let until = (now + wait).to_rfc3339_opts(SecondsFormat::Secs, true);
+    Unavailable::new("GitHub", format!("{action}: the request limit is used up, the next try is at {until}"), Some(wait))
+}
+
 fn answer_wait(status: u16, message: &str, limits: Limits, now: u64, backoff: Duration) -> Option<Duration> {
-    let exhausted = limits.remaining == Some(0);
-    let limited = status == 429 || (status == 403 && (limits.retry_after.is_some() || exhausted || message.to_ascii_lowercase().contains("rate limit")));
-    let wait = if limited {
-        match (limits.retry_after, limits.reset) {
-            (Some(seconds), _) => Duration::from_secs(seconds),
-            (None, Some(reset)) if exhausted => Duration::from_secs(reset.saturating_sub(now) + 1),
-            _ => return None,
-        }
+    let wait = if limited(status, message, limits) {
+        limit_wait(limits, now)?
     } else if matches!(status, 500 | 502 | 503 | 504) {
         backoff
     } else {
@@ -726,6 +741,7 @@ fn number(value: &str, secret: &str, key: &str) -> Result<u64> {
 fn explain(action: impl Display) -> impl FnOnce(octocrab::Error) -> anyhow::Error {
     move |error| match &error {
         octocrab::Error::GitHub { source, .. } if refused(source) => Refused(format!("GitHub refused to {action}: {}", answer(source))).into(),
+        octocrab::Error::GitHub { source, .. } if limited(source.status_code.as_u16(), &source.message, Limits::of(source)) => used_up(action, Limits::of(source), Utc::now()).into(),
         octocrab::Error::GitHub { source, .. } => anyhow!("{action}: GitHub answered {}", answer(source)),
         other => anyhow!("{action}: {}", other.to_string().lines().next().unwrap_or_default()),
     }
@@ -931,10 +947,10 @@ mod tests {
 
     #[test]
     fn only_operator_branches_of_the_owner_count() {
-        assert!(operator_branch(Some("gucio1200:remediation/sonarr-0a1b"), "remediation/sonarr-0a1b", "Gucio1200", "remediation/"));
-        assert!(!operator_branch(Some("someone:remediation/sonarr-0a1b"), "remediation/sonarr-0a1b", "gucio1200", "remediation/"));
-        assert!(!operator_branch(Some("gucio1200:renovate/sonarr"), "renovate/sonarr", "gucio1200", "remediation/"));
-        assert!(!operator_branch(None, "remediation/sonarr-0a1b", "gucio1200", "remediation/"));
+        assert!(operator_branch(Some("gucio1200:remediation/shop-0a1b"), "remediation/shop-0a1b", "Gucio1200", "remediation/"));
+        assert!(!operator_branch(Some("someone:remediation/shop-0a1b"), "remediation/shop-0a1b", "gucio1200", "remediation/"));
+        assert!(!operator_branch(Some("gucio1200:renovate/shop"), "renovate/shop", "gucio1200", "remediation/"));
+        assert!(!operator_branch(None, "remediation/shop-0a1b", "gucio1200", "remediation/"));
         assert!(!operator_branch(Some("gucio1200:feature"), "feature", "gucio1200", ""));
     }
 
@@ -980,6 +996,44 @@ mod tests {
         assert_eq!(answer_wait(403, "API rate limit exceeded", far, 1_000, BACKOFF), None);
         assert_eq!(answer_wait(429, "Too Many Requests", none, 0, BACKOFF), None);
         assert_eq!(answer_wait(403, "You have exceeded a secondary rate limit", Limits { retry_after: Some(120), ..none }, 0, BACKOFF), None);
+    }
+
+    #[test]
+    fn a_used_up_limit_names_the_next_try() {
+        let now = DateTime::parse_from_rfc3339("2026-12-11T10:00:00Z").unwrap().with_timezone(&Utc);
+        let reset = |seconds: i64| Limits { remaining: Some(0), reset: Some((now.timestamp() + seconds) as u64), ..Limits::default() };
+        let cases = [
+            (reset(2_699), 2_700, "2026-12-11T10:45:00Z"),
+            (reset(-30), 60, "2026-12-11T10:01:00Z"),
+            (reset(90_000), 3_600, "2026-12-11T11:00:00Z"),
+            (Limits { retry_after: Some(120), ..Limits::default() }, 120, "2026-12-11T10:02:00Z"),
+            (Limits::default(), 60, "2026-12-11T10:01:00Z"),
+        ];
+        for (limits, seconds, next) in cases {
+            let cause = used_up("read branch main", limits, now);
+            assert_eq!(cause.wait, Some(Duration::from_secs(seconds)), "{next}");
+            assert_eq!(cause.to_string(), format!("Waiting for GitHub: read branch main: the request limit is used up, the next try is at {next}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_used_up_limit_is_a_reason_to_wait_and_a_missing_right_is_not() {
+        use crate::tools::endpoint::tests::reply;
+        use crate::tools::unavailable::unavailable;
+        let reset = (Utc::now().timestamp() + 1_800).to_string();
+        let used = [("content-type", "application/json"), ("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", reset.as_str())];
+        let limit = r#"{"message":"API rate limit exceeded for 192.0.2.7."}"#;
+        let (github, requests) = recording(vec![reply("403 Forbidden", &used, limit)]).await;
+        let error = github.head().await.unwrap_err().context("read the repository");
+        let wait = unavailable(&error).and_then(|cause| cause.wait).expect("the limit is recognised").as_secs();
+        assert!((1_700..=1_801).contains(&wait), "{wait}");
+        assert!(!format!("{error:#}").contains("192.0.2.7"), "{error:#}");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        let refused = r#"{"message":"Resource not accessible by integration"}"#;
+        let error = forge(vec![reply("403 Forbidden", &used, refused)]).await.head().await.unwrap_err();
+        assert!(unavailable(&error).is_none(), "{error:#}");
+        assert!(error.downcast_ref::<Refused>().is_some(), "{error:#}");
     }
 
     fn pull_json(number: u64) -> String {
@@ -1234,10 +1288,10 @@ mod tests {
 
     #[test]
     fn reverts_of_the_owner_are_found_by_branch() {
-        assert!(reverts(Some("gucio1200:revert-5-remediation/sonarr-0a1b"), "revert-5-remediation/sonarr-0a1b", "Gucio1200", 5));
-        assert!(!reverts(Some("gucio1200:revert-55-remediation/sonarr-0a1b"), "revert-55-remediation/sonarr-0a1b", "gucio1200", 5));
-        assert!(!reverts(Some("someone:revert-5-remediation/sonarr-0a1b"), "revert-5-remediation/sonarr-0a1b", "gucio1200", 5));
-        assert!(!reverts(Some("gucio1200:remediation/sonarr-0a1b"), "remediation/sonarr-0a1b", "gucio1200", 5));
+        assert!(reverts(Some("gucio1200:revert-5-remediation/shop-0a1b"), "revert-5-remediation/shop-0a1b", "Gucio1200", 5));
+        assert!(!reverts(Some("gucio1200:revert-55-remediation/shop-0a1b"), "revert-55-remediation/shop-0a1b", "gucio1200", 5));
+        assert!(!reverts(Some("someone:revert-5-remediation/shop-0a1b"), "revert-5-remediation/shop-0a1b", "gucio1200", 5));
+        assert!(!reverts(Some("gucio1200:remediation/shop-0a1b"), "remediation/shop-0a1b", "gucio1200", 5));
     }
 
     const BEFORE: &str = "kind: HelmRelease\nspec:\n  values:\n    webhook:\n      replicaCount: 1\n    cainjector:\n      replicaCount: 1\n    prometheus:\n      enabled: false\n";

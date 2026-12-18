@@ -4,7 +4,7 @@ use anyhow::Result;
 
 use crate::api::{ActionKind, Mode, RemediationOption};
 use crate::modules::actions::{self, Input};
-use crate::tools::scan::unavailable;
+use crate::tools::unavailable::unavailable;
 
 pub async fn collect(input: &Input<'_>, notes: &mut Vec<String>) -> Result<Vec<RemediationOption>> {
     let mut found = Vec::new();
@@ -81,25 +81,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_database_stops_the_options_and_other_failures_become_notes() {
-        let snapshot = |text: String| Snapshot { sha: "abc".into(), files: [("k8s/apps/downloads/prowlarr/app/helmrelease.yaml".to_string(), text)].into() };
+        let snapshot = |text: String| Snapshot { sha: "abc".into(), files: [("k8s/apps/depot/catalog/app/helmrelease.yaml".to_string(), text)].into() };
         let root = tempfile::tempdir().unwrap();
         let ctx = context(root.path(), OFFLINE);
         let policy = RemediationPolicy::new("default", Default::default());
-        let target = Target::image("ghcr.io/home-operations/prowlarr");
-        let image = ImageTarget { name: "ghcr.io/home-operations/prowlarr".into(), tag: Some("3.1.0.5799".into()), digest: Some(DIGEST.into()) };
-        let findings = vec![Finding::new("prowlarr", FindingSpec { source: "kubescape".into(), image: Some(image), ..FindingSpec::default() })];
+        let target = Target::image("ghcr.io/example/catalog");
+        let image = ImageTarget { name: "ghcr.io/example/catalog".into(), tag: Some("3.1.0.5799".into()), digest: Some(DIGEST.into()) };
+        let findings = vec![Finding::new("catalog", FindingSpec { source: "kubescape".into(), image: Some(image), ..FindingSpec::default() })];
         let evidence = Evidence::default();
-        let pinned = snapshot(format!("image: ghcr.io/home-operations/prowlarr:3.1.0.5799@{DIGEST}\n"));
-        let input = Input { ctx: &ctx, policy: &policy, name: "prowlarr-0a1b2c3d4e", target: &target, findings: &findings, snapshot: &pinned, locations: &[], evidence: &evidence, rejected: &[] };
+        let pinned = snapshot(format!("image: ghcr.io/example/catalog:3.1.0.5799@{DIGEST}\n"));
+        let input = Input { ctx: &ctx, policy: &policy, name: "catalog-0a1b2c3d4e", target: &target, findings: &findings, snapshot: &pinned, locations: &[], evidence: &evidence, rejected: &[] };
         let mut notes = Vec::new();
         let error = collect(&input, &mut notes).await.unwrap_err();
         assert!(unavailable(&error).is_some(), "{error:#}");
         assert!(notes.is_empty());
         assert_eq!(calls(root.path()), vec!["db update"]);
-        let split = snapshot(format!("a: ghcr.io/home-operations/prowlarr:3.1.0.5799@{DIGEST}\nb: ghcr.io/home-operations/prowlarr:3.1@{DIGEST}\n"));
+        let split = snapshot(format!("a: ghcr.io/example/catalog:3.1.0.5799@{DIGEST}\nb: ghcr.io/example/catalog:3.1@{DIGEST}\n"));
         let options = collect(&Input { snapshot: &split, ..input }, &mut notes).await.unwrap();
         assert_eq!(ids(&options), vec!["wait"]);
-        assert_eq!(notes, vec!["ImageBump options failed: ghcr.io/home-operations/prowlarr is pinned with different tags: 3.1, 3.1.0.5799"]);
+        assert_eq!(notes, vec!["ImageBump options failed: ghcr.io/example/catalog is pinned with different tags: 3.1, 3.1.0.5799"]);
     }
 
     #[tokio::test]
@@ -114,7 +114,7 @@ mod tests {
         let image = ImageTarget { name: "ghcr.io/nginxinc/nginx-unprivileged".into(), tag: Some("1.27.4-alpine".into()), digest: Some(running.into()) };
         let findings = vec![Finding::new("nginx", FindingSpec { source: "kubescape".into(), image: Some(image), ..FindingSpec::default() })];
         let values = "spec:\n  values:\n    gateway:\n      image:\n        registry: ghcr.io\n        repository: nginxinc/nginx-unprivileged\n        tag: 1.27.4-alpine\n";
-        let snapshot = Snapshot { sha: "abc".into(), files: [("k8s/apps/monitoring/loki/app/helmrelease.yaml".to_string(), values.to_string())].into() };
+        let snapshot = Snapshot { sha: "abc".into(), files: [("k8s/apps/monitoring/logstore/app/helmrelease.yaml".to_string(), values.to_string())].into() };
         let evidence = Evidence::default();
         let input = Input { ctx: &ctx, policy: &policy, name: "nginx-unprivileged-307c1cee1e", target: &target, findings: &findings, snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[] };
         let mut notes = Vec::new();

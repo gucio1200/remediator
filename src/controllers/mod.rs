@@ -21,6 +21,7 @@ use tracing::{info, warn};
 
 use crate::api::Remediation;
 use crate::context::{Context, Error};
+use crate::tools::unavailable::unavailable;
 
 pub const ALL: [&str; 9] = ["sources", "policy", "remediation", "research", "analysis", "patch", "proposal", "trial", "verification"];
 
@@ -36,9 +37,13 @@ struct Failure {
 }
 
 pub fn error_policy<K: ResourceExt>(object: Arc<K>, error: &Error, _ctx: Arc<Context>) -> Action {
-    let wait = record(&mut failures(), key(object.as_ref()), Instant::now());
+    let wait = record(&mut failures(), key(object.as_ref()), Instant::now()).max(needed(error));
     warn!(name = %object.name_any(), error = %error, retry_seconds = wait.as_secs(), "reconcile failed");
     Action::requeue(wait)
+}
+
+fn needed(error: &Error) -> Duration {
+    unavailable(&error.0).and_then(|cause| cause.wait).unwrap_or_default()
 }
 
 pub fn recovered<K: ResourceExt>(object: &K) {
@@ -117,6 +122,7 @@ pub async fn run(ctx: Arc<Context>) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::api::{Proposal, ProposalSpec};
+    use crate::tools::unavailable::Unavailable;
 
     fn at(seconds: i64) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-12-11T10:00:00Z").unwrap().with_timezone(&Utc) + TimeDelta::seconds(seconds)
@@ -140,6 +146,14 @@ mod tests {
     }
 
     #[test]
+    fn a_known_wait_is_respected() {
+        let limited = Error(anyhow::Error::new(Unavailable::new("the code host", "the request limit is used up", Some(Duration::from_secs(2700)))).context("read the repository"));
+        assert_eq!(needed(&limited), Duration::from_secs(2700));
+        assert_eq!(needed(&Error(Unavailable::database("network down").into())), Duration::ZERO);
+        assert_eq!(needed(&Error(anyhow::anyhow!("connection refused"))), Duration::ZERO);
+    }
+
+    #[test]
     fn a_quiet_object_starts_over() {
         let start = Instant::now();
         let mut failures = HashMap::new();
@@ -152,7 +166,7 @@ mod tests {
 
     #[test]
     fn a_success_resets_the_backoff() {
-        let mut object = Proposal::new("sonarr", ProposalSpec::default());
+        let mut object = Proposal::new("shop", ProposalSpec::default());
         object.metadata.uid = Some("a-success-resets-the-backoff".into());
         let now = Instant::now();
         assert_eq!(record(&mut failures(), key(&object), now), ERROR_RETRY);
@@ -160,8 +174,8 @@ mod tests {
         recovered(&object);
         assert_eq!(record(&mut failures(), key(&object), now), ERROR_RETRY);
         recovered(&object);
-        let unnamed = Proposal::new("radarr", ProposalSpec::default());
-        assert!(key(&unnamed).ends_with("Proposal//radarr"), "{}", key(&unnamed));
+        let unnamed = Proposal::new("orders", ProposalSpec::default());
+        assert!(key(&unnamed).ends_with("Proposal//orders"), "{}", key(&unnamed));
     }
 
     #[test]

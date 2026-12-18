@@ -100,7 +100,7 @@ mod tests {
     fn release(tag: &str) -> Release {
         Release {
             tag_name: tag.into(),
-            html_url: format!("https://github.com/Prowlarr/Prowlarr/releases/tag/{tag}"),
+            html_url: format!("https://github.com/Catalog/Catalog/releases/tag/{tag}"),
             published_at: Some("2026-12-01T10:00:00Z".into()),
             body: Some(format!("Changes in {tag}\r\n- fixes")),
             ..Release::default()
@@ -119,14 +119,14 @@ mod tests {
             release("v3.2.0.5840"),
             draft,
             candidate,
-            release("sonarr-v9.0.0"),
-            release("prowlarr-v3.2.1.5900"),
+            release("shop-v9.0.0"),
+            release("catalog-v3.2.1.5900"),
             release("release-3.3.0.5950"),
             release("nightly"),
         ];
-        let notes = newer("3.1.0.5799", "prowlarr", releases);
+        let notes = newer("3.1.0.5799", "catalog", releases);
         let tags: Vec<&str> = notes.iter().map(|note| note.tag.as_str()).collect();
-        assert_eq!(tags, vec!["release-3.3.0.5950", "prowlarr-v3.2.1.5900", "v3.2.0.5840"]);
+        assert_eq!(tags, vec!["release-3.3.0.5950", "catalog-v3.2.1.5900", "v3.2.0.5840"]);
         assert_eq!(notes[2].excerpt, "Changes in v3.2.0.5840\n- fixes");
         assert_eq!(notes[2].published_at.as_deref(), Some("2026-12-01T10:00:00Z"));
         assert!(notes[2].url.ends_with("/v3.2.0.5840"));
@@ -153,9 +153,9 @@ mod tests {
 
     #[test]
     fn recognizes_github_sources() {
-        assert_eq!(github_repository("https://github.com/Prowlarr/Prowlarr").as_deref(), Some("Prowlarr/Prowlarr"));
-        assert_eq!(github_repository("https://github.com/home-operations/containers.git").as_deref(), Some("home-operations/containers"));
-        assert_eq!(github_repository("https://github.com/home-operations/containers/tree/main/apps/prowlarr").as_deref(), Some("home-operations/containers"));
+        assert_eq!(github_repository("https://github.com/Catalog/Catalog").as_deref(), Some("Catalog/Catalog"));
+        assert_eq!(github_repository("https://github.com/example/containers.git").as_deref(), Some("example/containers"));
+        assert_eq!(github_repository("https://github.com/example/containers/tree/main/apps/catalog").as_deref(), Some("example/containers"));
         assert_eq!(github_repository("git@github.com:owner/repo.git").as_deref(), Some("owner/repo"));
         assert_eq!(github_repository("github.com/owner/repo#readme").as_deref(), Some("owner/repo"));
         assert_eq!(github_repository("https://gitlab.com/owner/repo"), None);

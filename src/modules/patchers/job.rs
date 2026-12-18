@@ -192,8 +192,8 @@ mod tests {
 
     fn request() -> Request {
         Request {
-            image: "docker.io/openspeedtest/latest@sha256:ba63bc8396e5ea334b58b96d925cd173957649935abb88efc9d8ada112cc45f8".into(),
-            target: "ghcr.io/example/patched/docker.io/openspeedtest/latest:v2.0.9-patched".into(),
+            image: "docker.io/speed/latest@sha256:ba63bc8396e5ea334b58b96d925cd173957649935abb88efc9d8ada112cc45f8".into(),
+            target: "ghcr.io/example/patched/docker.io/speed/latest:v2.0.9-patched".into(),
             platform: "linux/amd64".into(),
             buildkit: BUILDKIT_ADDRESS.into(),
             timeout_seconds: 3300,

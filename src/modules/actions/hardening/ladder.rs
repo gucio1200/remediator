@@ -1,6 +1,6 @@
 use serde_json::{Map, Value, json};
 
-use super::audit::{self, POST_RENDERERS};
+use super::audit;
 use crate::api::ValueChange;
 use crate::tools::posture::normalize_capability;
 use crate::tools::repo::Files;
@@ -63,7 +63,7 @@ fn keep_startup(changes: &[ValueChange], files: &Files) -> Vec<ValueChange> {
     let mut kept = Vec::new();
     let mut widened = false;
     for change in changes {
-        if change.key == POST_RENDERERS {
+        if audit::is_patch(change) {
             match audit::rewrite_patch(&change.value, widen) {
                 Some(value) => {
                     kept.push(ValueChange { value, ..change.clone() });
@@ -97,7 +97,7 @@ fn keep_startup(changes: &[ValueChange], files: &Files) -> Vec<ValueChange> {
 fn minimal(changes: &[ValueChange], files: &Files) -> Vec<ValueChange> {
     let mut kept = Vec::new();
     for change in changes {
-        if change.key == POST_RENDERERS {
+        if audit::is_patch(change) {
             if let Some(value) = audit::rewrite_patch(&change.value, narrow) {
                 kept.push(ValueChange { value, ..change.clone() });
             }
@@ -169,8 +169,8 @@ fn narrow(pod: &mut Map<String, Value>) -> bool {
 mod tests {
     use super::*;
 
-    const FILE: &str = "k8s/apps/media/sonarr/app/helmrelease.yaml";
-    const CONTAINER: &str = "spec.values.controllers.sonarr.containers.app.securityContext";
+    const FILE: &str = "k8s/apps/store/shop/app/helmrelease.yaml";
+    const CONTAINER: &str = "spec.values.controllers.shop.containers.app.securityContext";
 
     fn change(key: &str, value: &str) -> ValueChange {
         ValueChange { file: FILE.into(), document: None, key: format!("{CONTAINER}.{key}"), value: value.into(), reason: "test".into() }
@@ -178,7 +178,7 @@ mod tests {
 
     fn files(security: &str) -> Files {
         let content = format!(
-            "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nspec:\n  values:\n    controllers:\n      sonarr:\n        containers:\n          app:\n            securityContext:\n{security}"
+            "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nspec:\n  values:\n    controllers:\n      shop:\n        containers:\n          app:\n            securityContext:\n{security}"
         );
         Files::from([(FILE.to_string(), content)])
     }
@@ -243,7 +243,7 @@ mod tests {
     fn post_renderer_patches_are_widened_and_narrowed() {
         let patch = r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"},"spec":{"template":{"spec":{"automountServiceAccountToken":false,"containers":[{"name":"app","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"seccompProfile":{"type":"RuntimeDefault"}}}]}}}}"#;
         let value = format!("{{kustomize: {{patches: [{{target: {{\"kind\":\"Deployment\",\"name\":\"web\"}}, patch: '{patch}'}}]}}}}");
-        let strict = vec![ValueChange { file: FILE.into(), document: None, key: POST_RENDERERS.into(), value, reason: "test".into() }];
+        let strict = vec![ValueChange { file: FILE.into(), document: None, key: "spec.postRenderers[+]".into(), value, reason: "test".into() }];
         let rungs = rungs(&strict, &files("              runAsUser: 568\n"));
         let names: Vec<&str> = rungs.iter().map(|rung| rung.name).collect();
         assert_eq!(names, vec![STRICT, KEEP_STARTUP_CAPABILITIES, MINIMAL]);

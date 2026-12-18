@@ -170,9 +170,9 @@ mod tests {
 
     fn spec(model: Option<&str>) -> AnalystSpec {
         AnalystSpec {
-            name: "litellm".into(),
+            name: "proxy".into(),
             kind: AnalystType::OpenAI,
-            endpoint: "http://litellm.litellm.svc.cluster.local:4000/v1/".into(),
+            endpoint: "http://proxy.proxy.svc.cluster.local:4000/v1/".into(),
             model: model.map(str::to_string),
             credentials: None,
             timeout_seconds: 120,
@@ -205,7 +205,7 @@ mod tests {
     fn request_follows_the_chat_completions_shape() {
         let analyst = OpenAi::new(spec(Some("ha-assist")), Some(" sk-test\n".into())).unwrap();
         let built = analyst.http_request(&request()).unwrap();
-        assert_eq!(built.url().as_str(), "http://litellm.litellm.svc.cluster.local:4000/v1/chat/completions");
+        assert_eq!(built.url().as_str(), "http://proxy.proxy.svc.cluster.local:4000/v1/chat/completions");
         assert_eq!(built.method(), reqwest::Method::POST);
         assert_eq!(built.headers()["authorization"], "Bearer sk-test");
         assert_eq!(built.timeout(), Some(&Duration::from_secs(120)));
@@ -239,9 +239,9 @@ mod tests {
 
     #[test]
     fn keys_go_only_to_https_or_cluster_services() {
-        let plain = AnalystSpec { endpoint: "http://litellm.example:4000/v1/".into(), ..spec(Some("m")) };
+        let plain = AnalystSpec { endpoint: "http://proxy.example:4000/v1/".into(), ..spec(Some("m")) };
         let error = format!("{:#}", OpenAi::new(plain, Some("sk-test".into())).err().unwrap());
-        assert!(error.starts_with("analyst litellm has an insecure endpoint: only https is allowed"), "{error}");
+        assert!(error.starts_with("analyst proxy has an insecure endpoint: only https is allowed"), "{error}");
         let public = AnalystSpec { endpoint: "https://api.example.com/v1".into(), ..spec(Some("m")) };
         let built = OpenAi::new(public, Some("sk-test".into())).unwrap().http_request(&request()).unwrap();
         assert_eq!(built.url().as_str(), "https://api.example.com/v1/chat/completions");
@@ -305,8 +305,8 @@ mod tests {
 
     #[test]
     fn error_excerpts_prefer_the_api_message() {
-        let body = r#"{"error":{"message":"litellm.AuthenticationError: invalid key","type":"auth_error","code":"401"}}"#;
-        assert_eq!(excerpt(body), "litellm.AuthenticationError: invalid key");
+        let body = r#"{"error":{"message":"proxy.AuthenticationError: invalid key","type":"auth_error","code":"401"}}"#;
+        assert_eq!(excerpt(body), "proxy.AuthenticationError: invalid key");
         assert_eq!(excerpt("Agent kagent/cve-analyst not found\n"), "Agent kagent/cve-analyst not found");
         assert_eq!(excerpt(&"x".repeat(1000)).chars().count(), EXCERPT);
     }

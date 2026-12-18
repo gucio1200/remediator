@@ -220,7 +220,7 @@ mod tests {
     use super::*;
     use crate::api::{FindingSpec, RuntimeFacts, ScanSummary, Severities};
 
-    const IMAGE: &str = "ghcr.io/home-operations/prowlarr";
+    const IMAGE: &str = "ghcr.io/example/catalog";
 
     fn advisory(id: &str, severity: &str, package: &str, fixed: &[&str]) -> Advisory {
         Advisory {
@@ -334,11 +334,11 @@ mod tests {
         let advisories = [advisory("TEST-2", "High", "libfoo", &[]), advisory("TEST-1", "Critical", "libfoo", &[])];
         let advisories: Vec<&Advisory> = advisories.iter().collect();
         let expires = Utc.with_ymd_and_hms(2027, 1, 9, 12, 0, 0).unwrap();
-        let object = exception_object("prowlarr-0a1b2c3d4e", IMAGE, &advisories, &decision(Some(30), Some("Vulnerable code not in execute path")), expires).unwrap();
+        let object = exception_object("catalog-0a1b2c3d4e", IMAGE, &advisories, &decision(Some(30), Some("Vulnerable code not in execute path")), expires).unwrap();
         assert_eq!(object["apiVersion"], "kubescape.io/v1beta1");
         assert_eq!(object["kind"], "ClusterSecurityException");
-        assert_eq!(object["metadata"]["name"], "remediator-prowlarr-0a1b2c3d4e");
-        assert_eq!(object["metadata"]["labels"][LABEL_REMEDIATION], "prowlarr-0a1b2c3d4e");
+        assert_eq!(object["metadata"]["name"], "remediator-catalog-0a1b2c3d4e");
+        assert_eq!(object["metadata"]["labels"][LABEL_REMEDIATION], "catalog-0a1b2c3d4e");
         assert!(object["metadata"].get("ownerReferences").is_none());
         assert_eq!(object["spec"]["expiresAt"], "2027-01-09T12:00:00Z");
         assert_eq!(object["spec"]["match"]["images"], json!([IMAGE]));
@@ -372,7 +372,7 @@ mod tests {
     fn images_match_by_repository() {
         assert_eq!(image_pattern("python"), "docker.io/library/python");
         assert_eq!(image_pattern(IMAGE), IMAGE);
-        assert_eq!(short_name(IMAGE), "prowlarr");
+        assert_eq!(short_name(IMAGE), "catalog");
     }
 
     #[test]

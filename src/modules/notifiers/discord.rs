@@ -55,7 +55,7 @@ mod tests {
     const TOKEN: &str = "wh0-SECRET-token-value";
 
     fn message() -> Message {
-        Message { title: "PR opened".into(), lines: vec!["Remediation sonarr".into()], url: None }
+        Message { title: "PR opened".into(), lines: vec!["Remediation shop".into()], url: None }
     }
 
     #[test]

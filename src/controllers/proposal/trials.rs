@@ -9,15 +9,17 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{has_kustomization, nearest_kustomization, write_copy};
-use crate::api::{ChartRef, Proposal, Remediation, Research, Trial, TrialPhase, TrialResult, TrialSettings, TrialSpec, UntestedChange, WorkloadRef};
+use crate::api::{ChartRef, ObjectRef, Proposal, Remediation, RepositorySpec, Research, Trial, TrialPhase, TrialResult, TrialSettings, TrialSpec, UntestedChange, WorkloadRef};
 use crate::context::{Context, child_meta};
 use crate::controllers::trial::FINALIZER;
 use crate::modules::actions::hardening::audit::{Chart, HelmChart};
-use crate::modules::platforms::flux;
+use crate::modules::platforms::{self, release::{Release, charted, unreadable}};
 use crate::tools::posture::{self, Workload};
 use crate::tools::repo::Files;
+use crate::tools::sanitize::{self, Hosts};
 use crate::tools::trial::{self, volumes};
-use crate::tools::{render, sanitize, schema, work};
+use crate::tools::workload::View;
+use crate::tools::{render, schema, work};
 
 pub const MAX_WORKLOADS: usize = 10;
 pub const LABELS: &str = "labels";
@@ -45,6 +47,9 @@ pub struct Rendering {
 #[async_trait]
 pub trait Templates: Send + Sync {
     async fn renderings(&self, base: &Files, files: &Files, changed: &Files) -> Result<Vec<Rendering>>;
+    async fn unrendered(&self, _base: &Files, _changed: &Files) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -118,7 +123,10 @@ pub enum Outcome {
 }
 
 pub fn combine(results: &[TrialResult]) -> Outcome {
-    let reason = |result: &TrialResult| format!("{}: {}", result.workload, result.reason.as_deref().unwrap_or("no reason given"));
+    let reason = |result: &TrialResult| {
+        let said = result.reason.as_deref().unwrap_or("no reason given");
+        if result.workload.is_empty() { said.to_string() } else { format!("{}: {said}", result.workload) }
+    };
     if results.is_empty() {
         return Outcome::NotNeeded;
     }
@@ -148,10 +156,10 @@ pub fn unproven(pairs: &[Pair]) -> Option<String> {
     })
 }
 
-pub fn notes(results: &[TrialResult], candidate: &str) -> Vec<String> {
+pub fn notes(results: &[TrialResult], candidate: &str, hosts: &Hosts) -> Vec<String> {
     let mut notes: Vec<String> = Vec::new();
     for change in results.iter().filter(|result| result.candidate == candidate).flat_map(|result| result.untested.iter().flatten()) {
-        let note = note(change);
+        let note = note(change, hosts);
         if !notes.contains(&note) {
             notes.push(note);
         }
@@ -161,16 +169,16 @@ pub fn notes(results: &[TrialResult], candidate: &str) -> Vec<String> {
         notes.truncate(NOTED_CHANGES);
         notes.push(format!("not tested: {more} more {} with data that the trial could not copy", if more == 1 { "container" } else { "containers" }));
     }
-    notes.extend(start_note(results, candidate));
+    notes.extend(start_note(results, candidate, hosts));
     notes
 }
 
-fn start_note(results: &[TrialResult], candidate: &str) -> Option<String> {
+fn start_note(results: &[TrialResult], candidate: &str, hosts: &Hosts) -> Option<String> {
     let names: BTreeSet<&String> = results.iter().filter(|result| result.candidate == candidate).flat_map(|result| result.start_only.iter().flatten()).collect();
     let ports = if names.len() == 1 { "its port" } else { "their ports" };
     let note = |who: &str| format!("the trial only covered the start of {who}, because the current version did not open {ports} there");
     let named = note(&volumes::listed(&names.iter().map(|name| sanitize::code(name)).collect::<Vec<_>>()));
-    let safe = names.len() <= NOTED_CHANGES && names.iter().all(|name| sanitize::name(name)) && sanitize::public_text(&named).is_empty();
+    let safe = names.len() <= NOTED_CHANGES && names.iter().all(|name| sanitize::name(name)) && sanitize::public_text(&named, hosts).is_empty();
     match names.len() {
         0 => None,
         _ if safe => Some(named),
@@ -179,11 +187,11 @@ fn start_note(results: &[TrialResult], candidate: &str) -> Option<String> {
     }
 }
 
-fn note(change: &UntestedChange) -> String {
+fn note(change: &UntestedChange, hosts: &Hosts) -> String {
     let code = |names: &[String]| volumes::listed(&names.iter().map(|name| sanitize::code(name)).collect::<Vec<_>>());
     let plural = if change.volumes.len() == 1 { "volume" } else { "volumes" };
     let named = format!("not tested: whether {} can still use its {plural} {} with the new {}", sanitize::code(&change.container), code(&change.volumes), code(&change.settings));
-    let safe = std::iter::once(&change.container).chain(&change.volumes).all(|name| sanitize::name(name)) && sanitize::public_text(&named).is_empty();
+    let safe = std::iter::once(&change.container).chain(&change.volumes).all(|name| sanitize::name(name)) && sanitize::public_text(&named, hosts).is_empty();
     if safe { named } else { format!("not tested: whether a container can still use its {plural} with the new {}", code(&change.settings)) }
 }
 
@@ -200,7 +208,8 @@ pub fn trial_name(proposal: &Proposal, spec: &TrialSpec) -> String {
         spec.timeout_seconds,
         spec.ready_seconds,
         spec.copy_volumes,
-        spec.cephfs_clone_limit_gi,
+        spec.copy_limit_gi,
+        spec.storage_class_copy_limits_gi,
         CHECKS
     ]);
     let digest = Sha256::digest(serde_json::to_vec(&content).unwrap_or_default());
@@ -220,7 +229,8 @@ pub fn trial_object(proposal: &Proposal, settings: &TrialSettings, copies: bool,
         timeout_seconds: settings.timeout_seconds,
         ready_seconds: settings.ready_seconds,
         copy_volumes: copies,
-        cephfs_clone_limit_gi: settings.cephfs_clone_limit_gi,
+        copy_limit_gi: settings.copy_limit_gi,
+        storage_class_copy_limits_gi: settings.storage_class_copy_limits_gi.clone(),
     };
     let mut metadata = child_meta(proposal, &trial_name(proposal, &spec));
     metadata.finalizers = Some(vec![FINALIZER.to_string()]);
@@ -264,27 +274,23 @@ fn templates(documents: &[Value], namespace: Option<&str>) -> BTreeMap<(String, 
     documents
         .iter()
         .filter_map(|document| {
-            let workload = Workload::from_document(document)?;
+            let (workload, view) = (Workload::from_document(document)?, View::of(document)?);
             let namespace = document.pointer("/metadata/namespace").and_then(Value::as_str).or(namespace)?.to_string();
             let reference = WorkloadRef { api_version: workload.api_version, kind: workload.kind.clone(), namespace: namespace.clone(), name: workload.name.clone(), container: None };
-            let entries = |field: &str| metadata(document, &workload.kind, field);
+            let entries = |field: &str| view.metadata(field).and_then(Value::as_object).cloned().unwrap_or_default();
             let template = Template { workload: reference, labels: entries(LABELS), annotations: entries(ANNOTATIONS), pod: workload.pod };
             Some(((workload.kind, namespace, workload.name), template))
         })
         .collect()
 }
 
-fn metadata(document: &Value, kind: &str, field: &str) -> Map<String, Value> {
-    let (_, owner) = posture::pod_path(kind).split_last().unwrap_or((&"", &[]));
-    let template = owner.iter().try_fold(document, |node, step| node.get(step));
-    template.and_then(|template| template.get("metadata")?.get(field)?.as_object().cloned()).unwrap_or_default()
-}
-
 pub struct Cluster {
     pub client: kube::Client,
     pub kustomize: PathBuf,
     pub workdir: PathBuf,
-    pub releases: Vec<flux::Key>,
+    pub repository: RepositorySpec,
+    pub releases: Vec<ObjectRef>,
+    pub located: Vec<(ObjectRef, String)>,
     pub namespace: Option<String>,
 }
 
@@ -300,28 +306,30 @@ impl Cluster {
             .map(|status| status.locations)
             .unwrap_or_default();
         let workload = target.as_ref().and_then(|target| target.workload.clone());
-        let release = target.as_ref().and_then(|target| target.release.clone()).filter(|release| release.kind == "HelmRelease");
+        let release = target.as_ref().and_then(|target| target.release.clone());
         let namespace = workload.as_ref().map(|workload| workload.namespace.clone()).or_else(|| release.as_ref().and_then(|release| release.namespace.clone()));
-        let owners = locations.into_iter().filter(|location| location.platform == "flux").filter_map(|location| location.owner).filter(|owner| owner.kind == "HelmRelease");
-        let mut releases: Vec<flux::Key> = Vec::new();
-        for owner in release.into_iter().chain(owners) {
-            let key = flux::Key::new(owner.namespace.as_deref().or(namespace.as_deref()).unwrap_or_default(), &owner.name);
-            if !releases.iter().any(|known| known.namespace == key.namespace && known.name == key.name) {
-                releases.push(key);
+        let placed = |owner: ObjectRef| ObjectRef { namespace: owner.namespace.or_else(|| namespace.clone()), ..owner };
+        let located: Vec<(ObjectRef, String)> = locations.into_iter().filter(charted).filter_map(|location| Some((placed(location.owner?), location.path))).collect();
+        let mut releases: Vec<ObjectRef> = Vec::new();
+        for owner in release.map(placed).into_iter().chain(located.iter().map(|(owner, _)| owner.clone())) {
+            if !releases.contains(&owner) {
+                releases.push(owner);
             }
         }
-        Ok(Cluster { client: ctx.client.clone(), kustomize: ctx.settings.kustomize.clone(), workdir: ctx.settings.workdir.join("trials"), releases, namespace })
+        let repository = ctx.policy().await?.spec.repository;
+        Ok(Cluster { client: ctx.client.clone(), kustomize: ctx.settings.kustomize.clone(), workdir: ctx.settings.workdir.join("trials"), repository, releases, located, namespace })
+    }
+
+    fn touched(&self, owner: &ObjectRef, changed: &Files) -> bool {
+        let mut paths = self.located.iter().filter(|(located, _)| located == owner).map(|(_, path)| path).peekable();
+        paths.peek().is_none() || paths.any(|path| changed.contains_key(path))
     }
 }
 
-async fn helm(chart: &ChartRef, release: &str, namespace: &str, values: &Value, renderers: &[Value]) -> Result<String> {
-    let pulled = HelmChart::pull(chart, release, namespace).await?;
+async fn helm(chart: &ChartRef, release: &Release, namespace: &str, values: &Value, renderers: &[Value]) -> Result<String> {
+    let pulled = HelmChart::pull(chart, &release.name, namespace).await?.skipping_schema(release.skip_schema);
     let manifests = pulled.render(values).await?;
     if renderers.is_empty() { Ok(manifests) } else { pulled.post_render(manifests, renderers).await }
-}
-
-fn git_renderers(files: &Files, release: &flux::Release) -> Vec<Value> {
-    flux::git_document(files, release).map(|document| flux::renderers(&document)).unwrap_or_default()
 }
 
 async fn materialize(workdir: &Path, files: &Files) -> Result<tempfile::TempDir> {
@@ -336,26 +344,25 @@ async fn materialize(workdir: &Path, files: &Files) -> Result<tempfile::TempDir>
 impl Templates for Cluster {
     async fn renderings(&self, base: &Files, files: &Files, changed: &Files) -> Result<Vec<Rendering>> {
         let mut renderings = Vec::new();
-        for key in &self.releases {
-            let Some(resolved) = flux::resolve(&self.client, base, key).await? else {
+        for owner in &self.releases {
+            let deployed = match platforms::release(Some(&self.client), &self.repository, base, owner).await {
+                Err(error) if unreadable(&error).is_some() => continue,
+                found => found?,
+            };
+            let Some((after, before)) = deployed.and_then(|deployed| Some((deployed.read(files)?, deployed.release))) else {
                 continue;
             };
-            let Some(after) = resolved.reload(files) else {
-                continue;
-            };
-            let before = &resolved.found.release;
-            let (control_values, candidate_values) = (before.merged(), after.release.merged());
-            let (control_renderers, candidate_renderers) = (git_renderers(base, before), git_renderers(files, &after.release));
-            if control_values == candidate_values && before.chart == after.release.chart && control_renderers == candidate_renderers {
+            let (control_values, candidate_values) = (before.merged(), after.merged());
+            if control_values == candidate_values && before.chart == after.chart && before.renderers == after.renderers {
                 continue;
             }
-            let unknown = || format!("the chart of HelmRelease {} is not known", key.name);
+            let unknown = || format!("the chart of {} {} is not known", owner.kind, owner.name);
             let control_chart = before.chart.as_ref().with_context(unknown)?;
-            let candidate_chart = after.release.chart.as_ref().with_context(unknown)?;
-            let control = helm(control_chart, &before.name, &resolved.namespace, &control_values, &control_renderers).await?;
-            let candidate = helm(candidate_chart, &after.release.name, &resolved.namespace, &candidate_values, &candidate_renderers).await?;
-            let source = format!("HelmRelease {}/{}", resolved.namespace, key.name);
-            renderings.push(Rendering { source, namespace: Some(resolved.namespace.clone()), control, candidate });
+            let candidate_chart = after.chart.as_ref().with_context(unknown)?;
+            let control = helm(control_chart, &before, &before.namespace, &control_values, &before.renderers).await?;
+            let candidate = helm(candidate_chart, &after, &before.namespace, &candidate_values, &after.renderers).await?;
+            let source = format!("{} {}/{}", owner.kind, before.namespace, owner.name);
+            renderings.push(Rendering { source, namespace: Some(before.namespace.clone()), control, candidate });
         }
         let directories: Vec<String> = changed.keys().filter_map(|path| nearest_kustomization(files, path)).filter(|directory| has_kustomization(base, directory)).collect();
         if directories.is_empty() {
@@ -375,6 +382,21 @@ impl Templates for Cluster {
         }
         Ok(renderings)
     }
+
+    async fn unrendered(&self, base: &Files, changed: &Files) -> Result<Vec<String>> {
+        let mut files = base.clone();
+        files.extend(changed.iter().map(|(path, content)| (path.clone(), content.clone())));
+        let mut reasons = Vec::new();
+        for owner in self.releases.iter().filter(|owner| self.touched(owner, changed)) {
+            let reason = match platforms::release(Some(&self.client), &self.repository, base, owner).await {
+                Err(error) => Some(unreadable(&error).map(|reason| reason.0.clone()).ok_or(error)?),
+                Ok(Some(deployed)) => deployed.read(&files).is_none().then(|| format!("{} {} cannot be read after the change", owner.kind, owner.name)),
+                Ok(None) => None,
+            };
+            reasons.extend(reason.filter(|reason| !reasons.contains(reason)));
+        }
+        Ok(reasons)
+    }
 }
 
 #[cfg(test)]
@@ -383,6 +405,10 @@ mod tests {
     use crate::api::ProposalSpec;
 
     const CONTROL: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: nginx:1\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: web\nspec:\n  ports:\n    - port: 80\n---\napiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: db\n  namespace: data\nspec:\n  template:\n    spec:\n      containers:\n        - name: db\n          image: postgres:17\n";
+
+    fn notes(results: &[TrialResult], candidate: &str) -> Vec<String> {
+        super::notes(results, candidate, &Hosts::default())
+    }
 
     fn result(workload: &str, phase: TrialPhase, reason: &str) -> TrialResult {
         TrialResult { candidate: "strict".into(), workload: workload.into(), trial: "t".into(), phase, reason: Some(reason.into()), untested: Some(Vec::new()), start_only: Some(Vec::new()) }
@@ -410,6 +436,52 @@ mod tests {
         assert!(paired(&[rendered(CONTROL, CONTROL, Some("web"))]).is_empty());
         let moved = CONTROL.replace("postgres:17", "postgres:18");
         assert_eq!(paired(&[rendered(CONTROL, &moved, None)]), ["StatefulSet data/db"]);
+    }
+
+    #[tokio::test]
+    async fn a_release_is_rendered_when_its_change_can_be_read() {
+        let text = |replicas: u8| format!("kind: HelmRelease\nmetadata:\n  name: web\nspec:\n  values:\n    replicas: {replicas}\n");
+        let files = |replicas: u8| Files::from([("values.yaml".to_string(), format!("replicas: {replicas}\n")), ("release.yaml".to_string(), text(replicas))]);
+        let release = json!({"apiVersion": "helm.toolkit.fluxcd.io/v2", "kind": "HelmRelease", "metadata": {"name": "web", "namespace": "shop"}});
+        let application = |values: &str| {
+            let chart = json!({"repoURL": "s3://charts", "chart": "generic", "helm": {"valueFiles": ["$values/values.yaml"], "values": values}});
+            json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {"name": "web", "namespace": "shop"}, "spec": {"destination": {"server": "https://kubernetes.default.svc"}, "sources": [chart, {"repoURL": "https://example.com/example/gitops", "ref": "values"}]}})
+        };
+        let text_values = "Application web keeps its values as text, so no key of them can be changed";
+        let cases = [
+            ("HelmRelease", release.clone(), 1, None, None),
+            ("HelmRelease", release, 2, Some("the chart of HelmRelease web is not known"), None),
+            ("Application", application(""), 1, None, None),
+            ("Application", application(""), 2, Some("chart generic has no oci:// or https:// repository"), None),
+            ("Application", application("port: 1\n"), 2, None, Some(text_values)),
+            ("Service", json!({}), 2, None, None),
+        ];
+        for (kind, object, replicas, problem, unrendered) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let owner = ObjectRef { api_version: object["apiVersion"].as_str().unwrap_or("v1").into(), kind: kind.into(), namespace: Some("shop".into()), name: "web".into() };
+            let served = ["/apis/helm.toolkit.fluxcd.io/v2/namespaces/shop/helmreleases/web", "/apis/argoproj.io/v1alpha1/namespaces/shop/applications/web"];
+            let objects = served.into_iter().filter(|path| path.contains(&format!("/{}s/", kind.to_ascii_lowercase()))).map(|path| (path, axum::http::StatusCode::OK, object.clone())).collect();
+            let cluster = Cluster {
+                client: crate::modules::sources::kubescape::tests::storage(objects).await.0,
+                kustomize: root.path().join("kustomize"),
+                workdir: root.path().into(),
+                repository: RepositorySpec { owner: "example".into(), name: "gitops".into(), ..RepositorySpec::default() },
+                releases: vec![owner.clone()],
+                located: Vec::new(),
+                namespace: None,
+            };
+            let found = cluster.renderings(&files(1), &files(replicas), &Files::new()).await;
+            let said = found.as_ref().err().map(|error| format!("{error:#}"));
+            assert_eq!(said.as_deref(), problem, "{kind} {object} {replicas}");
+            assert!(found.is_err() || found.is_ok_and(|renderings| renderings.is_empty()), "{kind} {object} {replicas}");
+            let changed = Files::from([("release.yaml".to_string(), text(replicas))]);
+            let reasons = cluster.unrendered(&files(1), &changed).await.expect("the releases are read");
+            assert_eq!(reasons, unrendered.into_iter().map(String::from).collect::<Vec<_>>(), "{kind} {object} {replicas}");
+            let elsewhere = Cluster { located: vec![(owner.clone(), "other.yaml".into())], ..cluster };
+            assert!(elsewhere.unrendered(&files(1), &changed).await.expect("the releases are read").is_empty(), "{kind}");
+            let here = Cluster { located: vec![(owner, "release.yaml".into())], ..elsewhere };
+            assert_eq!(here.unrendered(&files(1), &changed).await.expect("the releases are read"), reasons, "{kind}");
+        }
     }
 
     #[test]
@@ -463,20 +535,31 @@ mod tests {
 
     #[test]
     fn notes_say_what_the_trial_could_not_cover() {
-        let one = untested("app", &["capabilities"], &["media"]);
-        assert_eq!(notes(std::slice::from_ref(&one), "strict"), ["not tested: whether `app` can still use its volume `media` with the new `capabilities`"]);
+        let one = untested("app", &["capabilities"], &["store"]);
+        assert_eq!(notes(std::slice::from_ref(&one), "strict"), ["not tested: whether `app` can still use its volume `store` with the new `capabilities`"]);
         assert!(notes(std::slice::from_ref(&one), "minimal").is_empty());
         assert!(notes(&[result("a", TrialPhase::Passed, ""), TrialResult { untested: None, ..one.clone() }], "strict").is_empty());
-        let two = untested("app", &["runAsUser", "runAsGroup", "capabilities"], &["config", "media"]);
-        assert_eq!(notes(&[two.clone(), two], "strict"), ["not tested: whether `app` can still use its volumes `config` and `media` with the new `runAsUser`, `runAsGroup` and `capabilities`"]);
+        let two = untested("app", &["runAsUser", "runAsGroup", "capabilities"], &["config", "store"]);
+        assert_eq!(notes(&[two.clone(), two], "strict"), ["not tested: whether `app` can still use its volumes `config` and `store` with the new `runAsUser`, `runAsGroup` and `capabilities`"]);
         let hidden = untested("app", &["fsGroup"], &["nas.internal"]);
         assert_eq!(notes(&[hidden], "strict"), ["not tested: whether a container can still use its volume with the new `fsGroup`"]);
-        let many: Vec<TrialResult> = ["a", "b", "c", "d", "e"].iter().map(|name| untested(name, &["capabilities"], &["media"])).collect();
+        let many: Vec<TrialResult> = ["a", "b", "c", "d", "e"].iter().map(|name| untested(name, &["capabilities"], &["store"])).collect();
         let shown = notes(&many, "strict");
         assert_eq!((shown.len(), shown[3].as_str()), (4, "not tested: 2 more containers with data that the trial could not copy"));
         for note in shown {
-            assert!(sanitize::public_text(&note).is_empty(), "{note}");
+            assert!(sanitize::public_text(&note, &Hosts::default()).is_empty(), "{note}");
         }
+    }
+
+    #[test]
+    fn notes_never_name_a_host_of_the_cluster() {
+        let hosts: Hosts = ["data.shop"].into_iter().collect();
+        let result = TrialResult { start_only: Some(vec!["data.shop".into()]), ..untested("app", &["fsGroup"], &["data.shop"]) };
+        let expected = [
+            "not tested: whether a container can still use its volume with the new `fsGroup`",
+            "the trial only covered the start of a container, because the current version did not open its port there",
+        ];
+        assert_eq!(super::notes(&[result], "strict", &hosts), expected);
     }
 
     #[test]
@@ -490,20 +573,20 @@ mod tests {
         ];
         for (results, expected) in cases {
             assert_eq!(notes(&results, "strict"), [expected]);
-            assert!(notes(&results, "minimal").is_empty() && sanitize::public_text(expected).is_empty(), "{expected}");
+            assert!(notes(&results, "minimal").is_empty() && sanitize::public_text(expected, &Hosts::default()).is_empty(), "{expected}");
         }
-        let both = notes(&[started(&["app"]), untested("app", &["capabilities"], &["media"])], "strict");
+        let both = notes(&[started(&["app"]), untested("app", &["capabilities"], &["store"])], "strict");
         assert_eq!(both.iter().map(|note| note.split(' ').next().unwrap()).collect::<Vec<_>>(), ["not", "the"]);
     }
 
     #[test]
     fn without_trials_a_root_container_keeps_its_data_capabilities() {
-        use crate::tools::trial::volumes::tests::{music_server, without_capabilities};
-        let workload = WorkloadRef { kind: "Deployment".into(), namespace: "media".into(), name: "music".into(), ..WorkloadRef::default() };
-        let pair = |candidate: Value| Pair { workload: workload.clone(), control: music_server(), candidate };
-        let reason = unproven(&[pair(without_capabilities(music_server(), &["NET_BIND_SERVICE"]))]).unwrap();
-        assert!(reason.starts_with("Deployment media/music: app runs as root, writes to data and media and would lose CHOWN, DAC_OVERRIDE and FOWNER"), "{reason}");
-        assert_eq!(unproven(&[pair(without_capabilities(music_server(), &trial::STARTUP_CAPABILITIES))]), None);
+        use crate::tools::trial::volumes::tests::{library_server, without_capabilities};
+        let workload = WorkloadRef { kind: "Deployment".into(), namespace: "store".into(), name: "library".into(), ..WorkloadRef::default() };
+        let pair = |candidate: Value| Pair { workload: workload.clone(), control: library_server(), candidate };
+        let reason = unproven(&[pair(without_capabilities(library_server(), &["NET_BIND_SERVICE"]))]).unwrap();
+        assert!(reason.starts_with("Deployment store/library: app runs as root, writes to data and store and would lose CHOWN, DAC_OVERRIDE and FOWNER"), "{reason}");
+        assert_eq!(unproven(&[pair(without_capabilities(library_server(), &trial::STARTUP_CAPABILITIES))]), None);
         assert_eq!(unproven(&[]), None);
     }
 
@@ -523,9 +606,13 @@ mod tests {
         let other = Pair { candidate: json!({"a": 2}), ..pair.clone() };
         assert_ne!(trial_object(&proposal, &settings, true, "keep-startup-caps", other).name_any(), name);
         assert_ne!(trial_object(&proposal, &settings, false, "keep-startup-caps", pair.clone()).name_any(), name);
-        let smaller = TrialSettings { cephfs_clone_limit_gi: 1, ..TrialSettings::default() };
+        let smaller = TrialSettings { copy_limit_gi: 1, ..TrialSettings::default() };
         assert_ne!(trial_object(&proposal, &smaller, true, "keep-startup-caps", pair.clone()).name_any(), name);
-        assert_eq!((trial.spec.copy_volumes, trial.spec.cephfs_clone_limit_gi), (true, 10));
+        let larger = TrialSettings { storage_class_copy_limits_gi: BTreeMap::from([("block".to_string(), 50)]), ..TrialSettings::default() };
+        let exception = trial_object(&proposal, &larger, true, "keep-startup-caps", pair.clone());
+        assert_ne!(exception.name_any(), name);
+        assert_eq!(exception.spec.storage_class_copy_limits_gi, larger.storage_class_copy_limits_gi);
+        assert_eq!((trial.spec.copy_volumes, trial.spec.copy_limit_gi), (true, 10));
         proposal.metadata.uid = Some("uid-2".into());
         assert_ne!(trial_object(&proposal, &settings, true, "keep-startup-caps", pair).name_any(), name);
         assert_eq!(trial.metadata.finalizers, Some(vec![FINALIZER.to_string()]));

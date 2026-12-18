@@ -87,7 +87,7 @@ pub mod tests {
     use serde_json::{Value, json};
 
     pub fn service(name: &str, ports: Value) -> Service {
-        serde_json::from_value(json!({"metadata": {"name": name, "namespace": "media"}, "spec": {"selector": {"app": "music"}, "ports": ports}})).unwrap()
+        serde_json::from_value(json!({"metadata": {"name": name, "namespace": "store"}, "spec": {"selector": {"app": "library"}, "ports": ports}})).unwrap()
     }
 
     fn added(pod: &Value, services: &[Service]) -> (Vec<(String, i32)>, Value) {
@@ -112,23 +112,23 @@ pub mod tests {
                 {"name": "app", "ports": [{"name": "web", "containerPort": 3000}]}
             ]
         });
-        let (checks, spec) = added(&pod, &[service("music", json!([{"port": 80, "targetPort": "web"}]))]);
+        let (checks, spec) = added(&pod, &[service("library", json!([{"port": 80, "targetPort": "web"}]))]);
         assert_eq!(checks, one("app", 3000));
         assert_eq!(spec["containers"][1]["readinessProbe"], json!({"tcpSocket": {"port": 3000}, "periodSeconds": 5, "timeoutSeconds": 5, "failureThreshold": 3}));
         assert!(spec["containers"][0].get("readinessProbe").is_none());
-        assert_eq!(added(&pod, &[service("music", json!([{"port": 443, "targetPort": 8443}]))]).0, one("proxy", 8443));
-        assert_eq!(added(&pod, &[service("music", json!([{"port": 3000}]))]).0, one("app", 3000));
+        assert_eq!(added(&pod, &[service("library", json!([{"port": 443, "targetPort": 8443}]))]).0, one("proxy", 8443));
+        assert_eq!(added(&pod, &[service("library", json!([{"port": 3000}]))]).0, one("app", 3000));
         for unknown in [json!([{"port": 80, "targetPort": 9000}]), json!([{"port": 80, "targetPort": "metrics"}])] {
-            assert!(added(&pod, &[service("music", unknown)]).0.is_empty());
+            assert!(added(&pod, &[service("library", unknown)]).0.is_empty());
         }
     }
 
     #[test]
     fn an_undeclared_port_belongs_to_the_only_container_that_keeps_running() {
-        let undeclared = [service("music", json!([{"port": 80, "targetPort": 8095}]))];
+        let undeclared = [service("library", json!([{"port": 80, "targetPort": 8095}]))];
         let alone = json!({"initContainers": [{"name": "setup"}], "containers": [{"name": "app"}]});
         assert_eq!(added(&alone, &undeclared).0, one("app", 8095));
-        assert!(added(&alone, &[service("music", json!([{"port": 80, "targetPort": "web"}]))]).0.is_empty());
+        assert!(added(&alone, &[service("library", json!([{"port": 80, "targetPort": "web"}]))]).0.is_empty());
         let sidecar = json!({"initContainers": [{"name": "vpn", "restartPolicy": "Always"}], "containers": [{"name": "app"}]});
         assert!(added(&sidecar, &undeclared).0.is_empty());
         let declared = json!({"initContainers": [{"name": "vpn", "restartPolicy": "Always", "ports": [{"containerPort": 8095}]}], "containers": [{"name": "app"}]});
@@ -139,7 +139,7 @@ pub mod tests {
 
     #[test]
     fn udp_services_and_containers_with_their_own_probe_get_no_check() {
-        let tcp = [service("music", json!([{"port": 80, "targetPort": 8095, "protocol": "TCP"}]))];
+        let tcp = [service("library", json!([{"port": 80, "targetPort": 8095, "protocol": "TCP"}]))];
         let alone = json!({"containers": [{"name": "app"}]});
         assert!(added(&alone, &[service("dns", json!([{"port": 53, "protocol": "UDP"}]))]).0.is_empty());
         assert!(added(&alone, &[service("headless", json!(null))]).0.is_empty());

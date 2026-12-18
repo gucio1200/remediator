@@ -1,27 +1,22 @@
 mod generator;
-
-use std::collections::BTreeMap;
+pub mod policies;
+mod profiles;
 
 use anyhow::{Context as _, anyhow, ensure};
 use async_trait::async_trait;
-use futures::{AsyncRead, AsyncReadExt};
 use k8s_openapi::api::networking::v1::{NetworkPolicy as KubeNetworkPolicy, NetworkPolicyPeer, NetworkPolicySpec};
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, LabelSelectorRequirement, ObjectMeta};
-use kube::api::{Api, ApiResource, DynamicObject, GetParams, GroupVersionKind, ListParams};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde_json::Value;
 
-use super::hardening::live_workload;
+use self::policies::selected;
 use super::{ActionModule, Input, Rendered};
 use crate::api::{ActionKind, Decision, FileChange, Location, RemediationOption, ValueChange, WorkloadRef};
-use crate::context::Context;
 use crate::tools::repo::Files;
 use crate::tools::sanitize;
+use crate::tools::workload::{self, Live, View};
 
 const POLICY_FILE: &str = "networkpolicy.yaml";
 const KUSTOMIZATION: &str = "kustomization.yaml";
-const NAMESPACE_LABEL: &str = "io.kubernetes.pod.namespace";
-const CILIUM_POLICY_LABELS: &str = "io.cilium.k8s.policy.";
-const MAX_PROFILE_BYTES: usize = 5 << 20;
 
 pub struct NetworkPolicy;
 
@@ -42,13 +37,16 @@ impl ActionModule for NetworkPolicy {
         if files.contains_key(&policy_path(&directory)) {
             return Ok(Vec::new());
         }
-        let Some(spec) = observed_spec(input.ctx, workload).await? else {
+        let Some(spec) = profiles::observed(input.ctx, workload).await? else {
             return Ok(Vec::new());
         };
-        let Some(object) = live_workload(input.ctx, workload).await? else {
+        let Live::Found(object) = workload::live(&input.ctx.client, workload).await? else {
             return Ok(Vec::new());
         };
-        if selected(input.ctx, workload, &pod_labels(&object, &workload.kind)).await? {
+        let Some(view) = View::of(&object) else {
+            return Ok(Vec::new());
+        };
+        if selected(input.ctx, workload, &view.labels()).await? {
             return Ok(Vec::new());
         }
         let built = build_policy(&workload.name, None, spec);
@@ -59,7 +57,7 @@ impl ActionModule for NetworkPolicy {
         let workload = input.target.workload.as_ref().ok_or_else(|| anyhow!("the remediation has no workload target"))?;
         let files = &input.snapshot.files;
         let directory = app_directory(input.locations, files).ok_or_else(|| anyhow!("no {KUSTOMIZATION} sits next to the files of {}", workload.name))?;
-        let spec = observed_spec(input.ctx, workload).await?.ok_or_else(|| anyhow!("Kubescape has no ready or completed container profile for {}", workload.name))?;
+        let spec = profiles::observed(input.ctx, workload).await?.ok_or_else(|| anyhow!("no ready or completed container profile shows the traffic of {}", workload.name))?;
         let namespace = declares_namespace(input.locations, files).then(|| workload.namespace.clone());
         rendered(&workload.name, &directory, files, build_policy(&workload.name, namespace, spec))
     }
@@ -74,7 +72,8 @@ struct Built {
 
 fn option(workload: &WorkloadRef, directory: &str, built: &Built) -> RemediationOption {
     let mut notes = vec![format!(
-        "Built from the traffic in the Kubescape container profiles with {} for ingress and {} for egress",
+        "Built from the traffic in {} with {} for ingress and {} for egress",
+        profiles::ORIGIN,
         rules(built.ingress),
         rules(built.egress)
     )];
@@ -140,121 +139,6 @@ fn declares_namespace(locations: &[Location], files: &Files) -> bool {
         .filter_map(|text| serde_saphyr::from_multiple::<Value>(text).ok())
         .flatten()
         .any(|document| document.pointer("/metadata/namespace").and_then(Value::as_str).is_some_and(|namespace| !namespace.is_empty()))
-}
-
-async fn observed_spec(ctx: &Context, workload: &WorkloadRef) -> anyhow::Result<Option<NetworkPolicySpec>> {
-    if workload.name.is_empty() || workload.name.len() > 63 {
-        return Ok(None);
-    }
-    let gvk = GroupVersionKind::gvk("spdx.softwarecomposition.kubescape.io", "v1beta1", "ContainerProfile");
-    let resource = ApiResource::from_gvk_with_plural(&gvk, "containerprofiles");
-    let api: Api<DynamicObject> = Api::namespaced_with(ctx.client.clone(), &workload.namespace, &resource);
-    let params = ListParams::default().labels(&format!("{}={}", generator::NAME_LABEL, workload.name));
-    let listed = match api.list(&params).await {
-        Ok(list) => list.items,
-        Err(kube::Error::Api(status)) if status.is_not_found() => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("listing the container profiles of {}", workload.name)),
-    };
-    let mut observed = generator::Observed::default();
-    for name in listed.iter().filter(|profile| generator::belongs(workload, profile)).filter_map(|profile| profile.metadata.name.as_deref()) {
-        if let Some(profile) = read_profile(ctx, &api, name).await? {
-            observed.add(workload, &profile)?;
-        }
-    }
-    Ok(observed.policy())
-}
-
-async fn read_profile(ctx: &Context, api: &Api<DynamicObject>, name: &str) -> anyhow::Result<Option<DynamicObject>> {
-    let request = kube::core::Request::new(api.resource_url()).get(name, &GetParams::default()).with_context(|| format!("requesting the container profile {name}"))?;
-    let body = match ctx.client.request_stream(request).await {
-        Ok(body) => body,
-        Err(kube::Error::Api(status)) if status.is_not_found() => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("reading the container profile {name}")),
-    };
-    let body = capped(body, MAX_PROFILE_BYTES).await.with_context(|| format!("reading the container profile {name}"))?;
-    let body = body.ok_or_else(|| generator::TooLarge(format!("the container profile {name} is larger than {} MiB", MAX_PROFILE_BYTES >> 20)))?;
-    serde_json::from_slice(&body).map(Some).with_context(|| format!("the container profile {name} is not a Kubernetes object"))
-}
-
-async fn capped(body: impl AsyncRead + Unpin, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
-    let mut read = Vec::new();
-    body.take(limit as u64 + 1).read_to_end(&mut read).await?;
-    Ok((read.len() <= limit).then_some(read))
-}
-
-fn pod_labels(object: &DynamicObject, kind: &str) -> BTreeMap<String, String> {
-    let labels = match kind {
-        "Pod" => return object.metadata.labels.clone().unwrap_or_default(),
-        "CronJob" => object.data.pointer("/spec/jobTemplate/spec/template/metadata/labels"),
-        _ => object.data.pointer("/spec/template/metadata/labels"),
-    };
-    labels.and_then(|labels| serde_json::from_value(labels.clone()).ok()).unwrap_or_default()
-}
-
-async fn selected(ctx: &Context, workload: &WorkloadRef, labels: &BTreeMap<String, String>) -> anyhow::Result<bool> {
-    let policies: Api<KubeNetworkPolicy> = Api::namespaced(ctx.client.clone(), &workload.namespace);
-    let list = policies.list(&ListParams::default()).await.context("listing network policies")?;
-    if list.items.iter().any(|policy| policy.spec.as_ref().is_some_and(|spec| selects(spec.pod_selector.as_ref(), labels))) {
-        return Ok(true);
-    }
-    let gvk = GroupVersionKind::gvk("cilium.io", "v2", "CiliumNetworkPolicy");
-    let resource = ApiResource::from_gvk_with_plural(&gvk, "ciliumnetworkpolicies");
-    let cilium: Api<DynamicObject> = Api::namespaced_with(ctx.client.clone(), &workload.namespace, &resource);
-    match cilium.list(&ListParams::default()).await {
-        Ok(list) => Ok(list.items.iter().any(|policy| cilium_selects(&policy.data, labels, &workload.namespace))),
-        Err(kube::Error::Api(status)) if status.is_not_found() => Ok(false),
-        Err(error) => Err(error).context("listing Cilium network policies"),
-    }
-}
-
-fn selects(selector: Option<&LabelSelector>, labels: &BTreeMap<String, String>) -> bool {
-    let Some(selector) = selector else {
-        return true;
-    };
-    let labels_match = selector.match_labels.iter().flatten().all(|(key, value)| labels.get(key) == Some(value));
-    let expressions_match = selector.match_expressions.iter().flatten().all(|requirement| {
-        let value = labels.get(&requirement.key);
-        let values = requirement.values.as_deref().unwrap_or_default();
-        match requirement.operator.as_str() {
-            "In" => value.is_some_and(|value| values.contains(value)),
-            "NotIn" => value.is_none_or(|value| !values.contains(value)),
-            "Exists" => value.is_some(),
-            "DoesNotExist" => value.is_none(),
-            _ => true,
-        }
-    });
-    labels_match && expressions_match
-}
-
-fn cilium_selects(data: &Value, labels: &BTreeMap<String, String>, namespace: &str) -> bool {
-    let rules = data.get("spec").into_iter().chain(data.get("specs").and_then(Value::as_array).into_iter().flatten());
-    rules.filter(|rule| rule.get("nodeSelector").is_none()).any(|rule| match rule.get("endpointSelector") {
-        Some(selector) => serde_json::from_value::<LabelSelector>(selector.clone()).ok().is_none_or(|selector| cilium_matches(&selector, labels, namespace)),
-        None => false,
-    })
-}
-
-fn cilium_matches(selector: &LabelSelector, labels: &BTreeMap<String, String>, namespace: &str) -> bool {
-    let mut known = labels.clone();
-    known.insert(NAMESPACE_LABEL.into(), namespace.into());
-    let normalized = LabelSelector {
-        match_labels: selector
-            .match_labels
-            .as_ref()
-            .map(|pairs| pairs.iter().filter_map(|(key, value)| cilium_key(key).map(|key| (key, value.clone()))).collect()),
-        match_expressions: selector.match_expressions.as_ref().map(|requirements| {
-            requirements
-                .iter()
-                .filter_map(|requirement| cilium_key(&requirement.key).map(|key| LabelSelectorRequirement { key, ..requirement.clone() }))
-                .collect()
-        }),
-    };
-    selects(Some(&normalized), &known)
-}
-
-fn cilium_key(key: &str) -> Option<String> {
-    let key = key.strip_prefix("k8s:").or_else(|| key.strip_prefix("any:")).unwrap_or(key);
-    (!key.starts_with(CILIUM_POLICY_LABELS)).then(|| key.to_string())
 }
 
 fn build_policy(workload: &str, namespace: Option<String>, mut spec: NetworkPolicySpec) -> Built {
@@ -352,14 +236,6 @@ mod tests {
         .unwrap()
     }
 
-    fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-        pairs.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()
-    }
-
-    fn selector(value: Value) -> LabelSelector {
-        serde_json::from_value(value).unwrap()
-    }
-
     #[test]
     fn ip_ranges_are_left_out_and_ports_kept() {
         let built = build_policy("web", None, generated());
@@ -422,7 +298,7 @@ mod tests {
             output.body,
             "Issue:\n- web has a network policy to add\n\nSolution:\n- Add a network policy for web from its observed traffic\n- List it in kustomization.yaml\n- Rules that named IP ranges keep only their ports"
         );
-        assert!(crate::tools::sanitize::public_text(&output.body).is_empty());
+        assert!(crate::tools::sanitize::public_text(&output.body, &Default::default()).is_empty());
         assert!(rendered("Web <b>", DIRECTORY, &repo, build_policy("web", None, generated())).is_err());
         assert_eq!(output.files.len(), 1);
         assert_eq!(output.files[0].path, "k8s/apps/default/web/app/networkpolicy.yaml");
@@ -461,57 +337,5 @@ mod tests {
         assert!(!declares_namespace(std::slice::from_ref(&release), &repo));
         let namespaced = files(&[("helmrelease.yaml", "---\nkind: HelmRelease\nmetadata:\n  name: web\n  namespace: default\n---\nkind: ConfigMap\n")]);
         assert!(declares_namespace(&[release], &namespaced));
-    }
-
-    #[tokio::test]
-    async fn profile_bodies_over_the_cap_are_too_large() {
-        let profile = br#"{"metadata":{"name":"replicaset-web-7d9c5-app-1a2b"}}"#;
-        assert_eq!(capped(&profile[..], profile.len()).await.unwrap().as_deref(), Some(&profile[..]));
-        assert_eq!(capped(&profile[..], profile.len() - 1).await.unwrap(), None);
-        let oversized = vec![b' '; MAX_PROFILE_BYTES + 1];
-        assert_eq!(capped(&oversized[..], MAX_PROFILE_BYTES).await.unwrap(), None);
-    }
-
-    #[test]
-    fn reads_pod_labels_by_kind() {
-        let object = |data: Value| DynamicObject { types: None, metadata: ObjectMeta::default(), data };
-        let deployment = object(json!({"spec": {"template": {"metadata": {"labels": {"app": "web"}}}}}));
-        assert_eq!(pod_labels(&deployment, "Deployment"), labels(&[("app", "web")]));
-        let cron = object(json!({"spec": {"jobTemplate": {"spec": {"template": {"metadata": {"labels": {"app": "job"}}}}}}}));
-        assert_eq!(pod_labels(&cron, "CronJob"), labels(&[("app", "job")]));
-        let mut pod = object(json!({}));
-        pod.metadata.labels = Some(labels(&[("app", "pod")]));
-        assert_eq!(pod_labels(&pod, "Pod"), labels(&[("app", "pod")]));
-        assert!(pod_labels(&object(json!({})), "Deployment").is_empty());
-    }
-
-    #[test]
-    fn selectors_match_pod_labels() {
-        let pod = labels(&[("app", "web"), ("tier", "front")]);
-        assert!(selects(None, &pod));
-        assert!(selects(Some(&LabelSelector::default()), &pod));
-        assert!(selects(Some(&selector(json!({"matchLabels": {"app": "web"}}))), &pod));
-        assert!(!selects(Some(&selector(json!({"matchLabels": {"app": "db"}}))), &pod));
-        let expression = |operator: &str, values: Value| selector(json!({"matchExpressions": [{"key": "tier", "operator": operator, "values": values}]}));
-        assert!(selects(Some(&expression("In", json!(["front", "back"]))), &pod));
-        assert!(!selects(Some(&expression("NotIn", json!(["front"]))), &pod));
-        assert!(selects(Some(&expression("Exists", Value::Null)), &pod));
-        assert!(!selects(Some(&expression("DoesNotExist", Value::Null)), &pod));
-    }
-
-    #[test]
-    fn cilium_policies_select_by_endpoint_labels() {
-        let pod = labels(&[("app.kubernetes.io/name", "web")]);
-        let own = json!({"spec": {"endpointSelector": {"matchLabels": {"k8s:app.kubernetes.io/name": "web", "k8s:io.kubernetes.pod.namespace": "default"}}}});
-        assert!(cilium_selects(&own, &pod, "default"));
-        assert!(!cilium_selects(&own, &pod, "media"));
-        let cluster = json!({"spec": {"endpointSelector": {"matchLabels": {"any:app.kubernetes.io/name": "web", "io.cilium.k8s.policy.cluster": "default"}}}});
-        assert!(cilium_selects(&cluster, &pod, "default"));
-        let everything = json!({"specs": [{"endpointSelector": {"matchLabels": {"app": "other"}}}, {"endpointSelector": {}}]});
-        assert!(cilium_selects(&everything, &pod, "default"));
-        let nodes = json!({"spec": {"nodeSelector": {}}});
-        assert!(!cilium_selects(&nodes, &pod, "default"));
-        let other = json!({"spec": {"endpointSelector": {"matchLabels": {"app.kubernetes.io/name": "db"}}}});
-        assert!(!cilium_selects(&other, &pod, "default"));
     }
 }

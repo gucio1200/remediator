@@ -12,6 +12,7 @@ use crate::tools::engine::{self, Candidate, Current};
 use crate::tools::image::ImageRef;
 use crate::tools::plan::{self, Scanned};
 use crate::tools::repo::Files;
+use crate::tools::sanitize::Hosts;
 use crate::tools::version::Jump;
 use crate::tools::yamledit;
 
@@ -53,7 +54,8 @@ impl ActionModule for ValuesImageOverride {
         if option.changes.is_empty() {
             bail!("the option carries no values change");
         }
-        let (title, body) = override_text(&base, &target, &input.evidence.releases)?;
+        let hosts = input.ctx.hosts().await?;
+        let (title, body) = override_text(&base, &target, &input.evidence.releases, &hosts)?;
         Ok(Rendered { title, body, changes: option.changes.clone(), ..Rendered::default() })
     }
 }
@@ -220,7 +222,7 @@ fn changes(site: &Site, target: &ImageTarget, shape: &Shape) -> Vec<ValueChange>
     changes
 }
 
-fn override_text(base: &ImageRef, target: &ImageRef, releases: &[ReleaseNote]) -> Result<(String, String)> {
+fn override_text(base: &ImageRef, target: &ImageRef, releases: &[ReleaseNote], hosts: &Hosts) -> Result<(String, String)> {
     let old = base.tag.as_deref().unwrap_or_default();
     let new = target.tag.as_deref().unwrap_or_default();
     let name = target.name();
@@ -231,7 +233,7 @@ fn override_text(base: &ImageRef, target: &ImageRef, releases: &[ReleaseNote]) -
         tagged(&base.short(), old),
         from(old)
     );
-    if let Some(url) = release_notes(releases, new) {
+    if let Some(url) = release_notes(releases, new, hosts) {
         body.push_str(&format!("\n- Release notes: {url}"));
     }
     Ok((title, body))
@@ -245,22 +247,22 @@ mod tests {
     use crate::api::ObjectRef;
     use crate::controllers::verification::deployed_as;
     use crate::modules::actions::image_bump::tests::{NEW, OLD, PREFIX, assert_public};
-    use crate::tools::chart::tests::{Broken, Rendered, cert_manager, kyverno};
+    use crate::tools::chart::tests::{Broken, Rendered, issuer, guard};
     use crate::tools::plan::tests::{report, scanned};
 
     fn location(form: LocationForm, kind: &str, values_path: Option<&str>) -> Location {
         Location {
             platform: "flux".into(),
             form,
-            path: "k8s/apps/database/emqx/operator/helmrelease.yaml".into(),
-            owner: Some(ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: kind.into(), namespace: Some("database".into()), name: "emqx-operator".into() }),
+            path: "k8s/apps/database/broker/operator/helmrelease.yaml".into(),
+            owner: Some(ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: kind.into(), namespace: Some("database".into()), name: "broker-operator".into() }),
             values_path: values_path.map(str::to_string),
             chart: None,
         }
     }
 
     fn current() -> Current {
-        Current::new(ImageRef::parse(&format!("ghcr.io/emqx/emqx-operator:2.2.29@{OLD}")).unwrap(), None)
+        Current::new(ImageRef::parse(&format!("ghcr.io/broker/broker-operator:2.2.29@{OLD}")).unwrap(), None)
     }
 
     fn tag_only() -> Shape {
@@ -320,21 +322,21 @@ mod tests {
         vec![reference(text(image, "repository").unwrap_or_default(), image)]
     }
 
-    fn bitnami(values: &Value) -> Vec<String> {
+    fn example(values: &Value) -> Vec<String> {
         let image = &values["image"];
         let registry = values.pointer("/global/imageRegistry").and_then(Value::as_str).filter(|registry| !registry.is_empty()).or(text(image, "registry"));
         let repository = text(image, "repository").unwrap_or_default();
         vec![reference(&registry.map_or_else(|| repository.to_string(), |registry| format!("{registry}/{repository}")), image)]
     }
 
-    fn kyverno_defaults() -> Value {
+    fn guard_defaults() -> Value {
         json!({
             "global": {"image": {"registry": null}},
             "admissionController": {
-                "initContainer": {"image": {"registry": null, "defaultRegistry": "reg.kyverno.io", "repository": "kyverno/kyvernopre", "tag": "v1.20.0", "pullPolicy": null}},
-                "container": {"image": {"registry": null, "defaultRegistry": "reg.kyverno.io", "repository": "kyverno/kyverno", "tag": "v1.20.0", "pullPolicy": "IfNotPresent"}}
+                "initContainer": {"image": {"registry": null, "defaultRegistry": "images.example.org", "repository": "guard/guardpre", "tag": "v1.20.0", "pullPolicy": null}},
+                "container": {"image": {"registry": null, "defaultRegistry": "images.example.org", "repository": "guard/guard", "tag": "v1.20.0", "pullPolicy": "IfNotPresent"}}
             },
-            "backgroundController": {"image": {"registry": null, "defaultRegistry": "reg.kyverno.io", "repository": "kyverno/background-controller", "tag": "v1.20.0", "pullPolicy": "IfNotPresent"}}
+            "backgroundController": {"image": {"registry": null, "defaultRegistry": "images.example.org", "repository": "guard/background-controller", "tag": "v1.20.0", "pullPolicy": "IfNotPresent"}}
         })
     }
 
@@ -344,7 +346,7 @@ mod tests {
         assert!(chart_default(&[location(LocationForm::ChartDefault, "Application", Some("image"))]).is_none());
         assert!(chart_default(&[location(LocationForm::ChartDefault, "HelmRelease", Some("."))]).is_none());
         let site = chart_default(&[location(LocationForm::ChartDefault, "HelmRelease", Some("controller.image"))]).unwrap();
-        assert_eq!(site.document, "HelmRelease/emqx-operator");
+        assert_eq!(site.document, "HelmRelease/broker-operator");
         assert_eq!(site.values_path, "controller.image");
     }
 
@@ -362,8 +364,8 @@ mod tests {
         assert_eq!(
             options[1].changes,
             vec![ValueChange {
-                file: "k8s/apps/database/emqx/operator/helmrelease.yaml".into(),
-                document: Some("HelmRelease/emqx-operator".into()),
+                file: "k8s/apps/database/broker/operator/helmrelease.yaml".into(),
+                document: Some("HelmRelease/broker-operator".into()),
                 key: "spec.values.image.tag".into(),
                 value: "2.2.30".into(),
                 reason: String::new(),
@@ -402,30 +404,30 @@ mod tests {
 
     #[test]
     fn only_the_exact_target_counts_as_rendered() {
-        let target = ImageTarget { name: "ghcr.io/emqx/emqx-operator".into(), tag: Some("2.2.30".into()), digest: Some(NEW.into()) };
+        let target = ImageTarget { name: "ghcr.io/broker/broker-operator".into(), tag: Some("2.2.30".into()), digest: Some(NEW.into()) };
         let current = current().image;
-        let before = vec!["ghcr.io/emqx/emqx-operator:2.2.29".to_string(), "ghcr.io/emqx/sidecar:1.0".to_string()];
-        let after = |image: &str| vec![image.to_string(), "ghcr.io/emqx/sidecar:1.0".to_string()];
-        assert!(renders_exactly(&before, &after(&format!("ghcr.io/emqx/emqx-operator:2.2.30@{NEW}")), &current, &target));
-        assert!(renders_exactly(&before, &after(&format!("ghcr.io/emqx/emqx-operator@{NEW}")), &current, &target));
-        assert!(!renders_exactly(&before, &after("ghcr.io/emqx/emqx-operator:2.2.30"), &current, &target));
-        assert!(!renders_exactly(&before, &after(&format!("ghcr.io/emqx/emqx-operator:2.2.29@{NEW}")), &current, &target));
-        assert!(!renders_exactly(&before, &after(&format!("docker.io/ghcr.io/emqx/emqx-operator:2.2.30@{NEW}")), &current, &target));
+        let before = vec!["ghcr.io/broker/broker-operator:2.2.29".to_string(), "ghcr.io/broker/sidecar:1.0".to_string()];
+        let after = |image: &str| vec![image.to_string(), "ghcr.io/broker/sidecar:1.0".to_string()];
+        assert!(renders_exactly(&before, &after(&format!("ghcr.io/broker/broker-operator:2.2.30@{NEW}")), &current, &target));
+        assert!(renders_exactly(&before, &after(&format!("ghcr.io/broker/broker-operator@{NEW}")), &current, &target));
+        assert!(!renders_exactly(&before, &after("ghcr.io/broker/broker-operator:2.2.30"), &current, &target));
+        assert!(!renders_exactly(&before, &after(&format!("ghcr.io/broker/broker-operator:2.2.29@{NEW}")), &current, &target));
+        assert!(!renders_exactly(&before, &after(&format!("docker.io/ghcr.io/broker/broker-operator:2.2.30@{NEW}")), &current, &target));
         assert!(!renders_exactly(&before, &before, &current, &target));
-        let shared = vec![format!("ghcr.io/emqx/emqx-operator:2.2.30@{NEW}"), "ghcr.io/emqx/sidecar:2.2.30".to_string()];
+        let shared = vec![format!("ghcr.io/broker/broker-operator:2.2.30@{NEW}"), "ghcr.io/broker/sidecar:2.2.30".to_string()];
         assert!(!renders_exactly(&before, &shared, &current, &target));
         let tagged = ImageTarget { digest: None, ..target };
-        assert!(renders_exactly(&before, &after("ghcr.io/emqx/emqx-operator:2.2.30"), &current, &tagged));
-        assert!(!renders_exactly(&before, &after(&format!("ghcr.io/emqx/emqx-operator:2.2.30@{OLD}")), &current, &tagged));
+        assert!(renders_exactly(&before, &after("ghcr.io/broker/broker-operator:2.2.30"), &current, &tagged));
+        assert!(!renders_exactly(&before, &after(&format!("ghcr.io/broker/broker-operator:2.2.30@{OLD}")), &current, &tagged));
     }
 
     #[test]
     fn the_override_is_rendered_from_the_release_values() {
         let site = chart_default(&[location(LocationForm::ChartDefault, "HelmRelease", Some("image"))]).unwrap();
-        let release = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: emqx-operator\n  namespace: database\nspec:\n  values:\n    replicaCount: 1\n";
-        let target = ImageTarget { name: "ghcr.io/emqx/emqx-operator".into(), tag: Some("2.2.30".into()), digest: Some(NEW.into()) };
+        let release = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: broker-operator\n  namespace: database\nspec:\n  values:\n    replicaCount: 1\n";
+        let target = ImageTarget { name: "ghcr.io/broker/broker-operator".into(), tag: Some("2.2.30".into()), digest: Some(NEW.into()) };
         let rendered = overridden(&site, release, &target, &Shape { pin: Pin::InTag, name: Vec::new() }).unwrap();
-        assert_eq!((rendered.name.as_str(), rendered.namespace.as_str()), ("emqx-operator", "database"));
+        assert_eq!((rendered.name.as_str(), rendered.namespace.as_str()), ("broker-operator", "database"));
         assert!(rendered.values.contains(&format!("2.2.30@{NEW}")), "{}", rendered.values);
         assert!(rendered.values.contains("replicaCount: 1"), "{}", rendered.values);
         let split = overridden(&site, release, &target, &Shape { pin: Pin::Digest, name: Vec::new() }).unwrap();
@@ -434,71 +436,71 @@ mod tests {
 
     #[test]
     fn name_layouts_follow_the_fields_the_chart_has() {
-        let target = format!("{PREFIX}/reg.kyverno.io/kyverno/kyverno");
-        let running = ImageRef::parse("reg.kyverno.io/kyverno/kyverno:v1.20.0").unwrap();
-        assert_eq!(name_layouts(&json!({"repository": "kyverno/kyverno"}), &running, "reg.kyverno.io/kyverno/kyverno"), vec![Vec::<(String, String)>::new()]);
+        let target = format!("{PREFIX}/images.example.org/guard/guard");
+        let running = ImageRef::parse("images.example.org/guard/guard:v1.20.0").unwrap();
+        assert_eq!(name_layouts(&json!({"repository": "guard/guard"}), &running, "images.example.org/guard/guard"), vec![Vec::<(String, String)>::new()]);
         let fields = |settings: Value| name_layouts(&settings, &running, &target).into_iter().map(|layout| layout.into_iter().map(|(field, _)| field).collect::<Vec<_>>().join("+")).collect::<Vec<_>>();
-        assert_eq!(fields(json!({"registry": null, "defaultRegistry": "reg.kyverno.io", "repository": "kyverno/kyverno", "tag": "v1.20.0"})), ["repository", "registry+repository"]);
-        assert_eq!(fields(json!({"name": "cert-manager-controller", "repository": "", "pullPolicy": "IfNotPresent"})), ["repository"]);
+        assert_eq!(fields(json!({"registry": null, "defaultRegistry": "images.example.org", "repository": "guard/guard", "tag": "v1.20.0"})), ["repository", "registry+repository"]);
+        assert_eq!(fields(json!({"name": "issuer-controller", "repository": "", "pullPolicy": "IfNotPresent"})), ["repository"]);
         assert_eq!(fields(json!({"registry": "registry.k8s.io", "image": "ingress-nginx/controller", "tag": "v1.13.0"})), ["registry+image"]);
         assert_eq!(fields(json!({"registry": "docker.io", "namespace": "library", "name": "nginx"})), ["registry+namespace+name"]);
         assert_eq!(fields(Value::Null).len(), 5);
-        let layouts = name_layouts(&json!({"registry": null, "repository": "kyverno/kyverno"}), &running, &target);
-        assert_eq!(layouts[1], pairs(&[("registry", "ghcr.io"), ("repository", "gucio1200/patched/reg.kyverno.io/kyverno/kyverno")]));
+        let layouts = name_layouts(&json!({"registry": null, "repository": "guard/guard"}), &running, &target);
+        assert_eq!(layouts[1], pairs(&[("registry", "ghcr.io"), ("repository", "gucio1200/patched/images.example.org/guard/guard")]));
         assert!(name_layouts(&json!({}), &running, "not a valid image name").is_empty());
     }
 
     #[tokio::test]
     async fn renamed_images_are_written_in_the_layout_the_chart_renders() {
-        let defaults = kyverno_defaults();
-        let site = site_of("kyverno", "admissionController.container.image");
-        let content = helm_release("kyverno", "    admissionController:\n      replicas: 1\n");
-        let current = moved("reg.kyverno.io/kyverno/kyverno:v1.20.0", &format!("{PREFIX}/reg.kyverno.io/kyverno/kyverno"));
-        let shape = shape_for(&Rendered(kyverno, defaults.clone()), &defaults, &site, &content, &current, &candidate()).await.unwrap();
-        assert_eq!(written(&site, &current, &shape), pairs(&[("tag", &format!("1.0.1@{NEW}")), ("registry", "ghcr.io"), ("repository", "gucio1200/patched/reg.kyverno.io/kyverno/kyverno")]));
+        let defaults = guard_defaults();
+        let site = site_of("guard", "admissionController.container.image");
+        let content = helm_release("guard", "    admissionController:\n      replicas: 1\n");
+        let current = moved("images.example.org/guard/guard:v1.20.0", &format!("{PREFIX}/images.example.org/guard/guard"));
+        let shape = shape_for(&Rendered(guard, defaults.clone()), &defaults, &site, &content, &current, &candidate()).await.unwrap();
+        assert_eq!(written(&site, &current, &shape), pairs(&[("tag", &format!("1.0.1@{NEW}")), ("registry", "ghcr.io"), ("repository", "gucio1200/patched/images.example.org/guard/guard")]));
 
-        let mirrored = helm_release("kyverno", "    global:\n      image:\n        registry: registry.example.com\n");
-        let current = moved("registry.example.com/kyverno/kyverno:v1.20.0", &format!("{PREFIX}/registry.example.com/kyverno/kyverno"));
-        let shape = shape_for(&Rendered(kyverno, defaults.clone()), &defaults, &site, &mirrored, &current, &candidate()).await.unwrap();
-        assert_eq!(shape.name, pairs(&[("registry", "ghcr.io"), ("repository", "gucio1200/patched/registry.example.com/kyverno/kyverno")]));
+        let mirrored = helm_release("guard", "    global:\n      image:\n        registry: registry.example.com\n");
+        let current = moved("registry.example.com/guard/guard:v1.20.0", &format!("{PREFIX}/registry.example.com/guard/guard"));
+        let shape = shape_for(&Rendered(guard, defaults.clone()), &defaults, &site, &mirrored, &current, &candidate()).await.unwrap();
+        assert_eq!(shape.name, pairs(&[("registry", "ghcr.io"), ("repository", "gucio1200/patched/registry.example.com/guard/guard")]));
 
         let defaults = json!({
             "imageRegistry": "quay.io",
-            "imageNamespace": "jetstack",
-            "image": {"name": "cert-manager-controller", "repository": "", "pullPolicy": "IfNotPresent"},
-            "webhook": {"image": {"name": "cert-manager-webhook", "repository": "", "pullPolicy": "IfNotPresent"}}
+            "imageNamespace": "example",
+            "image": {"name": "issuer-controller", "repository": "", "pullPolicy": "IfNotPresent"},
+            "webhook": {"image": {"name": "issuer-webhook", "repository": "", "pullPolicy": "IfNotPresent"}}
         });
-        let site = site_of("cert-manager", "image");
-        let content = helm_release("cert-manager", "    replicaCount: 1\n");
-        let current = moved("quay.io/jetstack/cert-manager-controller:v1.21.3", &format!("{PREFIX}/quay.io/jetstack/cert-manager-controller"));
-        let shape = shape_for(&Rendered(cert_manager, defaults.clone()), &defaults, &site, &content, &current, &candidate()).await.unwrap();
-        assert_eq!(written(&site, &current, &shape), pairs(&[("tag", &format!("1.0.1@{NEW}")), ("repository", &format!("{PREFIX}/quay.io/jetstack/cert-manager-controller"))]));
+        let site = site_of("issuer", "image");
+        let content = helm_release("issuer", "    replicaCount: 1\n");
+        let current = moved("quay.io/example/issuer-controller:v1.21.3", &format!("{PREFIX}/quay.io/example/issuer-controller"));
+        let shape = shape_for(&Rendered(issuer, defaults.clone()), &defaults, &site, &content, &current, &candidate()).await.unwrap();
+        assert_eq!(written(&site, &current, &shape), pairs(&[("tag", &format!("1.0.1@{NEW}")), ("repository", &format!("{PREFIX}/quay.io/example/issuer-controller"))]));
 
-        let defaults = json!({"image": {"repository": "ghcr.io/emqx/emqx-operator", "tag": "2.2.29"}});
-        let site = site_of("emqx-operator", "image");
-        let content = helm_release("emqx-operator", "    replicaCount: 1\n");
-        let current = moved("ghcr.io/emqx/emqx-operator:2.2.29", &format!("{PREFIX}/ghcr.io/emqx/emqx-operator"));
+        let defaults = json!({"image": {"repository": "ghcr.io/broker/broker-operator", "tag": "2.2.29"}});
+        let site = site_of("broker-operator", "image");
+        let content = helm_release("broker-operator", "    replicaCount: 1\n");
+        let current = moved("ghcr.io/broker/broker-operator:2.2.29", &format!("{PREFIX}/ghcr.io/broker/broker-operator"));
         let shape = shape_for(&Rendered(plain, defaults.clone()), &defaults, &site, &content, &current, &candidate()).await.unwrap();
-        assert_eq!(written(&site, &current, &shape), pairs(&[("tag", &format!("1.0.1@{NEW}")), ("repository", &format!("{PREFIX}/ghcr.io/emqx/emqx-operator"))]));
-        let same = Current::new(ImageRef::parse("ghcr.io/emqx/emqx-operator:2.2.29").unwrap(), None);
+        assert_eq!(written(&site, &current, &shape), pairs(&[("tag", &format!("1.0.1@{NEW}")), ("repository", &format!("{PREFIX}/ghcr.io/broker/broker-operator"))]));
+        let same = Current::new(ImageRef::parse("ghcr.io/broker/broker-operator:2.2.29").unwrap(), None);
         let shape = shape_for(&Rendered(plain, defaults.clone()), &defaults, &site, &content, &same, &candidate()).await.unwrap();
         assert_eq!(written(&site, &same, &shape), pairs(&[("tag", &format!("1.0.1@{NEW}"))]));
     }
 
     #[tokio::test]
     async fn overrides_the_chart_cannot_render_exactly_are_refused() {
-        let defaults = json!({"global": {"imageRegistry": ""}, "image": {"registry": "docker.io", "repository": "bitnami/redis", "tag": "8.0.2"}});
+        let defaults = json!({"global": {"imageRegistry": ""}, "image": {"registry": "docker.io", "repository": "example/redis", "tag": "8.0.2"}});
         let site = site_of("redis", "image");
-        let current = moved("docker.io/bitnami/redis:8.0.2", &format!("{PREFIX}/docker.io/bitnami/redis"));
+        let current = moved("docker.io/example/redis:8.0.2", &format!("{PREFIX}/docker.io/example/redis"));
         let open = helm_release("redis", "    replicaCount: 1\n");
-        let shape = shape_for(&Rendered(bitnami, defaults.clone()), &defaults, &site, &open, &current, &candidate()).await.unwrap();
-        assert_eq!(shape.name, pairs(&[("registry", "ghcr.io"), ("repository", "gucio1200/patched/docker.io/bitnami/redis")]));
+        let shape = shape_for(&Rendered(example, defaults.clone()), &defaults, &site, &open, &current, &candidate()).await.unwrap();
+        assert_eq!(shape.name, pairs(&[("registry", "ghcr.io"), ("repository", "gucio1200/patched/docker.io/example/redis")]));
         let mirrored = helm_release("redis", "    global:\n      imageRegistry: registry.example.com\n");
-        let current = moved("registry.example.com/bitnami/redis:8.0.2", &format!("{PREFIX}/registry.example.com/bitnami/redis"));
-        let refused = shape_for(&Rendered(bitnami, defaults.clone()), &defaults, &site, &mirrored, &current, &candidate()).await.unwrap_err();
+        let current = moved("registry.example.com/example/redis:8.0.2", &format!("{PREFIX}/registry.example.com/example/redis"));
+        let refused = shape_for(&Rendered(example, defaults.clone()), &defaults, &site, &mirrored, &current, &candidate()).await.unwrap_err();
         assert_eq!(
             refused.to_string(),
-            format!("no values under image make the chart render {PREFIX}/registry.example.com/bitnami/redis:1.0.1 exactly, so the chart default image is not overridden")
+            format!("no values under image make the chart render {PREFIX}/registry.example.com/example/redis:1.0.1 exactly, so the chart default image is not overridden")
         );
         let broken = shape_for(&Broken, &defaults, &site, &open, &current, &candidate()).await.unwrap_err();
         assert_eq!(broken.to_string(), "the chart could not be rendered with the release values");
@@ -515,12 +517,12 @@ mod tests {
     #[test]
     fn pull_request_text_is_public() {
         let base = current().image;
-        let target = ImageRef::parse(&format!("ghcr.io/emqx/emqx-operator:2.2.30@{NEW}")).unwrap();
-        let (title, body) = override_text(&base, &target, &[]).unwrap();
-        assert_eq!(title, "Override emqx-operator image to 2.2.30");
+        let target = ImageRef::parse(&format!("ghcr.io/broker/broker-operator:2.2.30@{NEW}")).unwrap();
+        let (title, body) = override_text(&base, &target, &[], &Hosts::default()).unwrap();
+        assert_eq!(title, "Override broker-operator image to 2.2.30");
         assert_eq!(
             body,
-            "Issue:\n- emqx-operator 2.2.29 from the chart defaults is out of date\n\nSolution:\n- Override ghcr.io/emqx/emqx-operator from 2.2.29 to 2.2.30 in the HelmRelease values"
+            "Issue:\n- broker-operator 2.2.29 from the chart defaults is out of date\n\nSolution:\n- Override ghcr.io/broker/broker-operator from 2.2.29 to 2.2.30 in the HelmRelease values"
         );
         assert_public(&title);
         assert_public(&body);

@@ -19,12 +19,17 @@ extraEnv: []
 exceptions:
   enabled: false
 
+customResources:
+  viewerRoles: true
+  apiGroups: []
+
 trials:
   enabled: true
   admissionPolicy:
     enabled: true
   networkPolicy:
     enabled: true
+    enforced: false
   volumeCopies:
     enabled: true
 

@@ -9,7 +9,7 @@ use kube::runtime::watcher;
 use tracing::{info, warn};
 
 use crate::api::{Analysis, AnalysisStatus, AnalystSpec, Decision, RemediationOption, RemediationPolicy, Research, StepPhase};
-use crate::context::{Context, Error, current, now};
+use crate::context::{Context, Error, current, now, unpublishable};
 use crate::flow::{self, Asked};
 use crate::modules::analysts::{self, Answer, Request, prompt};
 
@@ -82,6 +82,12 @@ async fn analyze(ctx: &Context, analysis: &Analysis) -> anyhow::Result<Action> {
         Input::Broken(message) => return finish(ctx, analysis, failure(message)).await,
     };
     let policy = ctx.policy().await?;
+    if let Err(error) = ctx.ready_to_publish().await {
+        if let Some(status) = unpublishable(&error).and_then(|reason| held(analysis, reason)) {
+            ctx.apply_status::<Analysis, _>(&analysis.name_any(), &status).await?;
+        }
+        return Err(error);
+    }
     let options = prompt::options(&research);
     if options.is_empty() {
         return finish(ctx, analysis, failure("The research offers no option to choose from")).await;
@@ -165,6 +171,7 @@ async fn consult(
 }
 
 async fn ask(ctx: &Context, asked: &Asked<'_>, request: &Request, research: &Research, policy: &RemediationPolicy) -> anyhow::Result<Answer> {
+    let hosts = ctx.hosts().await?;
     let (model, reply, elapsed) = match analysts::build(ctx, asked.analyst).await {
         Ok(analyst) => {
             info!(analyst = analyst.name(), "asking the analyst");
@@ -178,7 +185,7 @@ async fn ask(ctx: &Context, asked: &Asked<'_>, request: &Request, research: &Res
     };
     let (reply, result) = match reply {
         Ok(reply) => {
-            let result: anyhow::Result<Decision> = prompt::parse(&reply.text).and_then(|decision| prompt::validate(decision, research, policy));
+            let result: anyhow::Result<Decision> = prompt::parse(&reply.text).and_then(|decision| prompt::validate(decision, research, policy, &hosts));
             (Some(reply), result)
         }
         Err(error) => (None, Err(error)),
@@ -188,6 +195,11 @@ async fn ask(ctx: &Context, asked: &Asked<'_>, request: &Request, research: &Res
     let decision = result?;
     let model = reply.map(|reply| reply.model).filter(|model| !model.is_empty()).unwrap_or(model);
     Ok(Answer { decision, model })
+}
+
+fn held(analysis: &Analysis, reason: String) -> Option<AnalysisStatus> {
+    let status = AnalysisStatus { observed_generation: analysis.metadata.generation, phase: StepPhase::Pending, message: Some(reason), ..AnalysisStatus::default() };
+    (analysis.status.as_ref() != Some(&status)).then_some(status)
 }
 
 fn running(spec: &AnalystSpec) -> AnalysisStatus {
@@ -226,14 +238,18 @@ async fn finish(ctx: &Context, analysis: &Analysis, mut status: AnalysisStatus) 
 
 #[cfg(test)]
 mod tests {
+    use axum::http::StatusCode;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+    use serde_json::json;
 
     use super::*;
-    use crate::api::{ActionKind, AnalysisSpec, Decision};
+    use crate::api::{ActionKind, AnalysisSpec, Decision, RemediationPolicySpec, ResearchSpec, ResearchStatus};
+    use crate::context::tests::{context, with_hosts};
+    use crate::modules::sources::kubescape::tests::storage;
 
     fn analysis(generation: Option<i64>, status: Option<AnalysisStatus>) -> Analysis {
-        let spec = AnalysisSpec { remediation: "prowlarr-0a1b2c3d4e".into(), research: "prowlarr-0a1b2c3d4e".into(), evidence_hash: "abc".into() };
-        let mut object = Analysis::new("prowlarr-0a1b2c3d4e", spec);
+        let spec = AnalysisSpec { remediation: "catalog-0a1b2c3d4e".into(), research: "catalog-0a1b2c3d4e".into(), evidence_hash: "abc".into() };
+        let mut object = Analysis::new("catalog-0a1b2c3d4e", spec);
         object.metadata.generation = generation;
         object.status = status;
         object
@@ -252,8 +268,45 @@ mod tests {
         assert!(!outdated(&analysis(Some(2), status(Some(2), StepPhase::Completed))));
         assert!(!outdated(&analysis(Some(2), status(Some(2), StepPhase::Failed))));
         let mut deleted = analysis(Some(1), None);
-        deleted.metadata.deletion_timestamp = Some(serde_json::from_value::<Time>(serde_json::json!("2026-12-10T10:00:00Z")).unwrap());
+        deleted.metadata.deletion_timestamp = Some(serde_json::from_value::<Time>(json!("2026-12-10T10:00:00Z")).unwrap());
         assert!(!outdated(&deleted));
+    }
+
+    #[tokio::test]
+    async fn no_analyst_is_asked_before_the_hostnames_of_the_cluster_are_known() {
+        let mut research = Research::new("web", ResearchSpec::default());
+        research.metadata.generation = Some(1);
+        research.status = Some(ResearchStatus { observed_generation: Some(1), phase: StepPhase::Completed, ..ResearchStatus::default() });
+        let policy = RemediationPolicy::new("default", RemediationPolicySpec::default());
+        let api = "/apis/remediation.gucio1200.github.io/v1alpha1/namespaces/remediator";
+        let mut asked = Analysis::new("web", AnalysisSpec { research: "web".into(), ..AnalysisSpec::default() });
+        asked.metadata.generation = Some(2);
+        let refused = json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure", "reason": "Forbidden", "message": "no", "code": 403});
+        let (client, requests) = storage(vec![
+            (&format!("{api}/researches/web"), StatusCode::OK, json!(research)),
+            (&format!("{api}/remediationpolicies/default"), StatusCode::OK, json!(policy)),
+            (&format!("{api}/analyses/web/status"), StatusCode::OK, json!(asked)),
+            ("/api/v1/services", StatusCode::FORBIDDEN, refused),
+            ("/apis/networking.k8s.io/v1/ingresses", StatusCode::OK, json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": []})),
+        ])
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = context(root.path(), "exit 0");
+        ctx.client = client;
+        with_hosts(&ctx, None).await;
+        let reason = "Nothing can be published before the hostnames of the cluster are known: the operator has no right to list services in all namespaces";
+        let written = || requests.lock().unwrap().iter().filter(|path| path.ends_with("/analyses/web/status")).count();
+        let error = analyze(&ctx, &asked).await.unwrap_err();
+        assert_eq!(unpublishable(&error).as_deref(), Some(reason));
+        assert_eq!(written(), 1);
+
+        asked.status = held(&asked, reason.into());
+        let status = asked.status.clone().unwrap_or_default();
+        assert_eq!((status.phase, status.observed_generation, status.message.as_deref()), (StepPhase::Pending, Some(2), Some(reason)));
+        assert!(outdated(&asked));
+        assert!(analyze(&ctx, &asked).await.is_err());
+        assert_eq!(written(), 1);
+        assert!(held(&asked, "another reason".into()).is_some());
     }
 
     fn option(requires_analyst: bool, note: &str) -> RemediationOption {
@@ -293,14 +346,14 @@ mod tests {
         assert_eq!(status.model.as_deref(), Some("gpt-6"));
         assert_eq!(status.attempts, 2);
         assert_eq!(status.decision.map(|decision| decision.option), Some("wait".to_string()));
-        let quiet = completed(&spec("litellm"), Answer { decision: Decision::default(), model: String::new() }, 1, &[]);
+        let quiet = completed(&spec("proxy"), Answer { decision: Decision::default(), model: String::new() }, 1, &[]);
         assert_eq!(quiet.model, None);
     }
 
     #[test]
     fn statuses_are_readable() {
-        let running = running(&spec("litellm"));
-        assert_eq!((running.phase, running.message.as_deref(), running.observed_generation), (StepPhase::Running, Some("Asking litellm"), None));
+        let running = running(&spec("proxy"));
+        assert_eq!((running.phase, running.message.as_deref(), running.observed_generation), (StepPhase::Running, Some("Asking proxy"), None));
         let failed = failure("x".repeat(5000));
         assert_eq!(failed.phase, StepPhase::Failed);
         assert_eq!(failed.message.map(|message| message.chars().count()), Some(MESSAGE_LIMIT));

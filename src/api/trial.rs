@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -34,8 +36,10 @@ pub struct TrialSpec {
     pub ready_seconds: u32,
     #[serde(default)]
     pub copy_volumes: bool,
-    #[serde(default)]
-    pub cephfs_clone_limit_gi: u32,
+    #[serde(default = "super::policy::copy_limit")]
+    pub copy_limit_gi: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub storage_class_copy_limits_gi: BTreeMap<String, u32>,
 }
 
 fn pod_spec(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
@@ -160,4 +164,25 @@ pub struct TrialStatus {
     pub started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use kube::CustomResourceExt;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_trial_stored_without_a_copy_limit_gets_the_one_of_the_policy() {
+        let workload = json!({"apiVersion": "apps/v1", "kind": "Deployment", "namespace": "shop", "name": "web"});
+        let stored = json!({
+            "remediation": "web", "proposal": "web", "candidate": "strict", "workload": workload, "controlPod": {}, "candidatePod": {},
+            "timeoutSeconds": 300, "readySeconds": 30, "copyVolumes": true, "cephfsCloneLimitGi": 10
+        });
+        let spec: TrialSpec = serde_json::from_value(stored).unwrap();
+        assert_eq!((spec.copy_limit_gi, spec.storage_class_copy_limits_gi.len()), (10, 0));
+        let crd = serde_json::to_value(Trial::crd()).unwrap();
+        assert_eq!(crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["copyLimitGi"]["default"], 10);
+    }
 }
