@@ -183,9 +183,8 @@ fn epoch(at: Option<&str>) -> Option<i64> {
 }
 
 fn clock(spec: &TrialSpec, started: i64, now: i64, progress: &Progress) -> Clock {
-    let begun = progress.ready.map_or(started, |ready| ready.max(started));
-    let held = !progress.copying.is_empty() || matches!(progress.seal, seal::State::Checking(_));
-    let deadline = if held { i64::MAX } else { begun + i64::from(spec.timeout_seconds) };
+    let begun = [progress.ready, progress.launched].into_iter().flatten().fold(started, i64::max);
+    let deadline = if progress.held().is_some() { i64::MAX } else { begun + i64::from(spec.timeout_seconds) };
     Clock { now, deadline, ready_seconds: spec.ready_seconds, copied: progress.ready }
 }
 
@@ -204,8 +203,10 @@ async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<Acti
     let candidate_name = trial::pod_name(&name, Role::Candidate);
     let control_pod = pods.get_opt(&control_name).await.with_context(|| format!("read pod {control_name}"))?;
     let candidate_pod = pods.get_opt(&candidate_name).await.with_context(|| format!("read pod {candidate_name}"))?;
-    let control_data = data::follow(ctx, control_pod.as_ref(), current).await?;
-    let candidate_data = data::follow(ctx, candidate_pod.as_ref(), current).await?;
+    let templates = trial::pod_spec(&spec.control_pod).and_then(|before| Ok((before, trial::pod_spec(&spec.candidate_pod)?))).ok();
+    let changed = templates.as_ref().map(|(before, after)| trial::changed_images(before, after)).unwrap_or_default();
+    let control_data = data::follow(ctx, control_pod.as_ref(), current, &BTreeSet::new(), spec.timeout_seconds).await?;
+    let candidate_data = data::follow(ctx, candidate_pod.as_ref(), current, &changed, spec.timeout_seconds).await?;
     if let Some(reason) = [&control_data.seal, &candidate_data.seal].into_iter().find_map(seal::State::stale) {
         remove_pods(ctx, trial).await?;
         return conclude(ctx, trial, status, TrialPhase::Inconclusive, reason.into(), seconds).await;
@@ -220,6 +221,16 @@ async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<Acti
             let how = format!("without data: {problem}");
             ctx.refusals.note(if *seal == seal::State::Open { Subject::Network } else { unsealed(trial) }, problem);
             return restart(ctx, trial, Vec::new(), &how).await;
+        }
+    }
+    for (who, pod, data) in [("the current version", &control_pod, &control_data), ("the candidate", &candidate_pod, &candidate_data)] {
+        if let Some(what) = data.held()
+            && let Some(waited) = pod.as_ref().and_then(|pod| trial::waited_out(pod, spec.timeout_seconds, current))
+        {
+            remove_pods(ctx, trial).await?;
+            let waited = if waited < 120 { format!("{waited} s") } else { format!("{} minutes", waited / 60) };
+            let reason = format!("{who} still waited for {what} {waited} after its pod started");
+            return conclude(ctx, trial, status, TrialPhase::Inconclusive, reason, seconds).await;
         }
     }
     let checks = |pod: Option<&TrialPod>| pod.map(|pod| pod.ports.clone()).unwrap_or_default();
@@ -240,9 +251,9 @@ async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<Acti
     let new = trial::new_lines(&control_lines, &candidate_lines);
     let control = TrialPod { permission_errors: count(control_lines.len()), excerpts: trial::excerpts(&control_lines), ..control };
     let candidate = TrialPod { permission_errors: count(candidate_lines.len()), excerpts: trial::excerpts(new.iter().copied()), ..candidate };
-    let exposure = match (trial::pod_spec(&spec.control_pod), trial::pod_spec(&spec.candidate_pod)) {
-        (Ok(before), Ok(after)) => volumes::exposure(&before, &after, &spec.workload, &status.volumes, &volumes::users(candidate_pod.as_ref())),
-        _ => Exposure::default(),
+    let exposure = match &templates {
+        Some((before, after)) => volumes::exposure(before, after, &spec.workload, &status.volumes, &volumes::users(candidate_pod.as_ref())),
+        None => Exposure::default(),
     };
     let (phase, reason) = match (trial::verdict(&control, &candidate, new.len()), exposure.problem) {
         ((TrialPhase::Passed, _), Some(problem)) => (TrialPhase::Untested, problem),
@@ -690,6 +701,21 @@ mod tests {
             });
         }
 
+        fn hold(&self, role: Role, check: Option<Value>, app: Value, sandbox: bool) {
+            let mut conditions = vec![json!({"type": "PodScheduled", "status": "True", "lastTransitionTime": ago(80)})];
+            if sandbox {
+                conditions.push(json!({"type": "PodReadyToStartContainers", "status": "True", "lastTransitionTime": ago(385)}));
+            }
+            let container = |name: &str, state: Value| json!({"name": name, "image": name, "imageID": "", "ready": false, "restartCount": 0, "state": state});
+            let checks: Vec<Value> = check.into_iter().map(|state| container(seal::NAME, state)).collect();
+            let status = json!({"phase": "Pending", "conditions": conditions, "initContainerStatuses": checks, "containerStatuses": [container("app", app)]});
+            self.cluster.objects.lock().unwrap().get_mut(&self.pod(role)).unwrap()["status"] = status;
+        }
+
+        fn started(&self, role: Role, seconds: i64) {
+            self.cluster.objects.lock().unwrap().get_mut(&self.pod(role)).unwrap()["status"]["startTime"] = json!(ago(seconds));
+        }
+
         fn log(&self, role: Role, text: &'static str) {
             self.cluster.logs.lock().unwrap().insert(trial::pod_name(TRIAL, role), text);
         }
@@ -716,6 +742,12 @@ mod tests {
             let mut objects = self.cluster.objects.lock().unwrap();
             for volume in [Role::Control, Role::Candidate].map(|role| shared::<PersistentVolume>(&format!("pvc-{}", Case::copy(role)))) {
                 objects.entry(volume).and_modify(|volume| volume["metadata"]["creationTimestamp"] = json!(ago(390)));
+            }
+            for pod in [Role::Control, Role::Candidate].map(|role| self.pod(role)) {
+                let statuses = objects.get_mut(&pod).and_then(|pod| pod["status"]["containerStatuses"].as_array_mut());
+                for running in statuses.into_iter().flatten().filter_map(|status| status["state"]["running"].as_object_mut()) {
+                    running.insert("startedAt".into(), json!(ago(390)));
+                }
             }
         }
 
@@ -871,7 +903,7 @@ mod tests {
 
     #[tokio::test]
     async fn data_is_copied_only_where_the_cluster_and_the_trial_allow_it() {
-        let cases = [(true, true, VolumeData::Copy, None, 4_020), (false, true, VolumeData::Empty, Some(volumes::COPIES_OFF), 420), (true, false, VolumeData::Empty, Some(volumes::COPIES_OFF), 420)];
+        let cases = [(true, true, VolumeData::Copy, None, 4_920), (false, true, VolumeData::Empty, Some(volumes::COPIES_OFF), 1_320), (true, false, VolumeData::Empty, Some(volumes::COPIES_OFF), 1_320)];
         for (cluster, trial, data, reason, deadline) in cases {
             let mut case = Case::new(DRIVER, strict()).await;
             case.ctx.settings.volume_copies = cluster;
@@ -945,6 +977,102 @@ mod tests {
         let status = case.step().await.status.unwrap();
         assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Failed, Some("the candidate never became ready while the current version became ready after 30 s")));
         assert_eq!(case.left(), source());
+    }
+
+    fn sealed() -> Value {
+        json!({"terminated": {"exitCode": 0, "reason": "Completed", "startedAt": ago(395), "finishedAt": ago(390)}})
+    }
+
+    #[tokio::test]
+    async fn a_slow_pull_holds_the_clock_of_its_pod_up_to_a_limit() {
+        let initializing = || json!({"waiting": {"reason": "PodInitializing"}});
+        for pulled in [false, true] {
+            let case = Case::begun().await;
+            case.report(Role::Control, true);
+            case.check(Role::Control, sealed());
+            case.bind(Role::Candidate, |_| {});
+            case.hold(Role::Candidate, Some(initializing()), initializing(), true);
+            case.expire();
+            assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+            case.started(Role::Candidate, 4_400);
+            assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+            if pulled {
+                case.run(Role::Candidate, false);
+                case.check(Role::Candidate, sealed());
+                assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+                case.expire();
+                let status = case.step().await.status.unwrap();
+                assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Failed, Some("the candidate never became ready while the current version became ready after 30 s")));
+            } else {
+                case.started(Role::Candidate, 4_500);
+                let status = case.step().await.status.unwrap();
+                let reason = "the candidate still waited for the image of the check that it is cut off 75 minutes after its pod started";
+                assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Inconclusive, Some(reason)));
+            }
+            assert_eq!(case.left(), source());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_pull_error_of_an_image_the_candidate_changed_fails_it() {
+        let mut newer = strict();
+        newer["containers"][0]["image"] = json!("ghcr.io/example/music:1.1.0");
+        let waited = |who: &str| format!("{who} still waited for the image of app 75 minutes after its pod started");
+        let cases = [
+            (strict(), Role::Candidate, "ImagePullBackOff", Some(waited("the candidate"))),
+            (strict(), Role::Control, "ErrImagePull", Some(waited("the current version"))),
+            (newer, Role::Candidate, "ImagePullBackOff", None),
+            (strict(), Role::Candidate, "CreateContainerConfigError", None),
+        ];
+        for (candidate, role, reason, waits) in cases {
+            let case = Case::guarded().await;
+            case.change("candidatePod", candidate);
+            case.step().await;
+            case.step().await;
+            let other = if role == Role::Control { Role::Candidate } else { Role::Control };
+            case.report(other, true);
+            case.check(other, sealed());
+            case.bind(role, |_| {});
+            case.hold(role, Some(sealed()), json!({"waiting": {"reason": reason}}), true);
+            if reason != "CreateContainerConfigError" {
+                assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running, "{reason}");
+                case.expire();
+            }
+            let status = case.step().await.status.unwrap();
+            let Some(expected) = waits else {
+                assert_eq!((status.phase, status.candidate.unwrap().outcome), (TrialPhase::Failed, PodOutcome::Blocked), "{reason}");
+                continue;
+            };
+            assert_eq!(status.phase, TrialPhase::Running, "{reason}");
+            case.started(role, 4_500);
+            let status = case.step().await.status.unwrap();
+            assert_eq!((status.phase, status.reason), (TrialPhase::Inconclusive, Some(expected)));
+            assert_eq!(case.left(), source());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mount_failure_that_names_no_volume_of_the_pod_is_waited_for() {
+        let generic = "Unable to attach or mount volumes: unmounted volumes=[media], unattached volumes=[], failed to process volumes=[]: timed out waiting for the condition";
+        let named = "MountVolume.SetUp failed for volume \"media\" : mount failed: exit status 32";
+        for (note, phase) in [(generic, TrialPhase::Running), (named, TrialPhase::Failed)] {
+            let case = Case::new(DRIVER, strict()).await;
+            case.change("copyVolumes", json!(false));
+            case.step().await;
+            case.report(Role::Control, true);
+            case.hold(Role::Candidate, None, json!({"waiting": {"reason": "ContainerCreating"}}), false);
+            case.tell(&trial::pod_name(TRIAL, Role::Candidate), "FailedMount", note);
+            case.expire();
+            let status = case.step().await.status.unwrap();
+            assert_eq!(status.phase, phase, "{note}: {:?}", status.reason);
+            if phase == TrialPhase::Running {
+                case.started(Role::Candidate, 900);
+                let status = case.step().await.status.unwrap();
+                let reason = "the candidate still waited for its volumes 15 minutes after its pod started";
+                assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Inconclusive, Some(reason)));
+            }
+            assert_eq!(case.left(), source());
+        }
     }
 
     #[tokio::test]
@@ -1060,7 +1188,7 @@ mod tests {
         let case = Case::guarded().await;
         case.change("copyVolumes", json!(false));
         case.step().await;
-        assert_eq!((case.step().await.status.unwrap().phase, case.sealed(), case.deadline()), (TrialPhase::Running, true, 4_020));
+        assert_eq!((case.step().await.status.unwrap().phase, case.sealed(), case.deadline()), (TrialPhase::Running, true, 4_920));
 
         let case = Case::begun().await;
         assert!(case.sealed() && case.mounts("ephemeral"));

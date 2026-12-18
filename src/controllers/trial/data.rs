@@ -13,8 +13,8 @@ use serde::de::DeserializeOwned;
 use crate::api::{TrialSpec, TrialVolume, VolumeData};
 use crate::context::Context;
 use crate::tools::trial::copies::{self, Copied, Refusal, Scope, State, Watch};
-use crate::tools::trial::seal;
 use crate::tools::trial::volumes::{self, Plan, Source};
+use crate::tools::trial::{self, Wait, seal};
 
 pub struct Prepared {
     pub control: BTreeMap<String, Volume>,
@@ -92,9 +92,23 @@ pub struct Progress {
     pub ready: Option<i64>,
     pub refused: Vec<(Copied, Refusal)>,
     pub seal: seal::State,
+    pub launched: Option<i64>,
+    pub waiting: Option<String>,
 }
 
-pub async fn follow(ctx: &Context, pod: Option<&Pod>, now: i64) -> Result<Progress> {
+impl Progress {
+    pub fn held(&self) -> Option<String> {
+        if !self.copying.is_empty() {
+            return Some(format!("a copy of {}", volumes::listed(&self.copying.iter().cloned().collect::<Vec<_>>())));
+        }
+        if matches!(self.seal, seal::State::Checking(_)) {
+            return Some("the check that it is cut off".into());
+        }
+        self.waiting.clone()
+    }
+}
+
+pub async fn follow(ctx: &Context, pod: Option<&Pod>, now: i64, changed: &BTreeSet<String>, timeout_seconds: u32) -> Result<Progress> {
     let watch = Watch { since: ctx.started.timestamp(), now };
     let mut progress = Progress::default();
     let Some(pod) = pod else {
@@ -114,6 +128,11 @@ pub async fn follow(ctx: &Context, pod: Option<&Pod>, now: i64) -> Result<Progre
     if let seal::State::Sealed(since) = progress.seal {
         progress.ready = progress.ready.max(Some(since));
     }
+    progress.launched = trial::launched(pod);
+    progress.waiting = match trial::waiting(pod, changed, timeout_seconds) {
+        Some(Wait::Volumes) if copies::unmountable(&events(ctx, pod).await?, pod) => None,
+        waiting => waiting.map(|wait| wait.to_string()),
+    };
     Ok(progress)
 }
 

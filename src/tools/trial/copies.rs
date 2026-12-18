@@ -21,7 +21,8 @@ const UNCLAIMED: &str = "FailedBinding";
 const REQUESTED: &str = "ExternalProvisioning";
 const ATTEMPTED: &str = "Provisioning";
 const FAILED: &str = "ProvisioningFailed";
-const UNMOUNTED: [&str; 2] = ["FailedAttachVolume", "FailedMount"];
+const NOT_MOUNTED: &str = "FailedMount";
+const UNMOUNTED: [&str; 2] = ["FailedAttachVolume", NOT_MOUNTED];
 const UNFINISHED: [&str; 4] = ["Aborted", "Canceled", "DeadlineExceeded", "Unavailable"];
 const UNIMPLEMENTED: &str = "Unimplemented";
 const UNSUPPORTED: &str = "does not support";
@@ -193,6 +194,11 @@ pub fn mounted(pod: &Pod) -> Option<i64> {
     let mut states = status.init_container_statuses.iter().flatten().chain(status.container_statuses.iter().flatten()).filter_map(|container| container.state.as_ref());
     let started = states.any(|state| state.waiting.as_ref().is_none_or(|waiting| !STARTING.contains(&waiting.reason.as_deref().unwrap_or(STARTING[0]))));
     since.or(started.then_some(0))
+}
+
+pub fn unmountable(events: &[Event], pod: &Pod) -> bool {
+    let named: Vec<String> = pod.spec.iter().flat_map(|spec| spec.volumes.iter().flatten()).map(|volume| format!("volume \"{}\"", volume.name)).collect();
+    events.iter().any(|event| reason(event) == NOT_MOUNTED && named.iter().any(|name| note(event).contains(name.as_str())))
 }
 
 pub fn mounting(copied: &Copied, claim: &PersistentVolumeClaim, made: i64, events: &[Event], watch: Watch) -> State {
@@ -408,6 +414,17 @@ mod tests {
         let (scope, reason) = told(state(700, 600, &[event("FailedMount", &broken, 500, 5)]));
         assert!(scope == Scope::Trial && reason.starts_with("the copy of the claim web-data could not be mounted: MountVolume.MountDevice failed"), "{reason}");
         assert_eq!(told(state(3_600, 3_500, &[event("FailedAttachVolume", &filling, 3_400, 5)])).0, Scope::Trial);
+    }
+
+    #[test]
+    fn only_a_mount_failure_that_names_a_volume_of_the_pod_is_one() {
+        let pod = pod(json!({}));
+        let failed = |reason: &str, note: &str| unmountable(&[event(reason, note, 100, 5)], &pod);
+        assert!(!failed("FailedMount", "Unable to attach or mount volumes: unmounted volumes=[cache], unattached volumes=[], failed to process volumes=[]: timed out waiting for the condition"));
+        assert!(!failed("FailedMount", &format!("MountVolume.MountDevice failed for volume \"{VOLUME}\" : rpc error: code = Internal")));
+        assert!(!failed("FailedAttachVolume", "AttachVolume.Attach failed for volume \"cache\" : timed out"));
+        assert!(failed("FailedMount", "MountVolume.SetUp failed for volume \"cache\" : mount failed: exit status 32"));
+        assert!(!unmountable(&[], &pod));
     }
 
     #[test]

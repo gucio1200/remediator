@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use anyhow::{Context as _, Result};
-use k8s_openapi::api::core::v1::{Container, EmptyDirVolumeSource, Pod, PodSpec, Volume};
+use k8s_openapi::api::core::v1::{Container, ContainerState, ContainerStatus, EmptyDirVolumeSource, Pod, PodSpec, Volume};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
 use regex::Regex;
@@ -21,6 +21,7 @@ pub mod volumes;
 
 pub const STARTUP_CAPABILITIES: [&str; 5] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"];
 const DEADLINE_MARGIN: u32 = 120;
+const WAIT_SECONDS: u32 = 900;
 const LIFETIME_LIMIT: u32 = 7_200;
 const GRACE_SECONDS: i64 = 5;
 const SCRATCH_LIMIT: &str = "1Gi";
@@ -168,7 +169,80 @@ fn labels(trial: &str, role: Role) -> BTreeMap<String, String> {
 
 pub fn lifetime(timeout_seconds: u32, waits: bool) -> u32 {
     let plain = timeout_seconds.saturating_add(DEADLINE_MARGIN);
-    if waits { plain.saturating_add(copies::LIMIT_SECONDS).min(LIFETIME_LIMIT).max(plain) } else { plain }
+    let extra = if waits { WAIT_SECONDS.saturating_add(copies::LIMIT_SECONDS) } else { WAIT_SECONDS };
+    plain.saturating_add(extra).min(LIFETIME_LIMIT).max(plain)
+}
+
+fn budget(pod: &Pod, timeout_seconds: u32) -> Option<i64> {
+    let budget = pod.spec.as_ref()?.active_deadline_seconds? - i64::from(timeout_seconds) - i64::from(DEADLINE_MARGIN);
+    (budget > 0).then_some(budget)
+}
+
+pub fn waited_out(pod: &Pod, timeout_seconds: u32, now: i64) -> Option<i64> {
+    let started = pod.status.as_ref().and_then(|status| status.start_time.as_ref()).or(pod.metadata.creation_timestamp.as_ref()).map(seconds)?;
+    let budget = budget(pod, timeout_seconds)?;
+    (now - started >= budget).then_some(now - started)
+}
+
+pub fn changed_images(control: &PodSpec, candidate: &PodSpec) -> BTreeSet<String> {
+    let before: BTreeMap<&str, Option<&String>> = containers(control).map(|container| (container.name.as_str(), container.image.as_ref())).collect();
+    containers(candidate).filter(|container| before.get(container.name.as_str()) != Some(&container.image.as_ref())).map(|container| container.name.clone()).collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Wait {
+    Volumes,
+    Image(String),
+}
+
+impl std::fmt::Display for Wait {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Wait::Volumes => formatter.write_str("its volumes"),
+            Wait::Image(container) if container == seal::NAME => formatter.write_str("the image of the check that it is cut off"),
+            Wait::Image(container) => write!(formatter, "the image of {container}"),
+        }
+    }
+}
+
+fn statuses(pod: &Pod) -> impl Iterator<Item = &ContainerStatus> {
+    pod.status.iter().flat_map(|status| status.init_container_statuses.iter().flatten().chain(status.container_statuses.iter().flatten()))
+}
+
+pub fn waiting(pod: &Pod, changed: &BTreeSet<String>, timeout_seconds: u32) -> Option<Wait> {
+    budget(pod, timeout_seconds)?;
+    let (spec, status) = (pod.spec.as_ref()?, pod.status.as_ref()?);
+    let condition = |kind: &str| status.conditions.iter().flatten().any(|condition| condition.type_ == kind && condition.status == "True");
+    if matches!(status.phase.as_deref(), Some("Succeeded" | "Failed")) || !condition("PodScheduled") {
+        return None;
+    }
+    let states: BTreeMap<&str, &ContainerState> = statuses(pod).filter_map(|status| Some((status.name.as_str(), status.state.as_ref()?))).collect();
+    for (name, state) in &states {
+        let reason = state.waiting.as_ref().and_then(|waiting| waiting.reason.as_deref()).unwrap_or_default();
+        let own = *name == seal::NAME || changed.contains(*name);
+        if state.terminated.as_ref().is_some_and(|ended| ended.exit_code != 0) || STUCK.contains(&reason) || (own && PULLING.contains(&reason)) {
+            return None;
+        }
+    }
+    let started = |name: &str| states.get(name).is_some_and(|state| state.running.is_some() || state.terminated.is_some());
+    let wait = |name: &str| if condition("PodReadyToStartContainers") || states.keys().any(|other| started(other)) { Wait::Image(name.into()) } else { Wait::Volumes };
+    for init in spec.init_containers.iter().flatten() {
+        if !started(&init.name) {
+            return Some(wait(&init.name));
+        }
+        if init.restart_policy.as_deref() != Some("Always") && states.get(init.name.as_str()).is_none_or(|state| state.terminated.is_none()) {
+            return None;
+        }
+    }
+    spec.containers.iter().find(|container| !started(&container.name)).map(|container| wait(&container.name))
+}
+
+pub fn launched(pod: &Pod) -> Option<i64> {
+    let first = |container: &ContainerStatus| {
+        let state = container.state.as_ref().filter(|_| container.restart_count == 0 && container.name != seal::NAME)?;
+        state.running.as_ref().and_then(|running| running.started_at.as_ref()).or_else(|| state.terminated.as_ref()?.started_at.as_ref()).map(seconds)
+    };
+    statuses(pod).filter_map(first).max()
 }
 
 pub fn trial_pod(mut spec: PodSpec, trial: &str, role: Role, namespace: &str, deadline_seconds: u32, real: &BTreeMap<String, Volume>) -> Pod {
@@ -610,6 +684,98 @@ mod tests {
         assert_eq!(observe("p", Some(&pod), &clock(300), &[]).0.outcome, PodOutcome::Blocked);
         let restarted = json!([{"name": "app", "image": "app", "imageID": "", "ready": true, "restartCount": 2, "state": {"running": {}}}]);
         assert_eq!(observe("p", Some(&status("Running", json!([scheduled()]), restarted)), &clock(10), &[]).0.restarts, 2);
+    }
+
+    fn pending(sandbox: bool, states: [&Value; 5]) -> Pod {
+        let mut conditions = vec![scheduled()];
+        if sandbox {
+            conditions.push(json!({"type": "PodReadyToStartContainers", "status": "True", "lastTransitionTime": "2026-12-14T10:00:02Z"}));
+        }
+        let names = [seal::NAME, "setup", "proxy", "app", "worker"];
+        let mut statuses: Vec<Value> = names.iter().zip(states).map(|(name, state)| json!({"name": name, "image": "", "imageID": "", "ready": false, "restartCount": 0, "state": state})).collect();
+        let mains = statuses.split_off(3);
+        serde_json::from_value(json!({
+            "metadata": {"name": "p", "creationTimestamp": "2026-12-14T10:00:00Z"},
+            "spec": {"activeDeadlineSeconds": lifetime(300, false), "initContainers": [{"name": seal::NAME}, {"name": "setup"}, {"name": "proxy", "restartPolicy": "Always"}], "containers": [{"name": "app"}, {"name": "worker"}]},
+            "status": {"phase": "Pending", "conditions": conditions, "initContainerStatuses": statuses, "containerStatuses": mains}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_pod_waits_for_volumes_and_images_only_while_nothing_failed() {
+        let waits = json!({"waiting": {"reason": "PodInitializing"}});
+        let creating = json!({"waiting": {"reason": "ContainerCreating"}});
+        let reason = |reason: &str| json!({"waiting": {"reason": reason}});
+        let done = |second: u32| json!({"terminated": {"exitCode": 0, "reason": "Completed", "startedAt": format!("2026-12-14T10:00:{second:02}Z"), "finishedAt": "2026-12-14T10:00:19Z"}});
+        let up = |second: u32| json!({"running": {"startedAt": format!("2026-12-14T10:00:{second:02}Z")}});
+        let (pull, backoff, config) = (reason("ErrImagePull"), reason("ImagePullBackOff"), reason("CreateContainerConfigError"));
+        let failed = json!({"terminated": {"exitCode": 1, "reason": "Error"}});
+        let image = |name: &str| Some(Wait::Image(name.into()));
+        let none = BTreeSet::new();
+        let app = BTreeSet::from(["app".to_string()]);
+        let cases = [
+            (false, [&waits, &waits, &waits, &waits, &waits], &none, Some(Wait::Volumes)),
+            (true, [&waits, &waits, &waits, &waits, &waits], &none, image(seal::NAME)),
+            (true, [&pull, &waits, &waits, &waits, &waits], &none, None),
+            (false, [&done(10), &waits, &waits, &waits, &waits], &none, image("setup")),
+            (true, [&done(10), &backoff, &waits, &waits, &waits], &none, image("setup")),
+            (true, [&done(10), &up(16), &waits, &waits, &waits], &none, None),
+            (true, [&done(10), &failed, &waits, &waits, &waits], &none, None),
+            (true, [&done(10), &done(16), &up(20), &creating, &creating], &none, image("app")),
+            (true, [&done(10), &done(16), &up(20), &pull, &creating], &none, image("app")),
+            (true, [&done(10), &done(16), &up(20), &pull, &creating], &app, None),
+            (true, [&done(10), &done(16), &up(20), &creating, &creating], &app, image("app")),
+            (true, [&done(10), &done(16), &up(20), &up(30), &creating], &none, image("worker")),
+            (true, [&done(10), &done(16), &up(20), &up(30), &config], &none, None),
+            (true, [&done(10), &done(16), &up(20), &up(30), &up(25)], &none, None),
+        ];
+        for (sandbox, states, changed, expected) in cases {
+            assert_eq!(waiting(&pending(sandbox, states), changed, 300), expected, "{sandbox} {states:?} {changed:?}");
+        }
+        let mut unscheduled = pending(false, [&waits, &waits, &waits, &waits, &waits]);
+        unscheduled.status.as_mut().unwrap().conditions = None;
+        let mut evicted = pending(true, [&waits, &waits, &waits, &waits, &waits]);
+        evicted.status.as_mut().unwrap().phase = Some("Failed".into());
+        let mut earlier = pending(true, [&waits, &waits, &waits, &waits, &waits]);
+        earlier.spec.as_mut().unwrap().active_deadline_seconds = Some(420);
+        assert_eq!([&unscheduled, &evicted, &earlier].map(|pod| waiting(pod, &none, 300)), [None, None, None]);
+        assert_eq!(waiting(&earlier, &none, 299), Some(Wait::Image(seal::NAME.into())));
+        assert_eq!(launched(&pending(true, [&up(9), &done(16), &up(20), &up(30), &creating])), Some(at(30)));
+        assert_eq!(launched(&pending(true, [&up(9), &waits, &waits, &waits, &waits])), None);
+        let mut restarted = pending(true, [&done(10), &done(16), &up(50), &up(30), &up(25)]);
+        restarted.status.as_mut().unwrap().init_container_statuses.as_mut().unwrap()[2].restart_count = 1;
+        assert_eq!(launched(&restarted), Some(at(30)));
+        assert_eq!(Wait::Image(seal::NAME.into()).to_string(), "the image of the check that it is cut off");
+        assert_eq!([Wait::Volumes, Wait::Image("app".into())].map(|wait| wait.to_string()), ["its volumes", "the image of app"]);
+    }
+
+    #[test]
+    fn a_pod_may_wait_as_long_as_its_lifetime_leaves_beyond_the_trial() {
+        assert_eq!([lifetime(300, false), lifetime(300, true), lifetime(6_000, true), lifetime(7_200, false)], [1_320, 4_920, 7_200, 7_320]);
+        let pod = |deadline: u32, started: Option<&str>| -> Pod {
+            serde_json::from_value(json!({
+                "metadata": {"name": "p", "creationTimestamp": "2026-12-14T10:00:00Z"},
+                "spec": {"activeDeadlineSeconds": deadline, "containers": []},
+                "status": {"startTime": started}
+            }))
+            .unwrap()
+        };
+        let plain = pod(lifetime(300, false), Some("2026-12-14T10:01:00Z"));
+        assert_eq!([at(959), at(960), at(1_020)].map(|now| waited_out(&plain, 300, now)), [None, Some(900), Some(960)]);
+        let copies = pod(lifetime(300, true), Some("2026-12-14T10:01:00Z"));
+        assert_eq!([at(4_559), at(4_560)].map(|now| waited_out(&copies, 300, now)), [None, Some(4_500)]);
+        assert_eq!(waited_out(&pod(lifetime(300, false), None), 300, at(900)), Some(900));
+        assert_eq!([at(65), at(10_000)].map(|now| waited_out(&pod(420, Some("2026-12-14T10:01:00Z")), 300, now)), [None, None]);
+        assert_eq!(waited_out(&Pod::default(), 300, at(10_000)), None);
+    }
+
+    #[test]
+    fn only_an_image_the_candidate_changes_is_its_own() {
+        let control = spec(json!({"initContainers": [{"name": "setup", "image": "tool:1"}], "containers": [{"name": "app", "image": "app:1"}, {"name": "worker", "image": "worker:1"}]}));
+        let candidate = spec(json!({"initContainers": [{"name": "setup", "image": "tool:1"}], "containers": [{"name": "app", "image": "app:2"}, {"name": "worker", "image": "worker:1"}, {"name": "extra", "image": "extra:1"}]}));
+        assert_eq!(changed_images(&control, &candidate), BTreeSet::from(["app".to_string(), "extra".to_string()]));
+        assert!(changed_images(&control, &control).is_empty());
     }
 
     fn check(opened: bool) -> TrialPort {
