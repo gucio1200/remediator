@@ -37,6 +37,7 @@ const POLL: Duration = Duration::from_secs(15);
 const SLOT_WAIT: Duration = Duration::from_secs(30);
 const CLEANUP_WAIT: Duration = Duration::from_secs(5);
 const CLEANUP_SECONDS: i64 = 600;
+const TIDY_WAIT: Duration = Duration::from_secs(60);
 const LOG_BYTES: i64 = 256 * 1024;
 const LOG_LINES: i64 = 2_000;
 const REASON_LIMIT: usize = 400;
@@ -46,12 +47,26 @@ pub async fn run(ctx: Arc<Context>) {
     sweep(&ctx).await;
     let namespace = ctx.settings.namespace.clone();
     let pods = Api::<Pod>::all(ctx.client.clone());
-    Controller::new(ctx.api::<Trial>(), watcher::Config::default())
+    let controller = Controller::new(ctx.api::<Trial>(), watcher::Config::default())
         .watches(pods, watcher::Config::default().labels(LABEL_TRIAL), move |pod: Pod| pod.labels().get(LABEL_TRIAL).map(|name| ObjectRef::new(name).within(&namespace)))
         .with_config(ControllerConfig::default().concurrency(1))
-        .run(reconcile, super::error_policy::<Trial>, ctx)
-        .for_each(|_| async {})
-        .await;
+        .run(reconcile, super::error_policy::<Trial>, ctx.clone())
+        .for_each(|_| async {});
+    tokio::select! {
+        () = controller => {}
+        () = tidy(&ctx, TIDY_WAIT) => {}
+    }
+}
+
+async fn tidy(ctx: &Context, every: Duration) {
+    loop {
+        tokio::time::sleep(every).await;
+        if ctx.settings.trial_policies
+            && let Err(error) = network::sweep(ctx, 1).await
+        {
+            warn!(error = %format!("{error:#}"), "network policies of trials that are gone could not be removed");
+        }
+    }
 }
 
 async fn reconcile(trial: Arc<Trial>, ctx: Arc<Context>) -> Result<Action, Error> {
@@ -403,7 +418,7 @@ async fn sweep(ctx: &Context) {
         }
     }
     if ctx.settings.trial_policies
-        && let Err(error) = network::sweep(ctx, network::SWEEP_WAIT).await
+        && let Err(error) = network::sweep(ctx, network::SWEEP_TRIES).await
     {
         warn!(error = %format!("{error:#}"), "leftover network policies of trials could not be removed");
     }
@@ -543,14 +558,19 @@ mod tests {
                 Method::DELETE => self.delete(path).map_or_else(missing, |object| (StatusCode::OK, object)),
                 Method::PATCH => {
                     let mut objects = self.objects.lock().unwrap();
-                    let Some(stored) = objects.get_mut(path.trim_end_matches("/status")) else {
+                    let key = path.trim_end_matches("/status");
+                    let Some(stored) = objects.get_mut(key) else {
                         return missing();
                     };
                     match path.ends_with("/status") {
                         true => stored["status"] = sent["status"].clone(),
                         false => stored["metadata"]["finalizers"] = sent["metadata"]["finalizers"].clone(),
                     }
-                    (StatusCode::OK, stored.clone())
+                    let answer = stored.clone();
+                    if !answer["metadata"]["deletionTimestamp"].is_null() && answer["metadata"]["finalizers"].as_array().is_none_or(Vec::is_empty) {
+                        objects.remove(key);
+                    }
+                    (StatusCode::OK, answer)
                 }
                 _ => (StatusCode::METHOD_NOT_ALLOWED, Value::Null),
             }
@@ -648,6 +668,15 @@ mod tests {
         async fn step(&self) -> Trial {
             step(&self.ctx, &self.cluster.trial()).await.unwrap();
             self.cluster.trial()
+        }
+
+        async fn poll(&self) -> Option<Trial> {
+            step(&self.ctx, &self.cluster.trial()).await.unwrap();
+            self.cluster.objects.lock().unwrap().get(&path::<Trial>("remediator", TRIAL)).map(|trial| serde_json::from_value(trial.clone()).unwrap())
+        }
+
+        fn delete_trial(&self) {
+            self.cluster.objects.lock().unwrap().get_mut(&path::<Trial>("remediator", TRIAL)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(1));
         }
 
         fn pod(&self, role: Role) -> String {
@@ -809,8 +838,8 @@ mod tests {
         }
         let case = Case::new(DRIVER, strict()).await;
         case.step().await;
-        case.cluster.objects.lock().unwrap().get_mut(&path::<Trial>("remediator", TRIAL)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(1));
-        assert_eq!(case.step().await.metadata.finalizers, Some(Vec::new()));
+        case.delete_trial();
+        assert!(case.poll().await.is_none());
         assert_eq!(case.left(), source());
     }
 
@@ -1123,13 +1152,13 @@ mod tests {
             case.report(Role::Control, true);
             case.report(Role::Candidate, true);
             if deleted {
-                case.cluster.objects.lock().unwrap().get_mut(&path::<Trial>("remediator", TRIAL)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(1));
+                case.delete_trial();
             }
             let trial = case.step().await;
             assert_eq!((trial.status.unwrap().phase.settled(), trial.metadata.finalizers.unwrap().len()), (!deleted, 1));
             assert_eq!((case.left(), policies()), (source(), vec![TRIAL.to_string()]));
-            let trial = case.step().await;
-            assert_eq!((policies(), trial.metadata.finalizers.unwrap().len()), (Vec::new(), usize::from(!deleted)));
+            let trial = case.poll().await;
+            assert_eq!((policies(), trial.map(|trial| trial.metadata.finalizers.unwrap().len())), (Vec::new(), (!deleted).then_some(1)));
         }
     }
 
@@ -1140,17 +1169,25 @@ mod tests {
             case.step().await;
             case.step().await;
             if deleted {
-                case.cluster.objects.lock().unwrap().get_mut(&path::<Trial>("remediator", TRIAL)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(1));
+                case.delete_trial();
             } else {
                 case.recorded("phase", json!("Passed"));
             }
-            let finalizers = |trial: Trial| trial.metadata.finalizers.unwrap().len();
-            for (since, left) in [(590, 1), (600, usize::from(!deleted))] {
+            let finalizers = |trial: Option<Trial>| trial.map(|trial| trial.metadata.finalizers.unwrap().len());
+            for (since, left) in [(590, Some(1)), (600, (!deleted).then_some(1))] {
                 case.cluster.objects.lock().unwrap().get_mut(&case.pod(Role::Control)).unwrap()["metadata"]["deletionTimestamp"] = json!(ago(since));
-                assert_eq!((finalizers(case.step().await), case.left().0.len(), case.cluster.names("networkpolicies").len()), (left, 1, 1), "{deleted} {since}");
+                assert_eq!((finalizers(case.poll().await), case.left().0.len(), case.cluster.names("networkpolicies").len()), (left, 1, 1), "{deleted} {since}");
             }
+            let tidied = tokio::time::timeout(Duration::from_secs(1), tidy(&case.ctx, Duration::from_millis(10)));
+            assert!(tidied.await.is_err());
+            assert_eq!(case.cluster.names("networkpolicies").len(), 1);
             case.cluster.delete(&case.pod(Role::Control));
-            case.step().await;
+            if deleted {
+                let tidied = tokio::time::timeout(Duration::from_secs(1), tidy(&case.ctx, Duration::from_millis(10)));
+                assert!(tidied.await.is_err());
+            } else {
+                case.step().await;
+            }
             assert_eq!(case.cluster.names("networkpolicies"), Vec::<String>::new());
         }
     }
@@ -1315,7 +1352,7 @@ mod tests {
             if !known {
                 case.cluster.objects.lock().unwrap().remove(&path::<Trial>("remediator", TRIAL));
             }
-            network::sweep(&case.ctx, Duration::ZERO).await.unwrap();
+            network::sweep(&case.ctx, 1).await.unwrap();
             assert_eq!(case.cluster.names("networkpolicies").len(), kept, "{known} {started}");
         }
     }

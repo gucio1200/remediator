@@ -5,16 +5,16 @@ use chrono::Utc;
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::api::networking::v1::NetworkPolicy;
 use kube::ResourceExt;
-use kube::api::{Api, DeleteParams, ListParams, PostParams};
-use tracing::warn;
+use kube::api::{Api, DeleteParams, ListParams, PostParams, Preconditions};
+use tracing::debug;
 
 use crate::api::{LABEL_TRIAL, Trial};
 use crate::context::Context;
 use crate::tools::process;
 use crate::tools::trial::network::{self, Isolation};
 
-pub const SWEEP_WAIT: Duration = Duration::from_secs(5);
-const SWEEP_TRIES: usize = 12;
+const SWEEP_WAIT: Duration = Duration::from_secs(5);
+pub const SWEEP_TRIES: usize = 12;
 
 fn policies(ctx: &Context, namespace: &str) -> Api<NetworkPolicy> {
     Api::namespaced(ctx.client.clone(), namespace)
@@ -51,7 +51,7 @@ pub async fn remove(ctx: &Context, namespace: &str, trial: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn sweep(ctx: &Context, wait: Duration) -> Result<()> {
+pub async fn sweep(ctx: &Context, tries: usize) -> Result<()> {
     let every = ListParams::default().labels(LABEL_TRIAL);
     for policy in Api::<NetworkPolicy>::all(ctx.client.clone()).list(&every).await.context("list the network policies of the trials")? {
         let name = policy.labels().get(LABEL_TRIAL).cloned().unwrap_or_default();
@@ -59,22 +59,29 @@ pub async fn sweep(ctx: &Context, wait: Duration) -> Result<()> {
         if ctx.api::<Trial>().get_opt(&name).await.with_context(|| format!("read trial {name}"))?.is_some() {
             continue;
         }
-        if vacated(ctx, &namespace, &name, wait).await? {
-            remove(ctx, &namespace, &name).await?;
-        } else {
-            warn!(policy = %name, "the network policy of a trial that is gone stays, because its pods are still there");
+        if !vacated(ctx, &namespace, &name, tries).await? {
+            debug!(policy = %policy.name_any(), "the network policy of a trial that is gone stays, because its pods are still there");
+            continue;
+        }
+        let exact = DeleteParams { preconditions: Some(Preconditions { uid: policy.uid(), resource_version: None }), ..DeleteParams::default() };
+        match policies(ctx, &namespace).delete(&policy.name_any(), &exact).await {
+            Ok(_) => {}
+            Err(kube::Error::Api(response)) if response.is_not_found() || response.code == 409 => {}
+            Err(error) => return Err(error).with_context(|| format!("delete the network policy {}", policy.name_any())),
         }
     }
     Ok(())
 }
 
-async fn vacated(ctx: &Context, namespace: &str, trial: &str, wait: Duration) -> Result<bool> {
+async fn vacated(ctx: &Context, namespace: &str, trial: &str, tries: usize) -> Result<bool> {
     let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), namespace);
-    for _ in 0..SWEEP_TRIES {
+    for attempt in 0..tries {
+        if attempt > 0 {
+            tokio::time::sleep(SWEEP_WAIT).await;
+        }
         if pods.list(&labelled(trial)).await.context("list the trial pods")?.items.is_empty() {
             return Ok(true);
         }
-        tokio::time::sleep(wait).await;
     }
     Ok(false)
 }
