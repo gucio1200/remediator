@@ -13,7 +13,7 @@ RUN touch src/main.rs \
 FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS tools
 ARG TARGETARCH
 # renovate: datasource=github-releases depName=anchore/grype
-ARG GRYPE_VERSION=v0.122.1
+ARG GRYPE_VERSION=v0.124.0
 # renovate: datasource=github-releases depName=helm/helm
 ARG HELM_VERSION=v4.3.3
 # renovate: datasource=github-releases depName=kubernetes-sigs/kustomize extractVersion=^kustomize/(?<version>.+)$
