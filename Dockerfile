@@ -19,7 +19,7 @@ ARG HELM_VERSION=v4.3.3
 # renovate: datasource=github-releases depName=kubernetes-sigs/kustomize extractVersion=^kustomize/(?<version>.+)$
 ARG KUSTOMIZE_VERSION=v5.8.3
 # renovate: datasource=github-releases depName=project-copacetic/copacetic
-ARG COPA_VERSION=v0.15.1
+ARG COPA_VERSION=v0.16.0
 RUN apk add --no-cache curl
 WORKDIR /tools
 RUN set -euo pipefail; \
