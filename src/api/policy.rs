@@ -59,8 +59,8 @@ fn yes() -> bool {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RepositorySpec {
-    #[serde(default = "github")]
-    pub provider: String,
+    #[serde(default)]
+    pub provider: RepositoryProvider,
     pub owner: String,
     pub name: String,
     #[serde(default = "main_branch")]
@@ -73,16 +73,19 @@ pub struct RepositorySpec {
     pub credentials_secret: String,
 }
 
-fn github() -> String {
-    "github".into()
-}
-
 fn main_branch() -> String {
     "main".into()
 }
 
 fn branch_prefix() -> String {
     "remediation/".into()
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RepositoryProvider {
+    #[default]
+    GitHub,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -535,6 +538,19 @@ impl RemediationPolicySpec {
 mod tests {
     use super::*;
     use crate::api::ActionKind;
+
+    #[test]
+    fn the_repository_provider_is_one_of_a_list_with_a_default() {
+        let read = |provider: Option<&str>| {
+            let mut repository = serde_json::json!({"owner": "example", "name": "gitops"});
+            repository.as_object_mut().unwrap().extend(provider.map(|name| ("provider".to_string(), name.into())));
+            serde_json::from_value::<RepositorySpec>(repository).map(|spec| spec.provider).map_err(|error| error.to_string())
+        };
+        assert_eq!(read(None), Ok(RepositoryProvider::GitHub));
+        assert_eq!(read(Some("github")), Ok(RepositoryProvider::GitHub));
+        assert_eq!(read(Some("elsewhere")), Err("unknown variant `elsewhere`, expected `github`".to_string()));
+        assert_eq!(serde_json::to_value(RepositoryProvider::GitHub).unwrap(), "github");
+    }
 
     #[test]
     fn exceptions_need_an_explicit_opt_in() {

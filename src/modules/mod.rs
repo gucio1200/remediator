@@ -4,6 +4,7 @@ pub mod forges;
 pub mod notifiers;
 pub mod patchers;
 pub mod platforms;
+pub mod release_notes;
 pub mod scanners;
 pub mod sources;
 

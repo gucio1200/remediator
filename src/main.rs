@@ -34,7 +34,7 @@ async fn main() -> Result<()> {
         Some(modules::patchers::COMMAND) => modules::patchers::run(&args[1..]).await,
         Some(tools::trial::seal::COMMAND) => tools::trial::seal::run(&args[1..]).await,
         _ => bail!(
-            "usage: remediator <run | crds | plan --image REF --repo DIR [--prefix k8s/] [--patched-prefix PREFIX] | audit --repo DIR --release NAMESPACE/NAME... [--prefix k8s/] [--cluster] [--seccomp-default] [--github OWNER/NAME [--branch-prefix remediation/]] | patch-image --image REF@DIGEST --target REF:TAG [--platform OS/ARCH] [--source URL] [--key FILE] | await-isolation ADDRESS:PORT>"
+            "usage: remediator <run | crds | plan --image REF --repo DIR [--prefix k8s/] [--patched-prefix PREFIX] | audit --repo DIR --release NAMESPACE/NAME... [--prefix k8s/] [--cluster] [--seccomp-default] [--repository OWNER/NAME [--provider PROVIDER] [--branch-prefix remediation/]] | patch-image --image REF@DIGEST --target REF:TAG [--platform OS/ARCH] [--source URL] [--key FILE] | await-isolation ADDRESS:PORT>"
         ),
     }
 }
@@ -132,13 +132,16 @@ async fn audit(args: &[String]) -> Result<()> {
         Some(client) => research::exposure::hosts(client).await?,
         None => tools::sanitize::Hosts::default(),
     };
-    let (repository, forge) = match option("--github") {
+    let (repository, forge) = match option("--repository") {
         Some(repository) => {
-            let (owner, name) = repository.split_once('/').context("--github takes OWNER/NAME")?;
+            let (owner, name) = repository.rsplit_once('/').context("--repository takes OWNER/NAME")?;
+            let provider = match option("--provider") {
+                Some(provider) => serde_json::from_value(provider.as_str().into()).with_context(|| format!("repository provider {provider} is not supported"))?,
+                None => api::RepositoryProvider::default(),
+            };
             let branch_prefix = option("--branch-prefix").unwrap_or_else(|| "remediation/".into());
-            let spec = api::RepositorySpec { provider: "github".into(), owner: owner.into(), name: name.into(), base_branch, branch_prefix, ..api::RepositorySpec::default() };
-            let token = std::env::var("GITHUB_TOKEN").ok().filter(|token| !token.trim().is_empty()).map(|token| secrecy::SecretString::from(token.trim()));
-            let forge = modules::forges::reading(&spec, token)?;
+            let spec = api::RepositorySpec { provider, owner: owner.into(), name: name.into(), base_branch, branch_prefix, ..api::RepositorySpec::default() };
+            let forge = modules::forges::reading(&spec, |variable| std::env::var(variable).ok())?;
             (spec, Some(forge))
         }
         None => (api::RepositorySpec { base_branch, ..api::RepositorySpec::default() }, None),

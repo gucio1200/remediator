@@ -304,6 +304,8 @@ spec:
                     type: string
                   provider:
                     default: github
+                    enum:
+                    - github
                     type: string
                 required:
                 - name

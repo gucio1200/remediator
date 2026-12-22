@@ -1855,7 +1855,7 @@ mod tests {
         };
         adjust(&mut actions);
         let repository = RepositorySpec {
-            provider: "github".into(),
+            provider: RepositoryProvider::GitHub,
             owner: "example".into(),
             name: "gitops".into(),
             base_branch: "main".into(),

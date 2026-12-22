@@ -25,7 +25,7 @@ use crate::controllers::remediation::{self, Plan};
 use crate::flow;
 use crate::metrics::{CheckLabels, TransitionLabels};
 use crate::modules::actions::hardening::node_defaults;
-use crate::modules::forges::{Checks, Draft, Forge, PullState, Refused};
+use crate::modules::forges::{self, Checks, Draft, Forge, PullState, Refused};
 use crate::tools::repo::Files;
 use crate::tools::sanitize::{self, Hosts};
 use crate::tools::{render, work, yamledit};
@@ -872,8 +872,9 @@ pub trait Render: Send + Sync {
 pub async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec, renderer: &dyn Render, hosts: &Hosts) -> Result<Gate> {
     let mut files = base.clone();
     let mut overrides = Vec::new();
+    let protected = forges::protected(repository.provider);
     let mut checks = vec![
-        verdict("paths", path_problems(spec, &repository.path_prefix), within(&repository.path_prefix)),
+        verdict("paths", path_problems(spec, &repository.path_prefix, protected), within(&repository.path_prefix, protected)),
         verdict("replacements", replace(&mut files, &spec.replacements), count(spec.replacements.len(), "replacement matched", "replacements matched")),
         verdict("values", set_values(&mut files, &spec.changes, &mut overrides), set_message(spec.changes.len(), &overrides, hosts)),
         verdict("new-files", create(&mut files, &spec.files), count(spec.files.len(), "new file", "new files")),
@@ -946,8 +947,8 @@ fn count(number: usize, one: &str, many: &str) -> String {
     if number == 1 { format!("1 {one}") } else { format!("{number} {many}") }
 }
 
-fn within(prefix: &str) -> String {
-    if prefix.is_empty() { "every path is outside .github/".into() } else { format!("every path is under {prefix}") }
+fn within(prefix: &str, protected: &[&str]) -> String {
+    if prefix.is_empty() { format!("every path is outside {}/", protected.join("/ and ")) } else { format!("every path is under {prefix}") }
 }
 
 fn branch_problems(branch: &str, repository: &RepositorySpec) -> Vec<String> {
@@ -979,7 +980,7 @@ fn valid_branch(branch: &str) -> bool {
         && !branch.ends_with(".lock")
 }
 
-fn path_problems(spec: &ProposalSpec, prefix: &str) -> Vec<String> {
+fn path_problems(spec: &ProposalSpec, prefix: &str, protected: &[&str]) -> Vec<String> {
     let touched: BTreeSet<&str> = spec
         .replacements
         .iter()
@@ -987,14 +988,14 @@ fn path_problems(spec: &ProposalSpec, prefix: &str) -> Vec<String> {
         .chain(spec.changes.iter().map(|change| change.file.as_str()))
         .chain(spec.files.iter().map(|file| file.path.as_str()))
         .collect();
-    touched.into_iter().filter_map(|path| path_problem(path, prefix)).collect()
+    touched.into_iter().filter_map(|path| path_problem(path, prefix, protected)).collect()
 }
 
-fn path_problem(path: &str, prefix: &str) -> Option<String> {
+fn path_problem(path: &str, prefix: &str, protected: &[&str]) -> Option<String> {
     if path.starts_with('/') || path.contains('\\') || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
         Some(format!("\"{path}\" is not a clean relative path"))
-    } else if path.split('/').any(|part| part == ".github") {
-        Some(format!("{path} is under .github/"))
+    } else if let Some(name) = path.split('/').find(|part| protected.contains(part)) {
+        Some(format!("{path} is under {name}/"))
     } else if !path.starts_with(prefix) {
         Some(format!("{path} is outside {prefix}"))
     } else {
@@ -1429,7 +1430,7 @@ pub(super) mod tests {
 
     use super::trials::Rendering;
     use super::*;
-    use crate::api::{ActionKind, ActionsSpec, Candidate, ImageTarget, RemediationOption};
+    use crate::api::{ActionKind, ActionsSpec, Candidate, ImageTarget, RemediationOption, RepositoryProvider};
     use crate::modules::actions;
     use crate::modules::forges::PullRequestState;
     use crate::tools::engine;
@@ -1542,7 +1543,7 @@ pub(super) mod tests {
 
     fn repository(prefix: &str) -> RepositorySpec {
         RepositorySpec {
-            provider: "github".into(),
+            provider: RepositoryProvider::GitHub,
             owner: "gucio1200".into(),
             name: "home-infra".into(),
             base_branch: "main".into(),
@@ -1768,6 +1769,28 @@ pub(super) mod tests {
         spec.replacements = vec![replacement(".github/workflows/ci.yaml", "push", "pull_request", 1)];
         let unprefixed = gate(&spec, &base(), &repository(""), &FakeRender::default()).await.unwrap();
         assert!(!check(&unprefixed, "paths").passed);
+    }
+
+    #[test]
+    fn names_the_code_host_reads_are_protected_at_any_depth() {
+        let github = forges::protected(RepositoryProvider::GitHub);
+        let several = [".ci", "pipelines"];
+        let cases = [
+            ("shop/app.yaml", "", github, None),
+            (".github/workflows/ci.yaml", "", github, Some(".github/workflows/ci.yaml is under .github/")),
+            ("k8s/web/.github/ci.yaml", "k8s/", github, Some("k8s/web/.github/ci.yaml is under .github/")),
+            ("k8s/.github", "k8s/", github, Some("k8s/.github is under .github/")),
+            ("k8s/.github-web/app.yaml", "k8s/", github, None),
+            ("web/app.yaml", "k8s/", github, Some("web/app.yaml is outside k8s/")),
+            ("k8s/pipelines/web.yaml", "k8s/", &several, Some("k8s/pipelines/web.yaml is under pipelines/")),
+            (".github/workflows/ci.yaml", "", &several, None),
+        ];
+        for (path, prefix, protected, problem) in cases {
+            assert_eq!(path_problem(path, prefix, protected).as_deref(), problem, "{path} below {prefix:?} without {protected:?}");
+        }
+        assert_eq!(within("", github), "every path is outside .github/");
+        assert_eq!(within("", &several), "every path is outside .ci/ and pipelines/");
+        assert_eq!(within("k8s/", github), "every path is under k8s/");
     }
 
     #[test]
