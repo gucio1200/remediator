@@ -1,3 +1,6 @@
+mod job;
+mod runner;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,16 +15,18 @@ use kube::api::{Api, DeleteParams, ListParams, LogParams, PostParams, Propagatio
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
+use self::job::{BUILDKIT, JobPlan, RUNNER};
+use self::runner::{BUILDKIT_ADDRESS, Outcome, Request, clip};
 use super::Patcher;
-use super::job::{self, BUILDKIT, JobPlan, RUNNER};
 use crate::api::{ImageTarget, MANAGER, Patch, PatchPhase, PatchStatus, PatchingSpec, RegistryAuthType, RemediationPolicy, ScanSummary};
 use crate::context::Context;
-use crate::tools::copa::{BUILDKIT_ADDRESS, Outcome, Request, clip};
 use crate::tools::engine::Engine;
 use crate::tools::image::ImageRef;
 use crate::tools::plan;
 use crate::tools::scan::Report;
 use crate::tools::unavailable::unavailable;
+
+pub use runner::{COMMAND, run};
 
 pub const DEFAULT_NAMESPACE: &str = "remediator-patch";
 const LABEL_PATCH_UID: &str = "remediation.gucio1200.github.io/patch-uid";

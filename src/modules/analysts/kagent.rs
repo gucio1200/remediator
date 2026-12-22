@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use secrecy::{ExposeSecret, SecretString};
 
-use super::openai::{client, credential, endpoint_url, fetch, timeout};
+use super::http::{client, credential, endpoint_url, fetch, timeout};
 use super::{Analyst, Request, Response, Usage, prompt};
 use crate::api::AnalystSpec;
 

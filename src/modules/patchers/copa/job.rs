@@ -8,8 +8,8 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::api::ObjectMeta;
 
+use super::runner::{BUILDKIT_ADDRESS, COMMAND, Request};
 use crate::api::{PatchingSpec, RegistryAuthType};
-use crate::tools::copa::{BUILDKIT_ADDRESS, Request};
 
 pub const RUNNER: &str = "patch";
 pub const BUILDKIT: &str = "buildkitd";
@@ -86,7 +86,7 @@ pub fn build(plan: &JobPlan) -> Job {
         volume_mounts: Some(buildkit_mounts),
         ..Container::default()
     };
-    let mut args = vec!["patch-image".to_string()];
+    let mut args = vec![COMMAND.to_string()];
     args.extend(plan.request.args());
     let runner = Container {
         name: RUNNER.into(),

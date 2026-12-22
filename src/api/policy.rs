@@ -288,6 +288,15 @@ pub enum AnalystType {
     Kagent,
 }
 
+impl AnalystType {
+    pub fn stands_in(self) -> bool {
+        match self {
+            AnalystType::OpenAI => true,
+            AnalystType::Kagent => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalystSpec {
@@ -495,7 +504,7 @@ impl RemediationPolicySpec {
             .as_ref()
             .and_then(|name| self.analysts.iter().find(|analyst| &analyst.name == name))
             .filter(|analyst| analyst.name != used)
-            .or_else(|| self.analysts.iter().find(|analyst| analyst.name != used && analyst.kind == AnalystType::OpenAI))
+            .or_else(|| self.analysts.iter().find(|analyst| analyst.name != used && analyst.kind.stands_in()))
     }
 }
 
@@ -518,6 +527,18 @@ mod tests {
         assert_eq!(spec.mode(ActionKind::Exception), Mode::DryRun);
         let parsed: ActionsSpec = serde_json::from_value(serde_json::json!({"exception": "Propose"})).unwrap();
         assert!(!parsed.apply_exceptions);
+    }
+
+    #[test]
+    fn the_fallback_is_another_analyst_that_can_stand_in() {
+        let analyst = |name: &str, kind| AnalystSpec { name: name.into(), kind, ..AnalystSpec::default() };
+        let (agent, model) = (analyst("agent", AnalystType::Kagent), analyst("model", AnalystType::OpenAI));
+        let mut spec = RemediationPolicySpec { analysts: vec![agent.clone(), model.clone()], ..RemediationPolicySpec::default() };
+        assert_eq!(spec.fallback_analyst("agent"), Some(&model));
+        assert_eq!(spec.fallback_analyst("model"), None);
+        spec.routing.default_analyst = Some("agent".into());
+        assert_eq!(spec.fallback_analyst("agent"), Some(&model));
+        assert_eq!(spec.fallback_analyst("model"), Some(&agent));
     }
 
     #[test]
