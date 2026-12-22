@@ -172,7 +172,9 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
-    use crate::api::{FindingSpec, RuntimeFacts, ScanSummary, Severities};
+    use crate::api::{FindingSpec, RemediationPolicy, RuntimeFacts, ScanSummary, Severities, Target};
+    use crate::context::tests::context;
+    use crate::modules::Snapshot;
 
     const IMAGE: &str = "ghcr.io/example/catalog";
 
@@ -239,6 +241,21 @@ mod tests {
         fixable.baseline = Some(ScanSummary { fixable: 1, ..ScanSummary::default() });
         assert!(!eligible(&[finding(Some(0))], &fixable));
         assert!(!eligible(&[finding(Some(0))], &evidence(vec![advisory("TEST-3", "Low", "libbaz", &[])], &[])));
+    }
+
+    #[tokio::test]
+    async fn only_a_source_with_a_store_gets_the_option() {
+        let root = tempfile::tempdir().unwrap();
+        let (ctx, policy, target) = (context(root.path(), "exit 0"), RemediationPolicy::new("default", Default::default()), Target::image(IMAGE));
+        let evidence = evidence(vec![advisory("TEST-1", "Critical", "libfoo", &[])], &["libother.so.1"]);
+        let snapshot = Snapshot { sha: "abc".into(), files: Default::default() };
+        for (source, note) in [("kubescape", Some("Applies a ClusterSecurityException in the cluster that expires and ends once a fix exists")), ("scanner", None)] {
+            let mut findings = [finding(Some(0))];
+            findings[0].spec.source = source.into();
+            let input = Input { ctx: &ctx, policy: &policy, name: "catalog", target: &target, findings: &findings, snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[] };
+            let options = Exception.options(&input).await.unwrap();
+            assert_eq!(options.iter().map(|option| option.notes[2].as_str()).next(), note, "{source}");
+        }
     }
 
     #[test]

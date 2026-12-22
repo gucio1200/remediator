@@ -187,10 +187,14 @@ fn resource_entry(path: &str, text: &str) -> anyhow::Result<Option<ValueChange>>
 
 #[cfg(test)]
 mod tests {
+    use axum::http::StatusCode;
     use serde_json::json;
 
     use super::*;
-    use crate::api::LocationForm;
+    use crate::api::{Evidence, LocationForm, RemediationPolicy, Target};
+    use crate::context::tests::context;
+    use crate::modules::Snapshot;
+    use crate::modules::profilers::kubescape::tests::{profile, recorded};
 
     const DIRECTORY: &str = "k8s/apps/default/web/app";
     const KUSTOMIZATION_TEXT: &str = "---\napiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - ./helmrelease.yaml\n  - ./ocirepository.yaml\n";
@@ -270,6 +274,34 @@ mod tests {
         assert_eq!(parsed, expected);
         let namespaced = build_policy("web", Some("default".into()), generated());
         assert_eq!(namespaced.policy.metadata.namespace.as_deref(), Some("default"));
+    }
+
+    #[tokio::test]
+    async fn an_option_names_the_profiles_behind_its_rules() {
+        let egress = json!([{"podSelector": {"matchLabels": {"app": "api"}}, "ports": [{"protocol": "TCP", "port": 8080}]}]);
+        let seen = profile("replicaset-web-bbb-app-2222", "web", "app", "2026-12-01T10:00:00Z", "complete", json!({"egress": egress}));
+        let pod = json!({"metadata": {"labels": {"app": "web"}}, "spec": {"containers": [{"name": "app", "image": "registry.example/web:1.0.0"}]}});
+        let live = json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web", "namespace": "store"}, "spec": {"template": pod}});
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = context(root.path(), "exit 0");
+        ctx.client = recorded(&[&seen], vec![("/apis/apps/v1/namespaces/store/deployments/web", StatusCode::OK, live)]).await;
+        let snapshot = Snapshot { sha: "abc".into(), files: files(&[("kustomization.yaml", KUSTOMIZATION_TEXT), ("helmrelease.yaml", "kind: HelmRelease\n")]) };
+        let (policy, evidence, locations) = (RemediationPolicy::new("default", Default::default()), Evidence::default(), [location(&format!("{DIRECTORY}/helmrelease.yaml"))]);
+        for (namespace, notes) in [
+            (
+                "store",
+                vec![
+                    "Built from the traffic in the Kubescape container profiles with 0 rules for ingress and 1 rule for egress",
+                    "Creates k8s/apps/default/web/app/networkpolicy.yaml and lists it in k8s/apps/default/web/app/kustomization.yaml",
+                ],
+            ),
+            ("shop", Vec::new()),
+        ] {
+            let target = Target::workload(WorkloadRef { namespace: namespace.into(), ..workload() });
+            let input = Input { ctx: &ctx, policy: &policy, name: "web", target: &target, findings: &[], snapshot: &snapshot, locations: &locations, evidence: &evidence, rejected: &[] };
+            let options = NetworkPolicy.options(&input).await.unwrap();
+            assert_eq!(options.iter().flat_map(|option| &option.notes).collect::<Vec<_>>(), notes, "{namespace}");
+        }
     }
 
     #[test]

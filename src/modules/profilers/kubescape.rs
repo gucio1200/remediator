@@ -255,7 +255,7 @@ impl From<LearnedPort> for Port {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", expecting = "struct Spec")]
 struct TrafficSpec {
     #[serde(deserialize_with = "nullable")]
     match_labels: BTreeMap<String, String>,
@@ -268,7 +268,7 @@ struct TrafficSpec {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", expecting = "struct Neighbor")]
 struct TrafficPeer {
     #[serde(deserialize_with = "nullable")]
     ports: Vec<TrafficPort>,
@@ -286,7 +286,7 @@ struct TrafficPeer {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(default)]
+#[serde(default, expecting = "struct Port")]
 struct TrafficPort {
     #[serde(deserialize_with = "nullable")]
     protocol: String,
@@ -475,6 +475,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn malformed_profiles_say_what_was_expected() {
+        let cases = [
+            (json!("all"), "struct Spec"),
+            (json!({"egress": "all"}), "a sequence"),
+            (json!({"egress": ["all"]}), "struct Neighbor"),
+            (json!({"ingress": [{"ports": ["all"]}]}), "struct Port"),
+        ];
+        for (spec, expected) in cases {
+            let malformed = profile("app", "web", "app", "2026-12-01T10:00:00Z", "complete", spec);
+            let error = traffic(&workload("Deployment", "web"), &[malformed]).unwrap_err();
+            assert_eq!(format!("{error:#}"), format!("reading the container profile app: invalid type: string \"all\", expected {expected}"));
+        }
+    }
+
+    #[test]
     fn oversized_profiles_give_no_traffic() {
         let web = workload("Deployment", "web");
         assert!(traffic(&web, &[crowded("app", MAX_NEIGHBORS, 1)]).unwrap().is_some());
@@ -498,6 +513,12 @@ pub(crate) mod tests {
 
     fn listing(profiles: &[&DynamicObject]) -> Value {
         json!({"apiVersion": "spdx.softwarecomposition.kubescape.io/v1beta1", "kind": "ContainerProfileList", "metadata": {}, "items": profiles})
+    }
+
+    pub(crate) async fn recorded(profiles: &[&DynamicObject], others: Vec<(&str, StatusCode, Value)>) -> kube::Client {
+        let paths: Vec<String> = profiles.iter().map(|stored| format!("{PROFILES}/{}", stored.metadata.name.as_deref().unwrap())).collect();
+        let bodies = paths.iter().map(String::as_str).zip(profiles).map(|(path, stored)| (path, StatusCode::OK, json!(stored)));
+        storage(bodies.chain([(PROFILES, StatusCode::OK, listing(profiles))]).chain(others).collect()).await.0
     }
 
     #[tokio::test]
@@ -535,10 +556,8 @@ pub(crate) mod tests {
         let mut learning = profile("replicaset-web-ccc-app-3333", "web", "app", "2026-12-02T10:00:00Z", "partial", json!({"egress": [{"ipAddress": "192.0.2.3"}]}));
         learning.metadata.annotations.get_or_insert_default().insert(STATUS_ANNOTATION.into(), "learning".into());
         let gone = profile("replicaset-web-ddd-app-4444", "web", "sidecar", "2026-12-03T10:00:00Z", "complete", json!({}));
-        let paths: Vec<(String, Value)> = [&old, &new, &learning].iter().map(|stored| (format!("{PROFILES}/{}", stored.metadata.name.as_deref().unwrap()), json!(stored))).collect();
-        let mut objects = vec![(PROFILES, StatusCode::OK, listing(&[&old, &new, &learning, &gone]))];
-        objects.extend(paths.iter().map(|(path, stored)| (path.as_str(), StatusCode::OK, stored.clone())));
-        let (client, _) = storage(objects).await;
+        let deleted = format!("{PROFILES}/replicaset-web-ddd-app-4444");
+        let client = recorded(&[&old, &new, &learning, &gone], vec![(deleted.as_str(), StatusCode::NOT_FOUND, refused(404, "NotFound"))]).await;
         let web = workload("Deployment", "web");
         let addresses = |neighbors: &[Neighbor]| neighbors.iter().map(|neighbor| neighbor.address.clone()).collect::<Vec<_>>();
         let profiles = Kubescape.profiles(&client, &web, None).await.unwrap();
