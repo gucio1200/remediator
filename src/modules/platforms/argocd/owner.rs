@@ -1,13 +1,13 @@
 use serde_json::Value;
 
-use super::{APPLICATION, APPLICATION_API};
+use super::{APPLICATION, APPLICATION_API, PLATFORM};
 use crate::api::WorkloadRef;
-use crate::modules::platforms::flux::{Key, Labels, annotations_of, labels_of};
+use crate::modules::platforms::owned_elsewhere;
 use crate::modules::platforms::release::{group_of, text};
+use crate::modules::platforms::shared::{Key, annotations_of, labels_of};
 
 const TRACKING_ANNOTATION: &str = "argocd.argoproj.io/tracking-id";
 const INSTANCE_LABEL: &str = "app.kubernetes.io/instance";
-const FLUX_LABELS: [&str; 2] = ["helm.toolkit.fluxcd.io/name", "kustomize.toolkit.fluxcd.io/name"];
 const CONTROLLER: &str = "argocd-controller";
 
 #[derive(Debug, PartialEq)]
@@ -57,17 +57,13 @@ fn lists(application: &Value, wanted: &Resource) -> bool {
     })
 }
 
-fn annotated(object: &Value) -> Option<String> {
+pub(super) fn annotated(object: &Value) -> Option<String> {
     let tracking = annotations_of(object).remove(TRACKING_ANNOTATION)?;
     tracking.split(':').next().map(|instance| instance.trim().to_string()).filter(|instance| !instance.is_empty())
 }
 
-fn labelled(labels: &Labels) -> Option<&String> {
-    labels.get(INSTANCE_LABEL).filter(|instance| !instance.is_empty() && !by_flux(labels))
-}
-
-fn by_flux(labels: &Labels) -> bool {
-    FLUX_LABELS.iter().any(|label| labels.contains_key(*label))
+fn labelled(object: &Value) -> Option<String> {
+    labels_of(object).remove(INSTANCE_LABEL).filter(|instance| !instance.is_empty() && !owned_elsewhere(PLATFORM, object))
 }
 
 fn manages(application: &Value, workload: &Resource, live: &Value) -> bool {
@@ -94,26 +90,24 @@ pub(super) fn owner<'a>(applications: &'a [Value], workload: &WorkloadRef, live:
     let Some(live) = live else {
         return only(applications.iter().filter(|application| lists(application, &resource)).collect(), &label, "is listed by");
     };
-    let labels = labels_of(live);
     if let Some(instance) = annotated(live) {
         let named: Vec<&Value> = applications.iter().filter(|application| answers(application, &instance)).collect();
         let managing: Vec<&Value> = named.iter().copied().filter(|application| manages(application, &resource, live)).collect();
         return match (named.len(), managing.len()) {
             (_, 1..) => only(managing, &label, "is tracked by"),
-            _ if by_flux(&labels) => Owner::Nobody,
+            _ if owned_elsewhere(PLATFORM, live) => Owner::Nobody,
             (0, _) => Owner::Unclear(format!("{label} is tracked by {APPLICATION} {instance}, which was not found")),
             _ => only(named, &label, "is tracked by"),
         };
     }
-    match labelled(&labels) {
-        Some(instance) => only(applications.iter().filter(|application| answers(application, instance) && manages(application, &resource, live)).collect(), &label, "is tracked by"),
+    match labelled(live) {
+        Some(instance) => only(applications.iter().filter(|application| answers(application, &instance) && manages(application, &resource, live)).collect(), &label, "is tracked by"),
         None => Owner::Nobody,
     }
 }
 
 pub(super) fn parent_key(application: &Value) -> Option<Key> {
-    let labels = labels_of(application);
-    let instance = annotated(application).or_else(|| labelled(&labels).cloned())?;
+    let instance = annotated(application).or_else(|| labelled(application))?;
     Some(match instance.split_once('_') {
         Some((namespace, name)) => Key::new(namespace, name),
         None => Key::new(controller_namespace(application).unwrap_or_else(|| metadata(application).0), &instance),
@@ -126,10 +120,9 @@ pub(super) fn applies(parent: &Value, application: &Value) -> bool {
 }
 
 pub(super) fn tracked_by(application: &Value, live: &Value) -> bool {
-    let labels = labels_of(live);
     match annotated(live) {
         Some(found) => answers(application, &found),
-        None => labelled(&labels).is_some_and(|found| answers(application, found)) && managers(live).any(|manager| manager == CONTROLLER),
+        None => labelled(live).is_some_and(|found| answers(application, &found)) && managers(live).any(|manager| manager == CONTROLLER),
     }
 }
 

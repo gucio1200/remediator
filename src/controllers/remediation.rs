@@ -117,7 +117,7 @@ fn policy_note(action: ActionKind, mode: Mode) -> Option<String> {
 }
 
 const NO_PULL: &str = "No pull request: ";
-const ORIGIN_WAIT: [&str; 3] = [" rollout still failing after ", ": Kustomization ", " is applying "];
+const STILL_FAILING: &str = " rollout still failing after ";
 const FORGOTTEN: &str = "Forgot the rejection of ";
 const REJECTING: [&str; 3] = ["Pending", "Rejected", "Reverting"];
 const DISABLED: &str = " is disabled in the policy";
@@ -211,7 +211,7 @@ fn trigger(cause: Cause, before: &RemediationStatus, previous: Option<&ResearchS
 }
 
 fn waited_for_origin(message: &str) -> bool {
-    ORIGIN_WAIT.iter().all(|part| message.contains(part))
+    message.contains(STILL_FAILING) && platforms::still_applying(message)
 }
 
 fn analysis_reason(existing: Option<&Analysis>, evidence_hash: &str) -> &'static str {

@@ -12,16 +12,16 @@ use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams};
 use serde_json::Value;
 use tracing::warn;
 
-use super::flux::{self, Key, Wanted};
 use super::release::{Defaults, Deployed, Patching, Place, Release, Source, Unreadable, extend_unique, follow, is_a, known_workload, normalize, same_repository, text};
-use super::{Platform, Rollout};
+use super::shared::{Key, Wanted, combine, fetch_with, live_workload, manifest_locations, target_image, unique};
+use super::{Platform, PlatformKind, Rollout};
 use crate::api::{ChartRef, Location, LocationForm, ObjectRef, RepositorySpec, Target, WorkloadRef};
 use crate::context::Context;
 use crate::modules::Snapshot;
 use crate::tools::repo::Files;
 use cluster::{Clusters, destination};
 use manifest::{Manifest, Parent};
-use owner::{Owner, applies, instance, parent_key};
+use owner::{Owner, annotated, applies, instance, parent_key};
 use values::Layers;
 
 const PLATFORM: &str = "argocd";
@@ -37,6 +37,10 @@ pub struct ArgoCd;
 
 #[async_trait]
 impl Platform for ArgoCd {
+    fn kind(&self) -> PlatformKind {
+        PlatformKind::ArgoCD
+    }
+
     fn name(&self) -> &'static str {
         PLATFORM
     }
@@ -61,6 +65,10 @@ impl Platform for ArgoCd {
 
     fn owner(&self, namespace: &str, name: &str) -> ObjectRef {
         Key::new(namespace, name).reference(APPLICATION_API, APPLICATION)
+    }
+
+    fn owns(&self, object: &Value) -> bool {
+        annotated(object).is_some()
     }
 
     fn values_key<'k>(&self, key: &'k str) -> Option<&'k str> {
@@ -88,7 +96,7 @@ impl Platform for ArgoCd {
         let Some(client) = client else {
             return manifest::offline(files, &key).map(|application| deployed(application, None, files, repository)).transpose();
         };
-        let Some(application) = flux::fetch_with(client, &applications_resource(), &key).await? else {
+        let Some(application) = fetch_with(client, &applications_resource(), &key).await? else {
             return Ok(None);
         };
         if !Clusters::default().here(client, &application).await? {
@@ -99,7 +107,7 @@ impl Platform for ArgoCd {
             return Err(refused(&application, &reason).into());
         }
         let parent = match parent_key(&application) {
-            Some(key) => flux::fetch_with(client, &applications_resource(), &key).await?.filter(|parent| applies(parent, &application)),
+            Some(key) => fetch_with(client, &applications_resource(), &key).await?.filter(|parent| applies(parent, &application)),
             None => None,
         };
         deployed(application, parent.map(|parent| Parent::of(&parent, repository)), files, repository).map(Some)
@@ -122,11 +130,11 @@ impl Platform for ArgoCd {
             let found = applications.iter().find(|application| reference(application) == *owner);
             return Ok(found.map(|application| release_locations(application, parent_of(application, &applications, repository).as_ref(), &snapshot.files, repository)).unwrap_or_default());
         }
-        let image = flux::target_image(target);
+        let image = target_image(target);
         let mut defaults = Defaults::new();
         let mut locations = Vec::new();
-        for workload in flux::unique(workloads) {
-            let Some(live) = flux::live_workload(ctx, workload).await? else {
+        for workload in unique(workloads) {
+            let Some(live) = live_workload(ctx, workload).await? else {
                 continue;
             };
             let application = match owner::owner(&applications, workload, Some(&live)) {
@@ -144,7 +152,7 @@ impl Platform for ArgoCd {
                 }
                 let found = match deployment {
                     Deployment::Manifests { owner, directory, .. } => {
-                        flux::manifest_locations(PLATFORM, &owner, &snapshot.files, Some(&directory), workload, &live, image.as_ref())
+                        manifest_locations(PLATFORM, &owner, &snapshot.files, Some(&directory), workload, &live, image.as_ref())
                     }
                     helm => match helm.located() {
                         Some(release) => release.locations(image.as_ref(), &mut defaults).await,
@@ -161,7 +169,7 @@ impl Platform for ArgoCd {
         let applications = list_applications(&ctx.client).await?;
         let (managed, mut states) = managing(ctx, &applications, workloads).await?;
         if managed.is_empty() {
-            return Ok(flux::combine(states));
+            return Ok(combine(states));
         }
         let mut wanted = Wanted::fetch(ctx, merged_sha).await;
         for application in managed.iter().copied().filter(|application| state::follows_git(application)) {
@@ -189,7 +197,7 @@ impl Platform for ArgoCd {
                 None => Rollout::Pending(format!("{APPLICATION} {} follows no Git revision, and the base branch is not known to contain {}", name_of(application), wanted.merged())),
             }));
         }
-        Ok(flux::combine(states))
+        Ok(combine(states))
     }
 
     async fn health(&self, ctx: &Context, workloads: &[WorkloadRef]) -> Result<Vec<String>> {
@@ -250,8 +258,8 @@ async fn list_applications(client: &kube::Client) -> Result<Vec<Value>> {
 
 async fn managing<'a>(ctx: &Context, applications: &'a [Value], workloads: &[WorkloadRef]) -> Result<(Vec<&'a Value>, Vec<Rollout>)> {
     let (mut managed, mut unclear): (Vec<&Value>, _) = (Vec::new(), Vec::new());
-    for workload in flux::unique(workloads).into_iter().filter(|_| !applications.is_empty()) {
-        let live = flux::live_workload(ctx, workload).await?;
+    for workload in unique(workloads).into_iter().filter(|_| !applications.is_empty()) {
+        let live = live_workload(ctx, workload).await?;
         match owner::owner(applications, workload, live.as_ref()) {
             Owner::Application(application) if !managed.iter().any(|known| std::ptr::eq(*known, application)) => managed.push(application),
             Owner::Application(_) | Owner::Nobody => {}
