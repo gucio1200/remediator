@@ -1,101 +1,25 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::iter::once;
 use std::net::IpAddr;
 
 use anyhow::{Context as _, Result, ensure};
-use futures::{AsyncRead, AsyncReadExt};
 use k8s_openapi::api::core::v1::Service;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
-use kube::api::{Api, ApiResource, DynamicObject, GetParams, GroupVersionKind, ListParams};
-use serde::Deserialize;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
+use kube::api::{Api, ListParams};
 
-use super::{limited, optional};
+use super::limited;
 use crate::api::{RuntimeFacts, WorkloadRef};
-use crate::context::Context;
-use crate::tools::posture::ContainerEvidence;
+use crate::modules::profilers::{self, Neighbor, Profile};
+use crate::tools::posture::{ContainerEvidence, normalize_capability};
 
-const KIND_LABEL: &str = "kubescape.io/workload-kind";
-const NAME_LABEL: &str = "kubescape.io/workload-name";
-const CONTAINER_LABEL: &str = "kubescape.io/workload-container-name";
-const SERIES_ANNOTATION: &str = "kubescape.io/report-series-id";
-const STATUS_ANNOTATION: &str = "kubescape.io/status";
-const COMPLETION_ANNOTATION: &str = "kubescape.io/completion";
-const WRITE_FLAGS: [&str; 5] = ["O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"];
 const NAMESPACE_NAME_LABEL: &str = "kubernetes.io/metadata.name";
-const MAX_PROFILE_BYTES: usize = 5 << 20;
 const TOKEN_PATHS: [&str; 2] = ["/var/run/secrets/kubernetes.io/serviceaccount", "/run/secrets/kubernetes.io/serviceaccount"];
 const API_NAMESPACE: &str = "default";
 const API_SERVICE: &str = "kubernetes";
 const API_NAMES: [&str; 2] = ["kubernetes.default", "kube-apiserver"];
 const API_PORT: i32 = 6443;
 const ANY_LABEL: [&str; 2] = ["*", "\u{22EF}"];
-
-pub struct Profile {
-    complete: bool,
-    container: String,
-    spec: ProfileSpec,
-}
-
-impl From<&DynamicObject> for Profile {
-    fn from(profile: &DynamicObject) -> Profile {
-        Profile { complete: complete(profile), container: label(profile, CONTAINER_LABEL).to_string(), spec: spec(profile) }
-    }
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct ProfileSpec {
-    capabilities: Option<Vec<String>>,
-    execs: Option<Vec<Exec>>,
-    opens: Option<Vec<Open>>,
-    syscalls: Option<Vec<String>>,
-    ingress: Option<Vec<Neighbor>>,
-    egress: Option<Vec<Neighbor>>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct Exec {
-    path: String,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct Open {
-    path: String,
-    flags: Option<Vec<String>>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-struct Neighbor {
-    identifier: String,
-    dns: String,
-    dns_names: Option<Vec<String>>,
-    ports: Option<Vec<Port>>,
-    pod_selector: Option<Selector>,
-    namespace_selector: Option<Selector>,
-    ip_address: String,
-    ip_addresses: Option<Vec<String>>,
-    service_ref_namespace: String,
-    service_ref_name: String,
-    service_selector: Option<Selector>,
-    entity: String,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-struct Selector {
-    match_labels: Option<BTreeMap<String, String>>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct Port {
-    name: String,
-    protocol: String,
-    port: Option<i32>,
-}
 
 pub struct ApiServer {
     addresses: Vec<IpAddr>,
@@ -117,45 +41,22 @@ impl ApiServer {
     }
 
     fn reached_by(&self, neighbor: &Neighbor) -> bool {
-        let [pods, namespaces, services] = [&neighbor.pod_selector, &neighbor.namespace_selector, &neighbor.service_selector].map(|selector| labels(selector.as_ref()));
+        let service = neighbor.service.as_ref();
+        let [pods, namespaces, services] = [neighbor.pods.as_ref(), neighbor.namespaces.as_ref(), service.and_then(|service| service.selector.as_ref())].map(labels);
         let texts = [pods, namespaces, services].into_iter().flatten().flatten().flat_map(|(key, value)| [key, value]);
-        let mut names = dns_names(neighbor).chain(once(&neighbor.service_ref_name)).chain(texts);
+        let mut names = neighbor.dns_names.iter().chain(service.map(|service| &service.name)).chain(texts);
         let own = |wanted: &BTreeMap<String, String>| wanted.iter().all(|(key, value)| self.labels.get(key) == Some(value));
         !neighbor.entity.is_empty()
-            || (neighbor.service_ref_namespace == API_NAMESPACE && neighbor.service_ref_name == API_SERVICE)
+            || service.is_some_and(|service| service.namespace == API_NAMESPACE && service.name == API_SERVICE)
             || names.any(|name| names_api(name))
-            || neighbor.ports.iter().flatten().any(|port| number(port) == Some(API_PORT))
+            || neighbor.ports.iter().any(|port| port.number == Some(API_PORT))
             || [pods, services].into_iter().flatten().any(own)
             || addresses(neighbor).any(|block| self.addresses.iter().any(|address| holds(block, *address)))
     }
 }
 
-fn container_profiles() -> ApiResource {
-    ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk("spdx.softwarecomposition.kubescape.io", "v1beta1", "ContainerProfile"), "containerprofiles")
-}
-
-pub async fn profiles(ctx: &Context, workload: &WorkloadRef, containers: Option<&BTreeSet<String>>) -> Result<Vec<Profile>> {
-    profiles_with(&ctx.client, workload, containers).await
-}
-
-pub async fn profiles_with(client: &kube::Client, workload: &WorkloadRef, containers: Option<&BTreeSet<String>>) -> Result<Vec<Profile>> {
-    if workload.name.is_empty() || workload.name.len() > 63 {
-        return Ok(Vec::new());
-    }
-    let api = Api::<DynamicObject>::namespaced_with(client.clone(), &workload.namespace, &container_profiles());
-    let params = ListParams::default().labels(&format!("{NAME_LABEL}={}", workload.name));
-    let listed = optional(api.list(&params).await.map(|list| list.items)).with_context(|| format!("list container profiles of {}/{}", workload.namespace, workload.name))?;
-    let mut found = Vec::new();
-    for name in chosen(workload, containers, &listed) {
-        if let Some(profile) = read(client, &api, name).await? {
-            found.push(Profile::from(&profile));
-        }
-    }
-    Ok(found)
-}
-
 pub async fn container_evidence(client: &kube::Client, workload: &WorkloadRef, api: Option<&ApiServer>) -> Result<BTreeMap<String, ContainerEvidence>> {
-    Ok(evidence(&profiles_with(client, workload, None).await?, api))
+    Ok(evidence(&profilers::profiles(client, workload, None).await?, api))
 }
 
 pub fn evidence(profiles: &[Profile], api: Option<&ApiServer>) -> BTreeMap<String, ContainerEvidence> {
@@ -163,100 +64,33 @@ pub fn evidence(profiles: &[Profile], api: Option<&ApiServer>) -> BTreeMap<Strin
         .iter()
         .filter(|profile| !profile.container.is_empty())
         .map(|profile| {
-            let spec = &profile.spec;
-            let opens = || spec.opens.iter().flatten();
             let found = ContainerEvidence {
                 complete: profile.complete,
-                capabilities: spec.capabilities.iter().flatten().map(|capability| crate::tools::posture::normalize_capability(capability)).collect(),
-                execs: spec.execs.iter().flatten().map(|exec| exec.path.clone()).filter(|path| !path.is_empty()).collect(),
-                writes: opens().filter(|open| writes(open)).map(|open| open.path.clone()).collect(),
-                syscalls: spec.syscalls.iter().flatten().cloned().collect(),
-                calls_api: api.map(|api| spec.egress.iter().flatten().any(|neighbor| api.reached_by(neighbor))),
-                token: opens().any(|open| TOKEN_PATHS.iter().any(|token| open.path.starts_with(token))),
+                capabilities: profile.capabilities.iter().map(|capability| normalize_capability(capability)).collect(),
+                execs: profile.execs.iter().filter(|path| !path.is_empty()).cloned().collect(),
+                writes: profile.writes.iter().cloned().collect(),
+                syscalls: profile.syscalls.iter().cloned().collect(),
+                calls_api: api.map(|api| profile.egress.iter().any(|neighbor| api.reached_by(neighbor))),
+                token: profile.opens.iter().any(|path| TOKEN_PATHS.iter().any(|token| path.starts_with(token))),
             };
             (profile.container.clone(), found)
         })
         .collect()
 }
 
-fn chosen<'a>(workload: &WorkloadRef, containers: Option<&BTreeSet<String>>, profiles: &'a [DynamicObject]) -> Vec<&'a str> {
-    let mut newest: BTreeMap<&str, &DynamicObject> = BTreeMap::new();
-    for profile in profiles.iter().filter(|profile| belongs(profile, workload) && !series(profile)) {
-        let container = label(profile, CONTAINER_LABEL);
-        if containers.is_some_and(|wanted| !wanted.contains(container)) {
-            continue;
-        }
-        let newer = newest.get(container).is_none_or(|current| profile.metadata.creation_timestamp > current.metadata.creation_timestamp);
-        if newer {
-            newest.insert(container, profile);
-        }
-    }
-    newest.into_values().filter_map(|profile| profile.metadata.name.as_deref()).collect()
-}
-
-async fn read(client: &kube::Client, api: &Api<DynamicObject>, name: &str) -> Result<Option<DynamicObject>> {
-    let request = kube::core::Request::new(api.resource_url()).get(name, &GetParams::default()).with_context(|| format!("request the container profile {name}"))?;
-    let body = match client.request_stream(request).await {
-        Ok(body) => body,
-        Err(kube::Error::Api(status)) if status.is_not_found() => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("read the container profile {name}")),
-    };
-    let body = capped(body, MAX_PROFILE_BYTES).await.with_context(|| format!("read the container profile {name}"))?;
-    let body = body.with_context(|| format!("the container profile {name} is larger than {} MiB", MAX_PROFILE_BYTES >> 20))?;
-    serde_json::from_slice(&body).map(Some).with_context(|| format!("the container profile {name} is not a Kubernetes object"))
-}
-
-pub(crate) async fn capped(body: impl AsyncRead + Unpin, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
-    let mut read = Vec::new();
-    body.take(limit as u64 + 1).read_to_end(&mut read).await?;
-    Ok((read.len() <= limit).then_some(read))
-}
-
 pub fn facts(profiles: &[Profile]) -> Option<RuntimeFacts> {
     if profiles.is_empty() {
         return None;
     }
-    let specs = profiles.iter().map(|profile| &profile.spec);
-    let opens = || specs.clone().flat_map(|spec| spec.opens.iter().flatten());
     Some(RuntimeFacts {
         profile_complete: profiles.iter().all(|profile| profile.complete),
-        capabilities: limited(specs.clone().flat_map(|spec| spec.capabilities.iter().flatten().cloned())),
-        execs: limited(specs.clone().flat_map(|spec| spec.execs.iter().flatten().map(|exec| exec.path.clone()))),
-        writes: limited(opens().filter(|open| writes(open)).map(|open| open.path.clone())),
-        ingress: limited(specs.clone().flat_map(|spec| spec.ingress.iter().flatten().map(peer))),
-        egress: limited(specs.clone().flat_map(|spec| spec.egress.iter().flatten().map(peer))),
-        loaded_packages: limited(opens().filter_map(|open| library(&open.path))),
+        capabilities: limited(profiles.iter().flat_map(|profile| profile.capabilities.iter().cloned())),
+        execs: limited(profiles.iter().flat_map(|profile| profile.execs.iter().cloned())),
+        writes: limited(profiles.iter().flat_map(|profile| profile.writes.iter().cloned())),
+        ingress: limited(profiles.iter().flat_map(|profile| profile.ingress.iter().map(peer))),
+        egress: limited(profiles.iter().flat_map(|profile| profile.egress.iter().map(peer))),
+        loaded_packages: limited(profiles.iter().flat_map(|profile| profile.opens.iter().filter_map(|path| library(path)))),
     })
-}
-
-fn label<'a>(profile: &'a DynamicObject, key: &str) -> &'a str {
-    profile.metadata.labels.as_ref().and_then(|labels| labels.get(key)).map(String::as_str).unwrap_or_default()
-}
-
-fn annotation<'a>(profile: &'a DynamicObject, key: &str) -> Option<&'a str> {
-    profile.metadata.annotations.as_ref().and_then(|annotations| annotations.get(key)).map(String::as_str)
-}
-
-fn belongs(profile: &DynamicObject, workload: &WorkloadRef) -> bool {
-    label(profile, NAME_LABEL) == workload.name && label(profile, KIND_LABEL).eq_ignore_ascii_case(&workload.kind)
-}
-
-fn series(profile: &DynamicObject) -> bool {
-    let name = profile.metadata.name.as_deref().unwrap_or_default();
-    let suffixed = name.rsplit_once('-').is_some_and(|(_, tail)| tail.len() == 32 && tail.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
-    suffixed || annotation(profile, SERIES_ANNOTATION).is_some()
-}
-
-fn complete(profile: &DynamicObject) -> bool {
-    annotation(profile, STATUS_ANNOTATION) == Some("completed") && annotation(profile, COMPLETION_ANNOTATION) == Some("complete")
-}
-
-fn spec(profile: &DynamicObject) -> ProfileSpec {
-    profile.data.get("spec").cloned().and_then(|spec| serde_json::from_value(spec).ok()).unwrap_or_default()
-}
-
-fn writes(open: &Open) -> bool {
-    open.flags.iter().flatten().any(|flag| WRITE_FLAGS.contains(&flag.as_str()))
 }
 
 fn library(path: &str) -> Option<String> {
@@ -264,7 +98,7 @@ fn library(path: &str) -> Option<String> {
     (file.ends_with(".so") || file.contains(".so.")).then(|| file.to_string())
 }
 
-fn labels(selector: Option<&Selector>) -> Option<&BTreeMap<String, String>> {
+fn labels(selector: Option<&LabelSelector>) -> Option<&BTreeMap<String, String>> {
     selector?.match_labels.as_ref().filter(|labels| !labels.is_empty())
 }
 
@@ -275,16 +109,8 @@ fn names_api(name: &str) -> bool {
     API_NAMES.iter().any(|known| name.contains(known)) || (next(API_SERVICE) && next(API_NAMESPACE))
 }
 
-fn dns_names(neighbor: &Neighbor) -> impl Iterator<Item = &String> {
-    neighbor.dns_names.iter().flatten().chain(once(&neighbor.dns))
-}
-
 fn addresses(neighbor: &Neighbor) -> impl Iterator<Item = &String> {
-    neighbor.ip_addresses.iter().flatten().chain(once(&neighbor.ip_address)).filter(|address| !address.is_empty())
-}
-
-fn number(port: &Port) -> Option<i32> {
-    port.port.or_else(|| port.name.rsplit('-').next()?.parse().ok())
+    neighbor.ranges.iter().chain(once(&neighbor.address)).filter(|address| !address.is_empty())
 }
 
 fn holds(block: &str, address: IpAddr) -> bool {
@@ -304,7 +130,7 @@ fn aligned(address: IpAddr) -> (u128, u32) {
     }
 }
 
-fn selector(selector: Option<&Selector>) -> Option<String> {
+fn selector(selector: Option<&LabelSelector>) -> Option<String> {
     let parts: Vec<String> = labels(selector)?
         .iter()
         .map(|(key, value)| if key == NAMESPACE_NAME_LABEL { value.clone() } else { format!("{key}={value}") })
@@ -313,13 +139,13 @@ fn selector(selector: Option<&Selector>) -> Option<String> {
 }
 
 fn peer_target(neighbor: &Neighbor) -> String {
-    if let Some(name) = dns_names(neighbor).map(|name| name.trim_end_matches('.')).find(|name| !name.is_empty()) {
+    if let Some(name) = neighbor.dns_names.iter().map(|name| name.trim_end_matches('.')).find(|name| !name.is_empty()) {
         return name.to_string();
     }
-    if !neighbor.service_ref_name.is_empty() {
-        return format!("service {}/{}", neighbor.service_ref_namespace, neighbor.service_ref_name);
+    if let Some(service) = neighbor.service.as_ref().filter(|service| !service.name.is_empty()) {
+        return format!("service {}/{}", service.namespace, service.name);
     }
-    match (selector(neighbor.pod_selector.as_ref()), selector(neighbor.namespace_selector.as_ref())) {
+    match (selector(neighbor.pods.as_ref()), selector(neighbor.namespaces.as_ref())) {
         (Some(pods), Some(namespaces)) => return format!("pods {pods} in {namespaces}"),
         (Some(pods), None) => return format!("pods {pods}"),
         (None, Some(namespaces)) => return format!("namespace {namespaces}"),
@@ -335,8 +161,7 @@ fn peer(neighbor: &Neighbor) -> String {
     let ports: Vec<String> = neighbor
         .ports
         .iter()
-        .flatten()
-        .map(|port| match port.port {
+        .map(|port| match port.number {
             _ if !port.name.is_empty() => port.name.clone(),
             Some(number) => format!("{}-{number}", port.protocol),
             None => port.protocol.clone(),
@@ -349,71 +174,20 @@ fn peer(neighbor: &Neighbor) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::BTreeSet;
+
     use serde_json::json;
 
-    const SERIES_SUFFIX: &str = "0123456789abcdef0123456789abcdef";
-
-    fn workload(kind: &str, name: &str) -> WorkloadRef {
-        WorkloadRef { api_version: "apps/v1".into(), kind: kind.into(), namespace: "store".into(), name: name.into(), container: None }
-    }
-
-    fn profile(name: &str, workload: &str, container: &str, created: &str, completion: &str, spec: serde_json::Value) -> DynamicObject {
-        serde_json::from_value(json!({
-            "apiVersion": "spdx.softwarecomposition.kubescape.io/v1beta1",
-            "kind": "ContainerProfile",
-            "metadata": {
-                "name": name,
-                "namespace": "store",
-                "creationTimestamp": created,
-                "labels": {KIND_LABEL: "Deployment", NAME_LABEL: workload, CONTAINER_LABEL: container},
-                "annotations": {STATUS_ANNOTATION: "completed", COMPLETION_ANNOTATION: completion}
-            },
-            "spec": spec
-        }))
-        .unwrap()
-    }
-
-    fn app_spec() -> serde_json::Value {
-        json!({
-            "architectures": ["amd64"],
-            "capabilities": ["NET_BIND_SERVICE", "CHOWN"],
-            "execs": [{"path": "/app/bin/Shop", "args": ["/app/bin/Shop", "--nobrowser"]}, {"path": "/bin/sh"}],
-            "opens": [
-                {"path": "/config/shop.db", "flags": ["O_RDWR", "O_CREAT", "O_CLOEXEC"]},
-                {"path": "/etc/ssl/certs/ca-certificates.crt", "flags": ["O_RDONLY", "O_CLOEXEC"]},
-                {"path": "/usr/lib/libssl.so.3", "flags": ["O_RDONLY", "O_CLOEXEC"]},
-                {"path": "/usr/lib/libsqlite3.so", "flags": ["O_RDONLY"]},
-                {"path": "/tmp/upload", "flags": null}
-            ],
-            "syscalls": ["read", "write"],
-            "ingress": [{
-                "identifier": "a1", "type": "internal", "dns": "", "dnsNames": null, "ipAddress": "",
-                "ports": [{"name": "TCP-8989", "protocol": "TCP", "port": 8989}],
-                "podSelector": {"matchLabels": {"app.kubernetes.io/name": "envoy"}},
-                "namespaceSelector": {"matchLabels": {NAMESPACE_NAME_LABEL: "network"}}
-            }],
-            "egress": [
-                {"identifier": "b1", "type": "external", "dns": "", "dnsNames": ["updates.example.com."], "ipAddress": "",
-                 "ports": [{"name": "", "protocol": "TCP", "port": 443}], "podSelector": null, "namespaceSelector": null},
-                {"identifier": "b2", "type": "internal", "dns": "", "dnsNames": null, "ipAddress": "", "ports": [],
-                 "serviceRefNamespace": "depot", "serviceRefName": "transfer"},
-                {"identifier": "b3", "type": "internal", "dns": "", "ipAddress": "", "entity": "host", "ports": null}
-            ]
-        })
-    }
+    use super::*;
+    use crate::modules::profilers::kubescape::tests::{app_spec, neighbor, profile};
 
     #[test]
-    fn newest_learned_profile_per_container_wins() {
-        let profiles = vec![
-            profile("replicaset-shop-aaa-app-1111", "shop", "app", "2026-11-01T10:00:00Z", "complete", json!({"capabilities": ["SYS_ADMIN"]})),
-            profile("replicaset-shop-bbb-app-2222", "shop", "app", "2026-12-01T10:00:00Z", "complete", app_spec()),
-            profile(&format!("replicaset-shop-bbb-app-2222-{SERIES_SUFFIX}"), "shop", "app", "2026-12-05T10:00:00Z", "complete", json!({"capabilities": ["SYS_PTRACE"]})),
-            profile("replicaset-shop-bbb-exporter-3333", "shop", "exporter", "2026-12-01T10:00:00Z", "partial", json!({"capabilities": null, "execs": [{"path": "/exporter"}]})),
-            profile("replicaset-shop-mcp-ccc-app-4444", "shop-mcp", "app", "2026-12-06T10:00:00Z", "complete", json!({"capabilities": ["NET_RAW"]})),
+    fn facts_join_the_profiles_of_a_workload() {
+        let profiles = [
+            Profile::from(&profile("replicaset-shop-bbb-app-2222", "shop", "app", "2026-12-01T10:00:00Z", "complete", app_spec())),
+            Profile::from(&profile("replicaset-shop-bbb-exporter-3333", "shop", "exporter", "2026-12-01T10:00:00Z", "partial", json!({"capabilities": null, "execs": [{"path": "/exporter"}]}))),
         ];
-        assert_eq!(chosen(&workload("Deployment", "shop"), None, &profiles), vec!["replicaset-shop-bbb-app-2222", "replicaset-shop-bbb-exporter-3333"]);
-        let found = facts(&[Profile::from(&profiles[1]), Profile::from(&profiles[3])]).unwrap();
+        let found = facts(&profiles).unwrap();
         assert!(!found.profile_complete);
         assert_eq!(found.capabilities, vec!["CHOWN", "NET_BIND_SERVICE"]);
         assert_eq!(found.execs, vec!["/app/bin/Shop", "/bin/sh", "/exporter"]);
@@ -421,9 +195,8 @@ mod tests {
         assert_eq!(found.loaded_packages, vec!["libsqlite3.so", "libssl.so.3"]);
         assert_eq!(found.ingress, vec!["pods app.kubernetes.io/name=envoy in network TCP-8989"]);
         assert_eq!(found.egress, vec!["host", "service depot/transfer", "updates.example.com TCP-443"]);
-        let wanted = BTreeSet::from(["app".to_string()]);
-        assert_eq!(chosen(&workload("Deployment", "shop"), Some(&wanted), &profiles), vec!["replicaset-shop-bbb-app-2222"]);
-        assert!(facts(&[Profile::from(&profiles[1])]).unwrap().profile_complete);
+        assert!(facts(&profiles[..1]).unwrap().profile_complete);
+        assert!(facts(&[]).is_none());
     }
 
     #[test]
@@ -455,7 +228,6 @@ mod tests {
 
     #[test]
     fn peers_that_are_the_api_server_are_recognised() {
-        let peer = |fields: serde_json::Value| serde_json::from_value::<Neighbor>(fields).unwrap();
         let web = json!([{"name": "TCP-443", "protocol": "TCP", "port": 443}]);
         let pods = |labels: serde_json::Value, namespace: &str| json!({"podSelector": {"matchLabels": labels}, "namespaceSelector": {"matchLabels": {NAMESPACE_NAME_LABEL: namespace}}, "ports": web});
         let api = [
@@ -486,7 +258,7 @@ mod tests {
             pods(json!({"apiserver": "true"}), "platform-kube-apiserver"),
         ];
         for fields in api {
-            assert!(api_server().reached_by(&peer(fields.clone())), "{fields}");
+            assert!(api_server().reached_by(&neighbor(fields.clone())), "{fields}");
         }
         let other = [
             json!({"ipAddress": "192.0.2.100", "ports": web}),
@@ -504,7 +276,7 @@ mod tests {
             pods(json!({"component": "apiserver", "app": "shop"}), "shop"),
         ];
         for fields in other {
-            assert!(!api_server().reached_by(&peer(fields.clone())), "{fields}");
+            assert!(!api_server().reached_by(&neighbor(fields.clone())), "{fields}");
         }
     }
 
@@ -552,33 +324,5 @@ mod tests {
         for (objects, expected) in cases {
             assert_eq!(read(objects).await.err().map(|error| error.to_string()).as_deref(), Some(expected));
         }
-    }
-
-    #[test]
-    fn series_and_foreign_profiles_are_ignored() {
-        let mut annotated = profile("replicaset-shop-bbb-app-5555", "shop", "app", "2026-12-01T10:00:00Z", "complete", app_spec());
-        annotated.metadata.annotations.get_or_insert_default().insert(SERIES_ANNOTATION.into(), "series".into());
-        let suffixed = profile(&format!("replicaset-shop-bbb-app-{SERIES_SUFFIX}"), "shop", "app", "2026-12-01T10:00:00Z", "complete", app_spec());
-        let profiles = vec![annotated, suffixed];
-        assert!(chosen(&workload("Deployment", "shop"), None, &profiles).is_empty());
-        let other = vec![profile("replicaset-shop-bbb-app-2222", "shop", "app", "2026-12-01T10:00:00Z", "complete", app_spec())];
-        assert!(chosen(&workload("StatefulSet", "shop"), None, &other).is_empty());
-        assert_eq!(chosen(&workload("deployment", "shop"), None, &other).len(), 1);
-        assert!(facts(&[]).is_none());
-    }
-
-    #[test]
-    fn broken_specs_count_as_empty() {
-        let odd = profile("replicaset-shop-bbb-app-2222", "shop", "app", "2026-12-01T10:00:00Z", "complete", json!({"capabilities": "all"}));
-        let found = facts(&[Profile::from(&odd)]).unwrap();
-        assert!(found.profile_complete);
-        assert!(found.capabilities.is_empty());
-    }
-
-    #[tokio::test]
-    async fn profile_reads_stop_at_the_cap() {
-        let body = br#"{"metadata":{"name":"replicaset-shop-bbb-app-2222"}}"#;
-        assert_eq!(capped(&body[..], body.len()).await.unwrap().as_deref(), Some(&body[..]));
-        assert_eq!(capped(&body[..], body.len() - 1).await.unwrap(), None);
     }
 }

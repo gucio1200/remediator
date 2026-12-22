@@ -1,6 +1,5 @@
 mod generator;
 pub mod policies;
-mod profiles;
 
 use anyhow::{Context as _, anyhow, ensure};
 use async_trait::async_trait;
@@ -11,6 +10,7 @@ use serde_json::Value;
 use self::policies::selected;
 use super::{ActionModule, Input, Rendered};
 use crate::api::{ActionKind, Decision, FileChange, Location, RemediationOption, ValueChange, WorkloadRef};
+use crate::modules::profilers;
 use crate::tools::repo::Files;
 use crate::tools::sanitize;
 use crate::tools::workload::{self, Live, View};
@@ -37,7 +37,7 @@ impl ActionModule for NetworkPolicy {
         if files.contains_key(&policy_path(&directory)) {
             return Ok(Vec::new());
         }
-        let Some(spec) = profiles::observed(input.ctx, workload).await? else {
+        let Some((origin, traffic)) = profilers::traffic(&input.ctx.client, workload).await? else {
             return Ok(Vec::new());
         };
         let Live::Found(object) = workload::live(&input.ctx.client, workload).await? else {
@@ -49,17 +49,18 @@ impl ActionModule for NetworkPolicy {
         if selected(input.ctx, workload, &view.labels()).await? {
             return Ok(Vec::new());
         }
-        let built = build_policy(&workload.name, None, spec);
-        Ok(vec![option(workload, &directory, &built)])
+        let built = build_policy(&workload.name, None, generator::policy(&traffic));
+        Ok(vec![option(workload, &directory, origin, &built)])
     }
 
     async fn render(&self, input: &Input<'_>, _option: &RemediationOption, _decision: Option<&Decision>) -> anyhow::Result<Rendered> {
         let workload = input.target.workload.as_ref().ok_or_else(|| anyhow!("the remediation has no workload target"))?;
         let files = &input.snapshot.files;
         let directory = app_directory(input.locations, files).ok_or_else(|| anyhow!("no {KUSTOMIZATION} sits next to the files of {}", workload.name))?;
-        let spec = profiles::observed(input.ctx, workload).await?.ok_or_else(|| anyhow!("no ready or completed container profile shows the traffic of {}", workload.name))?;
+        let traffic = profilers::traffic(&input.ctx.client, workload).await?;
+        let (_, traffic) = traffic.ok_or_else(|| anyhow!("no ready or completed container profile shows the traffic of {}", workload.name))?;
         let namespace = declares_namespace(input.locations, files).then(|| workload.namespace.clone());
-        rendered(&workload.name, &directory, files, build_policy(&workload.name, namespace, spec))
+        rendered(&workload.name, &directory, files, build_policy(&workload.name, namespace, generator::policy(&traffic)))
     }
 }
 
@@ -70,13 +71,8 @@ struct Built {
     opened: usize,
 }
 
-fn option(workload: &WorkloadRef, directory: &str, built: &Built) -> RemediationOption {
-    let mut notes = vec![format!(
-        "Built from the traffic in {} with {} for ingress and {} for egress",
-        profiles::ORIGIN,
-        rules(built.ingress),
-        rules(built.egress)
-    )];
+fn option(workload: &WorkloadRef, directory: &str, origin: &str, built: &Built) -> RemediationOption {
+    let mut notes = vec![format!("Built from the traffic in {origin} with {} for ingress and {} for egress", rules(built.ingress), rules(built.egress))];
     if built.opened > 0 {
         notes.push(format!("IP ranges are left out because the repository is public, which opens the ports of {} to any address", rules(built.opened)));
     }
@@ -279,12 +275,12 @@ mod tests {
     #[test]
     fn option_needs_an_analyst_and_has_a_stable_id() {
         let built = build_policy("web", None, generated());
-        let option = option(&workload(), DIRECTORY, &built);
+        let option = option(&workload(), DIRECTORY, "the recorded profiles", &built);
         assert_eq!(option.id, "netpol:default/web");
         assert_eq!(option.action, ActionKind::NetworkPolicy);
         assert!(option.requires_analyst);
         assert!(option.changes.is_empty());
-        assert!(option.notes[0].contains("1 rule for ingress and 2 rules for egress"));
+        assert_eq!(option.notes[0], "Built from the traffic in the recorded profiles with 1 rule for ingress and 2 rules for egress");
         assert!(option.notes[1].ends_with("opens the ports of 1 rule to any address"));
         assert!(option.notes[2].contains("k8s/apps/default/web/app/networkpolicy.yaml"));
     }

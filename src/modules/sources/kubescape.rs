@@ -15,7 +15,7 @@ use super::{Observed, Source};
 use crate::api::{FailedControl, Finding, FindingSpec, FindingType, FixPath, ImageTarget, ObjectRef, RemediationPolicy, Severities, Target, WorkloadRef, slug};
 use crate::context::Context;
 use crate::modules::scanners::Scanner;
-use crate::research::runtime::capped;
+use crate::tools::body::capped;
 use crate::tools::engine::PATCHED_SUFFIX;
 use crate::tools::image::ImageRef;
 use crate::tools::scan::Report;
