@@ -583,6 +583,13 @@ mod tests {
         }
         assert!(!same_repository("https://github.com/someone/home-infra.git", &ours));
         assert!(!same_repository("home-infra", &ours));
+        let nested = RepositorySpec { owner: "group/subgroup".into(), name: "gitops".into(), ..RepositorySpec::default() };
+        for url in ["https://git.example.com/group/subgroup/gitops.git", "git@git.example.com:Group/subgroup/gitops.git", "https://example.com/git/group/subgroup/gitops"] {
+            assert!(same_repository(url, &nested), "{url}");
+        }
+        for url in ["https://git.example.com/other/subgroup/gitops.git", "https://git.example.com/subgroup/gitops.git", "https://git.example.com/mygroup/subgroup/gitops"] {
+            assert!(!same_repository(url, &nested), "{url}");
+        }
         assert_eq!(chart_repository("ghcr.io/example/helm"), "oci://ghcr.io/example/helm");
         assert_eq!(chart_repository("https://charts.example.com/"), "https://charts.example.com");
     }

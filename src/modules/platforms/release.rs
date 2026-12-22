@@ -281,18 +281,14 @@ pub fn names_branch(reference: &str, branch: &str) -> bool {
     short(reference) == short(branch)
 }
 
-fn repository_id(url: &str) -> Option<String> {
+fn repository_path(url: &str) -> String {
     let trimmed = url.trim().trim_end_matches('/');
     let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
-    let parts: Vec<&str> = trimmed.split(['/', ':']).filter(|part| !part.is_empty()).collect();
-    let [.., owner, name] = parts.as_slice() else {
-        return None;
-    };
-    Some(format!("{owner}/{name}").to_ascii_lowercase())
+    trimmed.split(['/', ':']).filter(|part| !part.is_empty()).fold(String::new(), |path, part| path + "/" + part).to_ascii_lowercase()
 }
 
 pub fn same_repository(url: &str, repository: &RepositorySpec) -> bool {
-    url.contains('/') && repository_id(url) == Some(format!("{}/{}", repository.owner, repository.name).to_ascii_lowercase())
+    url.contains('/') && repository_path(url).ends_with(&format!("/{}/{}", repository.owner, repository.name).to_ascii_lowercase())
 }
 
 pub fn extend_unique(locations: &mut Vec<Location>, found: Vec<Location>) {
