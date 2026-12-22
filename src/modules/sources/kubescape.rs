@@ -22,7 +22,7 @@ use crate::tools::scan::Report;
 use crate::tools::work;
 use crate::tools::workload::{self, BUILTIN, Builtin};
 
-const SOURCE: &str = "kubescape";
+pub const SOURCE: &str = "kubescape";
 const GROUP: &str = "spdx.softwarecomposition.kubescape.io";
 const VERSION: &str = "v1beta1";
 const FULL_SPEC: &str = "fullSpec";

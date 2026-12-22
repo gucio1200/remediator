@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod analysts;
+pub mod exceptions;
 pub mod forges;
 pub mod notifiers;
 pub mod patchers;
