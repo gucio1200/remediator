@@ -191,7 +191,7 @@ pub fn revision_sha(revision: &str) -> Option<String> {
     (candidate.len() >= 7 && candidate.len() <= 64 && candidate.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| candidate.to_ascii_lowercase())
 }
 
-pub fn same_sha(left: &str, right: &str) -> bool {
+fn same_sha(left: &str, right: &str) -> bool {
     let (left, right) = (left.trim().to_ascii_lowercase(), right.trim().to_ascii_lowercase());
     left.len() >= 7 && right.len() >= 7 && (left.starts_with(&right) || right.starts_with(&left))
 }
@@ -296,7 +296,7 @@ pub mod tests {
             ),
             (&format!("{directory}/cronjob.yaml"), "apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: report\nspec:\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers:\n            - name: job\n              image: ghcr.io/example/report:1\n"),
         ]);
-        let owner = Key::new("gitops", "web").reference("example.com/v1", "Application");
+        let owner = Key::new("gitops", "web").reference("example.com/v1", "Release");
         let deployment = format!("{directory}/deployment.yaml");
         let running = json!({"apiVersion": "apps/v1", "kind": "Deployment", "spec": {"template": {"spec": {"containers": [{"name": "app"}]}}}});
         let scheduled = json!({"apiVersion": "batch/v1", "kind": "CronJob", "spec": {"jobTemplate": {"spec": {"template": {"spec": {"containers": [{"name": "job"}]}}}}}});
@@ -324,7 +324,7 @@ pub mod tests {
             ("k8s/shop/worker.yaml", "apiVersion: example.com/v1\nkind: Worker\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: example/app:1\n"),
             ("k8s/shop/database.yaml", "apiVersion: example.com/v1\nkind: Database\nmetadata:\n  name: data\nspec:\n  containers:\n    - name: app\n      image: example/app:1\n"),
         ]);
-        let owner = Key::new("gitops", "shop").reference("example.com/v1", "Application");
+        let owner = Key::new("gitops", "shop").reference("example.com/v1", "Release");
         let pod = json!({"containers": [{"name": "app", "image": "example/app:1"}]});
         let worker = json!({"apiVersion": "example.com/v1", "kind": "Worker", "spec": {"template": {"spec": pod}}});
         let database = json!({"apiVersion": "example.com/v1", "kind": "Database", "spec": pod});
