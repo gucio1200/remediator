@@ -1,10 +1,12 @@
 mod argocd;
 pub mod flux;
 pub mod release;
+mod shared;
 
 use async_trait::async_trait;
+use serde_json::Value;
 
-pub use release::{Deployed, Patching, Place, Release};
+pub use release::{Deployed, Patching, Place, Release, RenderInputs};
 
 use super::Snapshot;
 use crate::api::{Location, ObjectRef, Platform as PlatformKind, RemediationPolicy, RepositorySpec, Target, WorkloadRef};
@@ -20,14 +22,28 @@ pub enum Rollout {
 
 #[async_trait]
 pub trait Platform: Send + Sync {
+    fn kind(&self) -> PlatformKind;
     fn name(&self) -> &'static str;
     async fn detect(&self, ctx: &Context) -> bool;
     fn owner(&self, namespace: &str, name: &str) -> ObjectRef;
+    fn owns(&self, object: &Value) -> bool;
     fn values_key<'k>(&self, key: &'k str) -> Option<&'k str>;
     async fn releases(&self, client: &kube::Client) -> anyhow::Result<Vec<(ObjectRef, Vec<WorkloadRef>)>>;
     async fn release(&self, client: Option<&kube::Client>, repository: &RepositorySpec, files: &Files, owner: &ObjectRef) -> anyhow::Result<Option<Deployed>>;
     async fn locate(&self, ctx: &Context, repository: &RepositorySpec, snapshot: &Snapshot, target: &Target, workloads: &[WorkloadRef]) -> anyhow::Result<Vec<Location>>;
     async fn rollout(&self, ctx: &Context, merged_sha: &str, workloads: &[WorkloadRef]) -> anyhow::Result<Rollout>;
+    fn version_place(&self, _files: &Files, _location: &Location) -> Option<Place> {
+        None
+    }
+    fn render_inputs(&self, _files: &Files, _location: &Location) -> Option<RenderInputs> {
+        None
+    }
+    fn override_place(&self, _files: &Files, _location: &Location) -> Option<Place> {
+        None
+    }
+    fn still_applying(&self, _message: &str) -> bool {
+        false
+    }
     async fn health(&self, _ctx: &Context, _workloads: &[WorkloadRef]) -> anyhow::Result<Vec<String>> {
         Ok(Vec::new())
     }
@@ -62,12 +78,16 @@ pub fn all() -> Vec<Box<dyn Platform>> {
 }
 
 pub fn configured(policy: &RemediationPolicy) -> Vec<Box<dyn Platform>> {
-    let wanted = match policy.spec.platform {
-        PlatformKind::Flux => Some("flux"),
-        PlatformKind::ArgoCD => Some("argocd"),
-        PlatformKind::Auto => None,
-    };
-    all().into_iter().filter(|platform| wanted.is_none_or(|name| platform.name() == name)).collect()
+    let wanted = policy.spec.platform;
+    all().into_iter().filter(|platform| wanted == PlatformKind::Auto || platform.kind() == wanted).collect()
+}
+
+pub fn of(location: &Location) -> Option<Box<dyn Platform>> {
+    all().into_iter().find(|platform| platform.name() == location.platform)
+}
+
+fn owned_elsewhere(platform: &str, object: &Value) -> bool {
+    all().iter().any(|other| other.name() != platform && other.owns(object))
 }
 
 pub async fn select(ctx: &Context, policy: &RemediationPolicy) -> Vec<Box<dyn Platform>> {
@@ -102,11 +122,16 @@ pub fn values_key(key: &str) -> &str {
     all().iter().find_map(|platform| platform.values_key(key)).unwrap_or(key)
 }
 
+pub fn still_applying(message: &str) -> bool {
+    all().iter().any(|platform| platform.still_applying(message))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::api::{ChartRef, LocationForm};
 
     #[test]
     fn a_policy_names_its_platforms() {
@@ -114,6 +139,44 @@ mod tests {
             let mut policy = RemediationPolicy::new("default", Default::default());
             policy.spec.platform = platform;
             assert_eq!(configured(&policy).iter().map(|platform| platform.name()).collect::<Vec<_>>(), expected, "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn a_location_is_read_by_the_platform_that_found_it() {
+        let files = Files::from([("web.yaml".to_string(), "kind: HelmRelease\nmetadata:\n  name: web\nspec:\n  chart:\n    spec:\n      chart: generic\n      version: 1.0.0\n".to_string())]);
+        let found_by = |platform: &str| Location {
+            platform: platform.into(),
+            form: LocationForm::ChartDefault,
+            path: "web.yaml".into(),
+            owner: Some(ObjectRef { kind: "HelmRelease".into(), name: "web".into(), ..ObjectRef::default() }),
+            values_path: Some("image".into()),
+            chart: Some(ChartRef { name: "generic".into(), version: "1.0.0".into(), source_path: Some("web.yaml".into()), ..ChartRef::default() }),
+        };
+        for (platform, expected) in [("flux", Some([true; 3])), ("argocd", Some([false; 3])), ("repository", None)] {
+            let location = found_by(platform);
+            let answers = of(&location).map(|platform| [platform.version_place(&files, &location).is_some(), platform.render_inputs(&files, &location).is_some(), platform.override_place(&files, &location).is_some()]);
+            assert_eq!(answers, expected, "{platform}");
+        }
+    }
+
+    #[test]
+    fn objects_belong_to_the_platforms_that_marked_them() {
+        let tracked = json!({"argocd.argoproj.io/tracking-id": "web:apps/Deployment:shop/web"});
+        let cases = [
+            (json!({"labels": {"helm.toolkit.fluxcd.io/name": "web"}}), vec!["flux"]),
+            (json!({"labels": {"kustomize.toolkit.fluxcd.io/name": "web"}}), vec!["flux"]),
+            (json!({"annotations": tracked}), vec!["argocd"]),
+            (json!({"labels": {"helm.toolkit.fluxcd.io/name": "web"}, "annotations": tracked}), vec!["flux", "argocd"]),
+            (json!({"labels": {"app.kubernetes.io/instance": "web"}}), Vec::new()),
+        ];
+        for (metadata, expected) in cases {
+            let object = json!({"metadata": metadata});
+            let owners: Vec<&str> = all().iter().filter(|platform| platform.owns(&object)).map(|platform| platform.name()).collect();
+            assert_eq!(owners, expected, "{object}");
+            for platform in ["flux", "argocd"] {
+                assert_eq!(owned_elsewhere(platform, &object), expected.iter().any(|owner| *owner != platform), "{platform} {object}");
+            }
         }
     }
 

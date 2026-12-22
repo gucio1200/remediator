@@ -31,7 +31,11 @@ impl Place {
     }
 
     pub fn key<S: AsRef<str>>(&self, path: &[S]) -> String {
-        [self.root.clone(), dotted(path)].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(".")
+        self.under(&dotted(path))
+    }
+
+    pub fn under(&self, path: &str) -> String {
+        [self.root.as_str(), path].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(".")
     }
 
     pub fn selector(&self, files: &Files) -> Option<String> {
@@ -138,6 +142,13 @@ impl Release {
     fn defaulted(&self, paths: Vec<ValuesPath>) -> Vec<Location> {
         paths.into_iter().map(|path| self.location(LocationForm::ChartDefault, &self.overrides, Some(path.key))).collect()
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderInputs {
+    pub name: String,
+    pub namespace: String,
+    pub values: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

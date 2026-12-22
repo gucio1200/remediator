@@ -11,6 +11,7 @@ use tracing::{debug, warn};
 use super::image_bump::{disabled, running_images};
 use super::{ActionModule, Input, Rendered};
 use crate::api::{ActionKind, ChartRef, Decision, Location, RemediationOption, ValueChange};
+use crate::modules::platforms::{self, Place, RenderInputs};
 use crate::tools::engine;
 use crate::tools::image::ImageRef;
 use crate::tools::plan;
@@ -74,24 +75,10 @@ impl ActionModule for ChartBump {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct VersionSource {
-    file: String,
-    document: String,
-    key: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Release {
-    pub(super) name: String,
-    pub(super) namespace: String,
-    pub(super) values: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 struct ChartSite {
     chart: ChartRef,
-    source: VersionSource,
-    release: Release,
+    source: Place,
+    release: RenderInputs,
 }
 
 #[derive(Clone, Debug)]
@@ -126,70 +113,14 @@ fn scalar(value: &Value) -> Option<String> {
     }
 }
 
-fn documents(files: &Files, path: &str) -> Vec<Value> {
-    files.get(path).and_then(|text| serde_saphyr::from_multiple(text).ok()).unwrap_or_default()
-}
-
 fn chart_site(locations: &[Location], files: &Files) -> Option<ChartSite> {
     locations.iter().find_map(|location| {
+        let platform = platforms::of(location)?;
         let chart = location.chart.clone()?;
-        let source = version_source(files, &chart)?;
-        let release = release_of(files, location)?;
+        let source = platform.version_place(files, location)?;
+        let release = platform.render_inputs(files, location)?;
         Some(ChartSite { chart, source, release })
     })
-}
-
-fn version_source(files: &Files, chart: &ChartRef) -> Option<VersionSource> {
-    let file = chart.source_path.as_ref()?;
-    let wanted = Some(chart.version.as_str());
-    documents(files, file).iter().find_map(|document| {
-        let name = scalar(&document["metadata"]["name"])?;
-        let spec = &document["spec"];
-        let (kind, key) = match scalar(&document["kind"])?.as_str() {
-            "OCIRepository"
-                if scalar(&spec["ref"]["tag"]).as_deref() == wanted
-                    && scalar(&spec["url"]).is_some_and(|url| url.trim_end_matches('/').ends_with(&format!("/{}", chart.name))) =>
-            {
-                ("OCIRepository", "spec.ref.tag")
-            }
-            "HelmRelease"
-                if scalar(&spec["chart"]["spec"]["version"]).as_deref() == wanted
-                    && scalar(&spec["chart"]["spec"]["chart"]).as_deref() == Some(chart.name.as_str()) =>
-            {
-                ("HelmRelease", "spec.chart.spec.version")
-            }
-            _ => return None,
-        };
-        Some(VersionSource { file: file.clone(), document: format!("{kind}/{name}"), key })
-    })
-}
-
-pub(super) fn release_of(files: &Files, location: &Location) -> Option<Release> {
-    let owner = location.owner.as_ref();
-    if owner.is_some_and(|owner| owner.kind != "HelmRelease") {
-        return None;
-    }
-    let documents = documents(files, &location.path);
-    let document = documents.iter().find(|document| {
-        scalar(&document["kind"]).as_deref() == Some("HelmRelease")
-            && owner.is_none_or(|owner| scalar(&document["metadata"]["name"]).as_deref() == Some(owner.name.as_str()))
-    })?;
-    let spec = &document["spec"];
-    let resource = scalar(&document["metadata"]["name"])?;
-    let name = match (scalar(&spec["releaseName"]), scalar(&spec["targetNamespace"])) {
-        (Some(release), _) => release,
-        (None, Some(target)) => format!("{target}-{resource}"),
-        (None, None) => resource,
-    };
-    let namespace = scalar(&spec["targetNamespace"])
-        .or_else(|| scalar(&document["metadata"]["namespace"]))
-        .or_else(|| owner.and_then(|owner| owner.namespace.clone()))
-        .unwrap_or_else(|| "default".into());
-    let values = match &spec["values"] {
-        Value::Null => "{}\n".to_string(),
-        values => serde_saphyr::to_string(values).ok()?,
-    };
-    Some(Release { name, namespace, values })
 }
 
 fn oci_path(repository: &str, name: &str) -> String {
@@ -293,8 +224,8 @@ fn chart_options(site: &ChartSite, current: &ImageRef, mut candidates: Vec<Chart
             chart_version: Some(candidate.version.clone()),
             changes: vec![ValueChange {
                 file: site.source.file.clone(),
-                document: Some(site.source.document.clone()),
-                key: site.source.key.to_string(),
+                document: site.source.object.clone(),
+                key: site.source.root.clone(),
                 value: candidate.version.clone(),
                 reason: String::new(),
             }],
@@ -369,7 +300,7 @@ echo '{"matches":[]}'"#;
         let site = chart_site(&[location("k8s/apps/depot/catalog/app/helmrelease.yaml", "catalog", common_chart())], &repo()).unwrap();
         assert_eq!(
             site.source,
-            VersionSource { file: "k8s/apps/depot/catalog/app/ocirepository.yaml".into(), document: "OCIRepository/catalog".into(), key: "spec.ref.tag" }
+            Place { file: "k8s/apps/depot/catalog/app/ocirepository.yaml".into(), object: Some("OCIRepository/catalog".into()), root: "spec.ref.tag".into() }
         );
         assert_eq!(site.release.name, "catalog");
         assert_eq!(site.release.namespace, "depot");
@@ -385,8 +316,8 @@ echo '{"matches":[]}'"#;
             source_path: Some("k8s/apps/database/broker/operator/helmrelease.yaml".into()),
         };
         let site = chart_site(&[location("k8s/apps/database/broker/operator/helmrelease.yaml", "broker-operator", chart)], &repo()).unwrap();
-        assert_eq!(site.source.document, "HelmRelease/broker-operator");
-        assert_eq!(site.source.key, "spec.chart.spec.version");
+        assert_eq!(site.source.object.as_deref(), Some("HelmRelease/broker-operator"));
+        assert_eq!(site.source.root, "spec.chart.spec.version");
         assert_eq!(site.release.name, "database-broker-operator");
         assert_eq!(site.release.namespace, "database");
         assert_eq!(site.release.values, "{}\n");

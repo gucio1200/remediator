@@ -2,8 +2,8 @@ use serde_json::Value;
 
 use super::{APPLICATION, sources, values::elsewhere};
 use crate::api::RepositorySpec;
-use crate::modules::platforms::flux::Key;
 use crate::modules::platforms::release::{alike, documents_with_octals, is_object, normalize, same_repository, text};
+use crate::modules::platforms::shared::Key;
 use crate::tools::repo::Files;
 
 const APPLICATION_SET: &str = "ApplicationSet";

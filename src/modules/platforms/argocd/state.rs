@@ -3,10 +3,9 @@ use serde_json::Value;
 use super::manifest::{Manifest, same_sources};
 use super::{APPLICATION, sources};
 use crate::modules::platforms::Rollout;
-use crate::modules::platforms::flux::{Wanted, revision_sha};
 use crate::modules::platforms::release::{clip, text};
+use crate::modules::platforms::shared::{MESSAGE_LIMIT, Wanted, revision_sha};
 
-const MESSAGE_LIMIT: usize = 300;
 const SYNCED: &str = "Synced";
 const DEGRADED: &str = "Degraded";
 const ENDED: [&str; 2] = ["Failed", "Error"];
