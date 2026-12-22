@@ -44,7 +44,7 @@ Needs the Kubescape operator (vulnerability and configuration scans; container p
      --from-file=private-key=<app>.private-key.pem
    ```
 
-   A token with the same permissions works too, stored under the key `token`. The same credentials read upstream release notes. Without `credentialsSecret` the operator reads a public repository anonymously, which works only in dry run.
+   A token with the same permissions works too, stored under the key `token`. The same credentials read the release notes of upstream projects on that code host; those elsewhere are read anonymously. Without `credentialsSecret` the operator reads a public repository anonymously, which works only in dry run.
 
 3. Apply a policy. Download the minimal example, set `repository.owner` and `repository.name` to your GitOps repository and apply it. It starts in dry run: the operator researches and gates every fix and stores the diff, but opens no pull request until you set `dryRun: false`.
 
@@ -98,28 +98,51 @@ Metrics and `/healthz` have no authentication and listen on every pod address; `
 
 ## Modules
 
-Every capability sits behind a trait in `src/modules/<kind>/mod.rs`.
+Every outside tool sits behind a trait in `src/modules/<directory>/mod.rs`. The rest of the operator asks the trait and never names a tool, and `tests/boundary.rs` fails when it does.
 
-| Kind | Modules | Trait | Registered in |
-|------|---------|-------|---------------|
-| Sources | Kubescape, values audit | `Source` | `sources/mod.rs` `all()` |
-| Platforms | Flux, Argo CD | `Platform` | `platforms/mod.rs` `all()`; `select()` picks by `platform` |
-| Actions | image bump, image patch, values override, chart bump, hardening, network policy, exception, wait | `ActionModule` | `actions/mod.rs` `all()` |
-| Network policy APIs | NetworkPolicy, CiliumNetworkPolicy | `PolicyApi` | `actions/network_policy/policies/mod.rs` `all()` |
-| Analysts | OpenAI-compatible, kagent A2A | `Analyst` | `analysts/mod.rs` `build()` |
-| Forges | GitHub | `Forge` | `forges/mod.rs` `build()` |
-| Patchers | Copa Job | `Patcher` | `patchers/mod.rs` `select()` |
-| Notifiers | Discord | `Notifier` | `notifiers/mod.rs` `notify()` |
+| Directory | It answers | Tools today | Trait | Registered in | Chosen by |
+|-----------|------------|-------------|-------|---------------|-----------|
+| `sources` | What is wrong, and where? | Kubescape, values audit | `Source` | `all()` | `sources.*.enabled` |
+| `scanners` | Which vulnerabilities does an image have? | Grype | `Scanner` | `build()` | `scanner.type` |
+| `profilers` | What does a running container use? | Kubescape | `Profiler` | `all()` | the first that knows the workload |
+| `platforms` | Which files deploy a workload, and did a merge arrive? | Flux, Argo CD | `Platform` | `all()` | `platform` |
+| `forges` | How is the repository read, and how does a pull request open? | GitHub | `Forge` | `build()`, `reading()`, `protected()` | `repository.provider` |
+| `release_notes` | What is new in a version? | GitHub | `ReleaseNotes` | `all()` | the host in the source label of the image |
+| `analysts` | Which option fits best? | OpenAI-compatible, kagent A2A | `Analyst` | `build()` | `analysts[].type` |
+| `patchers` | How does an image get OS updates without a new version? | Copa Job | `Patcher` | `select()` | `patching.type` |
+| `exceptions` | Where is an accepted risk kept? | Kubescape | `ExceptionStore` | `all()` | the source of the finding |
+| `notifiers` | Who hears about it? | Discord | `Notifier` | `build()` | `notifications[].type` |
+| `actions` | Which change fixes it? | image bump, image patch, values override, chart bump, hardening, network policy, exception, wait | `ActionModule` | `all()` | `actions.*` |
+| `actions/network_policy/policies` | Which policies already select a pod? | NetworkPolicy, CiliumNetworkPolicy | `PolicyApi` | `all()` | what the cluster serves |
+
+Helm, Kustomize and OCI registries are no modules: charts, overlays and images are the formats every one of these tools works with.
+
+### Adding a tool
+
+1. Write one file or directory named after the tool next to the existing ones and implement the trait there. Its addresses, formats, object kinds, error texts and environment variables stay inside. Methods with a default can wait: a scanner starts with `name()` and `scan()`.
+2. Register it in the `mod.rs` of its directory. Where the policy chooses, add its name to the enum in `src/api/policy.rs`, after which the compiler asks for the missing `match` arms, and regenerate the CRDs: `cargo run -- crds > chart/crds/remediation.yaml`. CI fails when that file drifts from the code.
+3. Give it what it needs to run: its program in the `Dockerfile` with a `# renovate:` line, its cache below `/cache` in `chart/templates/deployment.yaml`, read rules for its objects in `chart/templates/clusterrole.yaml`, and the shape of its tokens in `src/tools/process.rs` and `src/tools/sanitize.rs`, so that none reaches a log or a pull request.
+4. Test it on recorded answers of the tool. A scanner also runs `keeps_the_contract()`, which checks severities, fixes, missing images, limits and redaction the same way for every scanner.
+5. Add its other names, such as its object kinds, to `tests/boundary.rs`.
+
+A new optional field in `sources` stays out of the JSON while it is unset (`skip_serializing_if`); otherwise the upgrade plans every target again.
+
+Two examples:
+
+- **Trivy** as a scanner: `scanners/trivy.rs` runs `trivy image --format json` and turns the answer into the neutral report. Outside that file it takes the name `Trivy` in `ScannerType`, one arm in `build()`, the program in the `Dockerfile` and a cache directory.
+- **GitLab** as a code host: `forges/gitlab.rs` opens merge requests for `propose()` and lends its release notes. Outside that file it takes the name in `RepositoryProvider`, one arm in each of the three functions, and an optional field for the server address in `repository`; `owner` already takes a nested group.
+
+### How the modules work
 
 A platform finds the files behind a workload (`locate()`) and reads a Helm release into one neutral form (`release()`): the chart, the values sources in the order they win, each with its file and the key its values sit under, the workloads of the release, and the place for a post-renderer patch or the reason there is none. Image locations, the values audit, the checks of a change and the command line work on that form, so they treat every chart and every platform alike: the values path of an image comes from the values and a render of the chart, never from the naming rules of one chart. A platform that cannot read all values of a release says why, and the release gets no hardening.
 
-The network policy action builds the policy from the workload's Kubescape container profiles with a Rust port of the Kubescape storage generator, so it also works when the storage serves no `GeneratedNetworkPolicy` (`storage.disableVirtualCRDs`). It reads each profile by name in the workload's namespace and proposes nothing when a profile is larger than 5 MiB or the profiles record more than 1,000 neighbors, 10,000 ports or 10,000 addresses. It also proposes nothing when a policy of one of the network policy APIs already selects the pods; an API the cluster does not serve selects none. The port and its fixtures are under the Apache License 2.0; see `src/modules/actions/network_policy/NOTICE`.
+The network policy action builds the policy from the traffic a profiler recorded, with a Rust port of the Kubescape storage generator. The Kubescape profiler reads the container profiles of the workload, so this also works when the storage serves no `GeneratedNetworkPolicy` (`storage.disableVirtualCRDs`). It reads each profile by name in the workload's namespace, and nothing is proposed when a profile is larger than 5 MiB or the profiles record more than 1,000 neighbors, 10,000 ports or 10,000 addresses. It also proposes nothing when a policy of one of the network policy APIs already selects the pods; an API the cluster does not serve selects none. The port and its fixtures are under the Apache License 2.0; see `src/modules/actions/network_policy/NOTICE`.
 
 Research takes its runtime evidence from the same profiles: it lists them by the workload label, which returns metadata only, and reads the newest profile of each container by name, at most 5 MiB. When a profile is larger or cannot be read, the research records no runtime facts and says why in its message.
 
 Workloads are read by their structure, not by their kind: the pod template is `spec.jobTemplate.spec.template`, else `spec.template`, else the object itself when it is a `v1` Pod, and it must list containers. A change to the pod template of a custom resource is therefore tried and verified like one to a Deployment, and a custom resource with a `spec.containers` list of its own is no workload. A rollout is followed by the observed generation and the counts of updated, ready and available pods in the status; a custom resource whose status names no generation, or that has neither an update strategy nor a count of updated pods, is not verified. The chart lets the operator read the workload kinds of Kubernetes; for a custom kind bind a ClusterRole with `get` on it to the operator's service account. When a workload cannot be read or followed, the research message or the verification check says why.
 
-The baseline of an image target is a Grype scan of the running digest. When the registry no longer serves that digest, as after upstream rebuilt the tag and deleted the old build, Grype reports `MANIFEST_UNKNOWN` or a 404 for the manifest; the baseline then comes from the Kubescape vulnerability manifest of that digest, read through the summary its finding names, at most 32 MiB, and the message says so. Other scan errors are retried. Newer tags and the rebuilt tag are still scanned as candidates, and a rebuild is pinned as `tag@digest`.
+The baseline of an image target is a scan of the running digest. When the registry no longer serves that digest, as after upstream rebuilt the tag and deleted the old build, the scanner says it is gone (Grype by `MANIFEST_UNKNOWN` or a 404 for the manifest); the baseline then comes from the scan its source stored, and the message says so. For Kubescape that is the vulnerability manifest of the digest, read through the summary its finding names, at most 32 MiB. A stored scan counts only in the format of the selected scanner, so a baseline is never compared with the reports of another one. Other scan errors are retried. Newer tags and the rebuilt tag are still scanned as candidates, and a rebuild is pinned as `tag@digest`.
 
 The values audit source reads every Flux HelmRelease and every Argo CD Application of this cluster that renders a chart, with the workloads they list in their status, and reports one finding per workload whose pod or containers miss a setting of the Pod Security restricted profile or common hardening: `seccompProfile.type: RuntimeDefault`, `runAsNonRoot`, a non-zero `runAsUser` and `runAsGroup`, `allowPrivilegeEscalation: false`, not privileged, `capabilities.drop: [ALL]`, `readOnlyRootFilesystem`, no service account token, no host namespaces, host paths or host ports, and resource requests with a memory limit. The finding targets the release, so all workloads of a release share one Remediation, and the hardening action, which then leaves Helm-released workloads to it, researches them together:
 
@@ -133,12 +156,6 @@ The values audit source reads every Flux HelmRelease and every Argo CD Applicati
 - User and group ids come from evidence, never from the analyst: the rendered `runAsUser` (a container's own wins over the pod's) or, when the chart sets none, the numeric `USER` of the image config from the registry. `runAsGroup` is only ever that same id. An image `USER` of a numeric uid gives `runAsUser` and `runAsGroup` together; an image `USER` that already names a non-zero group, or a rendered `runAsGroup`, gives no id; a `USER` that is a name, root or missing, or an image config that cannot be read, gives no id either, and a note says why. Each security context key carries `runAsId`, the one id that fits every container it reaches, and a key whose containers disagree or have no id carries none.
 - It corrects run-as ids it set itself. It reads the pull requests merged from the Remediation's own branch (`branchPrefix` plus the Remediation name; revert branches and forks do not count) and the diff of the release's values files in the commit the operator pushed, so it also knows pull requests merged before this check existed. That is the first commit of the pull request, written by the account that opened it; commits pushed to the branch later, and a pull request whose first commit is someone else's, set no keys of the operator. A `runAsUser`, `runAsGroup` or `fsGroup` key that such a pull request set and that still holds that value is checked against the evidence of a render without those keys; when the evidence gives a different id, the option sets it, and the pull request labels it as a correction of PR #N. Keys the owner set or changed later stay, and a key whose containers have no id or disagree stays with a note. When the merged pull requests cannot be read, nothing is corrected and a note says why.
 
-To add a module:
-
-1. Implement the kind's trait in a new file next to the existing modules, with unit tests.
-2. Register it in that kind's `mod.rs`: add it to `all()`, or to the `match` in `build()`, `select()` or `notify()`.
-3. If the policy selects it by `type`, `provider` or `platform`, add the variant in `src/api/policy.rs` and regenerate the CRDs: `cargo run -- crds > chart/crds/remediation.yaml`. CI fails when that file drifts from the code.
-
 ## Policy reference
 
 One `RemediationPolicy` per operator, named by the `POLICY` setting (chart value `policyName`, default `default`), in the operator's namespace.
@@ -146,13 +163,14 @@ One `RemediationPolicy` per operator, named by the `POLICY` setting (chart value
 | Field | Default | Meaning |
 |-------|---------|---------|
 | `dryRun` | `true` | Gate and store diffs, open no pull requests. |
-| `repository.provider` | `github` | Forge module. |
+| `repository.provider` | `github` | Code host of the repository; `github` is the only one so far. |
 | `repository.owner`, `repository.name` | required | The GitOps repository. |
 | `repository.baseBranch` | `main` | Branch the pull requests target. |
 | `repository.pathPrefix` | `""` | Only files under this path are read and changed. |
 | `repository.branchPrefix` | `remediation/` | Prefix of the pull request branches. |
 | `repository.credentialsSecret` | `""` | Secret with `token`, or `app-id`, `installation-id` and `private-key` of a GitHub App. Empty reads a public repository anonymously, which works only with `dryRun: true`. |
 | `platform` | `Auto` | `Auto`, `Flux` or `ArgoCD`; `Auto` uses every platform it detects. |
+| `scanner.type` | `Grype` | Image scanner; `Grype` is the only one so far. Another one plans every target again, because the reports of two scanners cannot be compared. |
 | `sources.kubescape.enabled` | `true` | Read Kubescape results. |
 | `sources.kubescape.vulnerabilities` | `true` | Image vulnerability findings. |
 | `sources.kubescape.posture` | `true` | Failed posture controls. |
@@ -181,7 +199,7 @@ One `RemediationPolicy` per operator, named by the `POLICY` setting (chart value
 | `routing.deepAnalyst` | `defaultAnalyst` | Analyst for options that need judgment, such as major updates or pod changes. |
 | `limits.maxOpenPullRequests` | `5` | Open pull requests at once. |
 | `limits.evaluationIntervalHours` | `24` | Re-evaluation of settled targets. |
-| `limits.scanTimeoutSeconds` | `900` | One Grype scan. |
+| `limits.scanTimeoutSeconds` | `900` | One image scan. |
 | `limits.verificationMinutes` | `30` | Longest wait after a merge for the change to be applied, and from that moment again for its pods to become ready. |
 | `limits.verificationSoakMinutes` | `10` | How long the live pods with the change are watched before a verdict. The verification also fails when they still crash that long after the change was applied. |
 | `limits.exceptionMaxDays` | `30` | Longest exception expiry. |
@@ -233,7 +251,7 @@ Each Patch generation gets one Job in the patch namespace (chart value `patchJob
 3. With `packageRepository`, `crane mutate` sets the source label and retags the result.
 4. With `signing`, `cosign sign --key` signs the final digest, offline unless `transparencyLog` is set.
 
-The container writes the digest, or the error with the tool output, to its termination message, and the operator records it in the Patch status before it scans the base and the patched image with Grype. A missing vulnerability database keeps the Patch in `Scanning`, however long it takes; other scan errors are retried until `limits.patchTimeoutMinutes` passes. A failed Job reports the tool error, or the BuildKit log when BuildKit never started; BuildKit restarting three times or an image that cannot be pulled for ten minutes stops the Job early.
+The container writes the digest, or the error with the tool output, to its termination message, and the operator records it in the Patch status before it scans the base and the patched image. A missing vulnerability database keeps the Patch in `Scanning`, however long it takes; other scan errors are retried until `limits.patchTimeoutMinutes` passes. A failed Job reports the tool error, or the BuildKit log when BuildKit never started; BuildKit restarting three times or an image that cannot be pulled for ten minutes stops the Job early.
 
 The operator hands every value to the Job as a separate argument, never through a shell. A Patch fails before any Job exists when its base is not `host[:port]/path@sha256:<digest>`, its target is not `host[:port]/path:tag`, the platform is not `os/arch[/variant]` or `packageRepository` is not an https URL; the patch container checks them again. Both checks use the image reference grammar of the whole operator: a DNS name or a bracketed IPv6 address as the host, a port from 1 to 65535, OCI path components, at most 255 characters before the tag or digest, and the reference written in full, as the operator prints it.
 
@@ -322,7 +340,7 @@ docker run --rm -v "<gitops checkout>:/repo:ro" remediator plan --image ghcr.io/
 docker run --rm -v "<gitops checkout>:/repo:ro" remediator audit --repo /repo --release <namespace>/<release>
 ```
 
-`plan` and `audit` read the manifests below `--prefix` of the checkout, `k8s/` by default. `audit` prints what the values audit finds and proposes for each release, named like its HelmRelease or Application; `--cluster` reads the live release and the container profiles with the current kubeconfig, otherwise it assumes no runtime evidence; `--seccomp-default` does what `sources.seccompDefault` does; `--github OWNER/NAME` reads the pull requests merged from each release's remediation branch (`--branch-prefix`, default `remediation/`) to show the run-as ids they set and their corrections, with the token in `GITHUB_TOKEN` when it is set and anonymously otherwise. It also names the repository of the checkout, which an Application needs when a source of it points back to that repository. `--base-branch` (default `main`) names the branch the checkout stands for: a release whose source follows another branch, a tag or a commit is refused with that reason, and so is an Application of another cluster when `--cluster` is set.
+`plan` and `audit` read the manifests below `--prefix` of the checkout, `k8s/` by default. `audit` prints what the values audit finds and proposes for each release, named like its HelmRelease or Application; `--cluster` reads the live release and the container profiles with the current kubeconfig, otherwise it assumes no runtime evidence; `--seccomp-default` does what `sources.seccompDefault` does; `--repository OWNER/NAME` reads the pull requests merged from each release's remediation branch (`--branch-prefix`, default `remediation/`) to show the run-as ids they set and their corrections; `--provider` names the code host (default `github`), whose module reads the token from the environment (`GITHUB_TOKEN`) when it is set and works anonymously otherwise. It also names the repository of the checkout, which an Application needs when a source of it points back to that repository. `--base-branch` (default `main`) names the branch the checkout stands for: a release whose source follows another branch, a tag or a commit is refused with that reason, and so is an Application of another cluster when `--cluster` is set.
 
 `.github/workflows/ci.yaml` runs `cargo test` and the CRD drift check on pull requests. Pushes to `main` publish `ghcr.io/<owner>/remediator:<short sha>` and `:main`, signed keyless with cosign, and the chart to `oci://ghcr.io/<owner>/charts/remediator` with the image digest pinned. Each build publishes the chart as `Chart.yaml`'s major and minor plus the workflow run number, so every version is new and Renovate can follow it.
 
