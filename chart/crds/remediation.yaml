@@ -319,6 +319,16 @@ spec:
                     nullable: true
                     type: string
                 type: object
+              scanner:
+                default:
+                  type: Grype
+                properties:
+                  type:
+                    default: Grype
+                    enum:
+                    - Grype
+                    type: string
+                type: object
               sources:
                 default:
                   excludeNamespaces: []

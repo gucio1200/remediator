@@ -35,6 +35,8 @@ pub struct RemediationPolicySpec {
     #[serde(default)]
     pub sources: SourcesSpec,
     #[serde(default)]
+    pub scanner: ScannerSpec,
+    #[serde(default)]
     pub actions: ActionsSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patching: Option<PatchingSpec>,
@@ -106,9 +108,26 @@ pub struct SourcesSpec {
 
 impl SourcesSpec {
     pub fn fingerprint(&self) -> String {
-        let encoded = serde_json::to_vec(self).unwrap_or_default();
-        hex::encode(&Sha256::digest(encoded)[..8])
+        fingerprint(self)
     }
+}
+
+fn fingerprint(settings: &impl Serialize) -> String {
+    let encoded = serde_json::to_vec(settings).unwrap_or_default();
+    hex::encode(&Sha256::digest(encoded)[..8])
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+pub enum ScannerType {
+    #[default]
+    Grype,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannerSpec {
+    #[serde(rename = "type", default)]
+    pub kind: ScannerType,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -470,6 +489,10 @@ pub struct RemediationPolicyStatus {
 }
 
 impl RemediationPolicySpec {
+    pub fn fingerprint(&self) -> String {
+        if self.scanner.kind == ScannerType::Grype { self.sources.fingerprint() } else { fingerprint(&(&self.sources, &self.scanner)) }
+    }
+
     pub fn mode(&self, action: super::common::ActionKind) -> Mode {
         use super::common::ActionKind::*;
         let mode = match action {
@@ -548,5 +571,16 @@ mod tests {
         assert_eq!(parsed, TrialSettings::default());
         let spec: RemediationPolicySpec = serde_json::from_value(serde_json::json!({"repository": {"owner": "example", "name": "gitops"}, "trial": {"enabled": false, "maxConcurrent": 2}})).unwrap();
         assert_eq!((spec.trial.enabled, spec.trial.max_concurrent, spec.trial.timeout_seconds), (false, 2, 300));
+    }
+
+    #[test]
+    fn the_choice_of_a_scanner_kept_every_fingerprint() {
+        let mut spec: RemediationPolicySpec = serde_json::from_value(serde_json::json!({"repository": {"owner": "example", "name": "gitops"}})).unwrap();
+        assert_eq!(spec.scanner, ScannerSpec { kind: ScannerType::Grype });
+        assert_eq!(spec.fingerprint(), "e6a1a53c627a7a52");
+        spec.scanner = serde_json::from_value(serde_json::json!({"type": "Grype"})).unwrap();
+        assert_eq!(spec.fingerprint(), "e6a1a53c627a7a52");
+        spec.sources = serde_json::from_value(serde_json::json!({"kubescape": {"posture": false}, "excludeNamespaces": ["shop"], "seccompDefault": true})).unwrap();
+        assert_eq!(spec.fingerprint(), "7def88d4426c64ec");
     }
 }

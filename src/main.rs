@@ -77,13 +77,14 @@ async fn plan(args: &[String]) -> Result<()> {
     let settings = context::Settings::from_env()?;
     let image = tools::image::ImageRef::parse(&reference).context("invalid image reference")?;
     let files = tools::repo::from_directory(&root, &prefix)?;
-    let database = tools::scan::Database { binary: settings.grype.clone(), cache: settings.grype_cache.clone(), timeout: Duration::from_secs(1800) };
-    if let Err(error) = database.update().await {
+    let scanner = modules::scanners::build(api::ScannerType::default(), &settings.variables, settings.scratch());
+    if let Err(error) = scanner.refresh().await {
         eprintln!("the vulnerability database could not be updated: {error:#}");
     }
     let engine = tools::engine::Engine {
         registry: tools::registry::Registry::new(),
-        scanner: tools::scan::Scanner { binary: settings.grype.clone(), timeout: Duration::from_secs(900), scratch: settings.workdir.join("scans") },
+        scanner,
+        timeout: Duration::from_secs(900),
         patching: !patched_prefix.is_empty(),
         patched_prefix,
     };

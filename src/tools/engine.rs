@@ -1,15 +1,17 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use tracing::{info, warn};
 
 use crate::api::ImageTarget;
+use crate::modules::scanners::Scanner;
 use crate::tools::image::ImageRef;
 use crate::tools::plan::{self, Decision, Scanned};
 use crate::tools::registry::Registry;
 use crate::tools::repo::{self, Files, Occurrence};
-use crate::tools::scan::{Report, Scanner};
+use crate::tools::scan::Report;
 use crate::tools::unavailable::unavailable;
 use crate::tools::version::{self, Jump};
 
@@ -17,7 +19,8 @@ pub const PATCHED_SUFFIX: &str = "-patched";
 
 pub struct Engine {
     pub registry: Registry,
-    pub scanner: Scanner,
+    pub scanner: Arc<dyn Scanner>,
+    pub timeout: Duration,
     pub patched_prefix: String,
     pub patching: bool,
 }
@@ -169,9 +172,9 @@ impl Engine {
             return Ok(None);
         };
         let current = Current::new(found.image, Some(&self.patched_prefix));
-        let baseline = self.scanner.scan(&reference(&current.image)).await?;
-        let scanner = &self.scanner;
-        let scanned = scan_candidates(&self.registry, &current, |_| true, |_, image| async move { scanner.scan(&image).await.map(Arc::new) }).await?;
+        let (scanner, timeout) = (&self.scanner, self.timeout);
+        let baseline = scanner.scan(&reference(&current.image), timeout).await?;
+        let scanned = scan_candidates(&self.registry, &current, |_| true, |_, image| async move { scanner.scan(&image, timeout).await.map(Arc::new) }).await?;
         let decision = plan::decide(&baseline, &scanned, self.patching, rejected, current.patched);
         Ok(Some(Evaluation { current: current.image, occurrences: found.occurrences, baseline, candidates: scanned, decision }))
     }

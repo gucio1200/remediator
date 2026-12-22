@@ -79,16 +79,10 @@ pub fn decide(current: &Report, candidates: &[Scanned], patching: bool, rejected
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::tools::scan::tests::found;
 
     pub fn report(entries: &[(&str, &str, bool)]) -> Report {
-        let json: Vec<String> = entries
-            .iter()
-            .map(|(id, kind, fixed)| {
-                let fix = if *fixed { r#"{"state":"fixed","versions":["2"]}"# } else { r#"{"state":"not-fixed","versions":[]}"# };
-                format!(r#"{{"vulnerability":{{"id":"{id}","severity":"High","fix":{fix}}},"artifact":{{"name":"p-{id}","type":"{kind}"}}}}"#)
-            })
-            .collect();
-        Report::from_json(&format!(r#"{{"matches":[{}]}}"#, json.join(","))).unwrap()
+        crate::tools::scan::tests::report(entries.iter().map(|(id, kind, fixed)| found(id, &format!("p-{id}"), kind, "High", if *fixed { &["2"] } else { &[] })))
     }
 
     pub fn scanned(tag: &str, jump: Jump, report: Report) -> Scanned {

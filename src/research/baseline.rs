@@ -24,7 +24,7 @@ pub async fn current(ctx: &Context, policy: &RemediationPolicy, remediation: &st
         Err(error) => return Err(error),
     };
     let running = running(image);
-    match kubescape::scanned(ctx, findings, image).await {
+    match kubescape::scanned(ctx, policy, findings, image).await {
         Ok(Some(report)) => Ok(Baseline { report: Arc::new(report), note: Some(format!("{running} is gone upstream, so the baseline is the Kubescape scan of it")) }),
         Ok(None) => Err(error.context(format!("{running} is gone upstream and Kubescape holds no scan of it"))),
         Err(cause) => Err(cause.context(format!("{running} is gone upstream and its Kubescape scan is not readable"))),
@@ -43,8 +43,8 @@ mod tests {
 
     use super::*;
     use crate::context::tests::{calls, context};
+    use crate::modules::scanners::tests::{GONE, UNREACHABLE};
     use crate::modules::sources::kubescape::tests::{MANIFEST_PATH, NGINX, RUNNING, SUMMARY_PATH, gateway_finding, gateway_manifest, gateway_summary, storage};
-    use crate::tools::scan::tests::{GONE, UNREACHABLE};
 
     const GRYPE: &str = r#"[ "$1" = db ] && exit 0
 cat "$(dirname "$0")/stderr" >&2

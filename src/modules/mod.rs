@@ -4,6 +4,7 @@ pub mod forges;
 pub mod notifiers;
 pub mod patchers;
 pub mod platforms;
+pub mod scanners;
 pub mod sources;
 
 use crate::tools::repo::Files;

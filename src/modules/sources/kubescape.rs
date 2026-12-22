@@ -8,11 +8,13 @@ use kube::core::ObjectList;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+use serde_json::value::RawValue;
 use tracing::warn;
 
 use super::{Observed, Source};
 use crate::api::{FailedControl, Finding, FindingSpec, FindingType, FixPath, ImageTarget, ObjectRef, RemediationPolicy, Severities, Target, WorkloadRef, slug};
 use crate::context::Context;
+use crate::modules::scanners::Scanner;
 use crate::research::runtime::capped;
 use crate::tools::engine::PATCHED_SUFFIX;
 use crate::tools::image::ImageRef;
@@ -94,7 +96,7 @@ async fn list(ctx: &Context, kind: &str, plural: &str, selector: Option<&str>) -
     bail!("listing Kubescape {plural}: there are more than {} objects", MAX_PAGES * PAGE_SIZE as usize)
 }
 
-pub async fn scanned(ctx: &Context, findings: &[Finding], image: &ImageRef) -> anyhow::Result<Option<Report>> {
+pub async fn scanned(ctx: &Context, policy: &RemediationPolicy, findings: &[Finding], image: &ImageRef) -> anyhow::Result<Option<Report>> {
     for summary in summaries_of(findings, image) {
         let Some(namespace) = summary.namespace.as_deref() else {
             continue;
@@ -107,7 +109,7 @@ pub async fn scanned(ctx: &Context, findings: &[Finding], image: &ImageRef) -> a
             continue;
         };
         let namespace = if all.namespace.is_empty() { namespace } else { all.namespace.as_str() };
-        if let Some(report) = manifest(ctx, namespace, &all.name).await?.and_then(|manifest| manifest.report(image)) {
+        if let Some(report) = manifest(ctx, policy, namespace, &all.name, image).await? {
             return Ok(Some(report));
         }
     }
@@ -132,7 +134,7 @@ fn api(ctx: &Context, kind: &str, plural: &str, namespace: &str) -> Api<DynamicO
     Api::namespaced_with(ctx.client.clone(), namespace, &ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk(GROUP, VERSION, kind), plural))
 }
 
-async fn manifest(ctx: &Context, namespace: &str, name: &str) -> anyhow::Result<Option<Manifest>> {
+async fn manifest(ctx: &Context, policy: &RemediationPolicy, namespace: &str, name: &str, image: &ImageRef) -> anyhow::Result<Option<Report>> {
     let what = || format!("read the Kubescape vulnerability manifest {namespace}/{name}");
     let request = kube::core::Request::new(api(ctx, MANIFEST_KIND, MANIFESTS, namespace).resource_url()).get(name, &GetParams::default()).with_context(what)?;
     let body = match ctx.client.request_stream(request).await {
@@ -142,27 +144,36 @@ async fn manifest(ctx: &Context, namespace: &str, name: &str) -> anyhow::Result<
     };
     let body = capped(body, MAX_MANIFEST_BYTES).await.with_context(what)?;
     let body = body.with_context(|| format!("the Kubescape vulnerability manifest {name} is larger than {} MiB", MAX_MANIFEST_BYTES >> 20))?;
-    work::heavy(move || serde_json::from_slice(&body)).await?.map(Some).with_context(|| format!("the Kubescape vulnerability manifest {name} is unreadable"))
+    let (scanner, image) = (ctx.scanner(policy).await, image.clone());
+    work::heavy(move || stored(&body, scanner.as_ref(), &image)).await?.with_context(|| format!("the Kubescape vulnerability manifest {name} is unreadable"))
+}
+
+fn stored(body: &[u8], scanner: &dyn Scanner, image: &ImageRef) -> anyhow::Result<Option<Report>> {
+    let manifest: Manifest = serde_json::from_slice(body)?;
+    let report = manifest.spec.payload.map(|payload| scanner.read(payload.get())).transpose()?.flatten();
+    Ok(report.filter(|_| manifest.scans(image)))
 }
 
 #[derive(Deserialize)]
-struct Manifest {
+struct Manifest<'a> {
     metadata: ObjectMeta,
-    #[serde(default)]
-    spec: ManifestSpec,
+    #[serde(default, borrow)]
+    spec: ManifestSpec<'a>,
 }
 
 #[derive(Default, Deserialize)]
-struct ManifestSpec {
-    payload: Option<Report>,
+struct ManifestSpec<'a> {
+    #[serde(borrow)]
+    payload: Option<&'a RawValue>,
 }
 
-impl Manifest {
-    fn report(self, image: &ImageRef) -> Option<Report> {
-        let annotations = self.metadata.annotations.unwrap_or_default();
+impl Manifest<'_> {
+    fn scans(&self, image: &ImageRef) -> bool {
+        let Some(annotations) = &self.metadata.annotations else {
+            return false;
+        };
         let ready = annotations.get(STATUS).is_some_and(|status| status == READY);
-        let scanned = image_of(&annotations).is_some_and(|scanned| same_digest(&scanned, image));
-        self.spec.payload.filter(|_| ready && scanned)
+        ready && image_of(annotations).is_some_and(|scanned| same_digest(&scanned, image))
     }
 }
 
@@ -1138,7 +1149,7 @@ pub(crate) mod tests {
         let (client, requests) = storage(objects).await;
         ctx.client = client;
         let running = ImageRef::parse(&format!("{NGINX}:1.27.4-alpine@{RUNNING}")).unwrap();
-        let found = scanned(&ctx, findings, &running).await;
+        let found = scanned(&ctx, &RemediationPolicy::new("default", Default::default()), findings, &running).await;
         let requests = requests.lock().unwrap().clone();
         (found, requests)
     }
@@ -1184,6 +1195,20 @@ pub(crate) mod tests {
             format!("{error:#}").starts_with("read the Kubescape vulnerability manifest kubescape/ghcr.io-nginxinc-nginx-unprivileged-1.27.4-alpine-0d0f73: "),
             "{error:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_stored_report_counts_only_in_the_format_of_the_selected_scanner() {
+        let findings = [gateway_finding(RUNNING)];
+        let mut found = Vec::new();
+        for payload in [json!(null), json!({"tool": "another scanner", "findings": []}), json!({"matches": "none"})] {
+            let mut manifest = gateway_manifest(RUNNING, "ready");
+            manifest["spec"]["payload"] = payload;
+            found.push(scanned_with(vec![(SUMMARY_PATH, StatusCode::OK, gateway_summary()), (MANIFEST_PATH, StatusCode::OK, manifest)], &findings).await.0);
+        }
+        let broken = format!("{:#}", found.pop().unwrap().unwrap_err());
+        assert!(broken.starts_with("the Kubescape vulnerability manifest ") && broken.contains(" is unreadable: invalid type: string \"none\", expected a sequence"), "{broken}");
+        assert!(found.into_iter().all(|found| found.unwrap().is_none()));
     }
 
     #[test]

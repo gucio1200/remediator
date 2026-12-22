@@ -553,7 +553,7 @@ impl<'a> Orchestrator<'a> {
             None
         } else if self.status.seed.as_deref() != Some(seed) {
             Some(Cause::Changed)
-        } else if self.status.sources.as_deref().is_some_and(|planned| planned != policy.spec.sources.fingerprint()) {
+        } else if self.status.sources.as_deref().is_some_and(|planned| planned != policy.spec.fingerprint()) {
             Some(Cause::Sources)
         } else {
             rebuilt.then_some(Cause::Rebuilt)
@@ -576,7 +576,7 @@ impl<'a> Orchestrator<'a> {
     async fn refresh(&mut self, policy: &RemediationPolicy, findings: &[Finding], seed: &str, cause: Cause) -> Result<Option<Duration>> {
         self.status.refreshing = true;
         self.status.proposed_decision = self.status.decision.clone();
-        self.status.sources = Some(policy.spec.sources.fingerprint());
+        self.status.sources = Some(policy.spec.fingerprint());
         self.research(findings, seed, cause).await
     }
 
@@ -948,7 +948,7 @@ impl<'a> Orchestrator<'a> {
         self.status.proposal = Some(self.name.clone());
         self.status.proposed_decision = None;
         self.status.build = self.ctx.settings.build.clone();
-        self.status.sources = Some(policy.spec.sources.fingerprint());
+        self.status.sources = Some(policy.spec.fingerprint());
         self.transition(Phase::Proposing, if dry_run { "Checking the change (dry run)" } else { "Checking the change before opening a pull request" });
         if let Some(note) = withdrawn {
             self.explain(&note);

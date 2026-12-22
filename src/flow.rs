@@ -610,6 +610,7 @@ pub mod tests {
         VerificationSpec, WorkloadRef,
     };
     use crate::modules::analysts::Usage;
+    use crate::tools::scan::tests::{found, report};
 
     const NAME: &str = "app-0a1b2c3d4e";
     const IMAGE: &str = "ghcr.io/example/app";
@@ -855,8 +856,7 @@ pub mod tests {
 
     #[test]
     fn scan_events_name_their_outcome() {
-        let grype = json!({"matches": [{"vulnerability": {"id": "A-1", "severity": "Critical", "fix": {"state": "fixed", "versions": ["1.2"]}}, "artifact": {"name": "zlib", "type": "apk"}}]});
-        let report = Arc::new(Report::from_json(&grype.to_string()).unwrap());
+        let report = Arc::new(report([found("A-1", "zlib", "apk", "Critical", &["1.2"])]));
         let reference = format!("{IMAGE}@sha256:0f95");
         let events = capture(|| {
             scanned(NAME, &target(), "candidate", &reference, Some("1.1.0"), &Ok((report.clone(), false)), Duration::from_secs(12));

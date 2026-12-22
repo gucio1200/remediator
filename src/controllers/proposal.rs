@@ -199,12 +199,12 @@ async fn repoliced(ctx: &Context, proposal: &Proposal, status: &ProposalStatus) 
     let Ok(policy) = ctx.policy().await else {
         return false;
     };
-    status.sources.as_deref() != Some(policy.spec.sources.fingerprint().as_str())
+    status.sources.as_deref() != Some(policy.spec.fingerprint().as_str())
 }
 
 pub(super) fn delivered(proposal: &Proposal, policy: &RemediationPolicySpec) -> Option<ProposalSpec> {
     let status = proposal.status.as_ref().filter(|status| current(proposal, status.observed_generation) && !status.earlier_change)?;
-    if node_defaults::profiled(&proposal.spec) && status.sources.as_deref() != Some(policy.sources.fingerprint().as_str()) {
+    if node_defaults::profiled(&proposal.spec) && status.sources.as_deref() != Some(policy.fingerprint().as_str()) {
         return None;
     }
     let spec = policed(&proposal.spec, policy)?;
@@ -332,7 +332,7 @@ async fn attempt(ctx: &Context, proposal: &Proposal, followed: Option<&Followed>
     }
     let held = held_back(spec, &policy.spec);
     let spec = held.as_ref().unwrap_or(spec);
-    status.sources = Some(policy.spec.sources.fingerprint());
+    status.sources = Some(policy.spec.fingerprint());
     let Some(policed) = policed(spec, &policy.spec) else {
         settle(status, ProposalPhase::Unneeded, UNNEEDED.into());
         return Ok(None);
