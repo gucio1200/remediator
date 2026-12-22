@@ -56,6 +56,10 @@ impl Source for Kubescape {
         SOURCE
     }
 
+    fn title(&self) -> &'static str {
+        "Kubescape"
+    }
+
     fn enabled(&self, policy: &RemediationPolicy) -> bool {
         policy.spec.sources.kubescape.enabled
     }
@@ -74,6 +78,10 @@ impl Source for Kubescape {
             observed.extend(posture(ctx, &scans, minimum, policy.spec.sources.seccomp_default).await);
         }
         Ok(observed)
+    }
+
+    async fn scanned(&self, ctx: &Context, policy: &RemediationPolicy, findings: &[Finding], image: &ImageRef) -> anyhow::Result<Option<Report>> {
+        scanned(ctx, policy, findings, image).await
     }
 }
 

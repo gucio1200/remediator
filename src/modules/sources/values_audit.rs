@@ -22,6 +22,10 @@ impl Source for ValuesAudit {
         SOURCE
     }
 
+    fn title(&self) -> &'static str {
+        "Values audit"
+    }
+
     fn enabled(&self, policy: &RemediationPolicy) -> bool {
         policy.spec.sources.values_audit.enabled
     }
