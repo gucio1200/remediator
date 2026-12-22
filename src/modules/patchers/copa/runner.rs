@@ -13,8 +13,9 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tracing::{info, warn};
 
-use super::image::ImageRef;
+use crate::tools::image::ImageRef;
 
+pub const COMMAND: &str = "patch-image";
 pub const SOURCE_LABEL: &str = "org.opencontainers.image.source";
 pub const BUILDKIT_ADDRESS: &str = "tcp://127.0.0.1:1234";
 pub const PASSWORD_FILE: &str = "cosign.password";

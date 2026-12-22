@@ -1,10 +1,11 @@
 mod copa;
-mod job;
 
 use async_trait::async_trait;
 
 use crate::api::{Patch, PatchStatus, PatcherType, RemediationPolicy};
 use crate::context::Context;
+
+pub use copa::{COMMAND, run};
 
 #[async_trait]
 pub trait Patcher: Send + Sync {

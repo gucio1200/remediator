@@ -1,5 +1,4 @@
 pub mod chart;
-pub mod copa;
 pub mod dependents;
 pub mod endpoint;
 pub mod engine;

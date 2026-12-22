@@ -1,3 +1,4 @@
+mod http;
 mod kagent;
 mod openai;
 pub mod prompt;
