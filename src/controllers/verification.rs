@@ -1596,7 +1596,7 @@ mod tests {
     use crate::api::{FileChange, Platform as PlatformKind, ProposalStatus, PullRequestRef, RemediationPolicySpec, ValueChange};
     use crate::context::tests::{context, with_forge};
     use crate::controllers::proposal::trials::{LABELS, MetadataChange, Pair};
-    use crate::modules::forges::{Draft, Forge, PullRequestState};
+    use crate::modules::forges::{Draft, Forge, PullRequestState, Withdrawal};
     use crate::modules::sources::kubescape::tests::{serving, storage};
     use crate::tools::dependents::tests::{Cluster, account, object};
     use crate::tools::repo::Files;
@@ -1992,6 +1992,22 @@ mod tests {
         }
 
         async fn revert(&self, _number: u64, _title: &str, _body: &str) -> anyhow::Result<PullRequestRef> {
+            bail!("not used")
+        }
+
+        async fn open_pull_request(&self, _branch: &str) -> anyhow::Result<Option<PullRequestRef>> {
+            bail!("not used")
+        }
+
+        async fn open_revert(&self, _number: u64) -> anyhow::Result<Option<PullRequestRef>> {
+            bail!("not used")
+        }
+
+        async fn contains(&self, _sha: &str, _ancestor: &str) -> anyhow::Result<bool> {
+            bail!("not used")
+        }
+
+        async fn close(&self, _number: u64, _comment: &str) -> anyhow::Result<Withdrawal> {
             bail!("not used")
         }
     }

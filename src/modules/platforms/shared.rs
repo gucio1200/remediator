@@ -212,6 +212,8 @@ pub mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::api::PullRequestRef;
+    use crate::modules::forges::{Draft, PullRequestState, Withdrawal};
 
     pub const MERGED: &str = "4c4a620f2b1e9d8f6a3c5b7d9e0f1a2b3c4d5e6f";
     pub const OLDER: &str = "1111111f2b1e9d8f6a3c5b7d9e0f1a2b3c4d5e6f";
@@ -255,11 +257,11 @@ pub mod tests {
             anyhow::bail!("not used")
         }
 
-        async fn propose(&self, _draft: &crate::modules::forges::Draft) -> Result<crate::api::PullRequestRef> {
+        async fn propose(&self, _draft: &Draft) -> Result<PullRequestRef> {
             anyhow::bail!("not used")
         }
 
-        async fn pull_request(&self, _number: u64) -> Result<crate::modules::forges::PullRequestState> {
+        async fn pull_request(&self, _number: u64) -> Result<PullRequestState> {
             anyhow::bail!("not used")
         }
 
@@ -267,7 +269,19 @@ pub mod tests {
             anyhow::bail!("not used")
         }
 
-        async fn revert(&self, _number: u64, _title: &str, _body: &str) -> Result<crate::api::PullRequestRef> {
+        async fn revert(&self, _number: u64, _title: &str, _body: &str) -> Result<PullRequestRef> {
+            anyhow::bail!("not used")
+        }
+
+        async fn open_pull_request(&self, _branch: &str) -> Result<Option<PullRequestRef>> {
+            anyhow::bail!("not used")
+        }
+
+        async fn open_revert(&self, _number: u64) -> Result<Option<PullRequestRef>> {
+            anyhow::bail!("not used")
+        }
+
+        async fn close(&self, _number: u64, _comment: &str) -> Result<Withdrawal> {
             anyhow::bail!("not used")
         }
 

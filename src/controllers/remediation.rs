@@ -21,7 +21,7 @@ use crate::controllers::verification;
 use crate::flow::{self, Trigger};
 use crate::metrics::{DecisionLabels, ReasonLabel, TransitionLabels};
 use crate::modules::actions::{self, Input};
-use crate::modules::forges::{PullState, Refused};
+use crate::modules::forges::{PullState, Refused, Withdrawal};
 use crate::modules::notifiers::{self, Message};
 use crate::modules::platforms;
 use crate::research::files_hash;
@@ -597,7 +597,7 @@ impl<'a> Orchestrator<'a> {
         self.resume(format!("PR #{number} was {ended} while it was checked again"));
     }
 
-    async fn withdraw(&self, policy: &RemediationPolicy, number: u64) -> Result<PullState> {
+    async fn withdraw(&self, policy: &RemediationPolicy, number: u64) -> Result<Withdrawal> {
         self.ctx.forge(policy).await?.close(number, REFRESHED).await
     }
 
@@ -633,8 +633,8 @@ impl<'a> Orchestrator<'a> {
                 self.keep(&reason);
             }
             (_, Some(number)) if phase.settled() => match self.withdraw(policy, number).await? {
-                PullState::Merged => self.ended(number, PullState::Merged),
-                PullState::Closed if self.closed_meanwhile(policy, number).await? => {}
+                Withdrawal::WasMerged => self.ended(number, PullState::Merged),
+                Withdrawal::WasClosed if self.closed_meanwhile(policy, number).await? => {}
                 _ => {
                     self.unfollow().await?;
                     self.explain(&format!("PR #{number} was closed"));
@@ -890,9 +890,13 @@ impl<'a> Orchestrator<'a> {
                     self.keep(&format!("{} is only checked as a dry run", option.id));
                     return Ok(());
                 }
-                let found = self.withdraw(policy, number).await?;
-                if found != PullState::Open {
-                    self.ended(number, found);
+                let ended = match self.withdraw(policy, number).await? {
+                    Withdrawal::Done => None,
+                    Withdrawal::WasMerged => Some(PullState::Merged),
+                    Withdrawal::WasClosed => Some(PullState::Closed),
+                };
+                if let Some(state) = ended {
+                    self.ended(number, state);
                     return Ok(());
                 }
                 self.forget_proposal().await?;
@@ -1809,13 +1813,24 @@ mod tests {
             Ok(self.own.clone())
         }
 
-        async fn close(&self, number: u64, comment: &str) -> anyhow::Result<PullState> {
+        async fn close(&self, number: u64, comment: &str) -> anyhow::Result<Withdrawal> {
             anyhow::ensure!(!self.unclosable, "the forge answered 502");
-            let found = self.found();
-            if found == PullState::Open {
-                self.closed.lock().unwrap().push((number, comment.to_string()));
-            }
-            Ok(found)
+            Ok(match self.found() {
+                PullState::Open => {
+                    self.closed.lock().unwrap().push((number, comment.to_string()));
+                    Withdrawal::Done
+                }
+                PullState::Merged => Withdrawal::WasMerged,
+                PullState::Closed => Withdrawal::WasClosed,
+            })
+        }
+
+        async fn contains(&self, _sha: &str, _ancestor: &str) -> anyhow::Result<bool> {
+            anyhow::bail!("not used")
+        }
+
+        async fn open_revert(&self, _number: u64) -> anyhow::Result<Option<PullRequestRef>> {
+            anyhow::bail!("not used")
         }
 
         async fn unmerged(&self, _branch: &str) -> anyhow::Result<Vec<u64>> {
@@ -1855,13 +1870,12 @@ mod tests {
         };
         adjust(&mut actions);
         let repository = RepositorySpec {
-            provider: RepositoryProvider::GitHub,
             owner: "example".into(),
             name: "gitops".into(),
             base_branch: "main".into(),
             path_prefix: "k8s/".into(),
             branch_prefix: "remediation/".into(),
-            credentials_secret: String::new(),
+            ..RepositorySpec::default()
         };
         let mut policy = RemediationPolicy::new("default", RemediationPolicySpec { dry_run, repository, actions, ..RemediationPolicySpec::default() });
         policy.metadata.namespace = Some(NAMESPACE.into());

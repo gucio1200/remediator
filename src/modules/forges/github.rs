@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use self::client::{Credentials, explain, retried};
-use super::{Checks, Closed, Draft, Forge, LABEL, Merged, MergedFile, PullRequestState, PullState, Refused};
+use super::{Checks, Closed, Draft, Forge, LABEL, Merged, MergedFile, PullRequestState, PullState, Refused, Withdrawal};
 use crate::api::{PullRequestRef, RepositorySpec};
 use crate::context::Context;
 use crate::modules::release_notes::{self, ReleaseNotes};
@@ -369,7 +369,7 @@ impl Forge for GitHub {
         if draft.files.is_empty() {
             bail!("the change for {} has no files", draft.branch);
         }
-        if draft.base.is_empty() {
+        if draft.base_sha.is_empty() {
             bail!("the change for {} names no base commit", draft.branch);
         }
         let found = self.find_pull(&draft.branch).await?;
@@ -386,7 +386,7 @@ impl Forge for GitHub {
         let commit = match kept {
             Some(head) => head,
             None => {
-                let commit = self.commit(&draft.base, draft, &entries).await?;
+                let commit = self.commit(&draft.base_sha, draft, &entries).await?;
                 self.point_branch(&draft.branch, &commit).await?;
                 commit
             }
@@ -442,14 +442,15 @@ impl Forge for GitHub {
         })
     }
 
-    async fn close(&self, number: u64, comment: &str) -> Result<PullState> {
+    async fn close(&self, number: u64, comment: &str) -> Result<Withdrawal> {
         let pull = self.read_pull(number).await?;
         if !operator_branch(pull.head.label.as_deref(), &pull.head.ref_field, &self.owner, &self.branch_prefix) {
             bail!("PR #{number} is not on an operator branch under {}", self.branch_prefix);
         }
-        let found = pull_state(&pull);
-        if found != PullState::Open {
-            return Ok(found);
+        match pull_state(&pull) {
+            PullState::Open => {}
+            PullState::Merged => return Ok(Withdrawal::WasMerged),
+            PullState::Closed => return Ok(Withdrawal::WasClosed),
         }
         if !comment.is_empty() {
             let route = self.route(&format!("issues/{number}/comments"));
@@ -463,7 +464,7 @@ impl Forge for GitHub {
             .send()
             .await
             .map_err(explain(format!("close PR #{number}")))?;
-        Ok(if pull_state(&closed) == PullState::Merged { PullState::Merged } else { found })
+        Ok(if pull_state(&closed) == PullState::Merged { Withdrawal::WasMerged } else { Withdrawal::Done })
     }
 
     fn release_notes(&self) -> Option<Arc<dyn ReleaseNotes>> {
@@ -831,7 +832,7 @@ pub mod tests {
     }
 
     fn draft() -> Draft {
-        Draft { branch: "remediation/app".into(), base: "abc".into(), title: "Bump app".into(), body: "Body".into(), ..Draft::default() }
+        Draft { branch: "remediation/app".into(), base_sha: "abc".into(), title: "Bump app".into(), body: "Body".into(), ..Draft::default() }
     }
 
     #[tokio::test]
@@ -1028,10 +1029,10 @@ pub mod tests {
         let merged = merged.to_string();
         let closing = ["GET /repos/o/n/pulls/7", "POST /repos/o/n/issues/7/comments", "PATCH /repos/o/n/pulls/7"];
         let cases = [
-            (&open, Some(&closed), PullState::Open),
-            (&open, Some(&merged), PullState::Merged),
-            (&closed, None, PullState::Closed),
-            (&merged, None, PullState::Merged),
+            (&open, Some(&closed), Withdrawal::Done),
+            (&open, Some(&merged), Withdrawal::WasMerged),
+            (&closed, None, Withdrawal::WasClosed),
+            (&merged, None, Withdrawal::WasMerged),
         ];
         for (before, after, found) in cases {
             let mut replies = vec![reply("200 OK", &json, before)];
