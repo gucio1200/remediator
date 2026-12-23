@@ -17,6 +17,7 @@ use crate::api::{
 };
 use crate::context::Context;
 use crate::modules::actions::Input;
+use crate::modules::profilers;
 use crate::tools::engine::{PATCHED_SUFFIX, upstream_of};
 use crate::tools::image::ImageRef;
 use crate::tools::repo::{self, Files};
@@ -43,7 +44,7 @@ pub async fn investigate(ctx: &Context, research: &Research) -> Result<ResearchS
             if images.is_empty() {
                 return Ok(failed(format!("No finding names an image of {}", wanted.name())));
             }
-            ctx.ready_to_scan().await?;
+            ctx.ready_to_scan(&policy).await?;
             images
         }
         TargetType::Workload if workloads.is_empty() => return Ok(failed("The target names no workload")),
@@ -182,7 +183,7 @@ async fn observe(ctx: &Context, workloads: &[WorkloadRef], notes: &mut Vec<Strin
             }
             facts.push(found.facts);
         }
-        match runtime::profiles(ctx, &reference, containers.as_ref()).await {
+        match profilers::profiles(&ctx.client, &reference, containers.as_ref()).await {
             Ok(found) => profiles.extend(found),
             Err(error) => {
                 unreadable = true;

@@ -13,6 +13,8 @@ spec:
     branchPrefix: remediation/
     credentialsSecret: remediator-github
   platform: Auto
+  scanner:
+    type: Grype
   sources:
     kubescape:
       enabled: true

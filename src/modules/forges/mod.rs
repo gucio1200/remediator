@@ -1,21 +1,29 @@
-mod github;
+pub(crate) mod github;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use secrecy::SecretString;
-use serde::Deserialize;
 
-use crate::api::{PullRequestRef, RemediationPolicy, RepositorySpec};
+use crate::api::{PullRequestRef, RemediationPolicy, RepositoryProvider, RepositorySpec};
 use crate::context::Context;
+use crate::modules::release_notes::ReleaseNotes;
 use crate::tools::repo::Files;
+
+pub const LABEL: &str = "remediator";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PullState {
     Open,
     Merged,
     Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Withdrawal {
+    Done,
+    WasMerged,
+    WasClosed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,22 +48,11 @@ pub struct PullRequestState {
 #[derive(Clone, Debug, Default)]
 pub struct Draft {
     pub branch: String,
-    pub base: String,
+    pub base_sha: String,
     pub title: String,
     pub body: String,
     pub files: BTreeMap<String, Option<String>>,
     pub labels: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct Release {
-    pub tag_name: String,
-    pub html_url: String,
-    pub published_at: Option<String>,
-    pub body: Option<String>,
-    pub draft: bool,
-    pub prerelease: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -94,27 +91,19 @@ pub trait Forge: Send + Sync {
     async fn head(&self) -> anyhow::Result<String>;
     async fn snapshot(&self, sha: &str) -> anyhow::Result<Files>;
     async fn open_pull_requests(&self) -> anyhow::Result<u32>;
+    async fn open_pull_request(&self, branch: &str) -> anyhow::Result<Option<PullRequestRef>>;
     async fn propose(&self, draft: &Draft) -> anyhow::Result<PullRequestRef>;
     async fn pull_request(&self, number: u64) -> anyhow::Result<PullRequestState>;
     async fn state(&self, number: u64) -> anyhow::Result<PullState> {
         Ok(self.pull_request(number).await?.state)
     }
     async fn ready(&self, number: u64) -> anyhow::Result<()>;
+    async fn contains(&self, sha: &str, ancestor: &str) -> anyhow::Result<bool>;
+    async fn close(&self, number: u64, comment: &str) -> anyhow::Result<Withdrawal>;
     async fn revert(&self, number: u64, title: &str, body: &str) -> anyhow::Result<PullRequestRef>;
-    async fn open_pull_request(&self, _branch: &str) -> anyhow::Result<Option<PullRequestRef>> {
-        Ok(None)
-    }
-    async fn open_revert(&self, _number: u64) -> anyhow::Result<Option<PullRequestRef>> {
-        Ok(None)
-    }
-    async fn releases(&self, _repository: &str) -> anyhow::Result<Vec<Release>> {
-        anyhow::bail!("this repository provider cannot read release notes")
-    }
-    async fn contains(&self, _sha: &str, _ancestor: &str) -> anyhow::Result<bool> {
-        anyhow::bail!("this repository provider cannot compare commits")
-    }
-    async fn close(&self, number: u64, _comment: &str) -> anyhow::Result<PullState> {
-        anyhow::bail!("this repository provider cannot close PR #{number}")
+    async fn open_revert(&self, number: u64) -> anyhow::Result<Option<PullRequestRef>>;
+    fn release_notes(&self) -> Option<Arc<dyn ReleaseNotes>> {
+        None
     }
     async fn merged(&self, _branch: &str, _paths: &[String]) -> anyhow::Result<Vec<Merged>> {
         anyhow::bail!("this repository provider cannot read merged pull requests")
@@ -132,15 +121,19 @@ pub trait Forge: Send + Sync {
 
 pub async fn build(ctx: &Context, policy: &RemediationPolicy) -> anyhow::Result<Arc<dyn Forge>> {
     let repository = &policy.spec.repository;
-    match repository.provider.as_str() {
-        "github" => Ok(Arc::new(github::GitHub::connect(ctx, repository).await?)),
-        other => anyhow::bail!("repository provider {other} is not supported"),
-    }
+    Ok(match repository.provider {
+        RepositoryProvider::GitHub => Arc::new(github::GitHub::connect(ctx, repository).await?),
+    })
 }
 
-pub fn reading(repository: &RepositorySpec, token: Option<SecretString>) -> anyhow::Result<Arc<dyn Forge>> {
-    match repository.provider.as_str() {
-        "github" => Ok(Arc::new(github::GitHub::reading(repository, token)?)),
-        other => anyhow::bail!("repository provider {other} is not supported"),
+pub fn reading(repository: &RepositorySpec, variable: impl Fn(&str) -> Option<String>) -> anyhow::Result<Arc<dyn Forge>> {
+    Ok(match repository.provider {
+        RepositoryProvider::GitHub => Arc::new(github::GitHub::reading(repository, variable)?),
+    })
+}
+
+pub fn protected(provider: RepositoryProvider) -> &'static [&'static str] {
+    match provider {
+        RepositoryProvider::GitHub => github::PROTECTED,
     }
 }

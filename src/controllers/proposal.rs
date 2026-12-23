@@ -25,7 +25,7 @@ use crate::controllers::remediation::{self, Plan};
 use crate::flow;
 use crate::metrics::{CheckLabels, TransitionLabels};
 use crate::modules::actions::hardening::node_defaults;
-use crate::modules::forges::{Checks, Draft, Forge, PullState, Refused};
+use crate::modules::forges::{self, Checks, Draft, Forge, PullState, Refused, Withdrawal};
 use crate::tools::repo::Files;
 use crate::tools::sanitize::{self, Hosts};
 use crate::tools::{render, work, yamledit};
@@ -199,12 +199,12 @@ async fn repoliced(ctx: &Context, proposal: &Proposal, status: &ProposalStatus) 
     let Ok(policy) = ctx.policy().await else {
         return false;
     };
-    status.sources.as_deref() != Some(policy.spec.sources.fingerprint().as_str())
+    status.sources.as_deref() != Some(policy.spec.fingerprint().as_str())
 }
 
 pub(super) fn delivered(proposal: &Proposal, policy: &RemediationPolicySpec) -> Option<ProposalSpec> {
     let status = proposal.status.as_ref().filter(|status| current(proposal, status.observed_generation) && !status.earlier_change)?;
-    if node_defaults::profiled(&proposal.spec) && status.sources.as_deref() != Some(policy.sources.fingerprint().as_str()) {
+    if node_defaults::profiled(&proposal.spec) && status.sources.as_deref() != Some(policy.fingerprint().as_str()) {
         return None;
     }
     let spec = policed(&proposal.spec, policy)?;
@@ -258,9 +258,9 @@ async fn withdrawn(ctx: &Context, proposal: &Proposal, pull: &PullRequestRef, st
     let policy = ctx.policy().await?;
     let forge = ctx.forge(&policy).await?;
     let ended = match forge.close(pull.number, comment).await? {
-        PullState::Open => false,
-        PullState::Merged => true,
-        PullState::Closed => rejections::read(forge.as_ref(), &proposal.spec.branch, pull.number).await? != Closing::Withdrawn,
+        Withdrawal::Done => false,
+        Withdrawal::WasMerged => true,
+        Withdrawal::WasClosed => rejections::read(forge.as_ref(), &proposal.spec.branch, pull.number).await? != Closing::Withdrawn,
     };
     if ended && watch(ctx, pull, status).await?.is_some() {
         bail!("PR #{} is open again", pull.number);
@@ -332,7 +332,7 @@ async fn attempt(ctx: &Context, proposal: &Proposal, followed: Option<&Followed>
     }
     let held = held_back(spec, &policy.spec);
     let spec = held.as_ref().unwrap_or(spec);
-    status.sources = Some(policy.spec.sources.fingerprint());
+    status.sources = Some(policy.spec.fingerprint());
     let Some(policed) = policed(spec, &policy.spec) else {
         settle(status, ProposalPhase::Unneeded, UNNEEDED.into());
         return Ok(None);
@@ -849,7 +849,7 @@ impl Gate {
     fn draft(&self, spec: &ProposalSpec, base: &str) -> Draft {
         Draft {
             branch: spec.branch.clone(),
-            base: base.to_string(),
+            base_sha: base.to_string(),
             title: spec.title.clone(),
             body: self.notes.iter().fold(spec.body.clone(), |body, note| noted(&body, note)),
             files: self.changed.iter().map(|(path, content)| (path.clone(), Some(content.clone()))).collect(),
@@ -872,8 +872,9 @@ pub trait Render: Send + Sync {
 pub async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec, renderer: &dyn Render, hosts: &Hosts) -> Result<Gate> {
     let mut files = base.clone();
     let mut overrides = Vec::new();
+    let protected = forges::protected(repository.provider);
     let mut checks = vec![
-        verdict("paths", path_problems(spec, &repository.path_prefix), within(&repository.path_prefix)),
+        verdict("paths", path_problems(spec, &repository.path_prefix, protected), within(&repository.path_prefix, protected)),
         verdict("replacements", replace(&mut files, &spec.replacements), count(spec.replacements.len(), "replacement matched", "replacements matched")),
         verdict("values", set_values(&mut files, &spec.changes, &mut overrides), set_message(spec.changes.len(), &overrides, hosts)),
         verdict("new-files", create(&mut files, &spec.files), count(spec.files.len(), "new file", "new files")),
@@ -946,8 +947,8 @@ fn count(number: usize, one: &str, many: &str) -> String {
     if number == 1 { format!("1 {one}") } else { format!("{number} {many}") }
 }
 
-fn within(prefix: &str) -> String {
-    if prefix.is_empty() { "every path is outside .github/".into() } else { format!("every path is under {prefix}") }
+fn within(prefix: &str, protected: &[&str]) -> String {
+    if prefix.is_empty() { format!("every path is outside {}", protected.join(" and ")) } else { format!("every path is under {prefix}") }
 }
 
 fn branch_problems(branch: &str, repository: &RepositorySpec) -> Vec<String> {
@@ -979,7 +980,7 @@ fn valid_branch(branch: &str) -> bool {
         && !branch.ends_with(".lock")
 }
 
-fn path_problems(spec: &ProposalSpec, prefix: &str) -> Vec<String> {
+fn path_problems(spec: &ProposalSpec, prefix: &str, protected: &[&str]) -> Vec<String> {
     let touched: BTreeSet<&str> = spec
         .replacements
         .iter()
@@ -987,14 +988,14 @@ fn path_problems(spec: &ProposalSpec, prefix: &str) -> Vec<String> {
         .chain(spec.changes.iter().map(|change| change.file.as_str()))
         .chain(spec.files.iter().map(|file| file.path.as_str()))
         .collect();
-    touched.into_iter().filter_map(|path| path_problem(path, prefix)).collect()
+    touched.into_iter().filter_map(|path| path_problem(path, prefix, protected)).collect()
 }
 
-fn path_problem(path: &str, prefix: &str) -> Option<String> {
+fn path_problem(path: &str, prefix: &str, protected: &[&str]) -> Option<String> {
     if path.starts_with('/') || path.contains('\\') || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
         Some(format!("\"{path}\" is not a clean relative path"))
-    } else if path.split('/').any(|part| part == ".github") {
-        Some(format!("{path} is under .github/"))
+    } else if let Some(name) = path.split('/').find(|part| protected.contains(part)) {
+        Some(format!("{path} is protected: the code host reads {name}"))
     } else if !path.starts_with(prefix) {
         Some(format!("{path} is outside {prefix}"))
     } else {
@@ -1429,7 +1430,7 @@ pub(super) mod tests {
 
     use super::trials::Rendering;
     use super::*;
-    use crate::api::{ActionKind, ActionsSpec, Candidate, ImageTarget, RemediationOption};
+    use crate::api::{ActionKind, ActionsSpec, Candidate, ImageTarget, RemediationOption, RepositoryProvider};
     use crate::modules::actions;
     use crate::modules::forges::PullRequestState;
     use crate::tools::engine;
@@ -1498,6 +1499,14 @@ pub(super) mod tests {
         async fn open_revert(&self, _number: u64) -> Result<Option<PullRequestRef>> {
             Ok(self.reverting.clone())
         }
+
+        async fn contains(&self, _sha: &str, _ancestor: &str) -> Result<bool> {
+            anyhow::bail!("not used")
+        }
+
+        async fn close(&self, _number: u64, _comment: &str) -> Result<Withdrawal> {
+            anyhow::bail!("not used")
+        }
     }
 
     #[derive(Default)]
@@ -1542,13 +1551,13 @@ pub(super) mod tests {
 
     fn repository(prefix: &str) -> RepositorySpec {
         RepositorySpec {
-            provider: "github".into(),
             owner: "gucio1200".into(),
             name: "home-infra".into(),
             base_branch: "main".into(),
             path_prefix: prefix.into(),
             branch_prefix: "remediation/".into(),
             credentials_secret: "github".into(),
+            ..RepositorySpec::default()
         }
     }
 
@@ -1758,7 +1767,7 @@ pub(super) mod tests {
         let blocked = gate(&spec, &base(), &repository("k8s/"), &renderer).await.unwrap();
         let paths = check(&blocked, "paths");
         assert!(!paths.passed);
-        assert!(paths.message.contains(".github/workflows/ci.yaml is under .github/"), "{}", paths.message);
+        assert!(paths.message.contains(".github/workflows/ci.yaml is protected: the code host reads .github"), "{}", paths.message);
         assert!(paths.message.contains("nodes/patch.yaml is outside k8s/"), "{}", paths.message);
         assert!(paths.message.contains("\"k8s/../secret.yaml\" is not a clean relative path"), "{}", paths.message);
         assert!(blocked.checks.iter().all(|check| check.name != "render"));
@@ -1768,6 +1777,28 @@ pub(super) mod tests {
         spec.replacements = vec![replacement(".github/workflows/ci.yaml", "push", "pull_request", 1)];
         let unprefixed = gate(&spec, &base(), &repository(""), &FakeRender::default()).await.unwrap();
         assert!(!check(&unprefixed, "paths").passed);
+    }
+
+    #[test]
+    fn names_the_code_host_reads_are_protected_at_any_depth() {
+        let github = forges::protected(RepositoryProvider::GitHub);
+        let several = [".ci", "pipelines"];
+        let cases = [
+            ("shop/app.yaml", "", github, None),
+            (".github/workflows/ci.yaml", "", github, Some(".github/workflows/ci.yaml is protected: the code host reads .github")),
+            ("k8s/web/.github/ci.yaml", "k8s/", github, Some("k8s/web/.github/ci.yaml is protected: the code host reads .github")),
+            ("k8s/.github", "k8s/", github, Some("k8s/.github is protected: the code host reads .github")),
+            ("k8s/.github-web/app.yaml", "k8s/", github, None),
+            ("web/app.yaml", "k8s/", github, Some("web/app.yaml is outside k8s/")),
+            ("k8s/pipelines/web.yaml", "k8s/", &several, Some("k8s/pipelines/web.yaml is protected: the code host reads pipelines")),
+            (".github/workflows/ci.yaml", "", &several, None),
+        ];
+        for (path, prefix, protected, problem) in cases {
+            assert_eq!(path_problem(path, prefix, protected).as_deref(), problem, "{path} below {prefix:?} without {protected:?}");
+        }
+        assert_eq!(within("", github), "every path is outside .github");
+        assert_eq!(within("", &several), "every path is outside .ci and pipelines");
+        assert_eq!(within("k8s/", github), "every path is under k8s/");
     }
 
     #[test]
@@ -2478,7 +2509,7 @@ pub(super) mod tests {
         let proposed = forge.proposed.lock().unwrap();
         assert_eq!(proposed.len(), 1);
         assert_eq!(proposed[0].branch, "remediation/shop-0a1b2c3d4e");
-        assert_eq!(proposed[0].base, "base");
+        assert_eq!(proposed[0].base_sha, "base");
         assert_eq!(proposed[0].labels, vec!["remediation".to_string()]);
         let content = proposed[0].files[&format!("{APP}/helmrelease.yaml")].as_deref().unwrap_or_default();
         assert!(content.contains("tag: 4.0.12") && !content.contains("tag: 4.0.11"));

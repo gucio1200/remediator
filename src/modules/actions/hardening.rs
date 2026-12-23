@@ -14,6 +14,7 @@ use crate::api::{
 use crate::modules::analysts::prompt;
 use crate::modules::forges::Merged;
 use crate::modules::platforms::{self, Deployed, Release, release::charted};
+use crate::modules::sources;
 use crate::research::runtime;
 use crate::tools::posture::{Check, ContainerEvidence, DEFAULT_CAPABILITIES};
 use crate::tools::repo::Files;
@@ -478,16 +479,20 @@ struct Fix {
 }
 
 struct Control<'a> {
+    source: &'a str,
     control: &'a FailedControl,
     fixes: Vec<Fix>,
 }
 
 fn relevant_controls(findings: &[Finding]) -> Vec<Control<'_>> {
     let mut controls: BTreeMap<&str, Control> = BTreeMap::new();
-    for control in findings.iter().filter(|finding| finding.spec.kind == FindingType::Posture).flat_map(|finding| &finding.spec.controls) {
-        let fixes: Vec<Fix> = control.fixes.iter().filter_map(classify).collect();
-        if !fixes.is_empty() {
-            controls.entry(control.id.as_str()).or_insert(Control { control, fixes });
+    for finding in findings.iter().filter(|finding| finding.spec.kind == FindingType::Posture) {
+        let source = sources::title(&finding.spec.source);
+        for control in &finding.spec.controls {
+            let fixes: Vec<Fix> = control.fixes.iter().filter_map(classify).collect();
+            if !fixes.is_empty() {
+                controls.entry(control.id.as_str()).or_insert(Control { source, control, fixes });
+            }
         }
     }
     controls.into_values().collect()
@@ -586,6 +591,7 @@ fn normalize_capability(value: &str) -> String {
 
 #[derive(Debug)]
 struct Review {
+    source: String,
     id: String,
     name: String,
     fixes: Vec<FixPath>,
@@ -594,8 +600,9 @@ struct Review {
 }
 
 impl Review {
-    fn new(control: &FailedControl) -> Review {
-        Review { id: control.id.clone(), name: control.name.clone(), fixes: control.fixes.clone(), changes: Vec::new(), concerns: Vec::new() }
+    fn new(entry: &Control) -> Review {
+        let FailedControl { id, name, fixes, .. } = entry.control;
+        Review { source: entry.source.to_string(), id: id.clone(), name: name.clone(), fixes: fixes.clone(), changes: Vec::new(), concerns: Vec::new() }
     }
 
     fn label(&self) -> String {
@@ -643,7 +650,7 @@ fn plan(controls: &[Control], facts: &Facts) -> Vec<RemediationOption> {
 
 fn analyst_only(controls: &[Control], note: String) -> RemediationOption {
     let mut notes = vec![note];
-    notes.extend(controls.iter().map(|entry| fix_note(&entry.control.id, &entry.control.fixes)));
+    notes.extend(controls.iter().map(|entry| fix_note(entry.source, &entry.control.id, &entry.control.fixes)));
     RemediationOption {
         id: option_id(controls.iter().map(|entry| entry.control.id.as_str())),
         action: ActionKind::Hardening,
@@ -674,7 +681,7 @@ fn options(workload: &str, reviews: &[Review], guidance: String) -> Vec<Remediat
         let mut notes = vec![guidance];
         for review in &analyst {
             notes.push(format!("{}: {}", review.label(), review.concerns.join("; ")));
-            notes.push(fix_note(&review.id, &review.fixes));
+            notes.push(fix_note(&review.source, &review.id, &review.fixes));
         }
         options.push(RemediationOption {
             id: option_id(all.iter().map(|review| review.id.as_str())),
@@ -704,7 +711,7 @@ fn merged_changes(reviews: &[&Review]) -> Vec<ValueChange> {
     merged
 }
 
-fn fix_note(id: &str, fixes: &[FixPath]) -> String {
+fn fix_note(source: &str, id: &str, fixes: &[FixPath]) -> String {
     let paths: Vec<String> = fixes
         .iter()
         .map(|fix| match fix.value.as_str() {
@@ -713,7 +720,7 @@ fn fix_note(id: &str, fixes: &[FixPath]) -> String {
             value => format!("{} = {value}", fix.path),
         })
         .collect();
-    format!("{id} Kubescape paths: {}", paths.join(", "))
+    format!("{id} {source} paths: {}", paths.join(", "))
 }
 
 struct Site<'a> {
@@ -798,13 +805,13 @@ struct Reviewer<'a> {
 
 impl Reviewer<'_> {
     fn review(&self, entry: &Control) -> Review {
-        let mut review = Review::new(entry.control);
-        let reason = format!("Kubescape {} {}", entry.control.id, entry.control.name);
+        let mut review = Review::new(entry);
+        let reason = format!("{} {} {}", entry.source, entry.control.id, entry.control.name);
         for fix in &entry.fixes {
-            match self.outcome(entry.control, fix, &reason) {
+            match self.outcome(entry, fix, &reason) {
                 Outcome::Changes(changes) => {
                     if fix.placeholder {
-                        review.concern(format!("Kubescape gives no value, so {} is only a suggestion", suggestion(&changes)));
+                        review.concern(format!("{} gives no value, so {} is only a suggestion", entry.source, suggestion(&changes)));
                     }
                     review.changes.extend(changes);
                 }
@@ -815,13 +822,13 @@ impl Reviewer<'_> {
         review
     }
 
-    fn outcome(&self, control: &FailedControl, fix: &Fix, reason: &str) -> Outcome {
+    fn outcome(&self, entry: &Control, fix: &Fix, reason: &str) -> Outcome {
         match (&fix.container, &fix.setting) {
             (_, Setting::Review(concern)) => Outcome::Analyst(concern.clone()),
-            (Some(path), setting) => self.container_outcome(control, path, setting, reason),
+            (Some(path), setting) => self.container_outcome(entry.control, path, setting, reason),
             (None, Setting::SeccompRuntimeDefault) => self.seccomp(None, reason),
             (None, Setting::NoServiceAccountToken) => self.service_account_token(reason),
-            (None, _) => Outcome::Analyst("Kubescape named no container for a container setting".into()),
+            (None, _) => Outcome::Analyst(format!("{} named no container for a container setting", entry.source)),
         }
     }
 
@@ -1354,7 +1361,10 @@ spec:
         }
 
         fn options(&self, controls: Vec<FailedControl>) -> Vec<RemediationOption> {
-            let findings = findings(controls);
+            self.planned(&findings(controls))
+        }
+
+        fn planned(&self, findings: &[Finding]) -> Vec<RemediationOption> {
             let workload = workload();
             let facts = Facts {
                 workload: &workload,
@@ -1364,7 +1374,7 @@ spec:
                 live: self.live.as_ref(),
                 containers: &self.containers,
             };
-            plan(&relevant_controls(&findings), &facts)
+            plan(&relevant_controls(findings), &facts)
         }
     }
 
@@ -1498,6 +1508,21 @@ spec:
         let drops = Case::manifest(WEB, complete).options(vec![net_raw(PLACEHOLDER)]);
         assert!(drops.iter().all(|option| option.requires_analyst));
         assert_eq!(values(&drops[0]).get(&container_key("app", "capabilities.drop")).map(String::as_str), Some("[ALL]"));
+    }
+
+    #[test]
+    fn texts_name_the_source_that_reported_a_control() {
+        for (source, title) in [("kubescape", "Kubescape"), ("scanner", "scanner")] {
+            let mut findings = findings(vec![linux_hardening()]);
+            findings[0].spec.source = source.into();
+            let options = Case::manifest(WEB, Evidence::default()).planned(&findings);
+            assert_eq!(options[0].changes[0].reason, format!("{title} C-0055 Control C-0055"));
+            let value = format!("C-0055 Control C-0055: {title} gives no value, so seccompProfile.type = RuntimeDefault is only a suggestion");
+            let paths = format!("C-0055 {title} paths: spec.template.spec.containers[0].securityContext.seccompProfile needs a value");
+            assert_eq!(options[0].notes[1..], [value, paths.clone()]);
+            let lost = Case::manifest(MANIFEST.replace("name: web", "name: api").as_str(), Evidence::default()).planned(&findings);
+            assert_eq!(lost[0].notes[1..], [paths]);
+        }
     }
 
     #[test]

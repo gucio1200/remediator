@@ -1,21 +1,16 @@
 use std::collections::BTreeSet;
 
-use anyhow::{Context as _, anyhow, bail};
+use anyhow::{anyhow, bail};
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use kube::api::{Api, ApiResource, DeleteParams, DynamicObject, GroupVersionKind, Patch, PatchParams};
-use serde_json::{Value, json};
+use chrono::{DateTime, Duration, Utc};
 
 use super::{ActionModule, Input, Rendered};
-use crate::api::{ActionKind, Advisory, Decision, Evidence, Finding, FindingType, LABEL_REMEDIATION, MANAGER, RemediationOption};
+use crate::api::{ActionKind, Advisory, Decision, Evidence, Finding, FindingType, RemediationOption};
 use crate::context::Context;
+use crate::modules::exceptions;
 use crate::tools::image::ImageRef;
 use crate::tools::scan::OS_PACKAGES;
 
-const GROUP: &str = "kubescape.io";
-const VERSION: &str = "v1beta1";
-const KIND: &str = "ClusterSecurityException";
-const PLURAL: &str = "clustersecurityexceptions";
 const VEX_JUSTIFICATIONS: [&str; 5] = [
     "component_not_present",
     "vulnerable_code_not_present",
@@ -40,7 +35,10 @@ impl ActionModule for Exception {
         if !eligible(input.findings, input.evidence) {
             return Ok(Vec::new());
         }
-        Ok(vec![option(&image.name, &serious(input.evidence))])
+        let Some(store) = exceptions::store(input.findings) else {
+            return Ok(Vec::new());
+        };
+        Ok(vec![option(&image.name, &serious(input.evidence), store.note())])
     }
 
     async fn render(&self, _input: &Input<'_>, _option: &RemediationOption, _decision: Option<&Decision>) -> anyhow::Result<Rendered> {
@@ -56,29 +54,19 @@ impl ActionModule for Exception {
         let decision = decision.ok_or_else(|| anyhow!("an exception needs an analyst decision"))?;
         let days = exception_days(decision, input.policy.spec.limits.exception_max_days)?;
         let expires = Utc::now() + Duration::days(i64::from(days));
-        let object = exception_object(input.name, &image.name, &serious(input.evidence), decision, expires)?;
-        let name = exception_name(input.name);
-        let resource = ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk(GROUP, VERSION, KIND), PLURAL);
-        let api: Api<DynamicObject> = Api::all_with(input.ctx.client.clone(), &resource);
-        api.patch(&name, &PatchParams::apply(MANAGER).force(), &Patch::Apply(&object))
-            .await
-            .with_context(|| format!("applying {KIND} {name}"))?;
+        let advisories = serious(input.evidence);
+        let exception = exception(input.name, &image.name, &advisories, decision, expires)?;
+        let store = exceptions::store(input.findings).ok_or_else(|| anyhow!("no source of the findings takes exceptions"))?;
+        store.apply(&input.ctx.client, &exception).await?;
         Ok(format!("Exception until {} for {}", expires.format("%Y-%m-%d"), short_name(&image.name)))
     }
 }
 
 pub async fn withdraw(ctx: &Context, remediation: &str) -> anyhow::Result<()> {
-    let name = exception_name(remediation);
-    let resource = ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk(GROUP, VERSION, KIND), PLURAL);
-    let api: Api<DynamicObject> = Api::all_with(ctx.client.clone(), &resource);
-    match api.delete(&name, &DeleteParams::default()).await {
-        Ok(_) => Ok(()),
-        Err(kube::Error::Api(status)) if status.is_not_found() => Ok(()),
-        Err(error) => Err(anyhow::Error::from(error).context(format!("deleting {KIND} {name}"))),
-    }
+    exceptions::withdraw(&ctx.client, remediation).await
 }
 
-fn option(image: &str, advisories: &[&Advisory]) -> RemediationOption {
+fn option(image: &str, advisories: &[&Advisory], note: &str) -> RemediationOption {
     let packages: BTreeSet<&str> = advisories.iter().map(|advisory| advisory.package.as_str()).collect();
     RemediationOption {
         id: format!("exception:{image}"),
@@ -87,7 +75,7 @@ fn option(image: &str, advisories: &[&Advisory]) -> RemediationOption {
         notes: vec![
             format!("{} serious advisories have no fix: {}", advisories.len(), advisory_ids(advisories)),
             format!("The runtime profile is complete and never loaded {}", packages.into_iter().collect::<Vec<_>>().join(", ")),
-            format!("Applies a {KIND} in the cluster that expires and ends once a fix exists"),
+            note.to_string(),
         ],
         rank: 90,
         ..RemediationOption::default()
@@ -150,7 +138,7 @@ fn exception_days(decision: &Decision, max_days: u32) -> anyhow::Result<u32> {
     Ok(days)
 }
 
-fn exception_object(remediation: &str, image: &str, advisories: &[&Advisory], decision: &Decision, expires: DateTime<Utc>) -> anyhow::Result<Value> {
+fn exception<'a>(remediation: &'a str, image: &'a str, advisories: &[&'a Advisory], decision: &'a Decision, expires: DateTime<Utc>) -> anyhow::Result<exceptions::Exception<'a>> {
     let justification = decision
         .justification
         .as_deref()
@@ -160,53 +148,19 @@ fn exception_object(remediation: &str, image: &str, advisories: &[&Advisory], de
     if advisories.is_empty() {
         bail!("no serious advisory without a fix is left to except");
     }
-    let expires_at = expires.to_rfc3339_opts(SecondsFormat::Secs, true);
-    let vulnerabilities: Vec<Value> = advisories
-        .iter()
-        .map(|advisory| advisory.id.as_str())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|id| {
-            json!({
-                "vulnerability": {"id": id},
-                "status": "not_affected",
-                "justification": vex_justification(justification),
-                "impactStatement": justification,
-                "expiredOnFix": true,
-            })
-        })
-        .collect();
-    Ok(json!({
-        "apiVersion": format!("{GROUP}/{VERSION}"),
-        "kind": KIND,
-        "metadata": {
-            "name": exception_name(remediation),
-            "labels": {
-                LABEL_REMEDIATION: remediation,
-                "app.kubernetes.io/managed-by": MANAGER,
-            },
-        },
-        "spec": {
-            "author": MANAGER,
-            "reason": justification,
-            "expiresAt": expires_at,
-            "match": {"images": [image_pattern(image)]},
-            "vulnerabilities": vulnerabilities,
-        },
-    }))
+    Ok(exceptions::Exception {
+        remediation,
+        image,
+        advisories: advisories.iter().map(|advisory| advisory.id.as_str()).collect(),
+        justification,
+        vex_justification: vex_justification(justification),
+        expires,
+    })
 }
 
 fn vex_justification(text: &str) -> &'static str {
     let normalized = text.trim().to_ascii_lowercase().replace([' ', '-'], "_");
     VEX_JUSTIFICATIONS.into_iter().find(|known| *known == normalized).unwrap_or(NOT_LOADED)
-}
-
-fn exception_name(remediation: &str) -> String {
-    format!("{MANAGER}-{remediation}")
-}
-
-fn image_pattern(image: &str) -> String {
-    ImageRef::parse(image).map_or_else(|| image.to_string(), |reference| reference.name())
 }
 
 fn short_name(image: &str) -> String {
@@ -218,7 +172,9 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
-    use crate::api::{FindingSpec, RuntimeFacts, ScanSummary, Severities};
+    use crate::api::{FindingSpec, RemediationPolicy, RuntimeFacts, ScanSummary, Severities, Target};
+    use crate::context::tests::context;
+    use crate::modules::Snapshot;
 
     const IMAGE: &str = "ghcr.io/example/catalog";
 
@@ -287,6 +243,21 @@ mod tests {
         assert!(!eligible(&[finding(Some(0))], &evidence(vec![advisory("TEST-3", "Low", "libbaz", &[])], &[])));
     }
 
+    #[tokio::test]
+    async fn only_a_source_with_a_store_gets_the_option() {
+        let root = tempfile::tempdir().unwrap();
+        let (ctx, policy, target) = (context(root.path(), "exit 0"), RemediationPolicy::new("default", Default::default()), Target::image(IMAGE));
+        let evidence = evidence(vec![advisory("TEST-1", "Critical", "libfoo", &[])], &["libother.so.1"]);
+        let snapshot = Snapshot { sha: "abc".into(), files: Default::default() };
+        for (source, note) in [("kubescape", Some("Applies a ClusterSecurityException in the cluster that expires and ends once a fix exists")), ("scanner", None)] {
+            let mut findings = [finding(Some(0))];
+            findings[0].spec.source = source.into();
+            let input = Input { ctx: &ctx, policy: &policy, name: "catalog", target: &target, findings: &findings, snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[] };
+            let options = Exception.options(&input).await.unwrap();
+            assert_eq!(options.iter().map(|option| option.notes[2].as_str()).next(), note, "{source}");
+        }
+    }
+
     #[test]
     fn unknown_relevancy_is_not_irrelevant() {
         let unfixed = vec![advisory("TEST-1", "Critical", "libfoo", &[])];
@@ -312,12 +283,13 @@ mod tests {
     #[test]
     fn option_needs_an_analyst_and_has_a_stable_id() {
         let evidence = evidence(vec![advisory("TEST-1", "Critical", "libfoo", &[])], &[]);
-        let option = option(IMAGE, &serious(&evidence));
+        let option = option(IMAGE, &serious(&evidence), "Applies an exception that expires");
         assert_eq!(option.id, format!("exception:{IMAGE}"));
         assert_eq!(option.action, ActionKind::Exception);
         assert!(option.requires_analyst);
         assert!(option.changes.is_empty());
         assert!(option.notes[0].contains("TEST-1"));
+        assert_eq!(option.notes[2], "Applies an exception that expires");
     }
 
     #[test]
@@ -330,25 +302,16 @@ mod tests {
     }
 
     #[test]
-    fn builds_a_cluster_security_exception() {
-        let advisories = [advisory("TEST-2", "High", "libfoo", &[]), advisory("TEST-1", "Critical", "libfoo", &[])];
+    fn an_exception_names_each_advisory_once() {
+        let advisories = [advisory("TEST-2", "High", "libfoo", &[]), advisory("TEST-1", "Critical", "libfoo", &[]), advisory("TEST-1", "Critical", "libbar", &[])];
         let advisories: Vec<&Advisory> = advisories.iter().collect();
         let expires = Utc.with_ymd_and_hms(2027, 1, 9, 12, 0, 0).unwrap();
-        let object = exception_object("catalog-0a1b2c3d4e", IMAGE, &advisories, &decision(Some(30), Some("Vulnerable code not in execute path")), expires).unwrap();
-        assert_eq!(object["apiVersion"], "kubescape.io/v1beta1");
-        assert_eq!(object["kind"], "ClusterSecurityException");
-        assert_eq!(object["metadata"]["name"], "remediator-catalog-0a1b2c3d4e");
-        assert_eq!(object["metadata"]["labels"][LABEL_REMEDIATION], "catalog-0a1b2c3d4e");
-        assert!(object["metadata"].get("ownerReferences").is_none());
-        assert_eq!(object["spec"]["expiresAt"], "2027-01-09T12:00:00Z");
-        assert_eq!(object["spec"]["match"]["images"], json!([IMAGE]));
-        assert_eq!(object["spec"]["reason"], "Vulnerable code not in execute path");
-        let entries = object["spec"]["vulnerabilities"].as_array().unwrap();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0]["vulnerability"]["id"], "TEST-1");
-        assert_eq!(entries[0]["status"], "not_affected");
-        assert_eq!(entries[0]["justification"], "vulnerable_code_not_in_execute_path");
-        assert_eq!(entries[0]["expiredOnFix"], true);
+        let decision = decision(Some(30), Some(" Vulnerable code not in execute path "));
+        let exception = exception("catalog-0a1b2c3d4e", IMAGE, &advisories, &decision, expires).unwrap();
+        assert_eq!((exception.remediation, exception.image, exception.expires), ("catalog-0a1b2c3d4e", IMAGE, expires));
+        assert_eq!(exception.advisories, BTreeSet::from(["TEST-1", "TEST-2"]));
+        assert_eq!(exception.justification, "Vulnerable code not in execute path");
+        assert_eq!(exception.vex_justification, "vulnerable_code_not_in_execute_path");
     }
 
     #[test]
@@ -356,9 +319,9 @@ mod tests {
         let advisories = [advisory("TEST-1", "Critical", "libfoo", &[])];
         let advisories: Vec<&Advisory> = advisories.iter().collect();
         let expires = Utc.with_ymd_and_hms(2027, 1, 9, 0, 0, 0).unwrap();
-        assert!(exception_object("x", IMAGE, &advisories, &decision(Some(7), None), expires).is_err());
-        assert!(exception_object("x", IMAGE, &advisories, &decision(Some(7), Some("  ")), expires).is_err());
-        assert!(exception_object("x", IMAGE, &[], &decision(Some(7), Some("not loaded")), expires).is_err());
+        assert!(exception("x", IMAGE, &advisories, &decision(Some(7), None), expires).is_err());
+        assert!(exception("x", IMAGE, &advisories, &decision(Some(7), Some("  ")), expires).is_err());
+        assert!(exception("x", IMAGE, &[], &decision(Some(7), Some("not loaded")), expires).is_err());
     }
 
     #[test]
@@ -369,9 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn images_match_by_repository() {
-        assert_eq!(image_pattern("python"), "docker.io/library/python");
-        assert_eq!(image_pattern(IMAGE), IMAGE);
+    fn messages_name_the_image_without_its_registry() {
         assert_eq!(short_name(IMAGE), "catalog");
     }
 

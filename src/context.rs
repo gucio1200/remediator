@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,18 +16,17 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use secrecy::SecretString;
 use secrecy::zeroize::Zeroize;
-use tokio::sync::{Mutex, RwLock, RwLockReadGuard, Semaphore};
+use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::api::{LABEL_REMEDIATION, MANAGER, RemediationPolicy};
 use crate::metrics::Metrics;
 use crate::modules::Snapshot;
 use crate::modules::forges::{self, Forge};
+use crate::modules::scanners::{Scanner, Scans};
 use crate::research::exposure::{self, Unlisted};
-use crate::tools::image::ImageRef;
 use crate::tools::sanitize::Hosts;
-use crate::tools::scan::{self, Database, Report, Scanner};
-use crate::tools::unavailable::Unavailable;
+use crate::tools::scan::Report;
 use crate::tools::trial::copies::Refusals;
 use crate::tools::trial::seal::Seal;
 
@@ -49,13 +47,32 @@ impl From<anyhow::Error> for Error {
     }
 }
 
+type Lookup = dyn Fn(&str) -> Option<String> + Send + Sync;
+
+#[derive(Clone)]
+pub struct Variables(Arc<Lookup>);
+
+impl Variables {
+    pub fn new(lookup: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Variables {
+        Variables(Arc::new(lookup))
+    }
+
+    pub fn get(&self, name: &str) -> Option<String> {
+        (self.0)(name).map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
+    }
+}
+
+impl std::fmt::Debug for Variables {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Variables")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub namespace: String,
     pub policy: String,
     pub instance: Option<String>,
-    pub grype: PathBuf,
-    pub grype_cache: Option<PathBuf>,
     pub kustomize: PathBuf,
     pub workdir: PathBuf,
     pub resync: Duration,
@@ -65,6 +82,7 @@ pub struct Settings {
     pub volume_copies: bool,
     pub trial_policies: bool,
     pub seal: Option<Seal>,
+    pub variables: Variables,
 }
 
 const MIN_RESYNC_SECONDS: u64 = 60;
@@ -74,8 +92,9 @@ impl Settings {
         Settings::from_lookup(|name| std::env::var(name).ok())
     }
 
-    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result<Settings> {
-        let var = |name: &str| lookup(name).map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> anyhow::Result<Settings> {
+        let variables = Variables::new(lookup);
+        let var = |name: &str| variables.get(name);
         let resync = match var("RESYNC_SECONDS") {
             Some(value) => value
                 .parse::<u64>()
@@ -100,8 +119,6 @@ impl Settings {
             namespace: var("POD_NAMESPACE").unwrap_or_else(|| "remediator".into()),
             policy: var("POLICY").unwrap_or_else(|| "default".into()),
             instance: var("POD_NAME"),
-            grype: var("GRYPE_PATH").unwrap_or_else(|| "grype".into()).into(),
-            grype_cache: var("GRYPE_DB_CACHE_DIR").map(PathBuf::from),
             kustomize: var("KUSTOMIZE_PATH").unwrap_or_else(|| "kustomize".into()).into(),
             workdir: var("WORK_DIR").unwrap_or_else(|| "/tmp/remediator".into()).into(),
             resync: Duration::from_secs(resync),
@@ -113,11 +130,16 @@ impl Settings {
             volume_copies: enabled("TRIAL_VOLUME_COPIES") && (seal.is_some() || !trial_policies),
             trial_policies,
             seal,
+            variables,
         })
     }
 
     pub fn enabled(&self, controller: &str) -> bool {
         self.controllers.is_empty() || self.controllers.iter().any(|name| name == controller)
+    }
+
+    pub fn scratch(&self) -> PathBuf {
+        self.workdir.join("scans")
     }
 }
 
@@ -137,28 +159,9 @@ fn secret_key(mut secret: Secret, name: &str, key: &str) -> anyhow::Result<Secre
     }
 }
 
-const SCAN_TTL: Duration = Duration::from_secs(6 * 3600);
-const DATABASE_REFRESH: Duration = Duration::from_secs(6 * 3600);
-const DATABASE_RETRY: Duration = Duration::from_secs(600);
-const DATABASE_MISSING_RETRY: Duration = Duration::from_secs(60);
-const DATABASE_TIMEOUT: Duration = Duration::from_secs(1800);
 const HOSTS_REFRESH: Duration = Duration::from_secs(300);
 const HOSTS_RETRY: Duration = Duration::from_secs(60);
 pub const HOSTS_UNKNOWN: &str = "Nothing can be published before the hostnames of the cluster are known";
-
-#[derive(Default)]
-struct Freshness {
-    updated: Option<Instant>,
-    failed: Option<Instant>,
-    missing: Option<String>,
-}
-
-impl Freshness {
-    fn current(&self) -> bool {
-        let retry = if self.missing.is_some() { DATABASE_MISSING_RETRY } else { DATABASE_RETRY };
-        self.updated.is_some_and(|at| at.elapsed() < DATABASE_REFRESH) || self.failed.is_some_and(|at| at.elapsed() < retry)
-    }
-}
 
 pub struct Context {
     pub client: Client,
@@ -169,9 +172,7 @@ pub struct Context {
     pub refusals: Refusals,
     forge: Mutex<Option<(String, Arc<dyn Forge>)>>,
     snapshot: Mutex<Option<(String, Arc<Snapshot>)>>,
-    scans: Mutex<HashMap<String, (Instant, Arc<Report>)>>,
-    scan_slots: Semaphore,
-    database: RwLock<Freshness>,
+    scans: Scans,
     hosts: Mutex<Option<(Instant, Arc<Hosts>)>>,
 }
 
@@ -179,6 +180,7 @@ impl Context {
     pub fn new(client: Client, settings: Settings, metrics: Arc<Metrics>) -> Context {
         let reporter = Reporter { controller: MANAGER.into(), instance: settings.instance.clone() };
         let recorder = Recorder::new(client.clone(), reporter);
+        let scans = Scans::new(settings.variables.clone(), settings.scratch());
         Context {
             client,
             settings,
@@ -188,9 +190,7 @@ impl Context {
             refusals: Refusals::default(),
             forge: Mutex::new(None),
             snapshot: Mutex::new(None),
-            scans: Mutex::new(HashMap::new()),
-            scan_slots: Semaphore::new(2),
-            database: RwLock::new(Freshness::default()),
+            scans,
             hosts: Mutex::new(None),
         }
     }
@@ -200,75 +200,20 @@ impl Context {
     }
 
     pub async fn lookup(&self, policy: &RemediationPolicy, reference: &str) -> anyhow::Result<(Arc<Report>, bool)> {
-        let key = ImageRef::parse(reference)
-            .and_then(|image| image.digest.as_ref().map(|digest| format!("{}@{digest}", image.name())))
-            .unwrap_or_else(|| reference.to_string());
-        if let Some((at, report)) = self.scans.lock().await.get(&key)
-            && at.elapsed() < SCAN_TTL
-        {
-            self.metrics.scanned("cached", None);
-            return Ok((report.clone(), true));
-        }
-        let _slot = self.scan_slots.acquire().await?;
-        let _database = self.database().await?;
-        let scanner = Scanner {
-            binary: self.settings.grype.clone(),
-            timeout: Duration::from_secs(u64::from(policy.spec.limits.scan_timeout_seconds)),
-            scratch: self.scratch(),
-        };
-        let started = Instant::now();
-        let scanned = scanner.scan(reference).await;
-        self.metrics.scanned(if scanned.is_ok() { "scanned" } else { "failed" }, Some(started.elapsed()));
-        let report = Arc::new(scanned?);
-        let mut scans = self.scans.lock().await;
-        scans.retain(|_, (at, _)| at.elapsed() < SCAN_TTL);
-        scans.insert(key, (Instant::now(), report.clone()));
-        Ok((report, false))
+        let timeout = Duration::from_secs(u64::from(policy.spec.limits.scan_timeout_seconds));
+        self.scans.lookup(policy.spec.scanner.kind, reference, timeout, &self.metrics).await
     }
 
-    pub fn scratch(&self) -> PathBuf {
-        self.settings.workdir.join("scans")
-    }
-
-    pub fn database_updater(&self) -> Database {
-        Database { binary: self.settings.grype.clone(), cache: self.settings.grype_cache.clone(), timeout: DATABASE_TIMEOUT }
+    pub async fn scanner(&self, policy: &RemediationPolicy) -> Arc<dyn Scanner> {
+        self.scans.scanner(policy.spec.scanner.kind).await
     }
 
     pub async fn prepare(&self) {
-        scan::remove(&self.scratch()).await;
-        self.database_updater().clean().await;
+        self.scans.prepare().await;
     }
 
-    pub async fn ready_to_scan(&self) -> anyhow::Result<()> {
-        drop(self.database().await?);
-        Ok(())
-    }
-
-    async fn database(&self) -> anyhow::Result<RwLockReadGuard<'_, Freshness>> {
-        let state = self.database.read().await;
-        let state = if state.current() {
-            state
-        } else {
-            drop(state);
-            let mut state = self.database.write().await;
-            if !state.current() {
-                let updater = self.database_updater();
-                match updater.update().await {
-                    Ok(()) => *state = Freshness { updated: Some(Instant::now()), ..Freshness::default() },
-                    Err(error) => {
-                        let cause = format!("{error:#}");
-                        warn!(error = %cause, "the vulnerability database could not be updated");
-                        state.failed = Some(Instant::now());
-                        state.missing = (!updater.installed().await).then_some(cause);
-                    }
-                }
-            }
-            state.downgrade()
-        };
-        match &state.missing {
-            Some(cause) => Err(Unavailable::database(cause).into()),
-            None => Ok(state),
-        }
+    pub async fn ready_to_scan(&self, policy: &RemediationPolicy) -> anyhow::Result<()> {
+        self.scans.ready(policy.spec.scanner.kind).await
     }
 
     pub async fn ready_to_publish(&self) -> anyhow::Result<()> {
@@ -434,33 +379,28 @@ pub fn now() -> String {
 
 #[cfg(test)]
 pub mod tests {
+    use std::collections::{BTreeMap, HashMap};
     use std::path::Path;
-
-    use std::collections::BTreeMap;
 
     use axum::http::StatusCode;
     use k8s_openapi::ByteString;
     use secrecy::ExposeSecret;
 
     use super::*;
+    use crate::modules::scanners::tests::{idle, stub};
     use crate::modules::sources::kubescape::tests::storage;
-    use crate::tools::scan::tests::tool;
     use crate::tools::unavailable::unavailable;
 
     pub const OFFLINE: &str = r#"[ "$1" = db ] || exit 3
 echo "network down" >&2
 exit 1"#;
 
-    pub fn context(root: &Path, grype: &str) -> Context {
+    pub fn context(root: &Path, script: &str) -> Context {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let cache = root.join("cache");
-        std::fs::create_dir_all(&cache).unwrap();
         let settings = Settings {
             namespace: "remediator".into(),
             policy: "default".into(),
             instance: None,
-            grype: tool(root, &format!("echo \"$*\" >> \"$(dirname \"$0\")/calls\"\n{grype}")),
-            grype_cache: Some(cache),
             kustomize: "kustomize".into(),
             workdir: root.join("work"),
             resync: Duration::from_secs(900),
@@ -470,6 +410,7 @@ exit 1"#;
             volume_copies: false,
             trial_policies: false,
             seal: None,
+            variables: stub(root, &format!("echo \"$*\" >> \"$(dirname \"$0\")/calls\"\n{script}")),
         };
         let client = Client::try_from(kube::Config::new("http://127.0.0.1:9".parse().unwrap())).unwrap();
         let hosts = Mutex::new(Some((Instant::now() + HOSTS_REFRESH, Arc::default())));
@@ -528,13 +469,13 @@ exit 1"#;
     async fn scans_wait_while_no_database_is_installed() {
         let root = tempfile::tempdir().unwrap();
         let ctx = context(root.path(), OFFLINE);
-        let error = ctx.ready_to_scan().await.unwrap_err();
-        assert_eq!(unavailable(&error).map(ToString::to_string).as_deref(), Some("Waiting for the vulnerability database: grype db update failed: network down"));
-        assert!(ctx.database.try_write().is_ok());
         let policy = RemediationPolicy::new("default", Default::default());
+        let error = ctx.ready_to_scan(&policy).await.unwrap_err();
+        assert_eq!(unavailable(&error).map(ToString::to_string).as_deref(), Some("Waiting for the vulnerability database: grype db update failed: network down"));
+        assert!(idle(&ctx.scans).await);
         let error = ctx.scan(&policy, "docker.io/library/alpine:3").await.unwrap_err();
         assert!(unavailable(&error).is_some());
-        assert!(ctx.ready_to_scan().await.is_err());
+        assert!(ctx.ready_to_scan(&policy).await.is_err());
         assert_eq!(calls(root.path()), vec!["db update"]);
     }
 
@@ -542,14 +483,15 @@ exit 1"#;
     async fn scans_go_ahead_with_a_fresh_or_an_old_database() {
         let fresh = tempfile::tempdir().unwrap();
         let ctx = context(fresh.path(), "exit 0");
-        ctx.ready_to_scan().await.unwrap();
-        assert!(ctx.database.try_write().is_ok());
+        let policy = RemediationPolicy::new("default", Default::default());
+        ctx.ready_to_scan(&policy).await.unwrap();
+        assert!(idle(&ctx.scans).await);
         let old = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(old.path().join("cache/6")).unwrap();
         std::fs::write(old.path().join("cache/6/vulnerability.db"), b"").unwrap();
         let ctx = context(old.path(), OFFLINE);
-        ctx.ready_to_scan().await.unwrap();
-        assert!(ctx.database.try_write().is_ok());
+        ctx.ready_to_scan(&policy).await.unwrap();
+        assert!(idle(&ctx.scans).await);
         assert_eq!(calls(old.path()), vec!["db update"]);
     }
 
@@ -572,7 +514,7 @@ exit 1"#;
 
     fn settings(pairs: &[(&str, &str)]) -> anyhow::Result<Settings> {
         let values: HashMap<String, String> = pairs.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
-        Settings::from_lookup(|name| values.get(name).cloned())
+        Settings::from_lookup(move |name| values.get(name).cloned())
     }
 
     #[test]

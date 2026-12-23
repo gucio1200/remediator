@@ -304,6 +304,8 @@ spec:
                     type: string
                   provider:
                     default: github
+                    enum:
+                    - github
                     type: string
                 required:
                 - name
@@ -317,6 +319,16 @@ spec:
                     type: string
                   defaultAnalyst:
                     nullable: true
+                    type: string
+                type: object
+              scanner:
+                default:
+                  type: Grype
+                properties:
+                  type:
+                    default: Grype
+                    enum:
+                    - Grype
                     type: string
                 type: object
               sources:

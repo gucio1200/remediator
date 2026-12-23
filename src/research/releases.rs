@@ -1,7 +1,7 @@
 use super::shorten;
 use crate::api::{ReleaseNote, RemediationPolicy};
 use crate::context::Context;
-use crate::modules::forges::Release;
+use crate::modules::release_notes::{self, Release};
 use crate::tools::image::ImageRef;
 use crate::tools::registry::Registry;
 use crate::tools::version::Version;
@@ -28,42 +28,26 @@ pub async fn collect(ctx: &Context, policy: &RemediationPolicy, image: &ImageRef
         return Upstream::default();
     };
     let mut upstream = Upstream { repository: Some(source.clone()), releases: Vec::new() };
-    let (Some(repository), Some(tag)) = (github_repository(&source), image.tag.as_deref()) else {
+    let Some(tag) = image.tag.as_deref() else {
         return upstream;
     };
-    let forge = match ctx.forge(policy).await {
-        Ok(forge) => forge,
-        Err(error) => {
-            notes.push(format!("Release notes skipped: {error:#}"));
-            return upstream;
-        }
-    };
-    match forge.releases(&repository).await {
+    match published(ctx, policy, &source).await {
         Ok(releases) => upstream.releases = newer(tag, &image.short(), releases),
         Err(error) => notes.push(format!("Release notes skipped: {error:#}")),
     }
     upstream
 }
 
-pub fn github_repository(source: &str) -> Option<String> {
-    let (host, path) = source.trim().split_once("github.com")?;
-    if !(host.is_empty() || host.ends_with(['/', '@', '.'])) {
-        return None;
+async fn published(ctx: &Context, policy: &RemediationPolicy, source: &str) -> anyhow::Result<Vec<Release>> {
+    let own = match ctx.forge(policy).await {
+        Ok(forge) => forge.release_notes(),
+        Err(error) if release_notes::serving(source, None).is_some() => return Err(error),
+        Err(_) => None,
+    };
+    match release_notes::serving(source, own) {
+        Some((reader, repository)) => reader.releases(&repository).await,
+        None => Ok(Vec::new()),
     }
-    let mut parts = path.trim_start_matches([':', '/']).split(['/', '#', '?']);
-    let owner = parts.next()?;
-    let name = parts.next()?.trim_end_matches(".git");
-    (valid_owner(owner) && valid_name(name)).then(|| format!("{owner}/{name}"))
-}
-
-fn valid_owner(owner: &str) -> bool {
-    (1..=39).contains(&owner.len()) && !owner.starts_with('-') && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-fn valid_name(name: &str) -> bool {
-    (1..=100).contains(&name.len())
-        && !name.bytes().all(|b| b == b'.')
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn release_version(tag: &str, image: &str) -> Option<Version> {
@@ -81,7 +65,7 @@ pub fn newer(current: &str, image: &str, releases: Vec<Release>) -> Vec<ReleaseN
     let mut found: Vec<(Version, Release)> = releases
         .into_iter()
         .filter(|release| !release.draft && !release.prerelease)
-        .filter_map(|release| release_version(&release.tag_name, image).map(|version| (version, release)))
+        .filter_map(|release| release_version(&release.tag, image).map(|version| (version, release)))
         .filter(|(version, _)| *version > base)
         .collect();
     found.sort_by(|a, b| b.0.cmp(&a.0));
@@ -89,20 +73,49 @@ pub fn newer(current: &str, image: &str, releases: Vec<Release>) -> Vec<ReleaseN
 }
 
 fn note(release: Release) -> ReleaseNote {
-    let body = release.body.unwrap_or_default().replace("\r\n", "\n");
-    ReleaseNote { tag: release.tag_name, url: release.html_url, published_at: release.published_at, excerpt: shorten(body.trim(), EXCERPT) }
+    let notes = release.notes.unwrap_or_default().replace("\r\n", "\n");
+    ReleaseNote { tag: release.tag, url: release.url, published_at: release.published_at, excerpt: shorten(notes.trim(), EXCERPT) }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::context::tests::{context, with_forge};
+    use crate::modules::forges::github::tests::recording;
+    use crate::tools::endpoint::tests::reply;
+
+    #[tokio::test]
+    async fn the_code_host_of_the_policy_reads_the_release_notes_it_serves() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = context(root.path(), "exit 0");
+        let policy = RemediationPolicy::new("default", Default::default());
+        let (github, requests) = recording(vec![reply("200 OK", &[("content-type", "application/json")], r#"[{"tag_name":"v1.1.0"}]"#)]).await;
+        with_forge(&ctx, &policy, Arc::new(github)).await;
+        assert_eq!(published(&ctx, &policy, "https://git.example.com/example/shop").await.unwrap(), []);
+        let found = published(&ctx, &policy, "https://github.com/example/shop").await.unwrap();
+        assert_eq!(found, [Release { tag: "v1.1.0".into(), ..Release::default() }]);
+        assert_eq!(*requests.lock().unwrap(), ["GET /repos/example/shop/releases"]);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_code_host_matters_only_for_known_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = context(root.path(), "exit 0");
+        let mut policy = RemediationPolicy::new("default", Default::default());
+        policy.spec.repository.credentials_secret = "forge".into();
+        let error = published(&ctx, &policy, "https://github.com/example/shop").await.unwrap_err();
+        assert_eq!(error.to_string(), "secret forge is not readable");
+        assert_eq!(published(&ctx, &policy, "https://git.example.com/example/shop").await.unwrap(), []);
+    }
 
     fn release(tag: &str) -> Release {
         Release {
-            tag_name: tag.into(),
-            html_url: format!("https://github.com/Catalog/Catalog/releases/tag/{tag}"),
+            tag: tag.into(),
+            url: format!("https://github.com/Catalog/Catalog/releases/tag/{tag}"),
             published_at: Some("2026-12-01T10:00:00Z".into()),
-            body: Some(format!("Changes in {tag}\r\n- fixes")),
+            notes: Some(format!("Changes in {tag}\r\n- fixes")),
             ..Release::default()
         }
     }
@@ -135,7 +148,7 @@ mod tests {
     #[test]
     fn caps_the_count_and_the_excerpt() {
         let mut releases: Vec<Release> = (1..=8).map(|minor| release(&format!("v1.{minor}.0"))).collect();
-        releases[7].body = Some("x".repeat(5000));
+        releases[7].notes = Some("x".repeat(5000));
         let notes = newer("1.0.0", "app", releases);
         let tags: Vec<&str> = notes.iter().map(|note| note.tag.as_str()).collect();
         assert_eq!(tags, vec!["v1.8.0", "v1.7.0", "v1.6.0", "v1.5.0", "v1.4.0"]);
@@ -149,35 +162,5 @@ mod tests {
         let notes = newer("1.2.3-ls10", "app", vec![release("1.2.3"), release("v1.2.4")]);
         let tags: Vec<&str> = notes.iter().map(|note| note.tag.as_str()).collect();
         assert_eq!(tags, vec!["v1.2.4"]);
-    }
-
-    #[test]
-    fn recognizes_github_sources() {
-        assert_eq!(github_repository("https://github.com/Catalog/Catalog").as_deref(), Some("Catalog/Catalog"));
-        assert_eq!(github_repository("https://github.com/example/containers.git").as_deref(), Some("example/containers"));
-        assert_eq!(github_repository("https://github.com/example/containers/tree/main/apps/catalog").as_deref(), Some("example/containers"));
-        assert_eq!(github_repository("git@github.com:owner/repo.git").as_deref(), Some("owner/repo"));
-        assert_eq!(github_repository("github.com/owner/repo#readme").as_deref(), Some("owner/repo"));
-        assert_eq!(github_repository("https://gitlab.com/owner/repo"), None);
-        assert_eq!(github_repository("https://github.com/owner"), None);
-        assert_eq!(github_repository("https://notgithub.com/owner/repo"), None);
-    }
-
-    #[test]
-    fn review_b_rejects_dot_segments_in_sources() {
-        assert_eq!(github_repository("https://github.com/../.."), None);
-        assert_eq!(github_repository("https://github.com/owner/.."), None);
-    }
-
-    #[test]
-    fn owners_and_names_follow_github_rules() {
-        assert_eq!(github_repository("https://github.com/owner/..."), None);
-        assert_eq!(github_repository("https://github.com/-owner/repo"), None);
-        assert_eq!(github_repository("https://github.com/own_er/repo"), None);
-        assert_eq!(github_repository(&format!("https://github.com/{}/repo", "a".repeat(40))), None);
-        assert_eq!(github_repository(&format!("https://github.com/owner/{}", "a".repeat(101))), None);
-        assert_eq!(github_repository("https://github.com/owner/re%2Fpo"), None);
-        assert_eq!(github_repository("https://github.com/my-org/.github").as_deref(), Some("my-org/.github"));
-        assert_eq!(github_repository("https://github.com/owner/repo_name.rs").as_deref(), Some("owner/repo_name.rs"));
     }
 }

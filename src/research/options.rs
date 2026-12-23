@@ -105,7 +105,7 @@ mod tests {
     #[tokio::test]
     async fn a_gone_digest_without_a_kubescape_scan_leaves_notes() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("stderr"), crate::tools::scan::tests::GONE).unwrap();
+        std::fs::write(root.path().join("stderr"), crate::modules::scanners::tests::GONE).unwrap();
         let ctx = context(root.path(), "[ \"$1\" = db ] && exit 0\ncat \"$(dirname \"$0\")/stderr\" >&2\nexit 1");
         let mut policy = RemediationPolicy::new("default", Default::default());
         policy.spec.patching = Some(PatchingSpec { registry_prefix: "ghcr.io/gucio1200/patched".into(), ..PatchingSpec::default() });

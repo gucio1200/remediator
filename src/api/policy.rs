@@ -35,6 +35,8 @@ pub struct RemediationPolicySpec {
     #[serde(default)]
     pub sources: SourcesSpec,
     #[serde(default)]
+    pub scanner: ScannerSpec,
+    #[serde(default)]
     pub actions: ActionsSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patching: Option<PatchingSpec>,
@@ -57,8 +59,8 @@ fn yes() -> bool {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RepositorySpec {
-    #[serde(default = "github")]
-    pub provider: String,
+    #[serde(default)]
+    pub provider: RepositoryProvider,
     pub owner: String,
     pub name: String,
     #[serde(default = "main_branch")]
@@ -71,16 +73,19 @@ pub struct RepositorySpec {
     pub credentials_secret: String,
 }
 
-fn github() -> String {
-    "github".into()
-}
-
 fn main_branch() -> String {
     "main".into()
 }
 
 fn branch_prefix() -> String {
     "remediation/".into()
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RepositoryProvider {
+    #[default]
+    GitHub,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -106,9 +111,26 @@ pub struct SourcesSpec {
 
 impl SourcesSpec {
     pub fn fingerprint(&self) -> String {
-        let encoded = serde_json::to_vec(self).unwrap_or_default();
-        hex::encode(&Sha256::digest(encoded)[..8])
+        fingerprint(self)
     }
+}
+
+fn fingerprint(settings: &impl Serialize) -> String {
+    let encoded = serde_json::to_vec(settings).unwrap_or_default();
+    hex::encode(&Sha256::digest(encoded)[..8])
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+pub enum ScannerType {
+    #[default]
+    Grype,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannerSpec {
+    #[serde(rename = "type", default)]
+    pub kind: ScannerType,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -470,6 +492,10 @@ pub struct RemediationPolicyStatus {
 }
 
 impl RemediationPolicySpec {
+    pub fn fingerprint(&self) -> String {
+        if self.scanner.kind == ScannerType::Grype { self.sources.fingerprint() } else { fingerprint(&(&self.sources, &self.scanner)) }
+    }
+
     pub fn mode(&self, action: super::common::ActionKind) -> Mode {
         use super::common::ActionKind::*;
         let mode = match action {
@@ -514,6 +540,19 @@ mod tests {
     use crate::api::ActionKind;
 
     #[test]
+    fn the_repository_provider_is_one_of_a_list_with_a_default() {
+        let read = |provider: Option<&str>| {
+            let mut repository = serde_json::json!({"owner": "example", "name": "gitops"});
+            repository.as_object_mut().unwrap().extend(provider.map(|name| ("provider".to_string(), name.into())));
+            serde_json::from_value::<RepositorySpec>(repository).map(|spec| spec.provider).map_err(|error| error.to_string())
+        };
+        assert_eq!(read(None), Ok(RepositoryProvider::GitHub));
+        assert_eq!(read(Some("github")), Ok(RepositoryProvider::GitHub));
+        assert!(read(Some("elsewhere")).unwrap_err().starts_with("unknown variant `elsewhere`, expected "));
+        assert_eq!(serde_json::to_value(RepositoryProvider::GitHub).unwrap(), "github");
+    }
+
+    #[test]
     fn exceptions_need_an_explicit_opt_in() {
         let mut spec = RemediationPolicySpec { dry_run: false, ..RemediationPolicySpec::default() };
         assert_eq!(spec.mode(ActionKind::Exception), Mode::DryRun);
@@ -548,5 +587,16 @@ mod tests {
         assert_eq!(parsed, TrialSettings::default());
         let spec: RemediationPolicySpec = serde_json::from_value(serde_json::json!({"repository": {"owner": "example", "name": "gitops"}, "trial": {"enabled": false, "maxConcurrent": 2}})).unwrap();
         assert_eq!((spec.trial.enabled, spec.trial.max_concurrent, spec.trial.timeout_seconds), (false, 2, 300));
+    }
+
+    #[test]
+    fn the_choice_of_a_scanner_kept_every_fingerprint() {
+        let mut spec: RemediationPolicySpec = serde_json::from_value(serde_json::json!({"repository": {"owner": "example", "name": "gitops"}})).unwrap();
+        assert_eq!(spec.scanner, ScannerSpec { kind: ScannerType::Grype });
+        assert_eq!(spec.fingerprint(), "e6a1a53c627a7a52");
+        spec.scanner = serde_json::from_value(serde_json::json!({"type": "Grype"})).unwrap();
+        assert_eq!(spec.fingerprint(), "e6a1a53c627a7a52");
+        spec.sources = serde_json::from_value(serde_json::json!({"kubescape": {"posture": false}, "excludeNamespaces": ["shop"], "seccompDefault": true})).unwrap();
+        assert_eq!(spec.fingerprint(), "7def88d4426c64ec");
     }
 }
