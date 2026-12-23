@@ -292,8 +292,9 @@ pub mod tests {
         Grype::new(&stub(root, body), root.join("scans"))
     }
 
-    fn limited(root: &Path, body: &str, limit: usize) -> Box<dyn Scanner> {
-        let mut scanner = scanner(root, body);
+    fn limited(program: PathBuf, scratch: PathBuf, limit: usize) -> Box<dyn Scanner> {
+        let variables = Variables::new(move |name| (name == "GRYPE_PATH").then(|| program.display().to_string()));
+        let mut scanner = Grype::new(&variables, scratch);
         scanner.program.limit = limit;
         Box::new(scanner)
     }

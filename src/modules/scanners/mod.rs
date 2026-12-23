@@ -63,13 +63,14 @@ pub mod tests {
     const WAIT: Duration = Duration::from_secs(20);
     const SHORT_WAIT: Duration = Duration::from_millis(500);
     const LIMIT: usize = 16 << 20;
+    const SCRATCH: &str = "scans";
     const BEHAVE: &str = r#". "$(dirname "$0")/behaviour""#;
     const PRINT: &str = r#"cat "$(dirname "$0")/printed""#;
     const FAIL: &str = r#"cat "$(dirname "$0")/printed" >&2; exit 1"#;
     const SECRETS: &str = "Authorization: Bearer abcdefghijklmnop\ntoken=s3cr3t-value\nno route to host\n";
 
     pub struct Samples {
-        pub scanner: fn(&Path, &str, usize) -> Box<dyn Scanner>,
+        pub scanner: fn(PathBuf, PathBuf, usize) -> Box<dyn Scanner>,
         pub reports: &'static [&'static str],
         pub gone: &'static str,
         pub unreachable: &'static str,
@@ -77,7 +78,8 @@ pub mod tests {
 
     pub async fn keeps_the_contract(samples: Samples) {
         let root = tempfile::tempdir().unwrap();
-        let bench = Bench { root: root.path(), scanner: (samples.scanner)(root.path(), BEHAVE, LIMIT) };
+        let (program, scratch) = (tool(root.path(), "scanner", BEHAVE), root.path().join(SCRATCH));
+        let bench = Bench { root: root.path(), scanner: (samples.scanner)(program, scratch, LIMIT) };
         bench.reports_are_neutral(samples.reports).await;
         bench.failures_are_told_apart(samples.gone, samples.unreachable).await;
         bench.scans_are_limited().await;
@@ -101,7 +103,7 @@ pub mod tests {
             std::fs::write(self.root.join("behaviour"), behaviour).unwrap();
             std::fs::write(self.root.join("printed"), printed).unwrap();
             let scanned = self.scanner.scan(REFERENCE, wait).await;
-            assert_eq!(std::fs::read_dir(self.root.join("scans")).unwrap().count(), 0, "a scan left files behind");
+            assert_eq!(std::fs::read_dir(self.root.join(SCRATCH)).unwrap().count(), 0, "a scan left files behind");
             scanned
         }
 

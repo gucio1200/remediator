@@ -548,7 +548,7 @@ mod tests {
         };
         assert_eq!(read(None), Ok(RepositoryProvider::GitHub));
         assert_eq!(read(Some("github")), Ok(RepositoryProvider::GitHub));
-        assert_eq!(read(Some("elsewhere")), Err("unknown variant `elsewhere`, expected `github`".to_string()));
+        assert!(read(Some("elsewhere")).unwrap_err().starts_with("unknown variant `elsewhere`, expected "));
         assert_eq!(serde_json::to_value(RepositoryProvider::GitHub).unwrap(), "github");
     }
 

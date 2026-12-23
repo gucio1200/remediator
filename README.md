@@ -119,18 +119,23 @@ Helm, Kustomize and OCI registries are no modules: charts, overlays and images a
 
 ### Adding a tool
 
-1. Write one file or directory named after the tool next to the existing ones and implement the trait there. Its addresses, formats, object kinds, error texts and environment variables stay inside. Methods with a default can wait: a scanner starts with `name()` and `scan()`.
+1. Write one file or directory named after the tool next to the existing ones and implement the trait there. Its addresses, formats, object kinds, error texts and environment variables stay inside. Methods with a default can wait.
 2. Register it in the `mod.rs` of its directory. Where the policy chooses, add its name to the enum in `src/api/policy.rs`, after which the compiler asks for the missing `match` arms, and regenerate the CRDs: `cargo run -- crds > chart/crds/remediation.yaml`. CI fails when that file drifts from the code.
-3. Give it what it needs to run: its program in the `Dockerfile` with a `# renovate:` line, its cache below `/cache` in `chart/templates/deployment.yaml`, read rules for its objects in `chart/templates/clusterrole.yaml`, and the shape of its tokens in `src/tools/process.rs` and `src/tools/sanitize.rs`, so that none reaches a log or a pull request.
-4. Test it on recorded answers of the tool. A scanner also runs `keeps_the_contract()`, which checks severities, fixes, missing images, limits and redaction the same way for every scanner.
-5. Add its other names, such as its object kinds, to `tests/boundary.rs`.
+3. Give it what it needs to run: its program in the `Dockerfile`, copied from an image pinned by tag and digest or downloaded with a `# renovate:` line, its cache below `/cache` in `chart/templates/deployment.yaml`, read rules for its objects in `chart/templates/clusterrole.yaml`, and the shape of its tokens in `src/tools/process.rs` and `src/tools/sanitize.rs`, so that none reaches a log or a pull request.
+4. Test it on recorded answers: `recorded()` and `reply()` in `src/tools/endpoint.rs` stand in for a server, and `keeps_the_contract()` checks severities, fixes, missing images, limits and redaction the same way for every scanner. Then try it on real images and releases: `plan` and `audit` take the scanner and the code host from the policy in `--policy`.
+5. Add its other names, such as its object kinds, to `tests/boundary.rs`, and the tool to the tables in this file.
 
-A new optional field in `sources` stays out of the JSON while it is unset (`skip_serializing_if`); otherwise the upgrade plans every target again.
+A new setting is optional, and a module that cannot honor it refuses it, so a token never goes to a server nobody named. In `sources` it also stays out of the JSON while it is unset (`skip_serializing_if`); otherwise the upgrade plans every target again.
+
+What the types do not say:
+
+- **Scanner**: `Program` in `src/modules/scanners/program.rs` runs the tool with a limit on time and output, redacts its errors and removes its files. Two scans run at the same time, so the tool must not lock its cache. The `kind` of a finding is the type of the package; `apk`, `deb`, `rpm`, `alpm` and `portage` count as packages of the operating system.
+- **Code host**: a `Refused` error ends a proposal. After any other error the operator calls again, so `propose()` and `revert()` go on where the last call stopped. `protected()` names the files and directories the host itself reads, such as its pipelines; no change may touch them. Texts call a pull request `PR #7`; a host that writes it differently rewrites that before it publishes. The token goes into the `Authorization` header: a redirect may lead to another host, and only that header is dropped on the way.
 
 Two examples:
 
 - **Trivy** as a scanner: `scanners/trivy.rs` runs `trivy image --format json` and turns the answer into the neutral report. Outside that file it takes the name `Trivy` in `ScannerType`, one arm in `build()`, the program in the `Dockerfile` and a cache directory.
-- **GitLab** as a code host: `forges/gitlab.rs` opens merge requests for `propose()` and lends its release notes. Outside that file it takes the name in `RepositoryProvider`, one arm in each of the three functions, and an optional field for the server address in `repository`; `owner` already takes a nested group.
+- **GitLab** as a code host: `forges/gitlab.rs` opens merge requests for `propose()`. Outside that file it takes the name in `RepositoryProvider`, one arm in each of the three functions, the shape of its tokens, and an optional field for the server address in `repository`, which `same_repository()` then compares too; `owner` already takes a nested group. The release notes of projects on GitLab are a second module, `release_notes/gitlab.rs`.
 
 ### How the modules work
 
