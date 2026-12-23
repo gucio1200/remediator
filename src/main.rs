@@ -13,6 +13,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 
+const SHARED_OPTIONS: [&str; 6] = ["--repo", "--policy", "--prefix", "--repository", "--base-branch", "--branch-prefix"];
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -68,6 +70,14 @@ async fn shutdown() {
     }
 }
 
+fn only(args: &[String], own: &[&str]) -> Result<()> {
+    let known = |arg: &str| SHARED_OPTIONS.contains(&arg) || own.contains(&arg);
+    match args.iter().find(|arg| arg.starts_with("--") && !known(arg)) {
+        Some(unknown) => bail!("there is no option {unknown}"),
+        None => Ok(()),
+    }
+}
+
 fn policy(option: impl Fn(&str) -> Option<String>) -> Result<api::RemediationPolicySpec> {
     let mut spec = match option("--policy") {
         Some(file) => {
@@ -93,6 +103,7 @@ fn policy(option: impl Fn(&str) -> Option<String>) -> Result<api::RemediationPol
 }
 
 async fn plan(args: &[String]) -> Result<()> {
+    only(args, &["--image", "--patched-prefix"])?;
     let option = |name: &str| args.iter().position(|arg| arg == name).and_then(|index| args.get(index + 1)).cloned();
     let reference = option("--image").context("--image is required")?;
     let root = PathBuf::from(option("--repo").context("--repo is required")?);
@@ -142,6 +153,7 @@ async fn plan(args: &[String]) -> Result<()> {
 async fn audit(args: &[String]) -> Result<()> {
     use modules::actions::hardening;
     use modules::platforms::{self, release::unreadable};
+    only(args, &["--release", "--cluster", "--seccomp-default"])?;
     let option = |name: &str| args.iter().position(|arg| arg == name).and_then(|index| args.get(index + 1)).cloned();
     let root = PathBuf::from(option("--repo").context("--repo is required")?);
     let policy = policy(option)?;
@@ -279,5 +291,13 @@ mod tests {
         assert_eq!(given(&[("--repository", "shop")]).unwrap_err().to_string(), "--repository takes OWNER/NAME");
         let wrong = given(&[("--policy", &file("../Cargo.toml"))]).unwrap_err().to_string();
         assert!(wrong.ends_with("Cargo.toml is not a RemediationPolicy"), "{wrong}");
+    }
+
+    #[test]
+    fn a_command_refuses_an_option_it_does_not_have() {
+        let args = |line: &str| line.split_whitespace().map(String::from).collect::<Vec<String>>();
+        assert!(only(&args("--repo /repo --release web/shop --cluster"), &["--release", "--cluster"]).is_ok());
+        let error = only(&args("--repo /repo --release web/shop --github example/gitops"), &["--release"]).unwrap_err();
+        assert_eq!(error.to_string(), "there is no option --github");
     }
 }
