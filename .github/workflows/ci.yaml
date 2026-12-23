@@ -142,7 +142,12 @@ jobs:
           REGISTRY_TOKEN: ${{ github.token }}
         run: |
           printf '%s' "${REGISTRY_TOKEN}" | helm registry login ghcr.io --username "${REGISTRY_USER}" --password-stdin
-          helm push "${RUNNER_TEMP}"/chart/remediator-*.tgz "${CHARTS}" 2>&1 | tee "${RUNNER_TEMP}/push.log"
+          for attempt in 1 2 3 4 5; do
+            if helm push "${RUNNER_TEMP}"/chart/remediator-*.tgz "${CHARTS}" 2>&1 | tee "${RUNNER_TEMP}/push.log"; then
+              break
+            fi
+            sleep "$((attempt * 5))"
+          done
           reference="$(awk '/^Pushed:/ {print $2}' "${RUNNER_TEMP}/push.log")"
           digest="$(awk '/^Digest:/ {print $2}' "${RUNNER_TEMP}/push.log")"
           if [[ -z "${reference}" || ! "${digest}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
