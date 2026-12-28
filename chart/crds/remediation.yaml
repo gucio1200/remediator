@@ -645,9 +645,6 @@ spec:
                 default: 0
                 minimum: 0.0
                 type: integer
-              observedAt:
-                nullable: true
-                type: string
             type: object
         required:
         - spec
@@ -675,14 +672,8 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .spec.target.image.name
-      name: Image
-      type: string
-    - jsonPath: .spec.target.workload.name
-      name: Workload
-      type: string
-    - jsonPath: .spec.target.release.name
-      name: Release
+    - jsonPath: .spec.target.*.name
+      name: Target
       type: string
     - jsonPath: .status.phase
       name: Phase
@@ -838,6 +829,31 @@ spec:
                   - phase
                   type: object
                 type: array
+              known:
+                nullable: true
+                properties:
+                  controls:
+                    items:
+                      type: string
+                    type: array
+                  images:
+                    additionalProperties:
+                      properties:
+                        critical:
+                          default: 0
+                          minimum: 0.0
+                          type: integer
+                        high:
+                          default: 0
+                          minimum: 0.0
+                          type: integer
+                      type: object
+                    type: object
+                  workloads:
+                    items:
+                      type: string
+                    type: array
+                type: object
               message:
                 nullable: true
                 type: string
