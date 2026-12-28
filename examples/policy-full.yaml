@@ -32,7 +32,6 @@ spec:
     chartBump: Propose
     valuesImageOverride: Propose
     hardening: Propose
-    networkPolicy: DryRun
     exception: DryRun
     applyExceptions: false
   patching:

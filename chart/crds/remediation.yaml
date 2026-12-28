@@ -55,7 +55,6 @@ spec:
                   hardening: Propose
                   imageBump: Propose
                   imagePatch: Propose
-                  networkPolicy: Propose
                   valuesImageOverride: Propose
                 properties:
                   applyExceptions:
@@ -97,11 +96,12 @@ spec:
                     - Propose
                     type: string
                   networkPolicy:
-                    default: Propose
                     enum:
                     - Disabled
                     - DryRun
                     - Propose
+                    - null
+                    nullable: true
                     type: string
                   valuesImageOverride:
                     default: Propose
@@ -790,7 +790,6 @@ spec:
                     - ChartBump
                     - ValuesImageOverride
                     - Hardening
-                    - NetworkPolicy
                     - Exception
                     - Wait
                     - NoAction
@@ -899,7 +898,6 @@ spec:
                     - ChartBump
                     - ValuesImageOverride
                     - Hardening
-                    - NetworkPolicy
                     - Exception
                     - Wait
                     - NoAction
@@ -1401,7 +1399,6 @@ spec:
                       - ChartBump
                       - ValuesImageOverride
                       - Hardening
-                      - NetworkPolicy
                       - Exception
                       - Wait
                       - NoAction
@@ -1426,7 +1423,6 @@ spec:
                             - PodSecurityContext
                             - CommonSecurityContext
                             - PodField
-                            - NetworkPolicy
                             type: string
                         required:
                         - file
@@ -1634,7 +1630,6 @@ spec:
                     - ChartBump
                     - ValuesImageOverride
                     - Hardening
-                    - NetworkPolicy
                     - Exception
                     - Wait
                     - NoAction
@@ -1955,7 +1950,6 @@ spec:
                 - ChartBump
                 - ValuesImageOverride
                 - Hardening
-                - NetworkPolicy
                 - Exception
                 - Wait
                 - NoAction

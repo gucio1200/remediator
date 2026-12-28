@@ -128,7 +128,6 @@ pub enum KeyScope {
     PodSecurityContext,
     CommonSecurityContext,
     PodField,
-    NetworkPolicy,
     #[serde(other)]
     #[schemars(skip)]
     Unknown,

@@ -95,7 +95,6 @@ pub enum ActionKind {
     ChartBump,
     ValuesImageOverride,
     Hardening,
-    NetworkPolicy,
     Exception,
     Wait,
     #[default]

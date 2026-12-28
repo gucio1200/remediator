@@ -311,15 +311,13 @@ impl Audit {
 struct Rendered {
     workloads: Vec<Workload>,
     accounts: BTreeMap<String, bool>,
-    policies: usize,
     invalid: Vec<String>,
 }
 
 impl Rendered {
     fn parse(manifests: &str) -> Rendered {
         let documents = posture::documents(manifests);
-        let policies = documents.iter().filter(|document| document.get("kind").and_then(Value::as_str).is_some_and(|kind| kind.ends_with("NetworkPolicy"))).count();
-        Rendered { workloads: posture::workloads(&documents), accounts: posture::service_accounts(&documents), policies, invalid: schema::problems_in(&documents) }
+        Rendered { workloads: posture::workloads(&documents), accounts: posture::service_accounts(&documents), invalid: schema::problems_in(&documents) }
     }
 
     fn workload(&self, key: &str) -> Option<&Workload> {
@@ -410,7 +408,6 @@ enum Origin {
 enum Shape {
     Context,
     PodField,
-    Switch,
 }
 
 #[derive(Clone, Debug)]
@@ -427,7 +424,6 @@ struct Effect {
     container: bool,
     field: bool,
     extra: bool,
-    policies: bool,
     workloads: BTreeSet<String>,
     contexts: BTreeSet<Slot>,
     changed: BTreeMap<Check, BTreeSet<Slot>>,
@@ -440,7 +436,6 @@ impl Effect {
         self.container |= other.container;
         self.field |= other.field;
         self.extra |= other.extra;
-        self.policies |= other.policies;
         self.workloads.extend(other.workloads);
         self.contexts.extend(other.contexts);
         self.tmp_mounts.extend(other.tmp_mounts);
@@ -537,7 +532,7 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
     let candidates = discover(chart.defaults(), &values, chart.schema());
     let mut probes = Vec::new();
     let mut unprobed = 0;
-    for candidate in candidates.into_iter().filter(|candidate| worth(candidate, &baseline, &merged)) {
+    for candidate in candidates.into_iter().filter(|candidate| worth(candidate, &baseline)) {
         let found = place(subject.deployed, &candidate.path);
         let spot = found.clone().map(|place| Spot::at(place, subject.files, &candidate.path));
         let shared = found.as_ref().ok().zip(spot.as_ref().ok()).is_some_and(|(place, spot)| shared(subject.files, place, &spot.key));
@@ -1088,11 +1083,7 @@ fn context_name(key: &str) -> bool {
     key.to_ascii_lowercase().ends_with("securitycontext")
 }
 
-fn switch_name(key: &str) -> bool {
-    key.to_ascii_lowercase().contains("networkpolic")
-}
-
-fn worth(candidate: &Candidate, baseline: &Rendered, merged: &Value) -> bool {
+fn worth(candidate: &Candidate, baseline: &Rendered) -> bool {
     if !candidate.path.iter().all(|step| plain(step)) {
         return false;
     }
@@ -1103,7 +1094,6 @@ fn worth(candidate: &Candidate, baseline: &Rendered, merged: &Value) -> bool {
             baseline.workloads.iter().any(|workload| workload.pod.get(field).and_then(Value::as_bool) == Some(true))
         }
         Shape::PodField => baseline.workloads.iter().any(|workload| workload.automount(&baseline.accounts)),
-        Shape::Switch => merged.pointer(&format!("{}/enabled", pointer(&candidate.path))).and_then(Value::as_bool) != Some(true),
     }
 }
 
@@ -1139,8 +1129,6 @@ fn walk_values(node: &Value, path: &mut Vec<String>, values: &Value, found: &mut
             }
         } else if POD_FIELDS.contains(&key.as_str()) && (child.is_boolean() || child.is_null()) {
             found.insert(path.clone(), Candidate { path: path.clone(), origin, shape: Shape::PodField, toggled: false });
-        } else if switch_name(key) && child.get("enabled").is_some_and(Value::is_boolean) {
-            found.insert(path.clone(), Candidate { path: path.clone(), origin, shape: Shape::Switch, toggled: false });
         } else if child.is_object() && path.len() < MAX_DEPTH {
             walk_values(child, path, values, found);
         }
@@ -1203,8 +1191,6 @@ impl<'a> SchemaWalk<'a, '_> {
                 Some(Shape::Context)
             } else if POD_FIELDS.contains(&name) && boolean {
                 Some(Shape::PodField)
-            } else if switch_name(name) && resolved.pointer("/properties/enabled").is_some() {
-                Some(Shape::Switch)
             } else {
                 None
             };
@@ -1311,10 +1297,6 @@ async fn probe(renderer: &mut Renderer<'_>, values: &Value, baseline: &Rendered,
         Shape::PodField => {
             let mut probed = values.clone();
             set_at(&mut probed, &candidate.path, Value::Bool(false));
-            Some(renderer.probe(&probed).await?.ok().map(|rendered| effect(baseline, &rendered)))
-        }
-        Shape::Switch => {
-            let probed = with_fields(values, &candidate.path, &[("enabled", Value::Bool(true))], false);
             Some(renderer.probe(&probed).await?.ok().map(|rendered| effect(baseline, &rendered)))
         }
     }
@@ -1447,7 +1429,6 @@ fn effect(baseline: &Rendered, probed: &Rendered) -> Effect {
     let before: BTreeSet<String> = baseline.workloads.iter().map(Workload::key).collect();
     let after: BTreeSet<String> = probed.workloads.iter().map(Workload::key).collect();
     effect.extra = before != after;
-    effect.policies = probed.policies > baseline.policies;
     for old in &baseline.workloads {
         let key = old.key();
         let Some(new) = probed.workload(&key) else {
@@ -1536,7 +1517,7 @@ fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], baseline: &Rendered, i
     let touches = |effect: &Effect| subject.scope.is_none_or(|scope| effect.workloads.contains(scope));
     let mut scoped = Vec::new();
     for probed in probes.iter().filter(|probed| probed.spot.is_ok()) {
-        let Some(effect) = probed.effect.as_ref().filter(|effect| touches(effect) || effect.policies) else {
+        let Some(effect) = probed.effect.as_ref().filter(|effect| touches(effect)) else {
             continue;
         };
         let scope = match probed.candidate.shape {
@@ -1545,7 +1526,6 @@ fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], baseline: &Rendered, i
             Shape::Context if effect.pod => Some(KeyScope::PodSecurityContext),
             Shape::Context if effect.container => Some(KeyScope::ContainerSecurityContext),
             Shape::PodField if effect.field && !effect.extra => Some(KeyScope::PodField),
-            Shape::Switch if effect.policies => Some(KeyScope::NetworkPolicy),
             _ => None,
         };
         if let Some(scope) = scope {

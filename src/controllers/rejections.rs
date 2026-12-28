@@ -10,7 +10,6 @@ use tracing::warn;
 use super::{proposal, remediation};
 use crate::api::{RejectedChange, Rejection, Remediation, RemediationStatus, Transition};
 use crate::context::Context;
-use crate::modules::actions::network_policy::policies;
 use crate::modules::forges::{Forge, MergedFile, Refused};
 use crate::modules::platforms::release;
 use crate::tools::repo::Files;
@@ -103,11 +102,9 @@ fn named(message: &str) -> Option<(u64, &str)> {
 
 fn made(option: &str, changes: &[RejectedChange]) -> bool {
     let (kind, version) = option.split_once(':').unwrap_or((option, ""));
-    let mut documents = changes.iter().filter_map(|change| change.document.as_deref());
     let mut values = changes.iter().flat_map(|change| &change.values);
     match kind {
         _ if changes.is_empty() => true,
-        "netpol" => documents.any(|document| document.split_once('/').is_some_and(|(kind, _)| policies::known(kind))),
         "bump" | "patch" | "override" | "chart" => values.any(|value| value.contains(version) || value.contains(DIGEST)),
         _ => true,
     }
@@ -316,8 +313,8 @@ mod tests {
         assert!(!repeats("{add: [SYS_ADMIN]}", "{add: []}", "{}", "{drop: [ALL]}"));
 
         let resources = |items: &str| format!("kind: Kustomization\nresources: [{items}]\n");
-        let closed = [rejection(5, changes(FILE, &resources("a.yaml"), &resources("a.yaml, networkpolicy.yaml")))];
-        assert_eq!(matching(&closed, &files(&resources("a.yaml, b.yaml")), &files(&resources("a.yaml, b.yaml, networkpolicy.yaml"))), Some(5));
+        let closed = [rejection(5, changes(FILE, &resources("a.yaml"), &resources("a.yaml, c.yaml")))];
+        assert_eq!(matching(&closed, &files(&resources("a.yaml, b.yaml")), &files(&resources("a.yaml, b.yaml, c.yaml"))), Some(5));
         assert_eq!(matching(&closed, &files(&resources("a.yaml")), &files(&resources("a.yaml, b.yaml"))), None);
     }
 
@@ -358,8 +355,8 @@ mod tests {
         for base in [files(&bare), files(&partly), Files::new()] {
             assert!(!applied(&change, &base), "{base:?}");
         }
-        let policy = MergedFile { path: "networkpolicy.yaml".into(), before: None, after: Some("kind: NetworkPolicy\nmetadata:\n  name: shop\n".into()) };
-        assert!(!applied(&[change[0].clone(), policy], &files(&dropped)));
+        let added = MergedFile { path: "configmap.yaml".into(), before: None, after: Some("kind: ConfigMap\nmetadata:\n  name: shop\n".into()) };
+        assert!(!applied(&[change[0].clone(), added], &files(&dropped)));
         assert!(applied(&[file(Some(&bare), None)], &Files::new()));
         assert!(!applied(&[file(Some(&bare), None)], &files(&bare)));
         assert!(!applied(&[file(Some(&bare), Some(&format!("{bare}# a note\n")))], &files(&bare)));
@@ -410,10 +407,7 @@ mod tests {
         let pinned = vec![set("HelmRelease/web", "1.2.3@sha256:0123")];
         let digest = vec![set("HelmRelease/web", "sha256:0123")];
         let cases = [
-            ("netpol:store/web", &hardened, false),
-            ("netpol:store/web", &vec![set("NetworkPolicy/web", "Ingress")], true),
-            ("netpol:store/web", &vec![set("CiliumNetworkPolicy/web", "cluster")], true),
-            ("netpol:store/web", &Vec::new(), true),
+            ("bump:1.2.3", &Vec::new(), true),
             ("bump:1.2.3", &hardened, false),
             ("bump:1.2.3", &pinned, true),
             ("bump:1.2.3", &digest, true),
@@ -437,8 +431,8 @@ mod tests {
         let hardened = Closing::Rejected(rejection(5, vec![change("capabilities.drop", &["ALL"])]));
         let closings: BTreeMap<u64, Closing> = [(5, hardened), (6, Closing::Withdrawn), (7, Closing::Unread)].into();
         let wrong = [
-            ("PR #5 was closed, option netpol:store/web will not be proposed again", (5, "netpol:store/web")),
-            ("PR #5 was closed; PR #5 was closed, option netpol:store/web will not be proposed again", (5, "netpol:store/web")),
+            ("PR #5 was closed, option bump:1.2.3 will not be proposed again", (5, "bump:1.2.3")),
+            ("PR #5 was closed; PR #5 was closed, option bump:1.2.3 will not be proposed again", (5, "bump:1.2.3")),
             ("Policy now allows Hardening pull requests; PR #6 was closed, option harden:seccomp will not be proposed again", (6, "harden:seccomp")),
         ];
         for (message, (number, option)) in wrong {
@@ -448,15 +442,15 @@ mod tests {
         let right = [
             "PR #5 was closed, option harden:drop-capabilities will not be proposed again",
             "PR #5 was closed, its change will not be proposed again",
-            "PR #7 was closed, option netpol:store/web will not be proposed again",
-            "PR #8 was closed, option netpol:store/web will not be proposed again",
-            "PR was closed, option netpol:store/web will not be proposed again",
+            "PR #7 was closed, option bump:1.2.3 will not be proposed again",
+            "PR #8 was closed, option bump:1.2.3 will not be proposed again",
+            "PR was closed, option bump:1.2.3 will not be proposed again",
             "PR #5 with an earlier change was closed, checking the findings again",
             "PR #5 was closed; No serious findings remain",
             "Revert PR #5 was closed, the change stays",
         ];
         assert_eq!(mistaken(&history(&right), &closings), []);
-        let both = ["PR #5 was closed, option netpol:store/web will not be proposed again", "PR #7 was closed, option netpol:store/web will not be proposed again"];
+        let both = ["PR #5 was closed, option bump:1.2.3 will not be proposed again", "PR #7 was closed, option bump:1.2.3 will not be proposed again"];
         assert_eq!(mistaken(&history(&both), &closings), []);
     }
 }

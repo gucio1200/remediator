@@ -5,8 +5,7 @@ use std::sync::LazyLock;
 
 use regex::{Regex, RegexBuilder};
 
-const NOT_TOOLS: [&str; 8] = [
-    "actions/network_policy/policies/standard",
+const NOT_TOOLS: [&str; 7] = [
     "analysts/http",
     "analysts/prompt",
     "platforms/release",
@@ -25,7 +24,6 @@ const ALSO_CALLED: [(&str, &[&str]); 7] = [
     ("openai", &["chat/completions"]),
 ];
 const EVERY_TOOL: [&str; 3] = ["api/policy.rs", "tools/process.rs", "tools/sanitize.rs"];
-const POLICY_APIS: &str = "actions/network_policy/policies/";
 const OWN_API_GROUP: &str = "remediation.gucio1200.github.io";
 
 static TEST_MODULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?ms)^#\[cfg\(test\)\]\n(?:pub(?:\([a-z]+\))? )?mod \w+ \{.*?^\}\n?").unwrap());
@@ -50,11 +48,7 @@ fn sources() -> Vec<(String, String)> {
 }
 
 fn module(path: &str) -> Option<(&str, &str)> {
-    let inside = path.strip_prefix("modules/")?;
-    let (kind, file) = match inside.strip_prefix(POLICY_APIS) {
-        Some(file) => (POLICY_APIS.trim_end_matches('/'), file),
-        None => inside.split_once('/').filter(|(kind, _)| *kind != "actions")?,
-    };
+    let (kind, file) = path.strip_prefix("modules/")?.split_once('/').filter(|(kind, _)| *kind != "actions")?;
     Some((kind, file.split('/').next()?.trim_end_matches(".rs")))
 }
 

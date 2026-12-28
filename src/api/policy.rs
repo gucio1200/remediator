@@ -190,8 +190,8 @@ pub struct ActionsSpec {
     pub values_image_override: Mode,
     #[serde(default)]
     pub hardening: Mode,
-    #[serde(default)]
-    pub network_policy: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_policy: Option<Mode>,
     #[serde(default)]
     pub exception: Mode,
     #[serde(default)]
@@ -505,7 +505,6 @@ impl RemediationPolicySpec {
             ChartBump => self.actions.chart_bump,
             ValuesImageOverride => self.actions.values_image_override,
             Hardening => self.actions.hardening,
-            NetworkPolicy => self.actions.network_policy,
             Exception if !self.actions.apply_exceptions && self.actions.exception == Mode::Propose => Mode::DryRun,
             Exception => self.actions.exception,
             Wait | NoAction => Mode::Propose,

@@ -1876,9 +1876,9 @@ mod tests {
             chart_bump: Mode::DryRun,
             values_image_override: Mode::DryRun,
             hardening: Mode::Propose,
-            network_policy: Mode::DryRun,
             exception: Mode::DryRun,
             apply_exceptions: false,
+            network_policy: None,
         };
         adjust(&mut actions);
         let repository = RepositorySpec {
@@ -3486,10 +3486,10 @@ mod tests {
         let mut case = Case::hardening();
         case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
         case.open_pull(Some("b1"));
-        case.change_status(|status| status.decision = Some(DecisionSummary { action: ActionKind::NetworkPolicy, option: NETPOL.into(), ..DecisionSummary::default() }));
+        case.change_status(|status| status.decision = Some(DecisionSummary { action: ActionKind::ImageBump, option: BUMP.into(), ..DecisionSummary::default() }));
         case.build = Some("b2".into());
         let (_, analyzing, _) = case.check_again(&allowed, completed(false, vec![case.option()], EVIDENCE)).await;
-        assert_eq!((analyzing.phase, analyzing.proposed_decision.map(|decision| decision.option).as_deref()), (Some(Phase::Analyzing), Some(NETPOL)));
+        assert_eq!((analyzing.phase, analyzing.proposed_decision.map(|decision| decision.option).as_deref()), (Some(Phase::Analyzing), Some(BUMP)));
         case.analysed(case.decision.clone());
         let (proposing, _) = case.reconcile(&allowed).await;
         assert_eq!((proposing.phase, proposing.refreshing, proposing.proposed_decision), (Some(Phase::Proposing), true, None), "{:?}", proposing.message);
@@ -3811,7 +3811,7 @@ mod tests {
     const UNHARDENED: &str = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: shop\nspec:\n  values:\n    controllers:\n      shop:\n        containers:\n          app:\n            securityContext:\n              capabilities:\n                add:\n                  - NET_BIND_SERVICE\n";
     const HARDENED: [(&str, &str); 2] = [("allowPrivilegeEscalation", "false"), ("capabilities.drop", "ALL")];
 
-    const NETPOL: &str = "netpol:store/shop";
+    const BUMP: &str = "bump:1.1.0";
 
     fn unmerged(number: u64) -> BTreeMap<u64, Closed> {
         let after = format!("{UNHARDENED}                drop:\n                - ALL\n              allowPrivilegeEscalation: false\n");
@@ -3887,10 +3887,10 @@ mod tests {
         let mut case = Case::hardening();
         case.files = [(SHOP.to_string(), UNHARDENED.to_string())].into();
         case.open_pull(None);
-        case.change_status(|status| status.decision = Some(DecisionSummary { action: ActionKind::NetworkPolicy, option: NETPOL.into(), ..DecisionSummary::default() }));
+        case.change_status(|status| status.decision = Some(DecisionSummary { action: ActionKind::ImageBump, option: BUMP.into(), ..DecisionSummary::default() }));
         let mut turned = case.proposal();
         turned.metadata.generation = Some(2);
-        turned.spec = ProposalSpec { action: ActionKind::NetworkPolicy, title: "Add a network policy for shop".into(), changes: Vec::new(), dry_run: true, ..turned.spec };
+        turned.spec = ProposalSpec { action: ActionKind::ImageBump, title: "Update shop to 1.1.0".into(), changes: Vec::new(), dry_run: true, ..turned.spec };
         case.cluster.put(&turned);
         let open = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
         case.evaluate(&allowed, open.clone()).await;
@@ -4020,23 +4020,24 @@ mod tests {
     #[tokio::test]
     async fn a_rejection_its_closed_pull_request_never_contained_is_lifted() {
         let allowed = policy(false, |_| {});
-        let closing = format!("PR #7 was closed, option {NETPOL} will not be proposed again");
-        let policy = MergedFile { path: "k8s/apps/store/shop/app/networkpolicy.yaml".into(), before: None, after: Some("kind: NetworkPolicy\nmetadata:\n  name: shop\n".into()) };
+        let closing = format!("PR #7 was closed, option {BUMP} will not be proposed again");
+        let image = |tag: &str| Some(format!("image: {IMAGE}:{tag}\n"));
+        let bumped = MergedFile { path: SHOP.into(), before: image("1.0.0"), after: image("1.1.0") };
         let cases = [
             (closing.clone(), unmerged(7), true),
             (format!("PR #7 was closed; {closing}"), unmerged(7), true),
             (closing.clone(), [(7, Closed::default())].into(), true),
-            (closing.clone(), [(7, Closed { declined: true, files: vec![policy] })].into(), false),
+            (closing.clone(), [(7, Closed { declined: true, files: vec![bumped] })].into(), false),
             (closing.clone(), unmerged(8), false),
             ("No remediation option is available yet".to_string(), unmerged(7), false),
         ];
         for (message, unmerged, lifted) in cases {
             let case = Case::hardening();
             case.settle(Phase::Rejected, &message);
-            let before = case.rejected_before(NETPOL);
+            let before = case.rejected_before(BUMP);
             let status = case.reconcile_on(&allowed, Arc::new(Repository { unmerged, ..Repository::default() })).await;
             assert!(status.rejections.is_some());
-            let note = format!("Lifted the rejection of {NETPOL}: it does not follow from closed PR #7");
+            let note = format!("Lifted the rejection of {BUMP}: it does not follow from closed PR #7");
             assert_eq!(status.history.iter().any(|entry| entry.message == note), lifted, "{:?}", status.history);
             assert_eq!(status.rejected, if lifted { Vec::new() } else { before.rejected });
             assert_eq!(status.phase, Some(if lifted { Phase::Researching } else { Phase::Rejected }));
