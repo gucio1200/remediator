@@ -53,7 +53,7 @@ Needs the Kubescape operator (vulnerability and configuration scans; container p
    kubectl -n remediator apply -f policy-minimal.yaml
    ```
 
-`examples/policy-full.yaml` shows every module: an OpenAI-compatible gateway and kagent as analysts with routing, Copa patching, Discord notifications and limits. The operator pulls and scans images without registry credentials, so the packages under `patching.registryPrefix` (for example `ghcr.io/<owner>/patched/...`) must be public; scans of private ones fail. With the policy in Helm values (`--set-file` or a values file with `policy:`) the chart renders it and grants the Secrets it names, so `secrets` is only for a policy kept outside the chart.
+`examples/policy-full.yaml` shows every module: two models of an OpenAI-compatible gateway as analysts with routing, Copa patching, Discord notifications and limits. The operator pulls and scans images without registry credentials, so the packages under `patching.registryPrefix` (for example `ghcr.io/<owner>/patched/...`) must be public; scans of private ones fail. With the policy in Helm values (`--set-file` or a values file with `policy:`) the chart renders it and grants the Secrets it names, so `secrets` is only for a policy kept outside the chart.
 
 ## Reading the status
 
@@ -108,7 +108,7 @@ Every outside tool sits behind a trait in `src/modules/<directory>/mod.rs`. The 
 | `platforms` | Which files deploy a workload, and did a merge arrive? | Flux, Argo CD | `Platform` | `all()` | `platform` |
 | `forges` | How is the repository read, and how does a pull request open? | GitHub | `Forge` | `build()`, `reading()`, `protected()` | `repository.provider` |
 | `release_notes` | What is new in a version? | GitHub | `ReleaseNotes` | `all()` | the host in the source label of the image |
-| `analysts` | Which option fits best? | OpenAI-compatible, kagent A2A | `Analyst` | `build()` | `analysts[].type` |
+| `analysts` | Which option fits best? | OpenAI-compatible | `Analyst` | `build()` | `analysts[].type` |
 | `patchers` | How does an image get OS updates without a new version? | Copa Job | `Patcher` | `select()` | `patching.type` |
 | `exceptions` | Where is an accepted risk kept? | Kubescape | `ExceptionStore` | `all()` | the source of the finding |
 | `notifiers` | Who hears about it? | Discord | `Notifier` | `build()` | `notifications[].type` |
@@ -193,7 +193,7 @@ One `RemediationPolicy` per operator, named by the `POLICY` setting (chart value
 | `patching.resources.cpu`, `memory`, `storage` | `2`, `4Gi`, `20Gi` | Limits of the BuildKit container and the size of its state volume. |
 | `patching.ttlSecondsAfterFinished` | `86400` | How long finished Jobs stay for inspection. |
 | `analysts[].name`, `endpoint` | required | Analyst name and URL: `https://`, or plain `http://` only to a cluster Service (`*.svc`, `*.svc.cluster.local`). |
-| `analysts[].type` | `OpenAI` | `OpenAI` (chat completions, e.g. LiteLLM) or `Kagent` (A2A agent URL). |
+| `analysts[].type` | `OpenAI` | `OpenAI` (chat completions, e.g. LiteLLM). |
 | `analysts[].model` | none | Model name for OpenAI-compatible endpoints. |
 | `analysts[].credentials` | none | `name` and `key` of a Secret holding the API key. |
 | `analysts[].timeoutSeconds` | `300` | Time limit of one analysis. |

@@ -79,7 +79,7 @@ mod tests {
     fn error_excerpts_prefer_the_api_message() {
         let body = r#"{"error":{"message":"proxy.AuthenticationError: invalid key","type":"auth_error","code":"401"}}"#;
         assert_eq!(excerpt(body), "proxy.AuthenticationError: invalid key");
-        assert_eq!(excerpt("Agent kagent/cve-analyst not found\n"), "Agent kagent/cve-analyst not found");
+        assert_eq!(excerpt("no healthy upstream\n"), "no healthy upstream");
         assert_eq!(excerpt(&"x".repeat(1000)).chars().count(), EXCERPT);
     }
 }

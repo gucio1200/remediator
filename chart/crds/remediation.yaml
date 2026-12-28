@@ -141,7 +141,6 @@ spec:
                       default: OpenAI
                       enum:
                       - OpenAI
-                      - Kagent
                       type: string
                   required:
                   - endpoint

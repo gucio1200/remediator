@@ -95,18 +95,18 @@
         "name": "key_alias",
         "label": "LiteLLM key alias (regex)",
         "type": "textbox",
-        "query": "remediator|kagent",
+        "query": "remediator",
         "current": {
           "selected": false,
-          "text": "remediator|kagent",
-          "value": "remediator|kagent"
+          "text": "remediator",
+          "value": "remediator"
         },
         "hide": 0,
         "options": [
           {
             "selected": true,
-            "text": "remediator|kagent",
-            "value": "remediator|kagent"
+            "text": "remediator",
+            "value": "remediator"
           }
         ]
       }

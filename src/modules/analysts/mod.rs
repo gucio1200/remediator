@@ -1,5 +1,4 @@
 mod http;
-mod kagent;
 mod openai;
 pub mod prompt;
 
@@ -46,6 +45,5 @@ pub async fn build(ctx: &Context, spec: &AnalystSpec) -> anyhow::Result<Box<dyn 
     };
     Ok(match spec.kind {
         AnalystType::OpenAI => Box::new(openai::OpenAi::new(spec.clone(), key)?),
-        AnalystType::Kagent => Box::new(kagent::Kagent::new(spec.clone(), key)?),
     })
 }

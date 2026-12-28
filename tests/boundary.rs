@@ -14,12 +14,11 @@ const NOT_TOOLS: [&str; 7] = [
     "scanners/scans",
     "sources/values_audit",
 ];
-const ALSO_CALLED: [(&str, &[&str]); 7] = [
+const ALSO_CALLED: [(&str, &[&str]); 6] = [
     ("argocd", &["argoproj", "Argo CD"]),
     ("copa", &["buildctl", "buildkit", "cosign"]),
     ("flux", &["GitRepository", "HelmRelease", "HelmRepository", "OCIRepository", "fluxcd"]),
     ("github", &["octocrab"]),
-    ("kagent", &["a2a"]),
     ("kubescape", &["ConfigurationScan", "ContainerProfile", "SecurityException", "VulnerabilityManifest"]),
     ("openai", &["chat/completions"]),
 ];
@@ -71,7 +70,7 @@ fn words(name: &str) -> Regex {
 fn a_tool_is_named_only_in_its_own_module() {
     let files = sources();
     let tools: BTreeSet<&str> = files.iter().filter_map(|(path, _)| tool(path)).collect();
-    assert!(tools.is_superset(&BTreeSet::from(["copa", "discord", "flux", "github", "grype", "kagent", "kubescape"])), "{tools:?}");
+    assert!(tools.is_superset(&BTreeSet::from(["copa", "discord", "flux", "github", "grype", "kubescape", "openai"])), "{tools:?}");
     let mut found = Vec::new();
     for name in &tools {
         let words = words(name);

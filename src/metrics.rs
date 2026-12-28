@@ -273,7 +273,7 @@ mod tests {
     fn flow_metrics_render_with_low_cardinality_labels() {
         let metrics = Metrics::new();
         metrics.answered("proxy", "accepted", Some(Duration::from_secs(3)));
-        metrics.answered("kagent", "failed", None);
+        metrics.answered("fallback", "failed", None);
         metrics.researched("completed", Duration::from_secs(42));
         metrics.scanned("cached", None);
         metrics.scanned("scanned", Some(Duration::from_secs(20)));
@@ -289,7 +289,7 @@ mod tests {
         let text = metrics.render();
         for line in [
             "remediator_analyst_requests_total{analyst=\"proxy\",outcome=\"accepted\"} 1",
-            "remediator_analyst_requests_total{analyst=\"kagent\",outcome=\"failed\"} 1",
+            "remediator_analyst_requests_total{analyst=\"fallback\",outcome=\"failed\"} 1",
             "remediator_analyst_request_duration_seconds_count{analyst=\"proxy\"} 1",
             "remediator_research_duration_seconds_sum{outcome=\"completed\"} 42.0",
             "remediator_scans_total{outcome=\"cached\"} 1",
@@ -307,6 +307,6 @@ mod tests {
             assert!(text.contains(line), "{line} is missing from\n{text}");
         }
         assert!(text.lines().any(|line| line.starts_with("remediator_analyst_request_duration_seconds_bucket{") && line.contains("le=\"5.0\"") && line.ends_with(" 1")));
-        assert!(!text.contains("remediator_analyst_request_duration_seconds_count{analyst=\"kagent\"}"));
+        assert!(!text.contains("remediator_analyst_request_duration_seconds_count{analyst=\"fallback\"}"));
     }
 }
