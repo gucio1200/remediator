@@ -251,7 +251,7 @@ mod tests {
     use super::*;
     use crate::api::{Evidence, ObjectRef, Target};
     use crate::context::tests::{OFFLINE, context};
-    use crate::check::deployed_as;
+    use crate::check::live::deployed_as;
     use crate::tools::repo::Snapshot;
     use crate::decide::actions::image_bump::tests::{NEW, OLD, PREFIX, assert_public, policy};
     use crate::tools::chart::tests::{Broken, Rendered, issuer, guard};

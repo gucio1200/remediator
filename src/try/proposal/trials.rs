@@ -8,7 +8,7 @@ use kube::api::PostParams;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{has_kustomization, nearest_kustomization, write_copy};
+use super::kustomize::{has_kustomization, nearest_kustomization, write_copy};
 use crate::api::{ChartRef, ObjectRef, Proposal, Remediation, RepositorySpec, Research, Trial, TrialPhase, TrialResult, TrialSettings, TrialSpec, UntestedChange, WorkloadRef};
 use crate::base::child_meta;
 use crate::context::Context;
