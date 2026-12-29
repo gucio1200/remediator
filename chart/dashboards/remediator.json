@@ -403,7 +403,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(increase(remediator_reconciles_total{namespace=~\"$namespace\", result=\"error\"}[1h])) or vector(0)",
+          "expr": "sum((remediator_reconciles_total{namespace=~\"$namespace\", result=\"error\"} unless last_over_time(remediator_reconciles_total{namespace=~\"$namespace\", result=\"error\"}[1h] offset 1h)) or increase(remediator_reconciles_total{namespace=~\"$namespace\", result=\"error\"}[1h])) or vector(0)",
           "legendFormat": "Errors",
           "instant": false,
           "range": true
@@ -1001,7 +1001,7 @@
             "properties": [
               {
                 "id": "displayName",
-                "value": "Same change was rejected"
+                "value": "Rejected before"
               },
               {
                 "id": "color",
@@ -1332,7 +1332,7 @@
     },
     {
       "id": 10,
-      "type": "timeseries",
+      "type": "barchart",
       "title": "Pull requests per day",
       "gridPos": {
         "h": 10,
@@ -1353,7 +1353,7 @@
           },
           "queryType": "range",
           "legendFormat": "Pull request opened",
-          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.phase\"` |= `\"news\":true` | json event=\"fields.event\", to=\"fields.to\" | __error__=\"\" | event=\"remediation.phase\" | to=\"Open\" [1d]))"
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.phase\"` |= `\"news\":true` | json event=\"fields.event\", to=\"fields.to\" | __error__=\"\" | event=\"remediation.phase\" | to=\"Open\" [$__interval])) or vector(0)"
         },
         {
           "refId": "B",
@@ -1363,7 +1363,7 @@
           },
           "queryType": "range",
           "legendFormat": "Fixed and proven",
-          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.phase\"` |= `\"news\":true` | json event=\"fields.event\", to=\"fields.to\" | __error__=\"\" | event=\"remediation.phase\" | to=\"Verified\" [1d]))"
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.phase\"` |= `\"news\":true` | json event=\"fields.event\", to=\"fields.to\" | __error__=\"\" | event=\"remediation.phase\" | to=\"Verified\" [$__interval])) or vector(0)"
         },
         {
           "refId": "C",
@@ -1373,7 +1373,7 @@
           },
           "queryType": "range",
           "legendFormat": "You closed the pull request",
-          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.phase\"` |= `\"news\":true` | json event=\"fields.event\", to=\"fields.to\" | __error__=\"\" | event=\"remediation.phase\" | to=\"Rejected\" [1d]))"
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.phase\"` |= `\"news\":true` | json event=\"fields.event\", to=\"fields.to\" | __error__=\"\" | event=\"remediation.phase\" | to=\"Rejected\" [$__interval])) or vector(0)"
         },
         {
           "refId": "D",
@@ -1383,7 +1383,7 @@
           },
           "queryType": "range",
           "legendFormat": "Change taken back",
-          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.phase\"` |= `\"news\":true` | json event=\"fields.event\", to=\"fields.to\" | __error__=\"\" | event=\"remediation.phase\" | to=\"Reverted\" [1d]))"
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", container=\"remediator\"} |= `\"event\":\"remediation.phase\"` |= `\"news\":true` | json event=\"fields.event\", to=\"fields.to\" | __error__=\"\" | event=\"remediation.phase\" | to=\"Reverted\" [$__interval])) or vector(0)"
         }
       ],
       "fieldConfig": {
@@ -1395,22 +1395,26 @@
             "mode": "palette-classic"
           },
           "custom": {
-            "drawStyle": "bars",
-            "lineInterpolation": "stepAfter",
-            "lineWidth": 1,
+            "lineWidth": 0,
             "fillOpacity": 90,
             "gradientMode": "none",
-            "showPoints": "never",
-            "barAlignment": -1,
-            "stacking": {
-              "mode": "normal",
-              "group": "A"
-            },
             "axisSoftMin": 0,
-            "spanNulls": false
+            "axisSoftMax": 3
           }
         },
         "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Day"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          },
           {
             "matcher": {
               "id": "byName",
@@ -1474,22 +1478,121 @@
         ]
       },
       "options": {
+        "xField": "Day",
+        "orientation": "vertical",
+        "stacking": "normal",
+        "showValue": "never",
+        "barWidth": 0.7,
+        "groupWidth": 0.7,
+        "barRadius": 0,
+        "fullHighlight": false,
+        "xTickLabelRotation": 0,
+        "xTickLabelSpacing": 0,
         "legend": {
           "displayMode": "list",
           "placement": "bottom",
           "showLegend": true,
-          "calcs": [
-            "sum"
-          ]
+          "calcs": []
         },
         "tooltip": {
           "mode": "multi",
           "sort": "desc"
         }
       },
-      "interval": "1d",
+      "interval": "5m",
       "maxDataPoints": 2200,
-      "description": "What became of the pull requests of the operator."
+      "description": "What became of the pull requests of the operator.",
+      "transformations": [
+        {
+          "id": "joinByField",
+          "options": {
+            "byField": "Time",
+            "mode": "outer"
+          }
+        },
+        {
+          "id": "calculateField",
+          "options": {
+            "mode": "binary",
+            "alias": "Day",
+            "replaceFields": false,
+            "binary": {
+              "left": {
+                "matcher": {
+                  "id": "byName",
+                  "options": "Time"
+                }
+              },
+              "operator": "-",
+              "right": {
+                "fixed": "1"
+              }
+            }
+          }
+        },
+        {
+          "id": "convertFieldType",
+          "options": {
+            "fields": {},
+            "conversions": [
+              {
+                "targetField": "Day",
+                "destinationType": "time"
+              }
+            ]
+          }
+        },
+        {
+          "id": "formatTime",
+          "options": {
+            "timeField": "Day",
+            "outputFormat": "DD.MM",
+            "useTimezone": true
+          }
+        },
+        {
+          "id": "groupBy",
+          "options": {
+            "fields": {
+              "Day": {
+                "operation": "groupby",
+                "aggregations": []
+              },
+              "Pull request opened": {
+                "operation": "aggregate",
+                "aggregations": [
+                  "sum"
+                ]
+              },
+              "Fixed and proven": {
+                "operation": "aggregate",
+                "aggregations": [
+                  "sum"
+                ]
+              },
+              "You closed the pull request": {
+                "operation": "aggregate",
+                "aggregations": [
+                  "sum"
+                ]
+              },
+              "Change taken back": {
+                "operation": "aggregate",
+                "aggregations": [
+                  "sum"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "id": "renameByRegex",
+          "options": {
+            "regex": "(.*) \\(sum\\)",
+            "renamePattern": "$1"
+          }
+        }
+      ]
     },
     {
       "id": 9,
@@ -1658,7 +1761,7 @@
                         "index": 8
                       },
                       "Repeated": {
-                        "text": "Same change was rejected",
+                        "text": "Rejected before",
                         "index": 9
                       },
                       "Withdrawn": {
@@ -1805,6 +1908,21 @@
               {
                 "id": "custom.width",
                 "value": 110
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "regex",
+                    "options": {
+                      "pattern": "^.*/(\\d+)$",
+                      "result": {
+                        "text": "#$1",
+                        "index": 0
+                      }
+                    }
+                  }
+                ]
               },
               {
                 "id": "links",

@@ -77,6 +77,8 @@ On `:8080/metrics`, in the OpenMetrics format:
 | `remediator_trials_total` | `result`, `candidate` |
 | `remediator_verifications_total` | `result` |
 
+A counter appears with its first event, so `increase()` alone misses that event. Add the series that are new in the window, as the dashboards do.
+
 Metrics and `/healthz` have no authentication and listen on every pod address; the chart value `networkPolicy.enabled` limits who reaches them.
 
 ## Log lines
