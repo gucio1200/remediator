@@ -1,4 +1,4 @@
-use super::{Case, Signal, check, explained, stamped};
+use super::{Case, Signal, check, explained, failing};
 use crate::api::GateCheck;
 use crate::check::facts::{JobFacts, PodFacts, WorkloadFacts};
 use crate::check::signals::events::refused;
@@ -50,7 +50,7 @@ impl Case<'_> {
                 continue;
             }
             let since = self.began(&name, self.now);
-            self.status.checks.push(check(&name, false, stamped(&pods.message, since)));
+            self.status.checks.push(failing(&name, &pods.message, since));
             let detail = explained(&pods.message, &workload.events);
             let problem = format!("{name}: {detail}");
             let lasts = pods.blamed(workload) && self.applied_at().is_some_and(|at| self.settled(since.max(at)));

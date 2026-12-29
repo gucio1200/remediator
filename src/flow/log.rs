@@ -171,7 +171,7 @@ mod tests {
         let verified = VerificationStatus {
             phase: VerificationPhase::Inconclusive,
             message: Some("the change never became live within 30 minutes: flux rollout: Kustomization flux-system/app is applying abc".into()),
-            checks: vec![GateCheck { name: "flux rollout".into(), passed: false, message: "Kustomization flux-system/app is applying abc".into() }],
+            checks: vec![GateCheck { name: "flux rollout".into(), passed: false, message: "Kustomization flux-system/app is applying abc".into(), since: None }],
             evidence: vec!["baseline at 2026-12-13T22:40:00Z (before the change): owners and pods healthy".into(), "the change never reached the workloads".into()],
             baseline: Some(Baseline { at: "2026-12-13T22:40:00Z".into(), before: true, ..Baseline::default() }),
             ..VerificationStatus::default()

@@ -8,7 +8,7 @@ use kube::api::PostParams;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::kustomize::{has_kustomization, nearest_kustomization, write_copy};
+use super::kustomize::{app_directories, write_copy};
 use crate::api::{ChartRef, ObjectRef, Proposal, Remediation, RepositorySpec, Research, Trial, TrialPhase, TrialResult, TrialSettings, TrialSpec, UntestedChange, WorkloadRef};
 use crate::base::child_meta;
 use crate::context::Context;
@@ -365,21 +365,16 @@ impl Templates for Cluster {
             let source = format!("{} {}/{}", owner.kind, before.namespace, owner.name);
             renderings.push(Rendering { source, namespace: Some(before.namespace.clone()), control, candidate });
         }
-        let directories: Vec<String> = changed.keys().filter_map(|path| nearest_kustomization(files, path)).filter(|directory| has_kustomization(base, directory)).collect();
+        let directories = app_directories(files, changed);
         if directories.is_empty() {
             return Ok(renderings);
         }
         let control_tree = materialize(&self.workdir, base).await?;
         let candidate_tree = materialize(&self.workdir, files).await?;
-        let mut seen = Vec::new();
         for directory in directories {
-            if seen.contains(&directory) {
-                continue;
-            }
             let control = render::kustomize_build(&self.kustomize, control_tree.path(), &directory).await?;
             let candidate = render::kustomize_build(&self.kustomize, candidate_tree.path(), &directory).await?;
             renderings.push(Rendering { source: format!("kustomize build {directory}"), namespace: self.namespace.clone(), control, candidate });
-            seen.push(directory);
         }
         Ok(renderings)
     }

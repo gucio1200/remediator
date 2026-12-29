@@ -12,8 +12,7 @@ impl Case<'_> {
     }
 
     pub fn doubt(&self, workload: &WorkloadFacts, since: DateTime<Utc>) -> Option<String> {
-        let failed_jobs = self.baseline.jobs.iter().filter(|line| line.contains(" failed"));
-        let known: Vec<&str> = self.baseline.problems.iter().chain(failed_jobs).filter_map(|line| line.strip_prefix(&workload.label)?.strip_prefix(": ")).collect();
+        let known: Vec<&str> = self.baseline.problems.iter().filter_map(|line| line.strip_prefix(&workload.label)?.strip_prefix(": ")).collect();
         let unproven = (!known.is_empty()).then(|| format!("{} was not known to be healthy before the change ({})", workload.label, known.join("; ")));
         let elsewhere = (self.touched() && !workload.touches).then(|| format!("the change does not touch {}", workload.label));
         let earlier = (!workload.touches && self.applied_at().is_some_and(|at| since < at)).then(|| BEGAN_EARLIER.to_string());

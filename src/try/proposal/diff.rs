@@ -71,14 +71,13 @@ pub fn added_lines(before: &str, after: &str) -> String {
 }
 
 pub fn diff(base: &Files, changed: &Files) -> String {
-    let text: String = changed.iter().map(|(path, content)| unified(path, base.get(path).map(String::as_str), content)).collect();
+    let text: String = changed.iter().map(|(path, content)| unified(path, base.get(path).map(String::as_str).unwrap_or_default(), content)).collect();
     cap(text, DIFF_LIMIT)
 }
 
-pub fn unified(path: &str, before: Option<&str>, after: &str) -> String {
-    let edits = edits(before.unwrap_or_default(), after);
-    let source = if before.is_some() { format!("a/{path}") } else { "/dev/null".to_string() };
-    let mut text = format!("--- {source}\n+++ b/{path}\n");
+pub fn unified(path: &str, before: &str, after: &str) -> String {
+    let edits = edits(before, after);
+    let mut text = format!("--- a/{path}\n+++ b/{path}\n");
     for (start, end) in hunks(&edits) {
         text.push_str(&hunk(&edits[..start], &edits[start..end]));
     }

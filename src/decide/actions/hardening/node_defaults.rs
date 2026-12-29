@@ -16,7 +16,7 @@ pub fn without_seccomp(spec: &ProposalSpec) -> Option<ProposalSpec> {
     }
     let mut kept: Vec<Candidate> = Vec::new();
     for candidate in trimmed {
-        let empty = candidate.changes.is_empty() && candidate.replacements.is_empty() && candidate.files.is_empty();
+        let empty = candidate.changes.is_empty() && candidate.replacements.is_empty();
         if !empty && !kept.iter().any(|known| same(known, &candidate)) {
             kept.push(candidate);
         }
@@ -85,7 +85,7 @@ fn described(title: &str, changes: &[ValueChange]) -> Option<String> {
 }
 
 fn same(left: &Candidate, right: &Candidate) -> bool {
-    left.changes == right.changes && left.replacements == right.replacements && left.files == right.files
+    left.changes == right.changes && left.replacements == right.replacements
 }
 
 #[cfg(test)]

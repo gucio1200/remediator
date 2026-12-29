@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::diff::{added_lines, diff};
 use super::kustomize::{Render, render_check};
 use super::short;
-use crate::api::{FileChange, GateCheck, ProposalSpec, Replacement, RepositorySpec, ValueChange};
+use crate::api::{GateCheck, ProposalSpec, Replacement, RepositorySpec, ValueChange};
 use crate::modules::forges::{self, Draft};
 use crate::tools::repo::Files;
 use crate::tools::sanitize::{self, Hosts};
@@ -52,7 +52,6 @@ pub async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec
         verdict("paths", path_problems(spec, &repository.path_prefix, protected), within(&repository.path_prefix, protected)),
         verdict("replacements", replace(&mut files, &spec.replacements), count(spec.replacements.len(), "replacement matched", "replacements matched")),
         verdict("values", set_values(&mut files, &spec.changes, &mut overrides), set_message(spec.changes.len(), &overrides, hosts)),
-        verdict("new-files", create(&mut files, &spec.files), count(spec.files.len(), "new file", "new files")),
     ];
     let changed: Files = files.iter().filter(|(path, content)| base.get(*path) != Some(*content)).map(|(path, content)| (path.clone(), content.clone())).collect();
     let added = added_text(base, &changed);
@@ -61,8 +60,7 @@ pub async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec
     let empty = if changed.is_empty() { vec!["the change does not modify any file".to_string()] } else { Vec::new() };
     checks.push(verdict("yaml", yaml_problems(base, &changed), "every changed YAML file parses".into()));
     checks.push(verdict("not-empty", empty, count(changed.len(), "file changes", "files change")));
-    let written: Vec<String> = spec.files.iter().filter_map(|file| file.content.as_deref()).flat_map(sanitize::qualifiers).collect();
-    let hosts = &hosts.published_in(changed.keys().filter_map(|path| base.get(path)).chain(&spec.names).chain(&written).map(String::as_str));
+    let hosts = &hosts.published_in(changed.keys().filter_map(|path| base.get(path)).chain(&spec.names).map(String::as_str));
     let public = |hosts: &Hosts| {
         [screen(spec, hosts), verdict("public-files", findings(&added, |text| sanitize::public_text(text, hosts)), "the added lines are safe to publish".into())]
     };
@@ -84,9 +82,8 @@ pub fn applied(spec: &ProposalSpec, base: &Files) -> bool {
         let content = text(&change.file).unwrap_or_default();
         !change.find.is_empty() && !content.contains(&change.find) && !change.replace.is_empty() && content.matches(change.replace.as_str()).count() == change.count as usize
     });
-    let created = spec.files.iter().all(|file| file.content.is_some() && file.content.as_deref() == text(&file.path));
-    let planned = !(spec.replacements.is_empty() && spec.changes.is_empty() && spec.files.is_empty());
-    if !(planned && replaced && created) {
+    let planned = !(spec.replacements.is_empty() && spec.changes.is_empty());
+    if !(planned && replaced) {
         return false;
     }
     let mut files = base.clone();
@@ -97,7 +94,6 @@ pub fn changed_files(spec: &ProposalSpec, base: &Files) -> Files {
     let mut files = base.clone();
     replace(&mut files, &spec.replacements);
     set_values(&mut files, &spec.changes, &mut Vec::new());
-    create(&mut files, &spec.files);
     files.into_iter().filter(|(path, content)| base.get(path) != Some(content)).collect()
 }
 
@@ -115,7 +111,7 @@ pub fn screen(spec: &ProposalSpec, hosts: &Hosts) -> GateCheck {
 pub fn verdict(name: &str, problems: Vec<String>, success: String) -> GateCheck {
     let passed = problems.is_empty();
     let message = if passed { success } else { short(&problems.join("; ")) };
-    GateCheck { name: name.into(), passed, message }
+    GateCheck { name: name.into(), passed, message, since: None }
 }
 
 pub fn count(number: usize, one: &str, many: &str) -> String {
@@ -161,7 +157,6 @@ fn path_problems(spec: &ProposalSpec, prefix: &str, protected: &[&str]) -> Vec<S
         .iter()
         .map(|replacement| replacement.file.as_str())
         .chain(spec.changes.iter().map(|change| change.file.as_str()))
-        .chain(spec.files.iter().map(|file| file.path.as_str()))
         .collect();
     touched.into_iter().filter_map(|path| path_problem(path, prefix, protected)).collect()
 }
@@ -255,24 +250,6 @@ pub fn noted(body: &str, note: &str) -> String {
     let capitalized: String = characters.next().map(|first| first.to_uppercase().chain(characters).collect()).unwrap_or_default();
     let ending = if body.ends_with('\n') { "\n" } else { "" };
     format!("{}\n- {capitalized}{ending}", body.trim_end())
-}
-
-fn create(files: &mut Files, created: &[FileChange]) -> Vec<String> {
-    let mut problems = Vec::new();
-    for file in created {
-        let Some(content) = &file.content else {
-            problems.push(format!("{} has no content", file.path));
-            continue;
-        };
-        if !is_yaml(&file.path) {
-            problems.push(format!("{} must be a .yaml or .yml file", file.path));
-        } else if files.contains_key(&file.path) {
-            problems.push(format!("{} already exists", file.path));
-        } else {
-            files.insert(file.path.clone(), content.clone());
-        }
-    }
-    problems
 }
 
 fn yaml_problems(base: &Files, changed: &Files) -> Vec<String> {

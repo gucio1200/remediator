@@ -4,7 +4,7 @@ const DISK: &str = "CronJob monitoring/report";
 const JOB: &str = "report-29434985";
 
 fn cron_baseline() -> Baseline {
-    Baseline { jobs: vec![format!("{DISK}: Job report-29434980 succeeded")], fields: Vec::new(), pods: Vec::new(), ..baseline() }
+    Baseline { jobs: vec![format!("{DISK}: Job report-29434980")], fields: Vec::new(), pods: Vec::new(), ..baseline() }
 }
 
 fn cron(job: JobFacts) -> WorkloadFacts {
@@ -42,7 +42,7 @@ fn cronjobs_fail_when_the_first_job_after_the_change_fails() {
             "after the change: {DISK} job: Job {JOB} failed: BackoffLimitExceeded: Job has reached the specified backoff limit; BackOff on Pod {JOB}-x7k2p (x5): Back-off restarting failed container smartctl in pod {JOB}-x7k2p"
         )
     );
-    let flaky = Baseline { jobs: vec![format!("{DISK}: Job report-29434980 failed: BackoffLimitExceeded: Job has reached the specified backoff limit")], ..cron_baseline() };
+    let flaky = Baseline { problems: vec![format!("{DISK}: Job report-29434980 failed: BackoffLimitExceeded: Job has reached the specified backoff limit")], ..cron_baseline() };
     let first = judge(&started(flaky), applied(vec![cron(JobFacts::Pending)]), &spec(), minutes(2));
     let inconclusive = judge(&first, soaked(failed_job(), quiet(1)), &spec(), minutes(7));
     assert_eq!(inconclusive.phase, VerificationPhase::Inconclusive);

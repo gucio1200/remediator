@@ -2011,19 +2011,6 @@ spec:
                         - value
                         type: object
                       type: array
-                    files:
-                      default: []
-                      items:
-                        properties:
-                          content:
-                            nullable: true
-                            type: string
-                          path:
-                            type: string
-                        required:
-                        - path
-                        type: object
-                      type: array
                     name:
                       type: string
                     replacements:
@@ -2049,19 +2036,6 @@ spec:
                   required:
                   - body
                   - name
-                  type: object
-                type: array
-              files:
-                default: []
-                items:
-                  properties:
-                    content:
-                      nullable: true
-                      type: string
-                    path:
-                      type: string
-                  required:
-                  - path
                   type: object
                 type: array
               labels:
@@ -2131,6 +2105,9 @@ spec:
                       type: string
                     passed:
                       type: boolean
+                    since:
+                      nullable: true
+                      type: string
                   required:
                   - name
                   - passed
@@ -2688,6 +2665,9 @@ spec:
                     type: boolean
                   change:
                     type: string
+                  complete:
+                    default: false
+                    type: boolean
                   excerpts:
                     items:
                       type: string
@@ -2858,6 +2838,9 @@ spec:
                       type: string
                     passed:
                       type: boolean
+                    since:
+                      nullable: true
+                      type: string
                   required:
                   - name
                   - passed
