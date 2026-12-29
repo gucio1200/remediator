@@ -15,13 +15,12 @@ pub use exception::withdraw as withdraw_exception;
 
 use crate::api::{ActionKind, Candidate, Decision, Evidence, FileChange, Finding, Location, RemediationOption, RemediationPolicy, Replacement, Target, ValueChange};
 use crate::context::Context;
-
 use crate::decide::evidence::baseline;
+use crate::decide::log;
 use crate::tools::image::ImageRef;
+use crate::tools::repo::Snapshot;
 use crate::tools::sanitize;
 use crate::tools::scan::Report;
-use crate::tools::repo::Snapshot;
-use crate::decide::log;
 
 pub struct Input<'a> {
     pub ctx: &'a Context,

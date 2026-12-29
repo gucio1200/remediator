@@ -12,16 +12,13 @@ use super::image_bump::{disabled, running_images};
 use super::{ActionModule, Input, Rendered};
 use crate::api::{ActionKind, ChartRef, Decision, Location, RemediationOption, ValueChange};
 use crate::modules::platforms::{self, Place, RenderInputs};
-use crate::tools::engine;
 use crate::tools::image::ImageRef;
-use crate::tools::plan;
 use crate::tools::registry::Registry;
-use crate::tools::render;
 use crate::tools::repo::Files;
 use crate::tools::scan::Report;
 use crate::tools::unavailable::unavailable;
 use crate::tools::version::{self, Jump};
-use crate::tools::work;
+use crate::tools::{engine, plan, render, work};
 
 pub struct ChartBump;
 

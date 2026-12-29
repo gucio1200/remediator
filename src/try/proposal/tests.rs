@@ -1,11 +1,10 @@
-use std::sync::Mutex;
-
-use super::*;
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::sync::Mutex;
 
 use trials::{Outcome, Templates};
 
+use super::*;
 use super::attempt::{held_back, misconfigured, setback};
 use super::candidates::{Attempt, exhausted, schema_gate};
 use super::diff::{DIFF_LIMIT, DIFF_NOTE, cap, unified};

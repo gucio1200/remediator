@@ -6,10 +6,9 @@ use super::{ActionModule, Input, Rendered};
 use crate::api::{ActionKind, Decision, ImageTarget, RemediationOption};
 use crate::tools::engine::{self, Current};
 use crate::tools::image::ImageRef;
-use crate::tools::plan;
 use crate::tools::registry::Registry;
 use crate::tools::scan::{Report, SERIOUS, gone};
-use crate::tools::version;
+use crate::tools::{plan, version};
 
 pub struct ImagePatch;
 

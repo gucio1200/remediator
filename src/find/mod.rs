@@ -10,9 +10,8 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::api::{Finding, FindingSpec, FindingStatus, LABEL_SOURCE, LABEL_TARGET, MANAGER, Remediation, RemediationPolicy, Target};
-use crate::context::Context;
-
 use crate::base::metrics::{ChangeLabels, FindingLabels};
+use crate::context::Context;
 use crate::modules::sources::{self, Observed, Source};
 
 const MISSES: u32 = 3;

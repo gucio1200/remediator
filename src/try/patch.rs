@@ -9,11 +9,9 @@ use kube::runtime::watcher;
 use tracing::info;
 
 use crate::api::{Patch, PatchPhase, PatchStatus};
-use crate::base::{Error, current, now};
+use crate::base::{Error, current, now, retry};
 use crate::context::Context;
-
 use crate::modules::patchers;
-use crate::base::retry;
 use crate::r#try::log;
 
 const POLL: Duration = Duration::from_secs(60);

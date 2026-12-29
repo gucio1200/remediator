@@ -4,12 +4,11 @@ use anyhow::{Context as _, Result};
 
 use crate::api::{Finding, RemediationPolicy, Target};
 use crate::context::Context;
-
+use crate::decide::log;
 use crate::modules::sources;
 use crate::tools::engine;
 use crate::tools::image::ImageRef;
 use crate::tools::scan::{Report, gone};
-use crate::decide::log;
 
 const DIGEST_LENGTH: usize = 19;
 

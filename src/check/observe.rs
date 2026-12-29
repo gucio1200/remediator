@@ -19,8 +19,7 @@ use super::{LAG, soak_of};
 use crate::api::{Baseline, ProposalSpec, RemediationPolicy, Verification, VerificationStatus, WorkloadRef};
 use crate::context::Context;
 use crate::modules::platforms::{self, Rollout};
-use crate::tools::dependents;
-use crate::tools::{posture, work};
+use crate::tools::{dependents, posture, work};
 
 const MARKER_MIN: usize = 6;
 const ADDED_RESOURCE: &str = "resources[+]";

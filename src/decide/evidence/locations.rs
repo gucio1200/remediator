@@ -4,10 +4,9 @@ use anyhow::{Context as _, Result};
 
 use crate::api::{Location, LocationForm, RemediationPolicy, Target, WorkloadRef};
 use crate::context::Context;
-use crate::tools::repo::Snapshot;
 use crate::modules::platforms;
 use crate::tools::image::ImageRef;
-use crate::tools::repo::{Form, Occurrence};
+use crate::tools::repo::{Form, Occurrence, Snapshot};
 
 const REPOSITORY: &str = "repository";
 

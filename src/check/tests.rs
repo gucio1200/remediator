@@ -9,18 +9,16 @@ mod rollouts;
 mod webhooks;
 mod workloads;
 
-use axum::http::StatusCode;
-use kube::Resource;
-use serde_json::json;
-
-use super::*;
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, bail};
+use axum::http::StatusCode;
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
-use serde_json::Value;
+use kube::Resource;
+use serde_json::{Value, json};
 
+use super::*;
 use super::baseline::{SHAPES, record, unproven};
 use super::expected::{Expected, NOT_RENDERED, checked_workloads, matching};
 use super::facts::{Facts, JobFacts, Logs, PodFacts, WorkloadFacts};
