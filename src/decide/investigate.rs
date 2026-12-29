@@ -14,7 +14,7 @@ use crate::decide::actions::Input;
 use crate::modules::profilers;
 use crate::tools::engine::{PATCHED_SUFFIX, upstream_of};
 use crate::tools::image::ImageRef;
-use crate::tools::repo::{self, Files};
+use crate::tools::repo::{self, Files, Occurrence};
 use crate::tools::scan::gone;
 
 const ADVISORIES: usize = 25;
@@ -24,69 +24,30 @@ const MESSAGE_LENGTH: usize = 480;
 pub async fn investigate(ctx: &Context, research: &Research) -> Result<ResearchStatus> {
     let policy = ctx.policy().await?;
     let findings = findings(ctx, &research.spec.findings).await?;
-    let target = &research.spec.target;
-    let workloads = workloads(target, &findings);
-    let images = match target.kind {
-        TargetType::Image => {
-            let Some(wanted) = target.image.as_ref().and_then(|image| ImageRef::parse(&image.name)) else {
-                return Ok(failed("The target has no valid image name"));
-            };
-            let prefix = policy.spec.patching.as_ref().map(|patching| patching.registry_prefix.as_str());
-            let images = images(&wanted, &findings, prefix);
-            if images.is_empty() {
-                return Ok(failed(format!("No finding names an image of {}", wanted.name())));
-            }
-            ctx.ready_to_scan(&policy).await?;
-            images
-        }
-        TargetType::Workload if workloads.is_empty() => return Ok(failed("The target names no workload")),
-        TargetType::Workload => Vec::new(),
-        TargetType::Release if target.release.is_none() => return Ok(failed("The target names no release")),
-        TargetType::Release => Vec::new(),
+    let case = Case { ctx, policy: &policy, name: &research.spec.remediation, target: &research.spec.target, findings: &findings };
+    let workloads = workloads(case.target, &findings);
+    let images = match case.images(&workloads) {
+        Ok(images) => images,
+        Err(reason) => return Ok(failed(reason)),
     };
-    let snapshot = ctx.snapshot(&policy).await?;
-    let occurrences: Vec<(ImageRef, Vec<repo::Occurrence>)> = images
-        .into_iter()
-        .map(|image| {
-            let found = repo::locate(&snapshot.files, &image);
-            (image, found)
-        })
-        .collect();
-    let locations = locations::collect(ctx, &policy, &snapshot, target, &workloads, &occurrences).await?;
-    let mut notes = Vec::new();
-    let mut evidence = Evidence::default();
-    let current = locations::current(&occurrences);
-    let patched = current.as_ref().is_some_and(|image| patched_image(&policy, image));
-    if let Some(image) = current {
-        match baseline::current(ctx, &policy, &research.spec.remediation, target, &findings, &image).await {
-            Ok(found) => {
-                evidence.baseline = Some(found.report.summary());
-                evidence.advisories = found.report.advisories(ADVISORIES);
-                notes.extend(found.note);
-            }
-            Err(error) if gone(&error).is_some() => notes.push(error.to_string()),
-            Err(error) => return Err(error),
-        }
-        let upstream = releases::collect(ctx, &policy, &image, &mut notes).await;
-        evidence.source_repository = upstream.repository;
-        evidence.releases = upstream.releases;
+    if case.target.kind == TargetType::Image {
+        ctx.ready_to_scan(&policy).await?;
     }
-    let observed = observe(ctx, &workloads, &mut notes).await?;
-    evidence.workload = observed.workload;
-    evidence.exposure = observed.exposure;
-    evidence.runtime = observed.runtime;
-    let clean = match target.kind {
-        TargetType::Image => !patched && evidence.baseline.as_ref().is_some_and(|baseline| baseline.serious == 0),
-        TargetType::Workload | TargetType::Release => findings.iter().all(|finding| finding.spec.controls.is_empty()),
-    };
+    let snapshot = ctx.snapshot(&policy).await?;
+    let occurrences = located(&snapshot.files, images);
+    let locations = locations::collect(ctx, &policy, &snapshot, case.target, &workloads, &occurrences).await?;
+    let current = locations::current(&occurrences);
+    let mut notes = Vec::new();
+    let evidence = case.evidence(current.as_ref(), &workloads, &mut notes).await?;
+    let clean = case.clean(current.as_ref(), &evidence);
     let options = if clean {
         Vec::new()
     } else {
         let input = Input {
             ctx,
             policy: &policy,
-            name: &research.spec.remediation,
-            target,
+            name: case.name,
+            target: case.target,
             findings: &findings,
             snapshot: &snapshot,
             locations: &locations,
@@ -98,7 +59,7 @@ pub async fn investigate(ctx: &Context, research: &Research) -> Result<ResearchS
     Ok(ResearchStatus {
         phase: StepPhase::Completed,
         clean,
-        message: Some(message(target.kind, clean, options.len(), locations.len(), &notes)),
+        message: Some(message(case.target.kind, clean, options.len(), locations.len(), &notes)),
         evidence_hash: Some(evidence_hash(&evidence, &options)),
         option_count: count(options.len()),
         files_hash: files_hash(&snapshot.files, &locations),
@@ -107,6 +68,69 @@ pub async fn investigate(ctx: &Context, research: &Research) -> Result<ResearchS
         evidence,
         ..ResearchStatus::default()
     })
+}
+
+struct Case<'a> {
+    ctx: &'a Context,
+    policy: &'a RemediationPolicy,
+    name: &'a str,
+    target: &'a Target,
+    findings: &'a [Finding],
+}
+
+impl Case<'_> {
+    fn images(&self, workloads: &[WorkloadRef]) -> Result<Vec<ImageRef>, String> {
+        match self.target.kind {
+            TargetType::Image => {
+                let wanted = self.target.image.as_ref().and_then(|image| ImageRef::parse(&image.name)).ok_or("The target has no valid image name")?;
+                let prefix = self.policy.spec.patching.as_ref().map(|patching| patching.registry_prefix.as_str());
+                let images = images(&wanted, self.findings, prefix);
+                if images.is_empty() { Err(format!("No finding names an image of {}", wanted.name())) } else { Ok(images) }
+            }
+            TargetType::Workload if workloads.is_empty() => Err("The target names no workload".into()),
+            TargetType::Release if self.target.release.is_none() => Err("The target names no release".into()),
+            TargetType::Workload | TargetType::Release => Ok(Vec::new()),
+        }
+    }
+
+    async fn evidence(&self, image: Option<&ImageRef>, workloads: &[WorkloadRef], notes: &mut Vec<String>) -> Result<Evidence> {
+        let mut evidence = match image {
+            Some(image) => self.scanned(image, notes).await?,
+            None => Evidence::default(),
+        };
+        let observed = observe(self.ctx, workloads, notes).await?;
+        evidence.workload = observed.workload;
+        evidence.exposure = observed.exposure;
+        evidence.runtime = observed.runtime;
+        Ok(evidence)
+    }
+
+    async fn scanned(&self, image: &ImageRef, notes: &mut Vec<String>) -> Result<Evidence> {
+        let mut evidence = Evidence::default();
+        match baseline::current(self.ctx, self.policy, self.name, self.target, self.findings, image).await {
+            Ok(found) => {
+                evidence.baseline = Some(found.report.summary());
+                evidence.advisories = found.report.advisories(ADVISORIES);
+                notes.extend(found.note);
+            }
+            Err(error) if gone(&error).is_some() => notes.push(error.to_string()),
+            Err(error) => return Err(error),
+        }
+        let upstream = releases::collect(self.ctx, self.policy, image, notes).await;
+        evidence.source_repository = upstream.repository;
+        evidence.releases = upstream.releases;
+        Ok(evidence)
+    }
+
+    fn clean(&self, image: Option<&ImageRef>, evidence: &Evidence) -> bool {
+        match self.target.kind {
+            TargetType::Image => {
+                let patched = image.is_some_and(|image| patched_image(self.policy, image));
+                !patched && evidence.baseline.as_ref().is_some_and(|baseline| baseline.serious == 0)
+            }
+            TargetType::Workload | TargetType::Release => self.findings.iter().all(|finding| finding.spec.controls.is_empty()),
+        }
+    }
 }
 
 pub fn files_hash(files: &Files, locations: &[Location]) -> Option<String> {
@@ -150,6 +174,16 @@ fn images(wanted: &ImageRef, findings: &[Finding], prefix: Option<&str>) -> Vec<
     found.sort_by_key(ToString::to_string);
     found.dedup();
     found
+}
+
+fn located(files: &Files, images: Vec<ImageRef>) -> Vec<(ImageRef, Vec<Occurrence>)> {
+    images
+        .into_iter()
+        .map(|image| {
+            let found = repo::locate(files, &image);
+            (image, found)
+        })
+        .collect()
 }
 
 struct Observed {

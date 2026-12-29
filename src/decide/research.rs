@@ -10,13 +10,10 @@ use kube::runtime::watcher;
 use tracing::info;
 
 use crate::api::{Research, ResearchStatus, StepPhase};
-use crate::base::{Error, current, now};
+use crate::base::{Error, current, now, retry};
 use crate::context::Context;
-
-use crate::decide::investigate;
+use crate::decide::{investigate, log};
 use crate::tools::unavailable::{Unavailable, WAITING, unavailable};
-use crate::base::retry;
-use crate::decide::log;
 
 const STARTED: &str = "Collecting evidence";
 const ATTEMPTS: u32 = 5;
@@ -68,12 +65,11 @@ async fn refresh(ctx: &Context, cached: &Research) -> anyhow::Result<Action> {
     if let Some(wait) = remaining(&object, Utc::now()) {
         return Ok(Action::requeue(wait));
     }
-    let generation = object.metadata.generation;
     let previous = resumed(&object);
     let attempts = match previous {
         Some(status) => status.attempts,
         None => {
-            ctx.apply_status::<Research, _>(&name, &started(generation)).await?;
+            ctx.apply_status::<Research, _>(&name, &started(object.metadata.generation)).await?;
             0
         }
     };
@@ -86,38 +82,66 @@ async fn refresh(ctx: &Context, cached: &Research) -> anyhow::Result<Action> {
         let _active = Active::new(ctx);
         investigate::investigate(ctx, &object).await
     };
-    let elapsed = started_at.elapsed();
-    let mut status = match investigated {
-        Ok(status) => status,
-        Err(error) => {
-            if let Some(cause) = unavailable(&error) {
-                let status = waiting(generation, attempts, cause, Utc::now());
-                ctx.apply_status::<Research, _>(&name, &status).await?;
-                if !quiet {
-                    log::research_finished(&object, "waiting", attempts + 1, &status, elapsed);
-                }
-                return Ok(Action::requeue(pause(cause)));
-            }
-            let status = retried(generation, attempts + 1, &error, Utc::now());
-            ctx.apply_status::<Research, _>(&name, &status).await?;
-            let outcome = if status.phase == StepPhase::Failed { "gave-up" } else { "retry" };
-            ctx.metrics.researched(outcome, elapsed);
-            log::research_finished(&object, outcome, attempts + 1, &status, elapsed);
-            if status.phase == StepPhase::Failed {
-                info!(research = %name, attempts = status.attempts, "research gave up");
-                return Ok(Action::await_change());
-            }
-            return Err(error);
+    let attempt = Attempt { ctx, object: &object, name: &name, attempts, quiet, elapsed: started_at.elapsed() };
+    match investigated {
+        Ok(status) => attempt.finish(status).await,
+        Err(error) => match unavailable(&error) {
+            Some(cause) => attempt.wait(cause).await,
+            None => attempt.retry(error).await,
+        },
+    }
+}
+
+struct Attempt<'a> {
+    ctx: &'a Context,
+    object: &'a Research,
+    name: &'a str,
+    attempts: u32,
+    quiet: bool,
+    elapsed: Duration,
+}
+
+impl Attempt<'_> {
+    async fn finish(&self, mut status: ResearchStatus) -> anyhow::Result<Action> {
+        status.observed_generation = self.object.metadata.generation;
+        status.completed_at = Some(now());
+        self.save(&status).await?;
+        let outcome = if status.phase == StepPhase::Failed { "failed" } else { "completed" };
+        self.ctx.metrics.researched(outcome, self.elapsed);
+        self.log(outcome, &status);
+        info!(research = %self.name, phase = ?status.phase, options = status.option_count, "research finished");
+        Ok(Action::await_change())
+    }
+
+    async fn wait(&self, cause: &Unavailable) -> anyhow::Result<Action> {
+        let status = waiting(self.object.metadata.generation, self.attempts, cause, Utc::now());
+        self.save(&status).await?;
+        if !self.quiet {
+            self.log("waiting", &status);
         }
-    };
-    status.observed_generation = generation;
-    status.completed_at = Some(now());
-    ctx.apply_status::<Research, _>(&name, &status).await?;
-    let outcome = if status.phase == StepPhase::Failed { "failed" } else { "completed" };
-    ctx.metrics.researched(outcome, elapsed);
-    log::research_finished(&object, outcome, attempts + 1, &status, elapsed);
-    info!(research = %name, phase = ?status.phase, options = status.option_count, "research finished");
-    Ok(Action::await_change())
+        Ok(Action::requeue(pause(cause)))
+    }
+
+    async fn retry(&self, error: anyhow::Error) -> anyhow::Result<Action> {
+        let status = retried(self.object.metadata.generation, self.attempts + 1, &error, Utc::now());
+        self.save(&status).await?;
+        let outcome = if status.phase == StepPhase::Failed { "gave-up" } else { "retry" };
+        self.ctx.metrics.researched(outcome, self.elapsed);
+        self.log(outcome, &status);
+        if status.phase == StepPhase::Failed {
+            info!(research = %self.name, attempts = status.attempts, "research gave up");
+            return Ok(Action::await_change());
+        }
+        Err(error)
+    }
+
+    async fn save(&self, status: &ResearchStatus) -> anyhow::Result<()> {
+        self.ctx.apply_status::<Research, _>(self.name, status).await
+    }
+
+    fn log(&self, outcome: &str, status: &ResearchStatus) {
+        log::research_finished(self.object, outcome, self.attempts + 1, status, self.elapsed);
+    }
 }
 
 struct Active<'a>(&'a Context);
