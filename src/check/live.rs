@@ -15,7 +15,7 @@ use tracing::warn;
 use super::signals::events::{Seen, seen};
 use super::signals::jobs::{JobState, job_state};
 use super::signals::template;
-use super::{label, stamp, unique};
+use super::{label, stamp};
 use crate::api::{ImageTarget, WorkloadRef};
 use crate::context::Context;
 use crate::tools::image::ImageRef;
@@ -213,26 +213,6 @@ pub fn examine(workload: &WorkloadRef, state: &Workload, pods: &[Pod], now: Date
 
 pub fn last_finished(jobs: &[Job]) -> Option<&Job> {
     jobs.iter().rev().find(|job| job_state(job) != JobState::Running)
-}
-
-pub async fn healthy(ctx: &Context, workloads: &[WorkloadRef]) -> bool {
-    let mut checked = false;
-    for workload in &unique(workloads) {
-        let (state, pods) = match load(ctx, workload).await {
-            Ok(Ok(found)) => found,
-            Ok(Err(_)) if !rolls_out(workload) => continue,
-            _ => return false,
-        };
-        let sound = match &state.cron {
-            Some(schedule) => last_finished(&jobs_of(ctx, workload, schedule).await).is_some_and(|job| job_state(job) == JobState::Succeeded),
-            None => examine(workload, &state, &pods, Utc::now()).is_empty(),
-        };
-        if !sound {
-            return false;
-        }
-        checked = true;
-    }
-    checked
 }
 
 pub fn container_errors(pod: &Pod) -> Vec<String> {

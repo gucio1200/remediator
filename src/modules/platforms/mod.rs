@@ -41,14 +41,8 @@ pub trait Platform: Send + Sync {
     fn override_place(&self, _files: &Files, _location: &Location) -> Option<Place> {
         None
     }
-    fn still_applying(&self, _message: &str) -> bool {
-        false
-    }
     async fn health(&self, _ctx: &Cluster, _workloads: &[WorkloadRef]) -> anyhow::Result<Vec<String>> {
         Ok(Vec::new())
-    }
-    async fn in_sync(&self, _ctx: &Cluster, _workloads: &[WorkloadRef]) -> anyhow::Result<bool> {
-        Ok(false)
     }
     async fn places(&self, _client: &kube::Client, _repository: &RepositorySpec, _files: &Files) -> anyhow::Result<Vec<(ObjectRef, Vec<Place>)>> {
         Ok(Vec::new())
@@ -120,10 +114,6 @@ pub async fn named(client: Option<&kube::Client>, repository: &RepositorySpec, f
 
 pub fn values_key(key: &str) -> &str {
     all().iter().find_map(|platform| platform.values_key(key)).unwrap_or(key)
-}
-
-pub fn still_applying(message: &str) -> bool {
-    all().iter().any(|platform| platform.still_applying(message))
 }
 
 #[cfg(test)]

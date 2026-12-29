@@ -4,51 +4,57 @@ use std::time::Duration;
 use anyhow::Result;
 
 use super::Orchestrator;
-use super::trying::NO_PULL;
 use crate::api::*;
 use crate::decide::plan::Cause;
 use crate::find::known::Round;
 use crate::modules::forges::{PullState, Withdrawal};
 use crate::r#try::rejections::{self, Closing};
 
+pub const NO_PULL: &str = "No pull request: ";
+
 pub fn label(status: &ProposalStatus) -> String {
     status.pull_request.as_ref().map(|pull| format!("PR #{}", pull.number)).unwrap_or_else(|| "PR".into())
 }
 
+pub fn kept(status: &ProposalStatus) -> String {
+    let reason = status.message.as_deref().unwrap_or_default();
+    if status.earlier_change { format!("{} keeps the previous change: {reason}", label(status)) } else { reason.to_string() }
+}
+
 impl Orchestrator<'_> {
-    pub async fn opened(&mut self, policy: &RemediationPolicy, findings: &[Finding], proposal: &Proposal, status: &ProposalStatus) -> Result<()> {
+    pub async fn opened(&mut self, proposal: &Proposal, status: &ProposalStatus) -> Result<()> {
         let pull = label(status);
-        if let Some(note) = self.switch(policy, findings, proposal, status).await? {
-            self.transition(Phase::Proposed, format!("{pull}: {note}"));
+        if let Some(note) = self.switch(proposal, status).await? {
+            self.transition(Reason::Open, format!("{pull}: {note}"));
             return Ok(());
         }
         let number = status.pull_request.as_ref().map(|pull| pull.number);
         let state = if status.phase == ProposalPhase::Draft { "waits for checks" } else { "is ready for review" };
-        if self.phase() != Phase::Proposed && self.before.pull_request != number {
+        if self.status.state() != Reason::Open && self.before.pull_request != number {
             self.announce(format!("{pull} opened: {}", proposal.spec.title), vec![format!("Remediation {}", self.name)]);
         }
         if let Some(number) = number
             && !proposal.spec.dry_run
         {
-            self.prepare_verification(policy, findings, number).await?;
+            self.prepare_verification(number).await?;
         }
-        self.transition(Phase::Proposed, format!("{pull} {state}"));
+        self.transition(Reason::Open, format!("{pull} {state}"));
         Ok(())
     }
 
-    pub async fn closed(&mut self, policy: &RemediationPolicy, status: &ProposalStatus) -> Result<Option<Duration>> {
-        let closing = self.closing(policy, status.pull_request.as_ref().map(|pull| pull.number)).await?;
+    pub async fn closed(&mut self, status: &ProposalStatus) -> Result<Option<Duration>> {
+        let closing = self.closing(status.pull_request.as_ref().map(|pull| pull.number)).await?;
         let pull = label(status);
         if status.earlier_change {
             self.record(closing);
             return self.restart(format!("{pull} with an earlier change was closed, checking the findings again")).await;
         }
         if closing == Closing::Withdrawn {
-            self.settle(policy, Phase::Waiting, format!("{NO_PULL}{pull} was closed, but not by a person"));
+            self.settle(Reason::Withdrawn, format!("{NO_PULL}{pull} was closed, but not by a person"));
         } else {
             let chosen = self.chosen();
             let note = self.declined(&pull, closing, &chosen);
-            self.settle(policy, Phase::Rejected, note);
+            self.settle(Reason::Rejected, note);
         }
         Ok(None)
     }
@@ -57,11 +63,11 @@ impl Orchestrator<'_> {
         self.status.pull_request.filter(|_| self.status.refreshing)
     }
 
-    pub async fn make_way(&mut self, policy: &RemediationPolicy, research: &Research, option: &RemediationOption, dry_run: bool) -> Result<ControlFlow<(), Option<String>>> {
+    pub async fn make_way(&mut self, research: &Research, option: &RemediationOption, dry_run: bool) -> Result<ControlFlow<(), Option<String>>> {
         let Some(number) = self.refreshed_pull() else {
             return Ok(ControlFlow::Continue(None));
         };
-        let state = self.ctx.forge(policy).await?.pull_request(number).await?.state;
+        let state = self.ctx.forge(self.policy).await?.pull_request(number).await?.state;
         if state != PullState::Open {
             self.ended(number, state);
             return Ok(ControlFlow::Break(()));
@@ -76,7 +82,7 @@ impl Orchestrator<'_> {
             self.keep(&format!("{} is only checked as a dry run", option.id));
             return Ok(ControlFlow::Break(()));
         }
-        let ended = match self.withdraw(policy, number).await? {
+        let ended = match self.withdraw(number).await? {
             Withdrawal::Done => None,
             Withdrawal::WasMerged => Some(PullState::Merged),
             Withdrawal::WasClosed => Some(PullState::Closed),
@@ -92,24 +98,21 @@ impl Orchestrator<'_> {
         Ok(ControlFlow::Continue(Some(format!("PR #{number} was closed"))))
     }
 
-    pub fn branch(&self, policy: &RemediationPolicy) -> String {
-        format!("{}{}", policy.spec.repository.branch_prefix, self.name)
+    pub fn branch(&self) -> String {
+        format!("{}{}", self.policy.spec.repository.branch_prefix, self.name)
     }
 
-    pub async fn closing(&self, policy: &RemediationPolicy, number: Option<u64>) -> Result<Closing> {
+    pub async fn closing(&self, number: Option<u64>) -> Result<Closing> {
         match number {
-            Some(number) => rejections::read(self.ctx.forge(policy).await?.as_ref(), &self.branch(policy), number).await,
+            Some(number) => rejections::read(self.ctx.forge(self.policy).await?.as_ref(), &self.branch(), number).await,
             None => Ok(Closing::Unread),
         }
     }
 
     pub fn record(&mut self, closing: Closing) {
-        if let Closing::Rejected(rejection) = closing
-            && !rejections::owed(&self.status)
-        {
-            let known = self.status.rejections.get_or_insert_default();
-            known.retain(|known| known.pull_request != rejection.pull_request);
-            known.push(rejection);
+        if let Closing::Rejected(rejection) = closing {
+            self.status.rejections.retain(|known| known.pull_request != rejection.pull_request);
+            self.status.rejections.push(rejection);
         }
     }
 
@@ -123,8 +126,8 @@ impl Orchestrator<'_> {
         format!("{pull} was closed, option {option} will not be proposed again")
     }
 
-    async fn closed_meanwhile(&mut self, policy: &RemediationPolicy, number: u64) -> Result<bool> {
-        let closing = self.closing(policy, Some(number)).await?;
+    async fn closed_meanwhile(&mut self, number: u64) -> Result<bool> {
+        let closing = self.closing(Some(number)).await?;
         if !matches!(closing, Closing::Rejected(_)) {
             return Ok(false);
         }
@@ -137,18 +140,18 @@ impl Orchestrator<'_> {
         Ok(true)
     }
 
-    pub async fn refresh(&mut self, policy: &RemediationPolicy, findings: &[Finding], round: &Round, cause: Cause) -> Result<Option<Duration>> {
+    pub async fn refresh(&mut self, round: &Round, cause: Cause) -> Result<Option<Duration>> {
         self.status.refreshing = true;
         self.status.proposed_decision = self.status.decision.clone();
-        self.status.sources = Some(policy.spec.fingerprint());
-        self.research(findings, round, cause).await
+        self.status.sources = Some(self.policy.spec.fingerprint());
+        self.research(round, cause).await
     }
 
     fn resume(&mut self, message: String) {
         self.status.refreshing = false;
         self.status.decision = self.planned();
         self.status.build = self.ctx.settings.build.clone();
-        self.transition(Phase::Proposed, message);
+        self.transition(Reason::Open, message);
     }
 
     pub fn keep(&mut self, reason: &str) {
@@ -171,8 +174,8 @@ impl Orchestrator<'_> {
         }))
     }
 
-    pub async fn withdraw(&self, policy: &RemediationPolicy, number: u64) -> Result<Withdrawal> {
-        self.ctx.forge(policy).await?.close(number, rejections::REFRESHED).await
+    pub async fn withdraw(&self, number: u64) -> Result<Withdrawal> {
+        self.ctx.forge(self.policy).await?.close(number, rejections::REFRESHED).await
     }
 
     pub async fn unfollow(&mut self) -> Result<()> {
@@ -181,17 +184,18 @@ impl Orchestrator<'_> {
         Ok(())
     }
 
-    pub async fn refreshed(&mut self, policy: &RemediationPolicy) -> Result<()> {
-        let phase = self.phase();
-        match (phase, self.status.pull_request) {
-            (Phase::Proposed, _) | (_, None) => self.status.refreshing = false,
-            (Phase::Failed, Some(_)) => {
-                let reason = self.status.message.clone().unwrap_or_default();
-                self.keep(&reason);
+    pub async fn refreshed(&mut self) -> Result<()> {
+        let reason = self.status.state();
+        match self.status.pull_request {
+            None => self.status.refreshing = false,
+            Some(_) if reason == Reason::Open => self.status.refreshing = false,
+            Some(_) if reason.retried() => {
+                let message = self.status.message.clone().unwrap_or_default();
+                self.keep(&message);
             }
-            (_, Some(number)) if phase.settled() => match self.withdraw(policy, number).await? {
+            Some(number) if reason.phase().settled() => match self.withdraw(number).await? {
                 Withdrawal::WasMerged => self.ended(number, PullState::Merged),
-                Withdrawal::WasClosed if self.closed_meanwhile(policy, number).await? => {}
+                Withdrawal::WasClosed if self.closed_meanwhile(number).await? => {}
                 _ => {
                     self.unfollow().await?;
                     self.explain(&format!("PR #{number} was closed"));

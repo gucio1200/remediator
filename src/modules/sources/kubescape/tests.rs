@@ -15,7 +15,7 @@ use super::level::Level;
 use super::posture::{COMPLETE_SCAN, node_defaults, posture_finding, scan_of};
 use super::storage::{GROUP, VERSION, full_spec, page_params, storage_error};
 use super::vulnerabilities::image_finding_name;
-use crate::api::{FailedControl, FindingSpec, FindingType, FixPath, ImageTarget, ObjectRef, Severities, Target, WorkloadRef, slug};
+use crate::api::{FailedControl, Finding, FindingType, FixPath, ImageTarget, ObjectRef, Severities, Target, WorkloadRef, slug};
 
 const DIGEST: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
 const OTHER: &str = "sha256:229b0685768aec0adf7f0d9536890c93bcffc06b17336e1c1fdd4372c4c27dca";
@@ -189,12 +189,12 @@ fn summaries_without_relevancy_leave_it_unknown() {
     let mut unfiltered = summary("store", "catalog", "init", &tag, &id, 1, 5);
     unfiltered.data["spec"]["vulnerabilitiesRef"].as_object_mut().unwrap().remove("relevant");
     let alone = vulnerabilities(std::slice::from_ref(&unfiltered), None);
-    assert_eq!((alone[0].spec.severities.relevant_critical, alone[0].spec.severities.relevant_high), (None, None));
+    assert_eq!((alone[0].finding.severities.relevant_critical, alone[0].finding.severities.relevant_high), (None, None));
     let mixed = vulnerabilities(&[summary("store", "catalog", "app", &tag, &id, 2, 5), unfiltered], None);
     assert_eq!(mixed.len(), 1);
-    assert_eq!((mixed[0].spec.severities.critical, mixed[0].spec.severities.relevant_critical), (2, None));
+    assert_eq!((mixed[0].finding.severities.critical, mixed[0].finding.severities.relevant_critical), (2, None));
     let filtered = vulnerabilities(&[summary("store", "catalog", "app", &tag, &id, 0, 5)], None);
-    assert_eq!((filtered[0].spec.severities.relevant_critical, filtered[0].spec.severities.relevant_high), (Some(0), Some(0)));
+    assert_eq!((filtered[0].finding.severities.relevant_critical, filtered[0].finding.severities.relevant_high), (Some(0), Some(0)));
 }
 
 #[test]
@@ -208,22 +208,21 @@ fn same_image_in_two_workloads_is_one_finding() {
     ];
     let found = vulnerabilities(&objects, Some(PREFIX));
     assert_eq!(found.len(), 1);
-    let finding = &found[0];
-    assert_eq!(finding.spec.image, Some(ImageTarget { name: CATALOG.into(), tag: Some("3.1.0.5799".into()), digest: Some(DIGEST.into()) }));
-    assert_eq!(finding.target, Target::image(CATALOG));
-    assert_eq!(finding.spec.source, "kubescape");
-    assert_eq!(finding.spec.kind, FindingType::Vulnerability);
+    let Observed { target, finding } = &found[0];
+    assert_eq!(finding.image, Some(ImageTarget { name: CATALOG.into(), tag: Some("3.1.0.5799".into()), digest: Some(DIGEST.into()) }));
+    assert_eq!(target, &Target::image(CATALOG));
+    assert_eq!(finding.source, "kubescape");
+    assert_eq!(finding.kind, FindingType::Vulnerability);
     let workloads: Vec<String> = finding
-        .spec
         .workloads
         .iter()
         .map(|workload| format!("{} {} {}/{} {}", workload.api_version, workload.kind, workload.namespace, workload.name, workload.container.as_deref().unwrap_or("-")))
         .collect();
     assert_eq!(workloads, ["apps/v1 Deployment depot/catalog app", "apps/v1 Deployment store/catalog app", "apps/v1 Deployment store/catalog init"]);
-    assert_eq!(finding.spec.severities, Severities { critical: 2, high: 5, medium: 4, low: 2, relevant_critical: Some(1), relevant_high: Some(0) });
-    assert_eq!(finding.spec.source_refs.len(), 3);
+    assert_eq!(finding.severities, Severities { critical: 2, high: 5, medium: 4, low: 2, relevant_critical: Some(1), relevant_high: Some(0) });
+    assert_eq!(finding.source_refs.len(), 3);
     assert_eq!(
-        finding.spec.source_refs[0],
+        finding.source_refs[0],
         ObjectRef {
             api_version: "spdx.softwarecomposition.kubescape.io/v1beta1".into(),
             kind: "VulnerabilityManifestSummary".into(),
@@ -231,7 +230,7 @@ fn same_image_in_two_workloads_is_one_finding() {
             name: "deployment-catalog-app".into(),
         }
     );
-    assert!(finding.spec.controls.is_empty());
+    assert!(finding.controls.is_empty());
 }
 
 #[test]
@@ -243,7 +242,7 @@ fn different_digests_of_one_repository_share_the_target() {
     ];
     let found = vulnerabilities(&objects, None);
     assert_eq!(found.len(), 2);
-    assert_ne!(found[0].name, found[1].name);
+    assert_ne!(found[0].finding.name, found[1].finding.name);
     assert_eq!(found[0].target.slug(), found[1].target.slug());
 }
 
@@ -254,7 +253,7 @@ fn patched_image_follows_its_upstream_target() {
     let found = vulnerabilities(&objects, Some(&format!("{PREFIX}/")));
     assert_eq!(found[0].target, Target::image(CATALOG));
     assert_eq!(found[0].target.slug(), Target::image(CATALOG).slug());
-    assert_eq!(found[0].spec.image, Some(ImageTarget { name: patched.clone(), tag: Some("3.1.0.5799-patched".into()), digest: Some(OTHER.into()) }));
+    assert_eq!(found[0].finding.image, Some(ImageTarget { name: patched.clone(), tag: Some("3.1.0.5799-patched".into()), digest: Some(OTHER.into()) }));
     assert_eq!(vulnerabilities(&objects, None)[0].target, Target::image(&patched));
     let unpatched_tag = vec![summary("store", "catalog", "app", &format!("{patched}:3.1.0.5799"), &format!("{patched}@{OTHER}"), 0, 1)];
     assert_eq!(vulnerabilities(&unpatched_tag, Some(PREFIX))[0].target, Target::image(&patched));
@@ -274,7 +273,7 @@ fn images_without_serious_vulnerabilities_are_skipped() {
     let objects = vec![summary("tools", "python", "app", tag, &id, 0, 0), stub, registry_scan];
     assert!(vulnerabilities(&objects, None).is_empty());
     let serious = vulnerabilities(&[summary("tools", "python", "app", tag, &id, 0, 1)], None);
-    assert_eq!(serious[0].spec.image.as_ref().map(|image| image.name.as_str()), Some("docker.io/library/python"));
+    assert_eq!(serious[0].finding.image.as_ref().map(|image| image.name.as_str()), Some("docker.io/library/python"));
     let patched = format!("{PREFIX}/docker.io/library/python");
     let clean_patched = vec![summary("tools", "python", "app", &format!("{patched}:3.15-alpine-patched"), &format!("{patched}@{DIGEST}"), 0, 0)];
     assert!(vulnerabilities(&clean_patched, None).is_empty());
@@ -315,19 +314,19 @@ fn posture_keeps_failed_controls_at_or_above_the_minimum() {
     let objects = [web(), account, clean, empty];
     let found: Vec<Observed> = objects.iter().filter_map(|object| scan_of(object, Level::Medium)).map(|scan| posture_finding(scan, None)).collect();
     assert_eq!(found.len(), 1);
-    let finding = &found[0];
-    assert_eq!(ids(&finding.spec.controls), ["C-0013", "C-0030", "C-0034", "C-0057"]);
-    assert_eq!(finding.spec.controls[3].severity, "High");
-    assert_eq!(finding.spec.controls[0].severity, "Medium");
-    assert_eq!(finding.spec.controls[0].name, "Non-root containers");
-    assert_eq!(finding.spec.kind, FindingType::Posture);
-    assert_eq!(finding.spec.image, None);
-    assert_eq!(finding.spec.severities, Severities::default());
+    let Observed { target, finding } = &found[0];
+    assert_eq!(ids(&finding.controls), ["C-0013", "C-0030", "C-0034", "C-0057"]);
+    assert_eq!(finding.controls[3].severity, "High");
+    assert_eq!(finding.controls[0].severity, "Medium");
+    assert_eq!(finding.controls[0].name, "Non-root containers");
+    assert_eq!(finding.kind, FindingType::Posture);
+    assert_eq!(finding.image, None);
+    assert_eq!(finding.severities, Severities::default());
     let workload = WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "default".into(), name: "web".into(), container: None };
-    assert_eq!(finding.spec.workloads, vec![workload.clone()]);
-    assert_eq!(finding.target, Target::workload(workload));
-    assert_eq!(finding.spec.source_refs[0].kind, "WorkloadConfigurationScan");
-    assert_eq!(finding.spec.source_refs[0].name, "deployment-web");
+    assert_eq!(finding.workloads, vec![workload.clone()]);
+    assert_eq!(target, &Target::workload(workload));
+    assert_eq!(finding.source_refs[0].kind, "WorkloadConfigurationScan");
+    assert_eq!(finding.source_refs[0].name, "deployment-web");
     assert_eq!(ids(&scan_of(&web(), Level::Low).unwrap().controls), ["C-0013", "C-0017", "C-0030", "C-0034", "C-0057"]);
     assert_eq!(ids(&scan_of(&web(), Level::High).unwrap().controls), ["C-0057"]);
     assert!(scan_of(&web(), Level::Critical).is_none());
@@ -336,8 +335,8 @@ fn posture_keeps_failed_controls_at_or_above_the_minimum() {
 #[test]
 fn fix_paths_and_containers_come_from_rule_paths() {
     let live = json!({"spec": {"template": {"spec": {"initContainers": [{"name": "init"}], "containers": [{"name": "app"}, {"name": "sidecar"}]}}}});
-    let finding = posture_finding(scan_of(&web(), Level::Medium).unwrap(), Some(&live));
-    let control = |id: &str| finding.spec.controls.iter().find(|control| control.id == id).unwrap();
+    let Observed { finding, .. } = posture_finding(scan_of(&web(), Level::Medium).unwrap(), Some(&live));
+    let control = |id: &str| finding.controls.iter().find(|control| control.id == id).unwrap();
     assert_eq!(
         control("C-0013").fixes,
         vec![
@@ -353,7 +352,7 @@ fn fix_paths_and_containers_come_from_rule_paths() {
     assert!(control("C-0030").fixes.is_empty());
     assert_eq!(control("C-0030").container, None);
     let unresolved = posture_finding(scan_of(&web(), Level::Medium).unwrap(), None);
-    assert!(unresolved.spec.controls.iter().all(|control| control.container.is_none()));
+    assert!(unresolved.finding.controls.iter().all(|control| control.container.is_none()));
     let both = [
         FixPath { path: "spec.template.spec.containers[0].securityContext.privileged".into(), value: "false".into() },
         FixPath { path: "spec.template.spec.containers[1].securityContext.privileged".into(), value: "false".into() },
@@ -363,7 +362,7 @@ fn fix_paths_and_containers_come_from_rule_paths() {
     assert_eq!(container_at("spec.template.spec.containers[5].securityContext.runAsNonRoot", &live), None);
     let cronjob = json!({"spec": {"jobTemplate": {"spec": {"template": {"spec": {"containers": [{"name": "backup"}]}}}}}});
     assert_eq!(container_at("spec.jobTemplate.spec.template.spec.containers[0].securityContext.runAsNonRoot", &cronjob).as_deref(), Some("backup"));
-    assert!(names_containers(&finding.spec.controls));
+    assert!(names_containers(&finding.controls));
 }
 
 #[test]
@@ -373,10 +372,10 @@ fn finding_names_are_stable() {
     assert_eq!(image_finding_name(&image), format!("kubescape-{}", slug("catalog:3.1.0.5799", &format!("{CATALOG}:3.1.0.5799@{DIGEST}"))));
     assert_ne!(image_finding_name(&image), image_finding_name(&ImageTarget { digest: Some(OTHER.into()), ..image.clone() }));
     assert!(image_finding_name(&ImageTarget { tag: None, ..image.clone() }).starts_with("kubescape-catalog-"));
-    let finding = posture_finding(scan_of(&web(), Level::Medium).unwrap(), None);
+    let Observed { target, finding } = posture_finding(scan_of(&web(), Level::Medium).unwrap(), None);
     assert_eq!(finding.name, "kubescape-posture-default-web-a16d562268");
     assert_eq!(finding.name, format!("kubescape-posture-{}", slug("default-web", "apps/v1/Deployment/default/web")));
-    assert_eq!(finding.name, format!("kubescape-posture-{}", finding.target.slug()));
+    assert_eq!(finding.name, format!("kubescape-posture-{}", target.slug()));
 }
 
 #[test]
@@ -411,7 +410,8 @@ pub(crate) const MANIFEST_PATH: &str =
     "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/namespaces/kubescape/vulnerabilitymanifests/ghcr.io-nginxinc-nginx-unprivileged-1.27.4-alpine-0d0f73";
 
 pub(crate) fn gateway_finding(digest: &str) -> Finding {
-    let spec = FindingSpec {
+    Finding {
+        name: "kubescape-nginx-unprivileged-1-27-4-alpine-473e6f496f".into(),
         source: SOURCE.into(),
         kind: FindingType::Vulnerability,
         image: Some(ImageTarget { name: NGINX.into(), tag: Some("1.27.4-alpine".into()), digest: Some(digest.into()) }),
@@ -424,8 +424,7 @@ pub(crate) fn gateway_finding(digest: &str) -> Finding {
             namespace: Some("monitoring".into()),
             name: "deployment-logstore-gateway-nginx".into(),
         }],
-    };
-    Finding::new("kubescape-nginx-unprivileged-1-27-4-alpine-473e6f496f", spec)
+    }
 }
 
 pub(crate) fn gateway_summary() -> Value {
@@ -563,7 +562,7 @@ async fn the_running_image_scan_comes_from_its_vulnerability_manifest() {
     assert!(found.unwrap().is_none());
     assert!(requests.is_empty());
     let mut other_source = gateway_finding(RUNNING);
-    other_source.spec.source = "values-audit".into();
+    other_source.source = "values-audit".into();
     assert!(scanned_with(stored(), &[other_source]).await.0.unwrap().is_none());
 }
 

@@ -25,15 +25,12 @@ use kube::CustomResourceExt;
 
 pub const MANAGER: &str = "remediator";
 pub const LABEL_REMEDIATION: &str = "remediation.gucio1200.github.io/remediation";
-pub const LABEL_TARGET: &str = "remediation.gucio1200.github.io/target";
-pub const LABEL_SOURCE: &str = "remediation.gucio1200.github.io/source";
 pub const LABEL_TRIAL: &str = "remediation.gucio1200.github.io/trial";
 pub const LABEL_TRIAL_ROLE: &str = "remediation.gucio1200.github.io/trial-role";
 
 pub fn crds() -> Vec<CustomResourceDefinition> {
     vec![
         RemediationPolicy::crd(),
-        Finding::crd(),
         Remediation::crd(),
         Research::crd(),
         Analysis::crd(),
@@ -76,7 +73,7 @@ mod tests {
     fn crds_have_no_unsigned_formats() {
         let text = serde_json::to_string(&crds()).unwrap();
         assert!(!text.contains("\"uint"));
-        assert_eq!(crds().len(), 9);
+        assert_eq!(crds().len(), 8);
         assert!(crds().iter().all(|crd| crd.spec.group == "remediation.gucio1200.github.io"));
     }
 

@@ -1,9 +1,7 @@
 use anyhow::{Context as _, Result};
-use kube::ResourceExt;
-use kube::api::ListParams;
 
 use super::investigate::files_hash;
-use crate::api::{Finding, Known, LABEL_TARGET, Phase, Proposal, Remediation, RemediationPolicy, RemediationStatus, Research};
+use crate::api::{Finding, Known, Proposal, Reason, Remediation, RemediationPolicy, RemediationStatus, Research};
 use crate::context::Context;
 use crate::find::known::Round;
 
@@ -11,6 +9,7 @@ use crate::find::known::Round;
 pub enum Cause {
     Start,
     Missing,
+    Mode,
     Changed,
     Due,
     Rebuilt,
@@ -31,12 +30,12 @@ pub async fn plan(ctx: &Context, policy: &RemediationPolicy, proposal: &Proposal
         return Ok(Plan::Current);
     };
     let status = remediation.status.clone().unwrap_or_default();
-    match status.phase.unwrap_or_default() {
-        Phase::Proposing | Phase::Proposed => {}
-        phase if phase.settled() => return Ok(Plan::Dropped),
+    match status.state() {
+        Reason::Testing | Reason::Open => {}
+        reason if reason.phase().settled() => return Ok(Plan::Dropped),
         _ => return Ok(Plan::Outdated),
     }
-    let findings = findings(ctx, name).await?;
+    let findings = remediation.spec.findings.unwrap_or_default();
     if findings.is_empty() {
         let opened = proposal.status.as_ref().is_some_and(|status| status.pull_request.is_some());
         return Ok(if opened { Plan::Current } else { Plan::Outdated });
@@ -45,16 +44,9 @@ pub async fn plan(ctx: &Context, policy: &RemediationPolicy, proposal: &Proposal
     Ok(if cause.is_some() { Plan::Outdated } else { Plan::Current })
 }
 
-pub async fn findings(ctx: &Context, remediation: &str) -> Result<Vec<Finding>> {
-    let selector = format!("{LABEL_TARGET}={remediation}");
-    let mut findings = ctx.api::<Finding>().list(&ListParams::default().labels(&selector)).await?.items;
-    findings.sort_by_key(|finding| finding.name_any());
-    Ok(findings)
-}
-
 pub fn round(status: &RemediationStatus, findings: &[Finding]) -> Round {
-    match status.phase.unwrap_or_default() {
-        Phase::Proposing | Phase::Proposed => Round::new(Known::of(findings), &status.rejected),
+    match status.state() {
+        Reason::Testing | Reason::Open => Round::new(Known::of(findings), &status.rejected),
         _ => Round::next(status.known.as_ref(), findings, &status.rejected),
     }
 }

@@ -159,7 +159,7 @@ pub(super) fn running_images(target: &Target, findings: &[Finding], prefix: Opti
     };
     let mut images: Vec<ImageRef> = findings
         .iter()
-        .filter_map(|finding| finding.spec.image.as_ref())
+        .filter_map(|finding| finding.image.as_ref())
         .filter_map(|image| ImageRef::parse(&image.to_string()))
         .filter(|image| follows(image))
         .collect();
@@ -419,7 +419,7 @@ impl<'a> FileEdit<'a> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::api::{FindingSpec, PatchingSpec, RemediationPolicySpec, RepositorySpec};
+    use crate::api::{Finding, PatchingSpec, RemediationPolicySpec, RepositorySpec};
     use crate::tools::plan::tests::{report, scanned};
     use crate::tools::version::Jump;
 
@@ -449,8 +449,7 @@ pub mod tests {
 
     pub fn finding(name: &str, image: &str) -> Finding {
         let parsed = ImageRef::parse(image).unwrap();
-        let spec = FindingSpec { source: "kubescape".into(), image: Some(engine::image_target(&parsed)), ..FindingSpec::default() };
-        Finding::new(name, spec)
+        Finding { name: name.into(), source: "kubescape".into(), image: Some(engine::image_target(&parsed)), ..Finding::default() }
     }
 
     pub fn policy(patching: bool) -> RemediationPolicy {

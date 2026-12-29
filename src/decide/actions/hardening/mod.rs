@@ -38,7 +38,7 @@ impl ActionModule for Hardening {
 
     async fn options(&self, input: &Input<'_>) -> anyhow::Result<Vec<RemediationOption>> {
         if let Some(owner) = input.target.release.as_ref().filter(|_| input.target.kind == TargetType::Release) {
-            let open = input.findings.iter().any(|finding| !finding.spec.controls.is_empty());
+            let open = input.findings.iter().any(|finding| !finding.controls.is_empty());
             return if open { release_options(input, owner, None).await } else { Ok(Vec::new()) };
         }
         let Some(workload) = input.target.workload.as_ref() else {

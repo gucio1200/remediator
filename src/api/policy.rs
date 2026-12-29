@@ -474,7 +474,9 @@ pub struct RemediationPolicyStatus {
     #[serde(default)]
     pub failed: u32,
     #[serde(default)]
-    pub phases: std::collections::BTreeMap<String, u32>,
+    pub phases: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub reasons: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
 }

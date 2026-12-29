@@ -13,7 +13,7 @@ use crate::api::{Research, ResearchStatus, StepPhase};
 use crate::base::{Error, current, now, retry};
 use crate::context::Context;
 use crate::decide::{investigate, log};
-use crate::tools::unavailable::{Unavailable, WAITING, unavailable};
+use crate::tools::unavailable::{Unavailable, unavailable};
 
 const STARTED: &str = "Collecting evidence";
 const ATTEMPTS: u32 = 5;
@@ -73,7 +73,7 @@ async fn refresh(ctx: &Context, cached: &Research) -> anyhow::Result<Action> {
             0
         }
     };
-    let quiet = previous.is_some_and(paused);
+    let quiet = previous.is_some_and(|status| status.paused);
     if !quiet {
         log::research_started(&object, attempts + 1);
     }
@@ -159,10 +159,6 @@ impl Drop for Active<'_> {
     }
 }
 
-fn paused(status: &ResearchStatus) -> bool {
-    status.message.as_deref().is_some_and(|message| message.starts_with(WAITING))
-}
-
 fn pause(cause: &Unavailable) -> Duration {
     cause.wait.unwrap_or(PAUSE)
 }
@@ -185,6 +181,7 @@ fn waiting(generation: Option<i64>, attempts: u32, cause: &Unavailable, now: Dat
         phase: StepPhase::Running,
         message: Some(cause.to_string()),
         attempts,
+        paused: true,
         retry_at: retry::after(now, pause(cause)),
         ..ResearchStatus::default()
     }
@@ -300,9 +297,9 @@ mod tests {
         assert_eq!(status.phase, StepPhase::Running);
         assert_eq!(status.attempts, 2);
         assert_eq!(status.message.as_deref(), Some("Waiting for the vulnerability database: unable to download db: connection reset by peer"));
-        assert!(paused(&status));
-        assert!(!paused(&retried(Some(4), 1, &anyhow::anyhow!("GitHub is unreachable"), at(0))));
-        assert!(!paused(&started(Some(4))));
+        assert!(status.paused);
+        assert!(!retried(Some(4), 1, &anyhow::anyhow!("GitHub is unreachable"), at(0)).paused);
+        assert!(!started(Some(4)).paused);
         assert!(status.completed_at.is_none());
         assert_eq!(status.retry_at, Some(retry::stamp(at(60))));
         assert_eq!(remaining(&research(Some(4), Some(status.clone())), at(45)), Some(Duration::from_secs(15)));
@@ -315,7 +312,7 @@ mod tests {
         let cause = Unavailable::new("the code host", "the request limit is used up", Some(Duration::from_secs(2700)));
         let status = waiting(Some(4), 2, &cause, at(0));
         assert_eq!((status.phase, status.attempts), (StepPhase::Running, 2));
-        assert!(paused(&status));
+        assert!(status.paused);
         assert_eq!(status.retry_at, Some(retry::stamp(at(2700))));
         assert_eq!(pause(&cause), Duration::from_secs(2700));
     }

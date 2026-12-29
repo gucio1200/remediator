@@ -5,68 +5,96 @@ use chrono::{DateTime, SecondsFormat, Utc};
 
 use super::{Orchestrator, SOON};
 use crate::api::*;
-use crate::base::hosts::HOSTS_UNKNOWN;
 use crate::base::now;
 use crate::modules::notifiers::Message;
 
 const HISTORY: usize = 20;
-
-pub fn plain(message: String) -> Option<String> {
-    if message.starts_with(HOSTS_UNKNOWN) { message.split_once("; ").map(|(_, rest)| rest.to_string()) } else { Some(message) }
-}
-
-pub const DEFERRED: &str = ", which applies at the next evaluation because the stored research or analysis is gone; ";
+const RETRY_HOURS: u32 = 6;
 
 impl Orchestrator<'_> {
     pub fn due(&self) -> bool {
-        self.status
-            .next_evaluation
-            .as_deref()
-            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-            .is_none_or(|at| at.with_timezone(&Utc) <= Utc::now())
+        let next = self.status.next_evaluation.as_deref().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+        next.is_none_or(|at| at.with_timezone(&Utc) <= Utc::now())
     }
 
-    pub fn transition(&mut self, phase: Phase, message: impl Into<String>) {
-        let message = message.into();
-        if self.status.phase != Some(phase) {
-            self.status.history.push(Transition { at: now(), phase: format!("{phase:?}"), message: message.clone() });
-            let excess = self.status.history.len().saturating_sub(HISTORY);
-            self.status.history.drain(..excess);
+    pub fn transition(&mut self, reason: Reason, message: impl Into<String>) {
+        self.status.phase = Some(reason.phase());
+        self.status.reason = Some(reason);
+        self.status.message = Some(message.into());
+    }
+
+    pub fn remember(&mut self) -> bool {
+        let reason = self.status.state();
+        if self.before.reason == Some(reason) || reason.routine() {
+            return false;
         }
-        self.status.phase = Some(phase);
-        self.status.message = Some(message);
+        let message = self.status.message.clone().unwrap_or_default();
+        let entry = Transition { at: now(), phase: format!("{:?}", reason.phase()), reason: format!("{reason:?}"), message };
+        if self.status.history.last().is_some_and(|last| self.repeats(last, &entry, reason)) {
+            return false;
+        }
+        self.status.history.push(entry);
+        let excess = self.status.history.len().saturating_sub(HISTORY);
+        self.status.history.drain(..excess);
+        true
     }
 
-    pub fn settle(&mut self, policy: &RemediationPolicy, phase: Phase, message: impl Into<String>) {
-        let hours = match phase {
-            Phase::Failed => 6,
-            _ => policy.spec.limits.evaluation_interval_hours.max(1),
-        };
+    fn repeats(&self, last: &Transition, entry: &Transition, reason: Reason) -> bool {
+        let same_text = last.message == entry.message;
+        if last.reason != entry.reason {
+            return same_text && last.reason.is_empty() && last.phase == entry.phase;
+        }
+        let same_pull = reason == Reason::Open && self.before.pull_request == self.status.pull_request;
+        same_text || same_pull || reason == Reason::Excepted
+    }
+
+    pub fn settle(&mut self, reason: Reason, message: impl Into<String>) {
+        let hours = if reason.retried() { RETRY_HOURS } else { self.policy.spec.limits.evaluation_interval_hours.max(1) };
         let next = Utc::now() + chrono::Duration::hours(i64::from(hours));
         self.status.next_evaluation = Some(next.to_rfc3339_opts(SecondsFormat::Secs, true));
-        self.transition(phase, message);
+        self.transition(reason, message);
     }
 
-    pub fn conclude(&mut self, policy: &RemediationPolicy, phase: Phase, message: String) {
-        self.settle(policy, phase, message);
+    pub fn conclude(&mut self, reason: Reason, message: String) {
+        self.settle(reason, message);
         if self.status.decision.is_none() {
             self.status.next_evaluation = Some(now());
         }
     }
 
-    pub fn reject(&mut self, option: &str) {
-        if !option.is_empty() && !self.status.rejected.iter().any(|id| id == option) {
-            if self.status.rejected.is_empty() {
-                self.status.rejections.get_or_insert_default();
-            }
-            self.status.rejected.push(option.to_string());
+    pub fn held(&mut self, reason: Reason, message: String) {
+        if self.status.refreshing {
+            self.keep(&message);
+        } else {
+            self.settle(reason, message);
         }
     }
 
-    pub fn remember(&mut self, message: String) {
-        self.status.history.push(Transition { at: now(), phase: format!("{:?}", self.phase()), message });
-        let excess = self.status.history.len().saturating_sub(HISTORY);
-        self.status.history.drain(..excess);
+    pub fn setback(&mut self, option: &str, message: String) {
+        if self.status.refreshing {
+            self.keep(&message);
+        } else {
+            self.reject(option);
+            self.transition(Reason::Starting, message);
+        }
+    }
+
+    pub async fn restart(&mut self, message: String) -> Result<Option<Duration>> {
+        if self.status.refreshing {
+            self.status.decision = self.planned();
+        }
+        self.transition(Reason::Starting, message);
+        Ok(Some(SOON))
+    }
+
+    pub fn explain(&mut self, note: &str) {
+        self.status.message = Some(format!("{note}; {}", self.status.message.as_deref().unwrap_or_default()));
+    }
+
+    pub fn reject(&mut self, option: &str) {
+        if !option.is_empty() && !self.status.rejected.iter().any(|id| id == option) {
+            self.status.rejected.push(option.to_string());
+        }
     }
 
     pub fn forget(&mut self, option: &str) {
@@ -77,63 +105,12 @@ impl Orchestrator<'_> {
         self.status.decision.as_ref().map(|decision| decision.option.clone()).unwrap_or_default()
     }
 
-    pub fn announce(&mut self, title: String, lines: Vec<String>) {
-        self.notice = Some(Message { title, lines, url: self.status.pull_request_url.clone() });
-    }
-
     pub fn planned(&self) -> Option<DecisionSummary> {
-        let replaced = self.before.phase == Some(Phase::Patching);
+        let replaced = self.before.reason == Some(Reason::Patching);
         self.before.proposed_decision.clone().or_else(|| self.before.decision.clone().filter(|_| !replaced))
     }
 
-    pub async fn restart(&mut self, message: String) -> Result<Option<Duration>> {
-        if self.status.refreshing {
-            self.status.decision = self.planned();
-        }
-        self.transition(Phase::Pending, message);
-        Ok(Some(SOON))
-    }
-
-    pub fn setback(&mut self, option: &str, message: String) {
-        if self.status.refreshing {
-            self.keep(&message);
-        } else {
-            self.reject(option);
-            self.transition(Phase::Pending, message);
-        }
-    }
-
-    pub fn held(&mut self, policy: &RemediationPolicy, phase: Phase, message: String) {
-        if self.status.refreshing {
-            self.keep(&message);
-        } else {
-            self.settle(policy, phase, message);
-        }
-    }
-
-    pub fn note(&mut self, reason: &str) {
-        self.status.message = Some(self.status.message.take().map_or_else(|| reason.to_string(), |message| format!("{reason}; {message}")));
-    }
-
-    pub fn explain(&mut self, note: &str) {
-        let message = format!("{note}; {}", self.status.message.as_deref().unwrap_or_default());
-        if let Some(last) = self.status.history.last_mut() {
-            last.message = message.clone();
-        }
-        self.status.message = Some(message);
-    }
-
-    pub fn defer(&mut self, note: Option<&str>) -> bool {
-        let compose = |message: &str| {
-            let base = message.split_once(DEFERRED).map_or(message, |(_, rest)| rest);
-            note.map_or_else(|| base.to_string(), |note| format!("{note}{DEFERRED}{base}"))
-        };
-        let message = self.status.message.as_deref().map(compose);
-        let changed = message != self.status.message;
-        self.status.message = message;
-        if let Some(last) = self.status.history.last_mut() {
-            last.message = compose(&last.message);
-        }
-        changed
+    pub fn announce(&mut self, title: String, lines: Vec<String>) {
+        self.notice = Some(Message { title, lines, url: self.status.pull_request_url.clone() });
     }
 }

@@ -16,21 +16,22 @@ use serde_json::{Value, json};
 
 use super::*;
 use super::deciding::{analysis_reason, trigger};
-use super::repairs::{FORGOTTEN, REREAD};
-use super::trying::{NO_PULL, UNOBSERVED};
+use super::pull_request::NO_PULL;
+use super::trying::UNOBSERVED;
 use crate::api::AllowedKey;
 use crate::base::hosts::HOSTS_UNKNOWN;
 use crate::base::log::tests::{captured, named};
 use crate::base::metrics::DecisionLabels;
 use crate::base::settings::Settings;
 use crate::context::tests::{context, with_forge, with_hosts};
-use crate::decide::investigate::files_hash;
+use crate::decide::investigate::{files_hash, investigate};
 use crate::decide::plan::{Plan, plan};
 use crate::modules::forges::{Checks, Closed, Draft, Forge, MergedFile, PullRequestState, PullState, Refused, Withdrawal};
 use crate::r#try::proposal::gate::Gate;
 use crate::r#try::proposal::tests::submit;
 use crate::r#try::{proposal, rejections};
 use crate::tools::repo::Files;
+use crate::tools::unavailable::unavailable;
 
 const NAMESPACE: &str = "remediator";
 const HARDENING: &str = "harden:C-0016+C-0013";
@@ -40,9 +41,7 @@ const OLD: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2
 const NEW: &str = "sha256:736df3c558c88ead5bcb132e7325855c58434ff3254a9dbc514a3501788a7a3c";
 
 fn finding(name: &str, critical: u32) -> Finding {
-    let mut finding = Finding::new(name, FindingSpec { source: "kubescape".into(), severities: Severities { critical, ..Severities::default() }, ..FindingSpec::default() });
-    finding.metadata.namespace = Some("remediator".into());
-    finding
+    Finding { name: name.into(), source: "kubescape".into(), severities: Severities { critical, ..Severities::default() }, ..Finding::default() }
 }
 
 #[test]
@@ -51,11 +50,11 @@ fn research_triggers_explain_themselves() {
     let fresh = RemediationStatus::default();
     let new = trigger(Cause::Start, &fresh, None, &findings, &[]);
     assert_eq!((new.reason, new.detail.as_str()), ("new", "2 findings name this target"));
-    let restarted = RemediationStatus { phase: Some(Phase::Pending), message: Some("The change did not pass the checks: yaml".into()), seed: Some("s".into()), ..RemediationStatus::default() };
+    let restarted = RemediationStatus { reason: Some(Reason::Starting), message: Some("The change did not pass the checks: yaml".into()), seed: Some("s".into()), ..RemediationStatus::default() };
     let retry = trigger(Cause::Start, &restarted, None, &findings, &[]);
     assert_eq!((retry.reason, retry.detail.as_str()), ("retry", "The change did not pass the checks: yaml"));
     let settled = RemediationStatus {
-        phase: Some(Phase::Waiting),
+        reason: Some(Reason::NoFix),
         seed: Some("s".into()),
         known: Some(Known::default()),
         next_evaluation: Some("2026-12-12T10:00:00Z".into()),
@@ -63,7 +62,7 @@ fn research_triggers_explain_themselves() {
     };
     let moved = ResearchSpec { findings: vec!["a".into(), "c".into()], ..ResearchSpec::default() };
     let mut failing = findings.clone();
-    failing[1].spec.controls.push(FailedControl { id: "C-0017".into(), ..FailedControl::default() });
+    failing[1].controls.push(FailedControl { id: "C-0017".into(), ..FailedControl::default() });
     let changed = trigger(Cause::Changed, &settled, Some(&moved), &failing, &[]);
     assert_eq!((changed.reason, changed.detail.as_str()), ("findings-changed", "new failed controls: C-0017"));
     assert_eq!((changed.added, changed.removed), (vec!["b".to_string()], vec!["c".to_string()]));
@@ -75,7 +74,8 @@ fn research_triggers_explain_themselves() {
     let due = trigger(Cause::Due, &settled, Some(&same), &findings, &[]);
     assert_eq!((due.reason, due.detail.as_str()), ("re-evaluation", "the evaluation planned for 2026-12-12T10:00:00Z is due"));
     assert_eq!(trigger(Cause::Missing, &settled, None, &findings, &[]).reason, "research-missing");
-    let unseeded = RemediationStatus { phase: Some(Phase::Failed), ..RemediationStatus::default() };
+    assert_eq!(trigger(Cause::Mode, &settled, None, &findings, &[]).reason, "policy-changed");
+    let unseeded = RemediationStatus { reason: Some(Reason::ResearchFailed), ..RemediationStatus::default() };
     assert_eq!(trigger(Cause::Changed, &unseeded, None, &findings, &[]).reason, "new");
 }
 
@@ -93,15 +93,6 @@ fn analyses_are_reused_only_for_unchanged_evidence() {
     assert_eq!(analysis_reason(Some(&analysis("h1", Some(StepPhase::Failed))), "h1"), "previous-failed");
     assert_eq!(analysis_reason(Some(&analysis("h1", Some(StepPhase::Running))), "h1"), "in-progress");
     assert_eq!(analysis_reason(Some(&analysis("h1", None)), "h1"), "in-progress");
-}
-
-#[test]
-fn findings_map_to_their_target() {
-    let mut item = finding("a", 1);
-    item.metadata.labels = Some([(LABEL_TARGET.to_string(), "catalog-0a1b2c3d4e".to_string())].into());
-    let reference = by_target(item).expect("target");
-    assert_eq!(reference.name, "catalog-0a1b2c3d4e");
-    assert_eq!(reference.namespace.as_deref(), Some("remediator"));
 }
 
 #[test]
@@ -169,8 +160,7 @@ impl Cluster {
                         .filter(|(key, _)| key.strip_prefix(&prefix).is_some_and(|rest| !rest.contains('/')))
                         .map(|(_, object)| object.clone())
                         .collect();
-                    let unknown = items.is_empty() && path != Finding::url_path(&(), Some(NAMESPACE));
-                    if unknown { missing() } else { (StatusCode::OK, json!({"apiVersion": "v1", "kind": "List", "metadata": {"resourceVersion": "1"}, "items": items})) }
+                    if items.is_empty() { missing() } else { (StatusCode::OK, json!({"apiVersion": "v1", "kind": "List", "metadata": {"resourceVersion": "1"}, "items": items})) }
                 }
             },
             Method::PATCH => match path.strip_suffix("/status") {
@@ -300,13 +290,6 @@ impl Forge for Repository {
         anyhow::bail!("not used")
     }
 
-    async fn unmerged(&self, _branch: &str) -> anyhow::Result<Vec<u64>> {
-        match self.unreadable.and_then(|error| error(None)) {
-            Some(error) => Err(error),
-            None => Ok(self.unmerged.keys().copied().collect()),
-        }
-    }
-
     async fn closed(&self, branch: &str, number: u64, withdrawals: &[&str]) -> anyhow::Result<Option<Closed>> {
         assert!(withdrawals.contains(&rejections::REFRESHED) && withdrawals.contains(&rejections::DROPPED));
         self.reads.lock().unwrap().push((branch.to_string(), number));
@@ -375,19 +358,17 @@ struct Case {
 
 impl Case {
     fn new(target: Target, option: RemediationOption, decision: Decision, evidence: Evidence) -> Case {
-        Case::found(target, FindingSpec { source: "kubescape".into(), ..FindingSpec::default() }, option, decision, evidence)
+        Case::found(target, Finding { source: "kubescape".into(), ..Finding::default() }, option, decision, evidence)
     }
 
-    fn found(target: Target, spec: FindingSpec, option: RemediationOption, decision: Decision, evidence: Evidence) -> Case {
+    fn found(target: Target, finding: Finding, option: RemediationOption, decision: Decision, evidence: Evidence) -> Case {
         let cluster = Arc::new(Cluster::default());
         let name = target.slug();
-        let mut found = Finding::new(&format!("{name}-kubescape"), spec);
-        found.metadata.namespace = Some(NAMESPACE.into());
-        found.metadata.labels = Some([(LABEL_TARGET.to_string(), name.clone())].into());
+        let found = Finding { name: format!("{name}-kubescape"), ..finding };
         let round = Round::next(None, std::slice::from_ref(&found), &[]);
         let research = Research {
             metadata: meta(&name, 1),
-            spec: ResearchSpec { remediation: name.clone(), target: target.clone(), findings: vec![found.name_any()], seed: round.seed.clone(), rejected: Vec::new() },
+            spec: ResearchSpec { remediation: name.clone(), target: target.clone(), findings: vec![found.name.clone()], seed: round.seed.clone(), rejected: Vec::new() },
             status: Some(ResearchStatus { observed_generation: Some(1), phase: StepPhase::Completed, options: vec![option.clone()], option_count: 1, evidence, ..ResearchStatus::default() }),
         };
         let analysis = Analysis {
@@ -403,6 +384,7 @@ impl Case {
             }),
         };
         let status = RemediationStatus {
+            serious: Some(serious(std::slice::from_ref(&found))),
             known: Some(round.known),
             seed: Some(round.seed),
             research: Some(name.clone()),
@@ -411,10 +393,9 @@ impl Case {
             next_evaluation: Some((Utc::now() + chrono::Duration::hours(20)).to_rfc3339_opts(SecondsFormat::Secs, true)),
             ..RemediationStatus::default()
         };
-        let mut remediation = Remediation::new(&name, RemediationSpec { target, suspend: false });
+        let mut remediation = Remediation::new(&name, RemediationSpec { target, findings: Some(vec![found]), suspend: false });
         remediation.metadata = ObjectMeta { uid: Some(format!("{name}-uid")), ..meta(&name, 1) };
         remediation.status = Some(status);
-        cluster.put(&found);
         cluster.put(&research);
         cluster.put(&analysis);
         cluster.put(&remediation);
@@ -467,8 +448,8 @@ impl Case {
             ..RemediationOption::default()
         };
         let decision = Decision { option: option.id.clone(), action: ActionKind::ImagePatch, ..Decision::default() };
-        let spec = FindingSpec { source: "kubescape".into(), image: Some(running.clone()), ..FindingSpec::default() };
-        let mut case = Case::found(Target::image(IMAGE), spec, option, decision, Evidence::default());
+        let finding = Finding { source: "kubescape".into(), image: Some(running.clone()), ..Finding::default() };
+        let mut case = Case::found(Target::image(IMAGE), finding, option, decision, Evidence::default());
         case.files = [("k8s/apps/default/catalog/app/helmrelease.yaml".to_string(), format!("image: {IMAGE}:1.0.0@{OLD}\n"))].into();
         let built = ImageTarget { name: format!("{PATCHED}/{IMAGE}"), tag: Some("1.0.0-patched".into()), digest: Some(NEW.into()) };
         let status = PatchStatus { observed_generation: Some(1), phase: PatchPhase::Succeeded, patched: Some(built), ..PatchStatus::default() };
@@ -477,13 +458,11 @@ impl Case {
         case
     }
 
-    fn settle(&self, phase: Phase, message: &str) {
-        let mut remediation = self.remediation();
-        let status = remediation.status.get_or_insert_default();
-        status.phase = Some(phase);
-        status.message = Some(message.into());
-        status.history = vec![Transition { at: now(), phase: format!("{phase:?}"), message: message.into() }];
-        self.cluster.put(&remediation);
+    fn settle(&self, reason: Reason, message: &str) {
+        self.change_status(|status| {
+            (status.phase, status.reason, status.message) = (Some(reason.phase()), Some(reason), Some(message.into()));
+            status.history = vec![Transition { at: now(), phase: format!("{:?}", reason.phase()), reason: format!("{reason:?}"), message: message.into() }];
+        });
     }
 
     fn propose(&self, dry_run: bool, generation: i64, status: ProposalStatus) {
@@ -523,8 +502,12 @@ impl Case {
     }
 
     async fn step(&self, ctx: &Context) {
-        let remediation = self.remediation();
-        Orchestrator::new(ctx, &remediation).step().await.unwrap();
+        advance(ctx, &self.remediation()).await.unwrap();
+    }
+
+    async fn clear_proposal(&self, ctx: &Context, policy: &RemediationPolicy) {
+        let (remediation, findings) = (self.remediation(), self.findings());
+        Orchestrator::new(ctx, policy, &remediation, &findings).clear_stale_proposal(&self.name).await.unwrap();
     }
 
     async fn evaluate(&self, policy: &RemediationPolicy, forge: Arc<Repository>) {
@@ -552,7 +535,7 @@ impl Case {
     }
 
     fn open_pull(&self, build: Option<&str>) {
-        self.settle(Phase::Proposed, "PR #7 waits for checks");
+        self.settle(Reason::Open, "PR #7 waits for checks");
         let mut remediation = self.remediation();
         let status = remediation.status.get_or_insert_default();
         status.pull_request = Some(7);
@@ -579,37 +562,40 @@ impl Case {
         remediation.status.unwrap_or_default()
     }
 
-    fn rejected_before(&self, option: &str) -> RemediationStatus {
-        let finding: Finding = self.cluster.get(&format!("{}-kubescape", self.name));
-        self.change_status(|status| {
-            status.rejected = vec![option.into()];
-            status.seed = Some(Round::next(status.known.as_ref(), &[finding], &status.rejected).seed);
-        })
+    fn findings(&self) -> Vec<Finding> {
+        self.remediation().spec.findings.unwrap_or_default()
+    }
+
+    fn await_first_scan(&self) {
+        let mut remediation = self.remediation();
+        remediation.spec.findings = None;
+        self.cluster.put(&remediation);
+    }
+
+    fn observe(&self, change: impl FnOnce(&mut Vec<Finding>)) {
+        let mut remediation = self.remediation();
+        change(remediation.spec.findings.get_or_insert_default());
+        self.cluster.put(&remediation);
     }
 
     fn fail(&self, control: &str) {
-        let mut finding: Finding = self.cluster.get(&format!("{}-kubescape", self.name));
-        finding.spec.controls.push(FailedControl { id: control.into(), ..FailedControl::default() });
-        self.cluster.put(&finding);
+        self.observe(|findings| findings[0].controls.push(FailedControl { id: control.into(), ..FailedControl::default() }));
     }
 
     fn pass(&self, control: &str) {
-        let mut finding: Finding = self.cluster.get(&format!("{}-kubescape", self.name));
-        finding.spec.controls.retain(|failed| failed.id != control);
-        self.cluster.put(&finding);
+        self.observe(|findings| findings[0].controls.retain(|failed| failed.id != control));
     }
 
     fn know_the_findings(&self) {
-        let finding: Finding = self.cluster.get(&format!("{}-kubescape", self.name));
-        let round = Round::next(None, &[finding], &[]);
+        let round = Round::next(None, &self.findings(), &[]);
         self.change_status(|status| (status.known, status.seed) = (Some(round.known), Some(round.seed)));
     }
 
     async fn plan(&self, policy: &RemediationPolicy, forge: &Arc<Repository>, options: Vec<RemediationOption>, decision: Decision) -> RemediationStatus {
         let researching = self.reconcile_on(policy, forge.clone()).await;
-        assert_eq!(researching.phase, Some(Phase::Researching), "{:?}", researching.message);
+        assert_eq!(researching.reason, Some(Reason::Researching), "{:?}", researching.message);
         self.researched(completed(false, options, EVIDENCE));
-        assert_eq!(self.reconcile_on(policy, forge.clone()).await.phase, Some(Phase::Analyzing));
+        assert_eq!(self.reconcile_on(policy, forge.clone()).await.reason, Some(Reason::Analyzing));
         self.analysed(decision);
         self.reconcile_on(policy, forge.clone()).await
     }
@@ -630,7 +616,7 @@ impl Case {
     async fn check_again(&self, policy: &RemediationPolicy, research: ResearchStatus) -> (Vec<Value>, RemediationStatus, Arc<Repository>) {
         let ((researching, _), logs) = captured(self.reconcile(policy)).await;
         assert_eq!(researching.message.as_deref(), Some("Checking PR #7 again: collecting evidence and remediation options"));
-        assert_eq!((researching.phase, researching.pull_request, researching.refreshing), (Some(Phase::Researching), Some(7), true));
+        assert_eq!((researching.reason, researching.pull_request, researching.refreshing), (Some(Reason::Researching), Some(7), true));
         self.researched(research);
         let (status, forge) = self.reconcile(policy).await;
         (named(&logs, "research.requested").into_iter().cloned().collect(), status, forge)
@@ -638,6 +624,10 @@ impl Case {
 }
 
 const EVIDENCE: &str = "0123456789abcdef";
+
+fn plain(status: RemediationStatus) -> RemediationStatus {
+    RemediationStatus { serious: None, updated_at: None, ..status }
+}
 
 fn analysed() -> RemediationPolicy {
     let mut allowed = policy(false, |_| {});
@@ -654,7 +644,7 @@ fn completed(clean: bool, options: Vec<RemediationOption>, evidence_hash: &str) 
 #[tokio::test]
 async fn a_dry_run_opens_its_pull_request_once_the_policy_allows_it() {
     let case = Case::hardening();
-    case.settle(Phase::DryRun, "Would open: Set the security context of shop");
+    case.settle(Reason::DryRun, "Would open: Set the security context of shop");
     case.propose(true, 1, ProposalStatus { phase: ProposalPhase::DryRun, ..ProposalStatus::default() });
     let before = case.remediation().status.unwrap_or_default();
     let (status, forge) = case.reconcile(&policy(false, |_| {})).await;
@@ -665,9 +655,9 @@ async fn a_dry_run_opens_its_pull_request_once_the_policy_allows_it() {
     assert_eq!(proposal.spec.branch, format!("remediation/{}", case.name));
     assert_eq!(proposal.metadata.generation, Some(2));
     let message = "Policy now allows Hardening pull requests; Checking the change before opening a pull request";
-    assert_eq!(status.phase, Some(Phase::Proposing));
+    assert_eq!((status.phase, status.reason), (Some(Phase::Trying), Some(Reason::Testing)));
     assert_eq!(status.message.as_deref(), Some(message));
-    assert_eq!(status.history.last().map(|last| (last.phase.as_str(), last.message.as_str())), Some(("Proposing", message)));
+    assert_eq!(status.history, before.history);
     assert_eq!(status.decision, before.decision);
     assert_eq!(status.next_evaluation, before.next_evaluation);
     let writes = case.cluster.writes();
@@ -688,7 +678,7 @@ async fn an_unchanged_mode_makes_no_writes() {
     let dry_runs = [policy(true, |_| {}), policy(false, |actions| actions.hardening = Mode::DryRun)];
     for policy in &dry_runs {
         let case = Case::hardening();
-        case.settle(Phase::DryRun, "Would open: Set the security context of shop");
+        case.settle(Reason::DryRun, "Would open: Set the security context of shop");
         case.propose(true, 1, ProposalStatus { phase: ProposalPhase::DryRun, ..ProposalStatus::default() });
         let before = case.remediation().status;
         case.reconcile(policy).await;
@@ -698,12 +688,12 @@ async fn an_unchanged_mode_makes_no_writes() {
     }
 
     let disabled = Case::hardening();
-    disabled.settle(Phase::Waiting, "Hardening is disabled in the policy");
+    disabled.settle(Reason::Disabled, "Hardening is disabled in the policy");
     disabled.reconcile(&policy(false, |actions| actions.hardening = Mode::Disabled)).await;
     assert!(disabled.cluster.writes().is_empty(), "{:?}", disabled.cluster.writes());
 
     let exception = Case::exception();
-    exception.settle(Phase::DryRun, "Would apply Exception in the cluster; set actions.applyExceptions to apply it");
+    exception.settle(Reason::DryRun, "Would apply Exception in the cluster; set actions.applyExceptions to apply it");
     exception.reconcile(&policy(false, |actions| actions.exception = Mode::Propose)).await;
     assert!(exception.cluster.writes().is_empty(), "{:?}", exception.cluster.writes());
 }
@@ -714,23 +704,23 @@ async fn a_waiting_proposal_turns_into_a_dry_run_when_the_policy_no_longer_allow
         (
             policy(true, |_| {}),
             "Policy no longer allows Hardening pull requests, checking the change as a dry run",
-            Phase::DryRun,
+            Reason::DryRun,
             "Would open: Set the security context of shop",
         ),
         (
             policy(false, |actions| actions.hardening = Mode::Disabled),
             "Hardening is disabled in the policy, withdrawing the change",
-            Phase::Waiting,
+            Reason::Disabled,
             "Hardening is disabled in the policy",
         ),
     ];
     for (policy, withdrawing, phase, message) in cases {
         let case = Case::hardening();
-        case.settle(Phase::Proposing, "Waiting for a free pull request slot");
+        case.settle(Reason::Testing, "Waiting for a free pull request slot");
         case.propose(false, 2, ProposalStatus { phase: ProposalPhase::Gated, message: Some("Waiting for a free pull request slot".into()), ..ProposalStatus::default() });
         let waiting = case.proposal();
         let (status, forge) = case.reconcile(&policy).await;
-        assert_eq!(status.phase, Some(Phase::Proposing));
+        assert_eq!(status.reason, Some(Reason::Testing));
         assert_eq!(status.message.as_deref(), Some(withdrawing));
         let proposal = case.proposal();
         assert!(proposal.spec.dry_run);
@@ -746,25 +736,25 @@ async fn a_waiting_proposal_turns_into_a_dry_run_when_the_policy_no_longer_allow
         assert_eq!(case.touched("proposals").iter().filter(|request| request.starts_with("PATCH ")).count(), 1);
         case.report(evaluated);
         let (settled, _) = case.reconcile(&policy).await;
-        assert_eq!(settled.phase, Some(phase));
+        assert_eq!(settled.reason, Some(phase));
         assert_eq!(settled.message.as_deref(), Some(message));
     }
 
     let open = Case::hardening();
-    open.settle(Phase::Proposing, "Checking the change before opening a pull request");
+    open.settle(Reason::Testing, "Checking the change before opening a pull request");
     let pull = PullRequestRef { number: 7, url: "https://github.com/example/gitops/pull/7".into(), checks: "pending".into(), ..PullRequestRef::default() };
     open.propose(false, 2, ProposalStatus { phase: ProposalPhase::Draft, pull_request: Some(pull.clone()), ..ProposalStatus::default() });
     let (status, _) = open.reconcile(&policy(true, |_| {})).await;
-    assert_eq!(status.phase, Some(Phase::Proposed));
+    assert_eq!(status.reason, Some(Reason::Open));
     assert_eq!(status.pull_request, Some(7));
     assert!(!open.proposal().spec.dry_run);
     assert!(open.touched("proposals").iter().all(|request| request.starts_with("GET ")), "{:?}", open.cluster.requests());
 
     let opening = Case::hardening();
-    opening.settle(Phase::Proposing, "Checking the change before opening a pull request");
+    opening.settle(Reason::Testing, "Checking the change before opening a pull request");
     opening.propose(false, 3, ProposalStatus { observed_generation: Some(2), phase: ProposalPhase::Draft, pull_request: Some(pull), ..ProposalStatus::default() });
     let (status, _) = opening.reconcile(&policy(true, |_| {})).await;
-    assert_eq!(status.phase, Some(Phase::Proposing));
+    assert_eq!(status.reason, Some(Reason::Testing));
     assert!(!opening.proposal().spec.dry_run);
     assert!(opening.cluster.writes().is_empty(), "{:?}", opening.cluster.writes());
 }
@@ -772,7 +762,7 @@ async fn a_waiting_proposal_turns_into_a_dry_run_when_the_policy_no_longer_allow
 #[tokio::test]
 async fn an_exception_in_dry_run_is_applied_once_the_policy_allows_it() {
     let case = Case::exception();
-    case.settle(Phase::DryRun, "Would apply Exception in the cluster; set actions.applyExceptions to apply it");
+    case.settle(Reason::DryRun, "Would apply Exception in the cluster; set actions.applyExceptions to apply it");
     let before = case.remediation().status.unwrap_or_default();
     let (status, _) = case
         .reconcile(&policy(false, |actions| {
@@ -785,11 +775,11 @@ async fn an_exception_in_dry_run_is_applied_once_the_policy_allows_it() {
     assert_eq!(exception["spec"]["vulnerabilities"][0]["vulnerability"]["id"], "VULN-1");
     assert_eq!(exception["spec"]["vulnerabilities"][0]["justification"], "vulnerable_code_not_in_execute_path");
     assert_eq!(exception["metadata"]["labels"][LABEL_REMEDIATION], case.name.as_str());
-    assert_eq!(status.phase, Some(Phase::Excepted));
+    assert_eq!(status.reason, Some(Reason::Excepted));
     let message = status.message.clone().unwrap_or_default();
     assert!(message.starts_with("Policy now allows Exception in the cluster; Exception until "), "{message}");
     assert!(message.ends_with(" for catalog"), "{message}");
-    assert_eq!(status.history.last().map(|last| last.phase.as_str()), Some("Excepted"));
+    assert_eq!(status.history.last().map(|last| (last.phase.as_str(), last.reason.as_str())), Some(("Done", "Excepted")));
     assert_eq!(status.next_evaluation, before.next_evaluation);
     let writes = case.cluster.writes();
     assert!(writes.iter().all(|write| !write.contains("/researches") && !write.contains("/analyses") && !write.contains("/proposals")), "{writes:?}");
@@ -799,7 +789,7 @@ async fn an_exception_in_dry_run_is_applied_once_the_policy_allows_it() {
 async fn a_built_patch_opens_its_pull_request_only_when_the_policy_allows_it() {
     for (mode, dry_run) in [(Mode::Propose, Some(false)), (Mode::DryRun, Some(true)), (Mode::Disabled, None)] {
         let case = Case::patched();
-        case.settle(Phase::Patching, "Building the patched image");
+        case.settle(Reason::Patching, "Building the patched image");
         let mut policy = policy(false, |actions| actions.image_patch = mode);
         policy.spec.patching = Some(serde_json::from_value(json!({"registryPrefix": PATCHED})).unwrap());
         let (status, forge) = case.reconcile(&policy).await;
@@ -807,10 +797,10 @@ async fn a_built_patch_opens_its_pull_request_only_when_the_policy_allows_it() {
         assert_eq!(proposal.and_then(|proposal| proposal["spec"]["dryRun"].as_bool()), dry_run, "{mode:?}: {:?}", status.message);
         assert!(forge.proposed.lock().unwrap().is_empty());
         if dry_run.is_some() {
-            assert_eq!(status.phase, Some(Phase::Proposing));
+            assert_eq!(status.reason, Some(Reason::Testing));
             assert_eq!(case.proposal().spec.title, "Update catalog 1.0.0 OS packages");
         } else {
-            assert_eq!(status.phase, Some(Phase::Waiting));
+            assert_eq!(status.reason, Some(Reason::Disabled));
             assert_eq!(status.message.as_deref(), Some("ImagePatch is disabled in the policy"));
         }
     }
@@ -823,7 +813,7 @@ async fn a_patch_in_a_registry_that_the_cluster_serves_opens_its_pull_request() 
     let mut patch: Patch = case.cluster.get(&case.name);
     patch.status = Some(PatchStatus { observed_generation: Some(1), patched: Some(ImageTarget { name: target.clone(), ..built().patched.unwrap_or_default() }), ..built() });
     case.cluster.put(&patch);
-    case.settle(Phase::Patching, "Building the patched image");
+    case.settle(Reason::Patching, "Building the patched image");
     let mut allowed = policy(false, |actions| actions.image_patch = Mode::Propose);
     allowed.spec.patching = Some(serde_json::from_value(json!({"registryPrefix": "registry.example/patched"})).unwrap());
     let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
@@ -841,12 +831,12 @@ async fn a_patch_in_a_registry_that_the_cluster_serves_opens_its_pull_request() 
 #[tokio::test]
 async fn a_pull_request_opened_while_the_policy_withdrew_it_is_followed() {
     let case = Case::hardening();
-    case.settle(Phase::Proposing, "Waiting for a free pull request slot");
+    case.settle(Reason::Testing, "Waiting for a free pull request slot");
     case.propose(false, 2, ProposalStatus { phase: ProposalPhase::Gated, message: Some("Waiting for a free pull request slot".into()), ..ProposalStatus::default() });
     let in_flight = case.proposal();
     let dry_run = policy(true, |_| {});
     let (status, forge) = case.reconcile(&dry_run).await;
-    assert_eq!(status.phase, Some(Phase::Proposing));
+    assert_eq!(status.reason, Some(Reason::Testing));
     assert!(case.proposal().spec.dry_run);
     let gate = Gate { checks: Vec::new(), changed: Files::new(), diff: None, notes: Vec::new(), hostnames: false };
     let mut opened = ProposalStatus { observed_generation: in_flight.metadata.generation, ..ProposalStatus::default() };
@@ -854,7 +844,7 @@ async fn a_pull_request_opened_while_the_policy_withdrew_it_is_followed() {
     assert_eq!(forge.proposed.lock().unwrap().len(), 1);
     case.report(opened);
     let (waiting, _) = case.reconcile(&dry_run).await;
-    assert_eq!(waiting.phase, Some(Phase::Proposing));
+    assert_eq!(waiting.reason, Some(Reason::Testing));
     assert_eq!(waiting.pull_request, None);
 
     case.evaluate(&dry_run, forge.clone()).await;
@@ -862,7 +852,7 @@ async fn a_pull_request_opened_while_the_policy_withdrew_it_is_followed() {
     assert_eq!((followed.observed_generation, followed.phase), (Some(3), ProposalPhase::Draft));
     assert_eq!(followed.pull_request.as_ref().map(|pull| pull.number), Some(7));
     let (status, _) = case.reconcile(&dry_run).await;
-    assert_eq!(status.phase, Some(Phase::Proposed));
+    assert_eq!(status.reason, Some(Reason::Open));
     assert_eq!(status.pull_request, Some(7));
     assert_eq!(status.message.as_deref(), Some("PR #7 waits for checks"));
 
@@ -891,7 +881,7 @@ fn followed(phase: ProposalPhase, earlier_change: bool) -> ProposalStatus {
 }
 
 fn superseded(case: &Case, status: ProposalStatus) -> Arc<Repository> {
-    case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+    case.settle(Reason::Testing, "Checking the change before opening a pull request");
     case.propose(false, 3, status);
     Arc::new(Repository { files: case.files.clone(), own: Some(opened()), ..Repository::default() })
 }
@@ -917,7 +907,7 @@ async fn an_open_pull_request_gets_the_new_change_of_its_proposal() {
         assert!(release.contains("readOnlyRootFilesystem: true") && release.contains("allowPrivilegeEscalation: false"), "{release}");
 
         let (remediation, _) = case.reconcile(&allowed).await;
-        assert_eq!(remediation.phase, Some(Phase::Proposed));
+        assert_eq!(remediation.reason, Some(Reason::Open));
         assert_eq!(remediation.pull_request, Some(7));
         assert_eq!(remediation.message.as_deref(), Some("PR #7 waits for checks"));
     }
@@ -926,18 +916,18 @@ async fn an_open_pull_request_gets_the_new_change_of_its_proposal() {
 #[tokio::test]
 async fn an_open_pull_request_stays_tracked_when_its_new_change_cannot_go_out() {
     let cases = [
-        (Files::new(), policy(false, |_| {}), ProposalPhase::Blocked, "PR #7 keeps the previous change: values: "),
+        (Files::new(), policy(false, |_| {}), ProposalPhase::Blocked, "values: "),
         (
             [(SHOP.to_string(), SHOP_RELEASE.to_string())].into(),
             policy(true, |_| {}),
             ProposalPhase::DryRun,
-            "PR #7 keeps the previous change: Dry run: the policy does not allow Hardening pull requests",
+            "Dry run: the policy does not allow Hardening pull requests",
         ),
         (
             [(SHOP.to_string(), SHOP_RELEASE.to_string())].into(),
             policy(false, |_| {}),
             ProposalPhase::Failed,
-            "PR #7 keeps the previous change: someone else committed to the branch of PR #7",
+            "someone else committed to the branch of PR #7",
         ),
     ];
     for (files, policy, phase, kept) in cases {
@@ -954,9 +944,9 @@ async fn an_open_pull_request_stays_tracked_when_its_new_change_cannot_go_out() 
         assert!(message.starts_with(kept), "{message}");
 
         let (remediation, _) = case.reconcile(&policy).await;
-        assert_eq!(remediation.phase, Some(Phase::Proposed), "{:?}", remediation.message);
+        assert_eq!(remediation.reason, Some(Reason::Open), "{:?}", remediation.message);
         assert_eq!(remediation.pull_request, Some(7));
-        assert_eq!(remediation.message.as_deref(), Some(message.as_str()));
+        assert_eq!(remediation.message, Some(format!("PR #7 keeps the previous change: {message}")));
         assert!(remediation.rejected.is_empty(), "{:?}", remediation.rejected);
         assert!(case.cluster.writes().iter().all(|write| !write.contains("/proposals/") || write.ends_with("/status")), "{:?}", case.cluster.writes());
 
@@ -965,7 +955,7 @@ async fn an_open_pull_request_stays_tracked_when_its_new_change_cannot_go_out() 
         assert_eq!((watched.phase, watched.message.as_deref(), watched.earlier_change), (phase, Some(message.as_str()), true));
         assert_eq!(watched.pull_request.as_ref().map(|pull| (pull.number, pull.head_sha.as_str())), Some((7, "c0ffee")));
         let (ctx, _root) = case.connect(&policy, forge.clone()).await;
-        Orchestrator::new(&ctx, &case.remediation()).clear_stale_proposal(&case.name).await.unwrap();
+        case.clear_proposal(&ctx, &policy).await;
         assert_eq!(case.proposal().status.and_then(|status| status.pull_request).map(|pull| pull.number), Some(7));
         assert!(forge.proposed.lock().unwrap().is_empty());
     }
@@ -986,8 +976,8 @@ async fn an_earlier_change_the_repository_already_has_closes_its_pull_request() 
     ];
     for (base, earlier, state, unreadable, closes) in cases {
         let case = Case::hardening();
-        case.settle(Phase::Proposing, "Checking the change before opening a pull request");
-        let message = "PR #7 keeps the previous change: Candidate strict could not be tried in the cluster: the pod uses the host network";
+        case.settle(Reason::Testing, "Checking the change before opening a pull request");
+        let message = "Candidate strict could not be tried in the cluster: the pod uses the host network";
         let kept = ProposalStatus { observed_generation: Some(3), message: Some(message.into()), ..followed(ProposalPhase::Inconclusive, earlier) };
         case.propose(false, 3, kept);
         let files = [(SHOP.to_string(), base.to_string())].into();
@@ -1009,7 +999,7 @@ async fn an_earlier_change_the_repository_already_has_closes_its_pull_request() 
         assert_eq!(status.message.as_deref(), Some(reason));
         assert_eq!(closed, [(7, format!("{}.", rejections::APPLIED))]);
         let (remediation, _) = case.reconcile(&allowed).await;
-        assert_eq!((remediation.phase, remediation.pull_request), (Some(Phase::Waiting), None), "{:?}", remediation.message);
+        assert_eq!((remediation.reason, remediation.pull_request), (Some(Reason::Inconclusive), None), "{:?}", remediation.message);
         assert!(remediation.rejected.is_empty(), "{:?}", remediation.rejected);
     }
 }
@@ -1022,7 +1012,7 @@ async fn ended_with_an_earlier_change(allowed: &RemediationPolicy, state: PullSt
     let forge = superseded(&case, followed(ProposalPhase::Draft, false));
     case.evaluate(allowed, forge).await;
     let (kept, _) = case.reconcile(allowed).await;
-    assert_eq!(kept.phase, Some(Phase::Proposed));
+    assert_eq!(kept.reason, Some(Reason::Open));
     case.evaluate(allowed, Arc::new(Repository { state: Some(state), ..Repository::default() })).await;
     let phase = if state == PullState::Merged { ProposalPhase::Merged } else { ProposalPhase::Closed };
     let status = case.proposal().status.unwrap_or_default();
@@ -1033,26 +1023,26 @@ async fn ended_with_an_earlier_change(allowed: &RemediationPolicy, state: PullSt
 #[tokio::test]
 async fn a_merged_earlier_change_is_verified_and_rejects_no_option() {
     let allowed = policy(false, |_| {});
-    for (verdict, phase) in [(VerificationPhase::Passed, Phase::Verified), (VerificationPhase::Inconclusive, Phase::Unverified), (VerificationPhase::Failed, Phase::Reverting)] {
+    for (verdict, phase) in [(VerificationPhase::Passed, Reason::Verified), (VerificationPhase::Inconclusive, Reason::Unverified), (VerificationPhase::Failed, Reason::Reverting)] {
         let case = ended_with_an_earlier_change(&allowed, PullState::Merged).await;
         let (verifying, _) = case.reconcile(&allowed).await;
-        assert_eq!((verifying.phase, verifying.message.as_deref()), (Some(Phase::Verifying), Some("PR #7 merged with an earlier change, checking the rollout")));
+        assert_eq!((verifying.reason, verifying.message.as_deref()), (Some(Reason::Verifying), Some("PR #7 merged with an earlier change, checking the rollout")));
         let verification: Verification = case.cluster.get(&case.name);
         assert_eq!((verification.spec.pull_request, verification.spec.merged_sha.as_str()), (Some(7), "c0ffee"));
         assert!(verification.spec.expected_images.is_empty(), "{:?}", verification.spec.expected_images);
 
         case.cluster.put(&verified(&case, verdict, "the outcome"));
         let (judged, _) = case.reconcile(&allowed).await;
-        assert_eq!(judged.phase, Some(phase));
-        if phase == Phase::Reverting {
+        assert_eq!(judged.reason, Some(phase));
+        if phase == Reason::Reverting {
             let mut revert: Proposal = case.cluster.get(&format!("{}-revert", case.name));
             assert_eq!((revert.spec.revert_of, revert.spec.title.as_str()), (Some(7), "Revert PR #7"));
             revert.status = Some(ProposalStatus { observed_generation: revert.metadata.generation, phase: ProposalPhase::Merged, ..ProposalStatus::default() });
             case.cluster.put(&revert);
-            assert_eq!(case.reconcile(&allowed).await.0.phase, Some(Phase::Reverted));
+            assert_eq!(case.reconcile(&allowed).await.0.reason, Some(Reason::Reverted));
         }
         let ((again, _), logs) = captured(case.reconcile(&allowed)).await;
-        assert_eq!(again.phase, Some(Phase::Researching));
+        assert_eq!(again.reason, Some(Reason::Researching));
         assert_eq!(named(&logs, "research.requested")[0]["fields"]["reason"], "re-evaluation");
         assert!(again.rejected.is_empty(), "{:?}", again.rejected);
     }
@@ -1064,23 +1054,23 @@ async fn a_pull_request_closed_with_an_earlier_change_checks_the_findings_again(
     let case = ended_with_an_earlier_change(&allowed, PullState::Closed).await;
     let forge = Arc::new(Repository { unmerged: unmerged(7), ..Repository::default() });
     let restarted = case.reconcile_on(&allowed, forge.clone()).await;
-    assert_eq!((restarted.phase, restarted.message.as_deref()), (Some(Phase::Pending), Some("PR #7 with an earlier change was closed, checking the findings again")));
+    assert_eq!((restarted.reason, restarted.message.as_deref()), (Some(Reason::Starting), Some("PR #7 with an earlier change was closed, checking the findings again")));
     assert!(restarted.rejected.is_empty(), "{:?}", restarted.rejected);
-    assert_eq!(restarted.rejections, Some(vec![closed_with(7, &HARDENED)]));
+    assert_eq!(restarted.rejections, [closed_with(7, &HARDENED)]);
     assert_eq!(restarted.verification, None);
     assert!(!case.cluster.has::<Verification>(&case.name));
     let (ctx, _root) = case.connect(&allowed, forge).await;
-    Orchestrator::new(&ctx, &case.remediation()).clear_stale_proposal(&case.name).await.unwrap();
+    case.clear_proposal(&ctx, &allowed).await;
     assert!(!case.cluster.has::<Proposal>(&case.name));
 
     let case = Case::hardening();
-    case.settle(Phase::Proposed, "PR #7 waits for checks");
+    case.settle(Reason::Open, "PR #7 waits for checks");
     case.propose(false, 2, ProposalStatus { phase: ProposalPhase::Draft, pull_request: Some(opened()), ..ProposalStatus::default() });
     case.evaluate(&allowed, Arc::new(Repository { state: Some(PullState::Closed), ..Repository::default() })).await;
     let status = case.proposal().status.unwrap_or_default();
     assert_eq!((status.phase, status.earlier_change), (ProposalPhase::Closed, false));
     let (rejected, _) = case.reconcile(&allowed).await;
-    assert_eq!(rejected.phase, Some(Phase::Rejected));
+    assert_eq!(rejected.reason, Some(Reason::Rejected));
     assert_eq!(rejected.message, Some(format!("PR #7 was closed, option {HARDENING} will not be proposed again")));
     assert_eq!(rejected.rejected, vec![HARDENING.to_string()]);
     assert_eq!(rejected.verification, None);
@@ -1091,7 +1081,7 @@ fn rechecked(phase: ProposalPhase, earlier_change: bool) -> Case {
     case.open_pull(None);
     let mut remediation = case.remediation();
     let status = remediation.status.get_or_insert_default();
-    (status.phase, status.refreshing) = (Some(Phase::Proposing), true);
+    (status.reason, status.refreshing) = (Some(Reason::Testing), true);
     case.cluster.put(&remediation);
     case.propose(false, 2, followed(phase, earlier_change));
     case
@@ -1101,11 +1091,11 @@ fn rechecked(phase: ProposalPhase, earlier_change: bool) -> Case {
 async fn a_change_merged_while_its_plan_was_checked_again_is_verified_and_reverted_once() {
     let allowed = policy(false, |_| {});
     let forge = Arc::new(Repository { state: Some(PullState::Merged), ..Repository::default() });
-    let verdicts = [(VerificationPhase::Passed, Phase::Verified), (VerificationPhase::Inconclusive, Phase::Unverified), (VerificationPhase::Failed, Phase::Reverted)];
+    let verdicts = [(VerificationPhase::Passed, Reason::Verified), (VerificationPhase::Inconclusive, Reason::Unverified), (VerificationPhase::Failed, Reason::Reverted)];
     for earlier in [false, true] {
         for (verdict, phase) in verdicts {
             let case = rechecked(ProposalPhase::Merged, earlier);
-            assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.phase, Some(Phase::Verifying));
+            assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.reason, Some(Reason::Verifying));
             case.cluster.put(&verified(&case, verdict, "the outcome"));
             let mut settled = case.reconcile_on(&allowed, forge.clone()).await;
             if verdict == VerificationPhase::Failed {
@@ -1114,7 +1104,7 @@ async fn a_change_merged_while_its_plan_was_checked_again_is_verified_and_revert
                 case.cluster.put(&revert);
                 settled = case.reconcile_on(&allowed, forge.clone()).await;
             }
-            assert_eq!(settled.phase, Some(phase), "{:?}", settled.message);
+            assert_eq!(settled.reason, Some(phase), "{:?}", settled.message);
             assert_eq!(settled.rejected.is_empty(), earlier || verdict != VerificationPhase::Failed, "{:?}", settled.rejected);
         }
     }
@@ -1124,13 +1114,13 @@ async fn a_change_merged_while_its_plan_was_checked_again_is_verified_and_revert
 #[tokio::test]
 async fn a_pull_request_closed_while_its_plan_was_checked_again_is_closed_once() {
     let allowed = policy(false, |_| {});
-    for (earlier, phase, next) in [(false, Phase::Rejected, Phase::Rejected), (true, Phase::Pending, Phase::Researching)] {
+    for (earlier, phase, next) in [(false, Reason::Rejected, Reason::Rejected), (true, Reason::Starting, Reason::Researching)] {
         let forge = Arc::new(Repository { state: Some(PullState::Closed), ..Repository::default() });
         let case = rechecked(ProposalPhase::Closed, earlier);
         let ended = case.reconcile_on(&allowed, forge.clone()).await;
-        assert_eq!(ended.phase, Some(phase), "{:?}", ended.message);
+        assert_eq!(ended.reason, Some(phase), "{:?}", ended.message);
         let after = if earlier { case.reconcile_on(&allowed, forge.clone()).await } else { ended };
-        assert_eq!((after.phase, after.pull_request.is_none()), (Some(next), earlier), "{:?}", after.message);
+        assert_eq!((after.reason, after.pull_request.is_none()), (Some(next), earlier), "{:?}", after.message);
         assert!(forge.closed.lock().unwrap().is_empty());
     }
 }
@@ -1138,7 +1128,7 @@ async fn a_pull_request_closed_while_its_plan_was_checked_again_is_closed_once()
 #[tokio::test]
 async fn a_pull_request_closed_before_its_new_change_went_out_rejects_only_what_it_contained() {
     let allowed = policy(false, |_| {});
-    let closings = [(unmerged(7), Some(vec![closed_with(7, &HARDENED)])), ([(7, Closed::default())].into(), None)];
+    let closings = [(unmerged(7), vec![closed_with(7, &HARDENED)]), ([(7, Closed::default())].into(), Vec::new())];
     for (unmerged, rejections) in closings {
         for phase in [ProposalPhase::Trialing, ProposalPhase::Gated, ProposalPhase::Pending] {
             let case = rechecked(phase, true);
@@ -1147,7 +1137,7 @@ async fn a_pull_request_closed_before_its_new_change_went_out_rejects_only_what_
             let status = case.proposal().status.unwrap_or_default();
             assert_eq!((status.phase, status.earlier_change), (ProposalPhase::Closed, true), "{phase:?}: {:?}", status.message);
             let restarted = case.reconcile_on(&allowed, forge.clone()).await;
-            assert_eq!((restarted.phase, &restarted.rejections), (Some(Phase::Pending), &rejections), "{phase:?}: {:?}", restarted.message);
+            assert_eq!((restarted.reason, &restarted.rejections), (Some(Reason::Starting), &rejections), "{phase:?}: {:?}", restarted.message);
             assert!(restarted.rejected.is_empty(), "{:?}", restarted.rejected);
             assert_eq!(*forge.reads.lock().unwrap(), [(format!("remediation/{}", case.name), 7)]);
             assert!(forge.proposed.lock().unwrap().is_empty() && forge.closed.lock().unwrap().is_empty());
@@ -1191,17 +1181,17 @@ async fn a_merged_pull_request_does_not_verify_a_later_plan() {
         allowed.spec.dry_run = dry_run;
         let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
         let planned = case.plan(&allowed, &forge, vec![option.clone()], decision.clone()).await;
-        assert_eq!(planned.phase, Some(Phase::Proposing), "{:?}", planned.message);
+        assert_eq!(planned.reason, Some(Reason::Testing), "{:?}", planned.message);
         let merged = case.proposal();
         case.report(ProposalStatus { observed_generation: merged.metadata.generation, phase: ProposalPhase::Merged, pull_request: Some(opened()), ..ProposalStatus::default() });
-        case.settle(Phase::Verified, "PR #7 is live");
+        case.settle(Reason::Verified, "PR #7 is live");
         case.change_status(|status| status.next_evaluation = Some("2026-12-11T10:00:00Z".into()));
 
         let again = case.plan(&allowed, &forge, vec![option], decision).await;
-        assert_eq!(again.phase, Some(Phase::Proposing), "{:?}", again.message);
+        assert_eq!(again.reason, Some(Reason::Testing), "{:?}", again.message);
         let (proposed, spec) = (case.proposal(), |proposal: &Proposal| serde_json::to_value(&proposal.spec).unwrap());
         assert_eq!((spec(&proposed), proposed.status.is_none()), (spec(&merged), true));
-        assert_eq!(case.reconcile_on(&allowed, forge).await.phase, Some(Phase::Proposing));
+        assert_eq!(case.reconcile_on(&allowed, forge).await.reason, Some(Reason::Testing));
     }
 }
 
@@ -1217,11 +1207,11 @@ async fn an_open_pull_request_is_checked_again_when_its_findings_change() {
     let (requested, analyzing, _) = case.check_again(&allowed, completed(false, vec![option], "fedcba9876543210")).await;
     assert_eq!(requested.len(), 1);
     assert_eq!((&requested[0]["fields"]["reason"], &requested[0]["fields"]["detail"]), (&json!("findings-changed"), &json!("new failed controls: C-0017")));
-    assert_eq!((analyzing.phase, analyzing.pull_request, analyzing.refreshing), (Some(Phase::Analyzing), Some(7), true));
+    assert_eq!((analyzing.reason, analyzing.pull_request, analyzing.refreshing), (Some(Reason::Analyzing), Some(7), true));
     let decision = Decision { changes: vec![change("allowPrivilegeEscalation", "false")], ..case.decision.clone() };
     case.analysed(decision.clone());
     let (proposing, _) = case.reconcile(&allowed).await;
-    assert_eq!(proposing.phase, Some(Phase::Proposing), "{:?}", proposing.message);
+    assert_eq!(proposing.reason, Some(Reason::Testing), "{:?}", proposing.message);
     let proposal = case.proposal();
     assert_eq!((proposal.metadata.generation, proposal.spec.changes), (Some(2), decision.changes));
 
@@ -1234,14 +1224,13 @@ async fn an_open_pull_request_is_checked_again_when_its_findings_change() {
     assert!(release.contains("allowPrivilegeEscalation: false") && !release.contains("runAsUser"), "{release}");
 
     let (ctx, _root) = case.connect(&allowed, forge.clone()).await;
-    let remediation = case.remediation();
-    let mut orchestrator = Orchestrator::new(&ctx, &remediation);
-    let findings = plan::findings(orchestrator.ctx, &orchestrator.name).await.unwrap();
-    orchestrator.proposing(&allowed, &findings, &plan::round(&orchestrator.status, &findings)).await.unwrap();
-    assert_eq!(orchestrator.phase(), Phase::Proposed);
+    let (remediation, findings) = (case.remediation(), case.findings());
+    let mut orchestrator = Orchestrator::new(&ctx, &allowed, &remediation, &findings);
+    orchestrator.following(&plan::round(&orchestrator.status, &findings)).await.unwrap();
+    assert_eq!(orchestrator.status.state(), Reason::Open);
     assert!(orchestrator.notice.is_none());
     let (proposed, forge) = case.reconcile(&allowed).await;
-    assert_eq!(proposed.phase, Some(Phase::Proposed));
+    assert_eq!(proposed.reason, Some(Reason::Open));
     assert_eq!(proposed.message.as_deref(), Some("PR #7 waits for checks"));
     assert_eq!((proposed.pull_request, proposed.refreshing), (Some(7), false));
     assert!(proposed.rejected.is_empty(), "{:?}", proposed.rejected);
@@ -1257,13 +1246,13 @@ async fn an_open_pull_request_is_checked_again_when_some_of_its_findings_are_gon
     case.open_pull(Some("b1"));
     case.build = Some("b1".into());
     let (option, allowed) = (case.option(), analysed());
-    assert_eq!(case.reconcile(&allowed).await.0.phase, Some(Phase::Proposed));
+    assert_eq!(case.reconcile(&allowed).await.0.reason, Some(Reason::Open));
 
     case.pass("C-0017");
     let (requested, analyzing, _) = case.check_again(&allowed, completed(false, vec![option], EVIDENCE)).await;
     assert_eq!(requested.len(), 1);
     assert_eq!((&requested[0]["fields"]["reason"], &requested[0]["fields"]["detail"]), (&json!("findings-changed"), &json!("controls that no longer fail: C-0017")));
-    assert_eq!((analyzing.phase, analyzing.pull_request, analyzing.refreshing), (Some(Phase::Analyzing), Some(7), true));
+    assert_eq!((analyzing.reason, analyzing.pull_request, analyzing.refreshing), (Some(Reason::Analyzing), Some(7), true));
 }
 
 #[tokio::test]
@@ -1272,7 +1261,7 @@ async fn a_plan_opens_nothing_once_some_of_its_findings_are_gone() {
     case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
     case.fail("C-0017");
     case.know_the_findings();
-    case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+    case.settle(Reason::Testing, "Checking the change before opening a pull request");
     case.build = Some("b1".into());
     case.change_status(|status| status.build = Some("b1".into()));
     case.propose(false, 1, ProposalStatus { phase: ProposalPhase::Gated, ..ProposalStatus::default() });
@@ -1286,7 +1275,7 @@ async fn a_plan_opens_nothing_once_some_of_its_findings_are_gone() {
 #[tokio::test]
 async fn a_pull_request_that_ends_while_its_new_change_is_built_is_followed_to_its_end() {
     let allowed = analysed();
-    for (ended, phase) in [(ProposalPhase::Merged, Phase::Verifying), (ProposalPhase::Closed, Phase::Rejected)] {
+    for (ended, phase) in [(ProposalPhase::Merged, Reason::Verifying), (ProposalPhase::Closed, Reason::Rejected)] {
         for changed in [false, true] {
             let mut case = Case::hardening();
             case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
@@ -1297,19 +1286,19 @@ async fn a_pull_request_that_ends_while_its_new_change_is_built_is_followed_to_i
             let reported = |phase| ProposalStatus { observed_generation: Some(1), phase, pull_request: Some(opened()), ..ProposalStatus::default() };
             assert_eq!(case.proposal().metadata.generation, Some(1));
             case.report(reported(ProposalPhase::Open));
-            assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.phase, Some(Phase::Proposed));
+            assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.reason, Some(Reason::Open));
 
             case.build = Some("b2".into());
             assert!(case.reconcile_on(&allowed, forge.clone()).await.refreshing);
             case.researched(completed(false, vec![option], EVIDENCE));
-            assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.phase, Some(Phase::Analyzing));
+            assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.reason, Some(Reason::Analyzing));
             case.analysed(if changed { Decision { changes: vec![change("allowPrivilegeEscalation", "false")], ..decision } } else { decision });
             case.report(reported(ended));
             let resumed = case.reconcile_on(&allowed, forge.clone()).await;
-            assert_eq!((resumed.phase, resumed.pull_request, resumed.refreshing), (Some(Phase::Proposed), Some(7), false), "{:?}", resumed.message);
+            assert_eq!((resumed.reason, resumed.pull_request, resumed.refreshing), (Some(Reason::Open), Some(7), false), "{:?}", resumed.message);
             assert_eq!(case.proposal().metadata.generation, Some(1));
             let next = case.reconcile_on(&allowed, forge).await;
-            assert_eq!(next.phase, Some(phase), "{:?}", next.message);
+            assert_eq!(next.reason, Some(phase), "{:?}", next.message);
         }
     }
 }
@@ -1331,14 +1320,14 @@ async fn an_open_pull_request_is_checked_again_after_an_operator_update() {
         case.build = Some(build.into());
         let (requested, analyzing, _) = case.check_again(&allowed, completed(false, vec![option.clone()], EVIDENCE)).await;
         assert_eq!(requested[0]["fields"]["reason"], "operator-updated");
-        assert_eq!(analyzing.phase, Some(Phase::Analyzing));
+        assert_eq!(analyzing.reason, Some(Reason::Analyzing));
         let (proposing, _) = case.reconcile(&allowed).await;
-        assert_eq!((proposing.phase, proposing.build.as_deref()), (Some(Phase::Proposing), Some(build)));
+        assert_eq!((proposing.reason, proposing.build.as_deref()), (Some(Reason::Testing), Some(build)));
         let forge = Arc::new(Repository { files: case.files.clone(), own: Some(opened()), ..Repository::default() });
         case.evaluate(&allowed, forge.clone()).await;
         upserts.push((case.proposal().metadata.generation, forge.proposed.lock().unwrap().len()));
         let (proposed, _) = case.reconcile(&allowed).await;
-        assert_eq!((proposed.phase, proposed.pull_request, proposed.refreshing), (Some(Phase::Proposed), Some(7), false));
+        assert_eq!((proposed.reason, proposed.pull_request, proposed.refreshing), (Some(Reason::Open), Some(7), false));
         assert_eq!(proposed.message.as_deref(), Some("PR #7 waits for checks"));
         assert!(proposed.rejected.is_empty(), "{:?}", proposed.rejected);
     }
@@ -1346,16 +1335,14 @@ async fn an_open_pull_request_is_checked_again_after_an_operator_update() {
 
     let writes = case.cluster.writes();
     let (unchanged, _) = case.reconcile(&allowed).await;
-    assert_eq!(unchanged.phase, Some(Phase::Proposed));
+    assert_eq!(unchanged.reason, Some(Reason::Open));
     assert_eq!(case.cluster.writes(), writes);
 
     case.build = Some("b3".into());
     let (ctx, _root) = case.connect(&allowed, Arc::new(Repository::default())).await;
-    let remediation = case.remediation();
-    let orchestrator = Orchestrator::new(&ctx, &remediation);
-    let findings = plan::findings(orchestrator.ctx, &orchestrator.name).await.unwrap();
-    assert_eq!(plan::stale(orchestrator.ctx, &allowed, &orchestrator.status, &findings, &plan::round(&orchestrator.status, &findings)), Some(Cause::Rebuilt));
-    assert_eq!(plan::stale(orchestrator.ctx, &allowed, &orchestrator.status, &[], &plan::round(&orchestrator.status, &[])), None);
+    let status = case.remediation().status.unwrap_or_default();
+    let stale = |findings: &[Finding]| plan::stale(&ctx, &allowed, &status, findings, &plan::round(&status, findings));
+    assert_eq!((stale(&case.findings()), stale(&[])), (Some(Cause::Rebuilt), None));
 }
 
 fn nodes_apply_seccomp(mut policy: RemediationPolicy) -> RemediationPolicy {
@@ -1377,7 +1364,7 @@ async fn a_change_that_only_sets_a_seccomp_profile_opens_no_pull_request_once_th
     let trialing = ProposalStatus { phase: ProposalPhase::Trialing, trials: vec![queued.clone()], ..ProposalStatus::default() };
     for (before, seccomp_default) in [(ProposalStatus::default(), true), (trialing, true), (ProposalStatus::default(), false)] {
         let case = seccomp_only();
-        case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+        case.settle(Reason::Testing, "Checking the change before opening a pull request");
         case.propose(false, 1, before.clone());
         let trial = format!("{}/{}", Trial::url_path(&(), Some(NAMESPACE)), queued.trial);
         for record in &before.trials {
@@ -1398,12 +1385,12 @@ async fn a_change_that_only_sets_a_seccomp_profile_opens_no_pull_request_once_th
             assert_eq!((status.phase, drafts.len()), (ProposalPhase::Draft, 1));
             let release = drafts[0].files.get(SHOP).cloned().flatten().unwrap_or_default();
             assert!(release.contains("seccompProfile:"), "{release}");
-            assert_eq!((remediation.phase, remediation.pull_request), (Some(Phase::Proposed), Some(7)));
+            assert_eq!((remediation.reason, remediation.pull_request), (Some(Reason::Open), Some(7)));
             continue;
         }
         assert_eq!((status.phase, status.message.as_deref(), status.pull_request), (ProposalPhase::Unneeded, Some(rejections::UNNEEDED), None));
         assert!(status.trials.is_empty() && drafts.is_empty(), "{drafts:?}");
-        assert_eq!((remediation.phase, remediation.message.as_deref()), (Some(Phase::Clean), Some(rejections::UNNEEDED)));
+        assert_eq!((remediation.reason, remediation.message.as_deref()), (Some(Reason::Clean), Some(rejections::UNNEEDED)));
         assert_eq!((remediation.pull_request, remediation.refreshing), (None, false));
         assert!(remediation.rejected.is_empty(), "{:?}", remediation.rejected);
     }
@@ -1414,7 +1401,7 @@ async fn a_mixed_change_opens_its_pull_request_without_the_seccomp_profile() {
     let mut case = Case::hardening();
     case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
     case.decision.changes = vec![change("allowPrivilegeEscalation", "false"), change("seccompProfile.type", "RuntimeDefault")];
-    case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+    case.settle(Reason::Testing, "Checking the change before opening a pull request");
     case.propose(false, 1, ProposalStatus::default());
     let nodes = nodes_apply_seccomp(policy(false, |_| {}));
     let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
@@ -1428,14 +1415,14 @@ async fn a_mixed_change_opens_its_pull_request_without_the_seccomp_profile() {
     assert!(release.contains("allowPrivilegeEscalation: false") && !release.contains("seccomp"), "{release}");
     assert_eq!(drafts[0].body, "Issue:\n- shop has security context settings to update\n\nSolution:\n- Set `allowPrivilegeEscalation` to `false`");
     let (remediation, _) = case.reconcile(&nodes).await;
-    assert_eq!((remediation.phase, remediation.pull_request), (Some(Phase::Proposed), Some(7)));
+    assert_eq!((remediation.reason, remediation.pull_request), (Some(Reason::Open), Some(7)));
 }
 
 #[tokio::test]
 async fn nothing_is_published_before_the_hostnames_of_the_cluster_are_known() {
     let mut case = Case::hardening();
     case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
-    case.settle(Phase::DryRun, "Would open: Set the security context of web");
+    case.settle(Reason::DryRun, "Would open: Set the security context of web");
     case.propose(true, 1, ProposalStatus { phase: ProposalPhase::DryRun, ..ProposalStatus::default() });
     let allowed = policy(false, |_| {});
     let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
@@ -1446,8 +1433,8 @@ async fn nothing_is_published_before_the_hostnames_of_the_cluster_are_known() {
     assert!(reason.starts_with(HOSTS_UNKNOWN), "{reason}");
     assert!(case.proposal().spec.dry_run);
     let (noted, known) = (case.remediation().status.unwrap_or_default(), before.status.unwrap_or_default());
-    assert_eq!(noted.message, Some(format!("{reason}; Would open: Set the security context of web")));
-    assert_eq!(RemediationStatus { message: known.message.clone(), updated_at: known.updated_at.clone(), ..noted }, known);
+    assert_eq!(noted.problem, Some(reason.clone()));
+    assert_eq!(RemediationStatus { problem: None, updated_at: known.updated_at.clone(), ..noted }, known);
     let writes = case.cluster.writes();
     assert!(advance(&ctx, &case.remediation()).await.is_err());
     assert_eq!(case.cluster.writes(), writes);
@@ -1455,8 +1442,9 @@ async fn nothing_is_published_before_the_hostnames_of_the_cluster_are_known() {
     with_hosts(&ctx, Some(Default::default())).await;
     case.step(&ctx).await;
     assert!(!case.proposal().spec.dry_run);
+    let status = case.remediation().status.unwrap_or_default();
     let message = "Policy now allows Hardening pull requests; Checking the change before opening a pull request";
-    assert_eq!(case.remediation().status.unwrap_or_default().message.as_deref(), Some(message));
+    assert_eq!((status.message.as_deref(), status.problem), (Some(message), None));
     with_hosts(&ctx, None).await;
     proposal::step(&ctx, &case.proposal()).await.unwrap();
     let held = case.proposal().status.unwrap_or_default();
@@ -1480,14 +1468,15 @@ async fn no_milder_change_is_written_before_the_hostnames_of_the_cluster_are_kno
     let mut research: Research = case.cluster.get(&case.name);
     research.status.get_or_insert_default().options[0].base = Some(ImageTarget { name: "registry.example/team/web".into(), ..ImageTarget::default() });
     case.cluster.put(&research);
-    case.settle(Phase::Proposed, "PR #7 waits for checks");
+    case.settle(Reason::Open, "PR #7 waits for checks");
     let failed = TrialResult { candidate: DEFAULT_CANDIDATE.into(), phase: TrialPhase::Failed, reason: Some("the candidate never became ready".into()), ..TrialResult::default() };
     case.propose(false, 2, ProposalStatus { phase: ProposalPhase::Open, pull_request: Some(opened()), trials: vec![failed], ..ProposalStatus::default() });
     let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
     let (ctx, _root) = case.connect(&policy(false, |_| {}), forge).await;
     with_hosts(&ctx, None).await;
     let reason = unpublishable(&advance(&ctx, &case.remediation()).await.unwrap_err()).unwrap_or_default();
-    assert_eq!(case.remediation().status.unwrap_or_default().message, Some(format!("{reason}; PR #7 waits for checks")));
+    let status = case.remediation().status.unwrap_or_default();
+    assert_eq!((status.message.as_deref(), status.problem), (Some("PR #7 waits for checks"), Some(reason)));
     let kept = case.proposal();
     assert!(kept.metadata.generation == Some(2) && kept.spec.candidate.is_empty() && kept.spec.failed_candidates.is_empty(), "{kept:?}");
 
@@ -1499,18 +1488,10 @@ async fn no_milder_change_is_written_before_the_hostnames_of_the_cluster_are_kno
     assert_eq!(milder.names, ["registry.example/team/web"]);
 }
 
-#[test]
-fn a_note_about_unknown_hostnames_is_taken_off_the_message() {
-    let plain = |message: &str| super::status::plain(message.into());
-    assert_eq!(plain("Weighing 3 options; one is left").as_deref(), Some("Weighing 3 options; one is left"));
-    assert_eq!(plain(&format!("{HOSTS_UNKNOWN}: services could not be listed; Weighing 3 options; one is left")).as_deref(), Some("Weighing 3 options; one is left"));
-    assert_eq!(plain(&format!("{HOSTS_UNKNOWN}: services could not be listed")), None);
-}
-
 #[tokio::test]
 async fn a_right_the_analysis_waits_for_shows_in_the_remediation_until_the_analyst_is_asked() {
     let case = Case::hardening();
-    case.settle(Phase::Analyzing, "Weighing 1 options");
+    case.settle(Reason::Analyzing, "Weighing 1 options");
     let before = case.remediation().status.unwrap_or_default();
     let report = |observed_generation: Option<i64>, phase: StepPhase, message: &str| {
         let mut analysis: Analysis = case.cluster.get(&case.name);
@@ -1520,15 +1501,15 @@ async fn a_right_the_analysis_waits_for_shows_in_the_remediation_until_the_analy
     let reason = format!("{HOSTS_UNKNOWN}: the operator has no right to list services in all namespaces");
     report(Some(1), StepPhase::Pending, &reason);
     let (waiting, _) = case.reconcile(&analysed()).await;
-    assert_eq!(waiting.message, Some(format!("{reason}; Weighing 1 options")));
-    assert_eq!(RemediationStatus { message: before.message.clone(), updated_at: before.updated_at.clone(), ..waiting }, before);
+    assert_eq!(waiting.problem, Some(reason));
+    assert_eq!(RemediationStatus { problem: None, ..plain(waiting) }, plain(before.clone()));
     let writes = case.cluster.writes();
     case.reconcile(&analysed()).await;
     assert_eq!(case.cluster.writes(), writes);
 
     report(None, StepPhase::Running, "Asking proxy");
     let (asking, _) = case.reconcile(&analysed()).await;
-    assert_eq!(RemediationStatus { updated_at: before.updated_at.clone(), ..asking }, before);
+    assert_eq!(plain(asking), plain(before));
 }
 
 #[tokio::test]
@@ -1545,9 +1526,9 @@ async fn an_open_pull_request_that_only_sets_a_seccomp_profile_is_closed_once_th
 
     let (requested, analyzing, _) = case.check_again(&nodes, completed(false, vec![case.option()], EVIDENCE)).await;
     assert_eq!(requested[0]["fields"]["reason"], "sources-changed");
-    assert_eq!(analyzing.phase, Some(Phase::Analyzing));
+    assert_eq!(analyzing.reason, Some(Reason::Analyzing));
     let (proposing, _) = case.reconcile(&nodes).await;
-    assert_eq!((proposing.phase, proposing.refreshing), (Some(Phase::Proposing), true));
+    assert_eq!((proposing.reason, proposing.refreshing), (Some(Reason::Testing), true));
     assert_eq!(proposing.sources, Some(nodes.spec.sources.fingerprint()));
 
     let forge = Arc::new(Repository { files: case.files.clone(), own: Some(opened()), ..Repository::default() });
@@ -1559,7 +1540,7 @@ async fn an_open_pull_request_that_only_sets_a_seccomp_profile_is_closed_once_th
     assert!(forge.proposed.lock().unwrap().is_empty());
 
     let (settled, again) = case.reconcile(&nodes).await;
-    assert_eq!((settled.phase, settled.message.as_deref()), (Some(Phase::Clean), Some(closed.as_str())));
+    assert_eq!((settled.reason, settled.message.as_deref()), (Some(Reason::Clean), Some(closed.as_str())));
     assert_eq!((settled.pull_request, settled.refreshing), (Some(7), false));
     assert!(settled.rejected.is_empty(), "{:?}", settled.rejected);
     assert!(again.closed.lock().unwrap().is_empty());
@@ -1597,7 +1578,7 @@ async fn a_change_the_repository_already_has_opens_no_pull_request() {
     for own in [None, Some(opened())] {
         let mut case = Case::hardening();
         case.files = [(SHOP.to_string(), applied.clone())].into();
-        case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+        case.settle(Reason::Testing, "Checking the change before opening a pull request");
         let phase = if own.is_some() { ProposalPhase::Draft } else { ProposalPhase::Gated };
         case.propose(false, 2, ProposalStatus { observed_generation: own.as_ref().map(|_| 1), phase, pull_request: own.clone(), ..ProposalStatus::default() });
         let forge = Arc::new(Repository { files: case.files.clone(), own: own.clone(), ..Repository::default() });
@@ -1610,20 +1591,20 @@ async fn a_change_the_repository_already_has_opens_no_pull_request() {
         assert_eq!(*forge.closed.lock().unwrap(), closed);
 
         let (settled, _) = case.reconcile(&allowed).await;
-        assert_eq!((settled.phase, settled.message.as_deref()), (Some(Phase::Clean), Some(message.as_str())));
+        assert_eq!((settled.reason, settled.message.as_deref()), (Some(Reason::Clean), Some(message.as_str())));
         assert!(settled.rejected.is_empty(), "{:?}", settled.rejected);
 
         let Some(own) = own else {
             continue;
         };
-        case.settle(Phase::Proposed, "PR #7 waits for checks");
+        case.settle(Reason::Open, "PR #7 waits for checks");
         case.propose(false, 2, ProposalStatus { observed_generation: Some(1), phase: ProposalPhase::Draft, pull_request: Some(own.clone()), ..ProposalStatus::default() });
         let merged = Arc::new(Repository { files: case.files.clone(), own: None, state: Some(PullState::Merged), ..Repository::default() });
         case.evaluate(&allowed, merged.clone()).await;
         let status = case.proposal().status.unwrap_or_default();
         assert_eq!((status.phase, status.message.as_deref()), (ProposalPhase::Merged, Some("PR #7 was merged")));
         assert!(merged.closed.lock().unwrap().is_empty() && merged.proposed.lock().unwrap().is_empty());
-        assert_eq!(case.reconcile(&allowed).await.0.phase, Some(Phase::Verifying));
+        assert_eq!(case.reconcile(&allowed).await.0.reason, Some(Reason::Verifying));
     }
 }
 
@@ -1634,7 +1615,7 @@ async fn a_pull_request_that_ended_before_its_new_change_went_out_gets_no_succes
         for (phase, planned_again) in [(ProposalPhase::Draft, true), (ProposalPhase::Pending, false), (ProposalPhase::Gated, false), (ProposalPhase::Trialing, false)] {
             let mut case = Case::hardening();
             case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
-            case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+            case.settle(Reason::Testing, "Checking the change before opening a pull request");
             let generation = if planned_again { 3 } else { 2 };
             case.propose(false, generation, followed(phase, !planned_again));
             let forge = Arc::new(Repository { files: case.files.clone(), state: Some(state), ..Repository::default() });
@@ -1652,7 +1633,7 @@ async fn a_pull_request_that_ended_with_the_current_plan_has_no_earlier_change()
     for (state, ended) in [(PullState::Merged, ProposalPhase::Merged), (PullState::Closed, ProposalPhase::Closed)] {
         for (generation, earlier) in [(2, false), (3, true)] {
             let case = seccomp_only();
-            case.settle(Phase::Proposed, "PR #7 waits for checks");
+            case.settle(Reason::Open, "PR #7 waits for checks");
             let carried = ["relaxed", "the settings of the policy"].map(|text| Some(text.to_string()));
             let [candidate, sources] = carried.clone();
             case.propose(false, generation, ProposalStatus { candidate, sources, ..followed(ProposalPhase::Draft, false) });
@@ -1673,7 +1654,7 @@ fn waiting_case(phase: ProposalPhase, own: Option<PullRequestRef>) -> (Case, Rem
     let allowed = analysed();
     let planned = completed(false, vec![case.option()], EVIDENCE);
     case.researched(ResearchStatus { files_hash: files_hash(&case.files, &planned.locations), ..planned });
-    case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+    case.settle(Reason::Testing, "Checking the change before opening a pull request");
     let mut remediation = case.remediation();
     let status = remediation.status.get_or_insert_default();
     status.build = case.build.clone();
@@ -1703,7 +1684,7 @@ async fn an_outdated_plan_is_made_again_before_its_pull_request_opens() {
 
             let ((researching, _), logs) = captured(case.reconcile(&allowed)).await;
             assert_eq!(named(&logs, "research.requested")[0]["fields"]["reason"], reason);
-            assert_eq!((researching.phase, researching.pull_request, researching.refreshing), (Some(Phase::Researching), None, false));
+            assert_eq!((researching.reason, researching.pull_request, researching.refreshing), (Some(Reason::Researching), None, false));
             case.evaluate(&allowed, forge.clone()).await;
             assert_eq!(case.proposal().status.unwrap_or_default().phase, ProposalPhase::Outdated);
             assert!(forge.proposed.lock().unwrap().is_empty());
@@ -1713,7 +1694,7 @@ async fn an_outdated_plan_is_made_again_before_its_pull_request_opens() {
                 case.researched(ResearchStatus { files_hash: files_hash(&case.files, &planned.locations), ..planned });
                 case.reconcile(&allowed).await;
                 let (proposing, _) = case.reconcile(&allowed).await;
-                assert_eq!(proposing.phase, Some(Phase::Proposing), "{:?}", proposing.message);
+                assert_eq!(proposing.reason, Some(Reason::Testing), "{:?}", proposing.message);
                 case.evaluate(&allowed, forge.clone()).await;
                 assert_eq!(case.proposal().status.unwrap_or_default().phase, ProposalPhase::Draft);
                 assert_eq!(forge.proposed.lock().unwrap().len(), 1);
@@ -1721,7 +1702,7 @@ async fn an_outdated_plan_is_made_again_before_its_pull_request_opens() {
             }
             case.researched(completed(true, Vec::new(), EVIDENCE));
             let (settled, _) = case.reconcile(&allowed).await;
-            assert_eq!((settled.phase, settled.message.as_deref()), (Some(Phase::Clean), Some("No serious findings remain")));
+            assert_eq!((settled.reason, settled.message.as_deref()), (Some(Reason::Clean), Some("No serious findings remain")));
             assert!(settled.rejected.is_empty(), "{:?}", settled.rejected);
             case.evaluate(&allowed, forge.clone()).await;
             let dropped = case.proposal().status.unwrap_or_default();
@@ -1743,11 +1724,11 @@ async fn an_outdated_update_leaves_the_open_pull_request_alone_until_it_is_plann
         case.evaluate(&allowed, forge.clone()).await;
         let waiting = case.proposal().status.unwrap_or_default();
         assert_eq!((waiting.phase, waiting.earlier_change), (ProposalPhase::Outdated, true));
-        assert_eq!(waiting.message, Some(format!("PR #7 keeps the previous change: {}", proposal::OUTDATED)));
+        assert_eq!(waiting.message.as_deref(), Some(proposal::OUTDATED));
         assert_eq!(waiting.pull_request.map(|pull| pull.number), Some(7));
         let (researching, _) = case.reconcile(&allowed).await;
         assert_eq!(researching.message.as_deref(), Some("Checking PR #7 again: collecting evidence and remediation options"));
-        assert_eq!((researching.phase, researching.refreshing), (Some(Phase::Researching), true));
+        assert_eq!((researching.reason, researching.refreshing), (Some(Reason::Researching), true));
 
         let later = Arc::new(Repository { files: case.files.clone(), own: Some(opened()), state: Some(state), ..Repository::default() });
         case.evaluate(&allowed, later.clone()).await;
@@ -1769,7 +1750,7 @@ async fn a_current_plan_opens_and_one_without_findings_does_not() {
 
     for own in [None, Some(opened())] {
         let (case, allowed) = waiting_case(ProposalPhase::Gated, own.clone());
-        case.cluster.remove::<Finding>(&format!("{}-kubescape", case.name));
+        case.observe(Vec::clear);
         let forge = Arc::new(Repository { files: case.files.clone(), own: own.clone(), ..Repository::default() });
         case.evaluate(&allowed, forge.clone()).await;
         if own.is_some() {
@@ -1779,7 +1760,7 @@ async fn a_current_plan_opens_and_one_without_findings_does_not() {
         }
         assert_eq!(case.proposal().status.unwrap_or_default().phase, ProposalPhase::Outdated);
         let (settled, _) = case.reconcile(&allowed).await;
-        assert_eq!((settled.phase, settled.message.as_deref()), (Some(Phase::Clean), Some(UNOBSERVED)));
+        assert_eq!((settled.reason, settled.message.as_deref()), (Some(Reason::Clean), Some(UNOBSERVED)));
         case.evaluate(&allowed, forge.clone()).await;
         assert_eq!(case.proposal().status.unwrap_or_default().phase, ProposalPhase::Unneeded);
         assert!(forge.proposed.lock().unwrap().is_empty());
@@ -1788,13 +1769,13 @@ async fn a_current_plan_opens_and_one_without_findings_does_not() {
 
 #[tokio::test]
 async fn a_check_that_finds_nothing_left_closes_the_pull_request_without_rejecting_it() {
-    let ends = [(true, Phase::Clean, "PR #7 was closed; No serious findings remain"), (false, Phase::Waiting, "PR #7 was closed; No remediation option is available yet")];
+    let ends = [(true, Reason::Clean, "PR #7 was closed; No serious findings remain"), (false, Reason::NoFix, "PR #7 was closed; No remediation option is available yet")];
     for (clean, phase, message) in ends {
         let mut case = Case::hardening();
         case.open_pull(Some("b1"));
         case.build = Some("b2".into());
         let (_, status, forge) = case.check_again(&analysed(), completed(clean, Vec::new(), EVIDENCE)).await;
-        assert_eq!((status.phase, status.message.as_deref()), (Some(phase), Some(message)));
+        assert_eq!((status.reason, status.message.as_deref()), (Some(phase), Some(message)));
         assert_eq!(*forge.closed.lock().unwrap(), vec![(7, rejections::REFRESHED.to_string())]);
         assert_eq!((status.pull_request, status.refreshing, status.decision), (Some(7), false, None));
         assert!(status.rejected.is_empty(), "{:?}", status.rejected);
@@ -1808,12 +1789,12 @@ async fn a_pull_request_the_operator_closed_before_it_stopped_is_not_a_rejection
     let mut case = Case::hardening();
     case.open_pull(Some("b1"));
     case.build = Some("b2".into());
-    assert_eq!(case.reconcile(&allowed).await.0.phase, Some(Phase::Researching));
+    assert_eq!(case.reconcile(&allowed).await.0.reason, Some(Reason::Researching));
     case.researched(completed(true, Vec::new(), EVIDENCE));
     let forge = Arc::new(Repository { state: Some(PullState::Closed), unmerged: [(7, Closed::default())].into(), ..Repository::default() });
     let settled = case.reconcile_on(&allowed, forge.clone()).await;
-    assert_eq!((settled.phase, settled.message.as_deref()), (Some(Phase::Clean), Some("PR #7 was closed; No serious findings remain")));
-    assert_eq!((settled.refreshing, settled.rejected, settled.rejections), (false, Vec::new(), None));
+    assert_eq!((settled.reason, settled.message.as_deref()), (Some(Reason::Clean), Some("PR #7 was closed; No serious findings remain")));
+    assert_eq!((settled.refreshing, settled.rejected, settled.rejections), (false, Vec::new(), Vec::new()));
     assert!(forge.closed.lock().unwrap().is_empty() && !case.cluster.has::<Verification>(&case.name));
 }
 
@@ -1826,20 +1807,20 @@ async fn a_pull_request_merged_while_its_check_finds_nothing_left_is_still_verif
         case.open_pull(Some("b1"));
         case.build = Some("b2".into());
         let (researching, _) = case.reconcile(&allowed).await;
-        assert_eq!((researching.phase, researching.refreshing), (Some(Phase::Researching), true));
+        assert_eq!((researching.reason, researching.refreshing), (Some(Reason::Researching), true));
         case.researched(completed(clean, options, EVIDENCE));
         let merged = Arc::new(Repository { state: Some(PullState::Merged), ..Repository::default() });
         let (ctx, _root) = case.connect(&allowed, merged.clone()).await;
         case.step(&ctx).await;
         let status = case.remediation().status.unwrap_or_default();
-        assert_eq!((status.phase, status.message.as_deref()), (Some(Phase::Proposed), Some("PR #7 was merged while it was checked again")));
+        assert_eq!((status.reason, status.message.as_deref()), (Some(Reason::Open), Some("PR #7 was merged while it was checked again")));
         assert_eq!(status.decision.map(|decision| decision.option).as_deref(), Some(HARDENING));
         assert_eq!((status.pull_request, status.refreshing, status.build.as_deref()), (Some(7), false, Some("b2")));
         assert!(merged.closed.lock().unwrap().is_empty());
 
         case.evaluate(&allowed, merged).await;
         let (verifying, _) = case.reconcile(&allowed).await;
-        assert_eq!((verifying.phase, verifying.message.as_deref()), (Some(Phase::Verifying), Some("PR #7 merged, checking the rollout")));
+        assert_eq!((verifying.reason, verifying.message.as_deref()), (Some(Reason::Verifying), Some("PR #7 merged, checking the rollout")));
         let verification: Verification = case.cluster.get(&case.name);
         assert_eq!((verification.spec.pull_request, verification.spec.merged_sha.as_str()), (Some(7), "c0ffee"));
     }
@@ -1860,7 +1841,7 @@ async fn patching(stored: bool) -> (Case, RemediationPolicy) {
     case.analysed(Decision { option: patch.id.clone(), action: ActionKind::ImagePatch, ..Decision::default() });
     let (patching, _) = case.reconcile(&allowed).await;
     let options = [patching.decision, patching.proposed_decision].map(|decision| decision.map(|decision| decision.option));
-    assert_eq!((patching.phase, options), (Some(Phase::Patching), [Some(patch.id), Some(HARDENING.to_string())]), "{:?}", patching.message);
+    assert_eq!((patching.reason, options), (Some(Reason::Patching), [Some(patch.id), Some(HARDENING.to_string())]), "{:?}", patching.message);
     if stored {
         case.change_status(|status| status.proposed_decision = None);
     }
@@ -1887,18 +1868,18 @@ async fn a_pull_request_that_ends_while_a_patch_is_built_keeps_its_own_option() 
             finish_patch(&case, if works { built() } else { PatchStatus { phase: PatchPhase::Failed, ..PatchStatus::default() } });
             let forge = Arc::new(Repository { files: case.files.clone(), state: Some(state), unmerged: unmerged(7), ..Repository::default() });
             let kept = case.reconcile_on(&allowed, forge.clone()).await;
-            assert_eq!((kept.phase, kept.decision.map(|decision| decision.option), kept.proposed_decision), (Some(Phase::Proposed), own.clone(), None), "{:?}", kept.message);
+            assert_eq!((kept.reason, kept.decision.map(|decision| decision.option), kept.proposed_decision), (Some(Reason::Open), own.clone(), None), "{:?}", kept.message);
 
             case.evaluate(&allowed, forge.clone()).await;
             let mut ended = case.reconcile_on(&allowed, forge.clone()).await;
             if state == PullState::Merged {
-                assert_eq!((ended.phase, ended.message.as_deref()), (Some(Phase::Verifying), Some("PR #7 merged, checking the rollout")));
+                assert_eq!((ended.reason, ended.message.as_deref()), (Some(Reason::Verifying), Some("PR #7 merged, checking the rollout")));
                 let verification: Verification = case.cluster.get(&case.name);
                 assert!(verification.spec.expected_images.is_empty(), "{:?}", verification.spec.expected_images);
                 case.cluster.put(&verified(&case, VerificationPhase::Failed, "the outcome"));
                 ended = case.reconcile_on(&allowed, forge).await;
             } else {
-                assert_eq!((ended.phase, &ended.rejections), (Some(Phase::Rejected), &Some(vec![closed_with(7, &HARDENED)])), "{:?}", ended.message);
+                assert_eq!((ended.reason, ended.rejections.as_slice()), (Some(Reason::Rejected), &[closed_with(7, &HARDENED)][..]), "{:?}", ended.message);
             }
             assert_eq!(ended.rejected, own.iter().cloned().collect::<Vec<_>>(), "{:?}", ended.message);
         }
@@ -1912,11 +1893,11 @@ async fn a_check_that_starts_again_keeps_the_option_of_the_open_pull_request() {
         case.cluster.remove::<Patch>(&case.name);
         let (again, _) = case.reconcile(&allowed).await;
         let own = (!stored).then_some(HARDENING);
-        assert_eq!((again.phase, again.refreshing, again.pull_request), (Some(Phase::Pending), true, Some(7)), "{:?}", again.message);
+        assert_eq!((again.reason, again.refreshing, again.pull_request), (Some(Reason::Starting), true, Some(7)), "{:?}", again.message);
         assert_eq!(again.decision.as_ref().map(|decision| decision.option.as_str()), own);
-        case.cluster.remove::<Finding>(&format!("{}-kubescape", case.name));
+        case.observe(Vec::clear);
         let (kept, _) = case.reconcile(&allowed).await;
-        assert_eq!((kept.phase, kept.refreshing, kept.proposed_decision), (Some(Phase::Proposed), false, None), "{:?}", kept.message);
+        assert_eq!((kept.reason, kept.refreshing, kept.proposed_decision), (Some(Reason::Open), false, None), "{:?}", kept.message);
         assert_eq!(kept.decision.map(|decision| decision.option).as_deref(), own);
     }
 }
@@ -1928,7 +1909,7 @@ async fn a_dry_run_keeps_a_pull_request_whose_option_is_offered_or_not_known() {
         allowed.spec.actions.image_patch = Mode::DryRun;
         finish_patch(&case, built());
         let (kept, forge) = case.reconcile(&allowed).await;
-        assert_eq!((kept.phase, kept.message.as_deref()), (Some(Phase::Proposed), Some("PR #7 keeps its change: patch:1.0.0 is only checked as a dry run")));
+        assert_eq!((kept.reason, kept.message.as_deref()), (Some(Reason::Open), Some("PR #7 keeps its change: patch:1.0.0 is only checked as a dry run")));
         assert_eq!(kept.decision.map(|decision| decision.option).as_deref(), (!stored).then_some(HARDENING));
         assert!(forge.closed.lock().unwrap().is_empty() && !case.proposal().spec.dry_run);
     }
@@ -1943,17 +1924,17 @@ async fn the_option_of_a_pull_request_is_kept_only_until_its_proposal_changes() 
     case.change_status(|status| status.decision = Some(DecisionSummary { action: ActionKind::ImageBump, option: BUMP.into(), ..DecisionSummary::default() }));
     case.build = Some("b2".into());
     let (_, analyzing, _) = case.check_again(&allowed, completed(false, vec![case.option()], EVIDENCE)).await;
-    assert_eq!((analyzing.phase, analyzing.proposed_decision.map(|decision| decision.option).as_deref()), (Some(Phase::Analyzing), Some(BUMP)));
+    assert_eq!((analyzing.reason, analyzing.proposed_decision.map(|decision| decision.option).as_deref()), (Some(Reason::Analyzing), Some(BUMP)));
     case.analysed(case.decision.clone());
     let (proposing, _) = case.reconcile(&allowed).await;
-    assert_eq!((proposing.phase, proposing.refreshing, proposing.proposed_decision), (Some(Phase::Proposing), true, None), "{:?}", proposing.message);
+    assert_eq!((proposing.reason, proposing.refreshing, proposing.proposed_decision), (Some(Reason::Testing), true, None), "{:?}", proposing.message);
     assert_eq!(proposing.decision.map(|decision| decision.option).as_deref(), Some(HARDENING));
 
     let observed_generation = case.proposal().metadata.generation;
     case.report(ProposalStatus { observed_generation, phase: ProposalPhase::Blocked, message: Some("the outcome".into()), ..ProposalStatus::default() });
     let (blocked, _) = case.reconcile(&allowed).await;
-    assert_eq!((blocked.phase, blocked.rejected), (Some(Phase::Pending), vec![HARDENING.to_string()]), "{:?}", blocked.message);
-    case.cluster.remove::<Finding>(&format!("{}-kubescape", case.name));
+    assert_eq!((blocked.reason, blocked.rejected), (Some(Reason::Starting), vec![HARDENING.to_string()]), "{:?}", blocked.message);
+    case.observe(Vec::clear);
     let (again, _) = case.reconcile(&allowed).await;
     assert_eq!(again.rejected, [HARDENING], "{:?}", again.history);
 }
@@ -1985,10 +1966,10 @@ async fn a_merged_pull_request_is_expected_to_bring_only_the_image_it_contains()
 
             finish_patch(&case, built());
             let forge = Arc::new(Repository { files: case.files.clone(), state: Some(PullState::Merged), ..Repository::default() });
-            assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.phase, Some(Phase::Proposed));
+            assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.reason, Some(Reason::Open));
             case.evaluate(&allowed, forge.clone()).await;
             let verifying = case.reconcile_on(&allowed, forge).await;
-            assert_eq!(verifying.phase, Some(Phase::Verifying), "{:?}", verifying.message);
+            assert_eq!(verifying.reason, Some(Reason::Verifying), "{:?}", verifying.message);
             let expected = ImageTarget { digest: digest.map(String::from), ..newest.clone() };
             assert_eq!(case.cluster.get::<Verification>(&case.name).spec.expected_images, [expected], "{id}");
         }
@@ -2008,24 +1989,24 @@ async fn a_check_that_turns_to_a_dry_run_keeps_or_closes_the_open_pull_request()
         case.build = Some("b2".into());
         let options = std::iter::once(bump.clone()).chain(offered.then(|| case.option())).collect();
         let (_, analyzing, _) = case.check_again(&allowed, completed(false, options, EVIDENCE)).await;
-        assert_eq!(analyzing.phase, Some(Phase::Analyzing));
+        assert_eq!(analyzing.reason, Some(Reason::Analyzing));
         case.analysed(Decision { option: bump.id.clone(), action: ActionKind::ImageBump, ..Decision::default() });
         let (status, forge) = case.reconcile(&allowed).await;
         assert!(status.rejected.is_empty(), "{:?}", status.rejected);
         assert!(!status.refreshing);
         if offered {
-            assert_eq!((status.phase, status.message.as_deref()), (Some(Phase::Proposed), Some("PR #7 keeps its change: bump:1.1.0 is only checked as a dry run")));
+            assert_eq!((status.reason, status.message.as_deref()), (Some(Reason::Open), Some("PR #7 keeps its change: bump:1.1.0 is only checked as a dry run")));
             assert_eq!(status.decision.map(|decision| decision.option).as_deref(), Some(HARDENING));
             assert_eq!(status.pull_request, Some(7));
             assert!(forge.closed.lock().unwrap().is_empty());
             assert!(!case.proposal().spec.dry_run && case.cluster.has::<Verification>(&case.name));
             case.evaluate(&allowed, Arc::new(Repository { state: Some(PullState::Closed), ..Repository::default() })).await;
             let (rejected, _) = case.reconcile(&allowed).await;
-            assert_eq!((rejected.phase, rejected.rejected), (Some(Phase::Rejected), vec![HARDENING.to_string()]));
+            assert_eq!((rejected.reason, rejected.rejected), (Some(Reason::Rejected), vec![HARDENING.to_string()]));
             continue;
         }
         assert_eq!(*forge.closed.lock().unwrap(), vec![(7, rejections::REFRESHED.to_string())]);
-        assert_eq!((status.phase, status.message.as_deref()), (Some(Phase::Proposing), Some("PR #7 was closed; Checking the change (dry run)")));
+        assert_eq!((status.reason, status.message.as_deref()), (Some(Reason::Testing), Some("PR #7 was closed; Checking the change (dry run)")));
         assert_eq!((status.pull_request, status.pull_request_url), (None, None));
         assert!(!case.cluster.has::<Verification>(&case.name));
 
@@ -2034,7 +2015,7 @@ async fn a_check_that_turns_to_a_dry_run_keeps_or_closes_the_open_pull_request()
         let planned = case.proposal().status.unwrap_or_default();
         assert_eq!((planned.phase, planned.pull_request), (ProposalPhase::DryRun, None), "{:?}", planned.message);
         let (settled, _) = case.reconcile(&allowed).await;
-        assert_eq!((settled.phase, settled.pull_request), (Some(Phase::DryRun), None));
+        assert_eq!((settled.reason, settled.pull_request), (Some(Reason::DryRun), None));
         assert!(settled.rejected.is_empty(), "{:?}", settled.rejected);
     }
 }
@@ -2044,7 +2025,7 @@ async fn a_pull_request_that_ends_just_before_a_dry_run_replaces_it_is_still_fol
     let image = |tag: &str, digest: &str| Some(ImageTarget { name: IMAGE.into(), tag: Some(tag.into()), digest: Some(digest.into()) });
     let bump = RemediationOption { id: "bump:1.1.0".into(), action: ActionKind::ImageBump, base: image("1.0.0", OLD), target: image("1.1.0", NEW), rank: 10, ..RemediationOption::default() };
     let allowed = analysed();
-    for (state, ended, phase, rejected) in [(PullState::Merged, "merged", Phase::Verifying, Vec::new()), (PullState::Closed, "closed", Phase::Rejected, vec![HARDENING.to_string()])] {
+    for (state, ended, phase, rejected) in [(PullState::Merged, "merged", Reason::Verifying, Vec::new()), (PullState::Closed, "closed", Reason::Rejected, vec![HARDENING.to_string()])] {
         let mut case = Case::hardening();
         case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
         case.open_pull(Some("b1"));
@@ -2054,12 +2035,12 @@ async fn a_pull_request_that_ends_just_before_a_dry_run_replaces_it_is_still_fol
         let states = Mutex::new(vec![PullState::Open]);
         let forge = Arc::new(Repository { files: case.files.clone(), states, state: Some(state), unmerged: unmerged(7), ..Repository::default() });
         let kept = case.reconcile_on(&allowed, forge.clone()).await;
-        assert_eq!((kept.phase, kept.message), (Some(Phase::Proposed), Some(format!("PR #7 was {ended} while it was checked again"))));
+        assert_eq!((kept.reason, kept.message), (Some(Reason::Open), Some(format!("PR #7 was {ended} while it was checked again"))));
         assert_eq!((kept.pull_request, kept.refreshing, kept.decision.map(|decision| decision.option).as_deref()), (Some(7), false, Some(HARDENING)));
         assert!(!case.proposal().spec.dry_run && case.cluster.has::<Verification>(&case.name));
         case.evaluate(&allowed, forge.clone()).await;
         let after = case.reconcile_on(&allowed, forge.clone()).await;
-        assert_eq!((after.phase, after.rejected), (Some(phase), rejected), "{:?}", after.message);
+        assert_eq!((after.reason, after.rejected), (Some(phase), rejected), "{:?}", after.message);
         assert!(forge.closed.lock().unwrap().is_empty() && forge.proposed.lock().unwrap().is_empty());
     }
 }
@@ -2081,8 +2062,8 @@ async fn a_check_that_fails_or_meets_a_merged_pull_request_keeps_following_it() 
         case.open_pull(Some("b1"));
         case.build = Some("b2".into());
         let (_, status, forge) = case.check_again(&policy, research).await;
-        let status = if status.phase == Some(Phase::Analyzing) { case.reconcile(&policy).await.0 } else { status };
-        assert_eq!((status.phase, status.message.as_deref()), (Some(Phase::Proposed), Some(message)));
+        let status = if status.reason == Some(Reason::Analyzing) { case.reconcile(&policy).await.0 } else { status };
+        assert_eq!((status.reason, status.message.as_deref()), (Some(Reason::Open), Some(message)));
         assert_eq!((status.pull_request, status.refreshing, status.build.as_deref()), (Some(7), false, Some("b2")));
         assert!(forge.closed.lock().unwrap().is_empty());
         assert!(status.rejected.is_empty(), "{:?}", status.rejected);
@@ -2094,31 +2075,31 @@ async fn a_check_that_fails_or_meets_a_merged_pull_request_keeps_following_it() 
     case.build = Some("b2".into());
     let option = case.option();
     let (_, analyzing, _) = case.check_again(&analysed(), completed(false, vec![option], EVIDENCE)).await;
-    assert_eq!(analyzing.phase, Some(Phase::Analyzing));
+    assert_eq!(analyzing.reason, Some(Reason::Analyzing));
     let merged = Arc::new(Repository { files: case.files.clone(), state: Some(PullState::Merged), ..Repository::default() });
     let (ctx, _root) = case.connect(&analysed(), merged.clone()).await;
     case.step(&ctx).await;
     let status = case.remediation().status.unwrap_or_default();
-    assert_eq!((status.phase, status.message.as_deref()), (Some(Phase::Proposed), Some("PR #7 was merged while it was checked again")));
+    assert_eq!((status.reason, status.message.as_deref()), (Some(Reason::Open), Some("PR #7 was merged while it was checked again")));
     assert_eq!((status.pull_request, status.refreshing, status.build.as_deref()), (Some(7), false, Some("b2")));
     assert_eq!(case.proposal().metadata.generation, Some(1));
     assert!(merged.closed.lock().unwrap().is_empty() && merged.proposed.lock().unwrap().is_empty());
 
     let case = Case::hardening();
-    case.settle(Phase::Researching, "Collecting evidence and remediation options");
+    case.settle(Reason::Researching, "Collecting evidence and remediation options");
     let (status, forge) = case.reconcile(&analysed()).await;
-    assert_eq!((status.phase, status.message.as_deref()), (Some(Phase::Unmanaged), Some("The target was not found in the repository")));
+    assert_eq!((status.reason, status.message.as_deref()), (Some(Reason::NotInRepository), Some("The target was not found in the repository")));
     assert!(forge.closed.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn a_dry_run_the_policy_forced_is_proposed_again_once_the_policy_allows_it() {
     let case = Case::hardening();
-    case.settle(Phase::DryRun, "Would open: Set the security context of shop");
+    case.settle(Reason::DryRun, "Would open: Set the security context of shop");
     case.propose(false, 2, ProposalStatus { phase: ProposalPhase::DryRun, ..ProposalStatus::default() });
     let allowed = policy(false, |_| {});
     let (status, forge) = case.reconcile(&allowed).await;
-    assert_eq!(status.phase, Some(Phase::Proposing));
+    assert_eq!(status.reason, Some(Reason::Testing));
     assert!(case.touched("proposals").iter().any(|request| request.starts_with("DELETE ")), "{:?}", case.cluster.requests());
     let proposal = case.proposal();
     assert!(!proposal.spec.dry_run);
@@ -2134,29 +2115,29 @@ async fn a_dry_run_the_policy_forced_is_proposed_again_once_the_policy_allows_it
 #[tokio::test]
 async fn replays_after_a_policy_change_are_logged_apart_from_decisions() {
     let case = Case::hardening();
-    case.settle(Phase::Analyzing, "Weighing 1 options");
+    case.settle(Reason::Analyzing, "Weighing 1 options");
     let dry_run = policy(true, |_| {});
     let (ctx, _root) = case.connect(&dry_run, Arc::new(Repository::default())).await;
     let counted = || ctx.metrics.decisions.get_or_create(&DecisionLabels { action: "Hardening".into(), risk: "Medium".into(), decided_by: "analyst".into() }).get();
 
     let ((), decided) = captured(case.step(&ctx)).await;
-    assert_eq!(case.remediation().status.unwrap_or_default().phase, Some(Phase::Proposing));
+    assert_eq!(case.remediation().status.unwrap_or_default().reason, Some(Reason::Testing));
     assert_eq!(named(&decided, "remediation.decision").len(), 1);
     assert!(named(&decided, "remediation.replayed").is_empty());
     assert_eq!(counted(), 1);
 
     case.report(ProposalStatus { observed_generation: case.proposal().metadata.generation, phase: ProposalPhase::DryRun, ..ProposalStatus::default() });
     case.step(&ctx).await;
-    assert_eq!(case.remediation().status.unwrap_or_default().phase, Some(Phase::DryRun));
+    assert_eq!(case.remediation().status.unwrap_or_default().reason, Some(Reason::DryRun));
 
     case.cluster.put(&policy(false, |_| {}));
     let ((), replayed) = captured(case.step(&ctx)).await;
-    assert_eq!(case.remediation().status.unwrap_or_default().phase, Some(Phase::Proposing));
+    assert_eq!(case.remediation().status.unwrap_or_default().reason, Some(Reason::Testing));
     assert!(named(&replayed, "remediation.decision").is_empty());
     let replays = named(&replayed, "remediation.replayed");
     assert_eq!(replays.len(), 1);
     let fields = &replays[0]["fields"];
-    assert_eq!((fields["from"].as_str(), fields["to"].as_str(), fields["mode"].as_str()), (Some("DryRun"), Some("Proposing"), Some("Propose")));
+    assert_eq!((fields["from"].as_str(), fields["to"].as_str(), fields["mode"].as_str()), (Some("DryRun"), Some("Testing"), Some("Propose")));
     assert_eq!((fields["decided_by"].as_str(), fields["option"].as_str()), (Some("analyst"), Some(HARDENING)));
     assert_eq!(fields["note"], "Policy now allows Hardening pull requests");
     assert_eq!(counted(), 1);
@@ -2164,37 +2145,23 @@ async fn replays_after_a_policy_change_are_logged_apart_from_decisions() {
 }
 
 #[tokio::test]
-async fn a_policy_change_without_its_stored_decision_waits_for_the_next_evaluation() {
+async fn a_policy_change_without_its_stored_decision_checks_the_target_again() {
     let case = Case::hardening();
-    let dry_run = "Would open: Set the security context of shop";
-    case.settle(Phase::DryRun, dry_run);
+    case.settle(Reason::DryRun, "Would open: Set the security context of shop");
     case.propose(true, 1, ProposalStatus { phase: ProposalPhase::DryRun, ..ProposalStatus::default() });
     case.cluster.remove::<Analysis>(&case.name);
-    let allowed = policy(false, |_| {});
-
-    let ((status, _), logs) = captured(case.reconcile(&allowed)).await;
-    let noted = format!("Hardening is now allowed in the policy, which applies at the next evaluation because the stored research or analysis is gone; {dry_run}");
-    assert_eq!(status.phase, Some(Phase::DryRun));
-    assert_eq!(status.message.as_deref(), Some(noted.as_str()));
-    assert_eq!(status.history.last().map(|last| last.message.as_str()), Some(noted.as_str()));
-    let deferred = |logs: &[Value]| {
-        logs.iter()
-            .filter(|line| line["level"] == "INFO" && line["fields"]["message"].as_str().is_some_and(|message| message.starts_with("Hardening is now allowed in the policy")))
-            .count()
-    };
-    assert_eq!(deferred(&logs), 1);
+    let ((status, _), logs) = captured(case.reconcile(&policy(false, |_| {}))).await;
+    assert_eq!((status.phase, status.reason), (Some(Phase::Deciding), Some(Reason::Researching)));
+    let requested = named(&logs, "research.requested");
+    assert_eq!((requested.len(), &requested[0]["fields"]["reason"]), (1, &json!("policy-changed")));
     assert!(case.touched("proposals").iter().all(|request| request.starts_with("GET ")), "{:?}", case.cluster.requests());
 
-    let writes = case.cluster.writes();
-    let ((again, _), quiet) = captured(case.reconcile(&allowed)).await;
-    assert_eq!(again, status);
-    assert_eq!(case.cluster.writes(), writes);
-    assert_eq!(deferred(&quiet), 0);
-
-    let (back, _) = case.reconcile(&policy(true, |_| {})).await;
-    assert_eq!(back.phase, Some(Phase::DryRun));
-    assert_eq!(back.message.as_deref(), Some(dry_run));
-    assert_eq!(back.history.last().map(|last| last.message.as_str()), Some(dry_run));
+    let unchanged = Case::hardening();
+    unchanged.settle(Reason::DryRun, "Would open: Set the security context of shop");
+    unchanged.cluster.remove::<Analysis>(&unchanged.name);
+    let (same, _) = unchanged.reconcile(&policy(true, |_| {})).await;
+    assert_eq!(same.reason, Some(Reason::DryRun));
+    assert!(unchanged.touched("researches").is_empty(), "{:?}", unchanged.cluster.requests());
 }
 
 #[tokio::test]
@@ -2202,7 +2169,7 @@ async fn a_failed_or_untested_trial_moves_the_open_pull_request_to_the_next_cand
     use crate::api::{Candidate, TrialPhase, TrialResult};
     for (phase, problem) in [(TrialPhase::Failed, "failed its trial in the cluster"), (TrialPhase::Untested, "could not be tested in the cluster")] {
         let case = Case::hardening();
-        case.settle(Phase::Proposed, "PR #7 waits for checks");
+        case.settle(Reason::Open, "PR #7 waits for checks");
         let failed = TrialResult {
             candidate: "strict".into(),
             workload: "Deployment store/shop".into(),
@@ -2219,7 +2186,7 @@ async fn a_failed_or_untested_trial_moves_the_open_pull_request_to_the_next_cand
         case.cluster.put(&proposal);
 
         let (status, _) = case.reconcile(&policy(false, |_| {})).await;
-        assert_eq!(status.phase, Some(Phase::Proposed));
+        assert_eq!(status.reason, Some(Reason::Open));
         assert_eq!(status.message.as_deref(), Some(format!("PR #7: candidate strict {problem}, trying keep-startup-caps").as_str()));
         assert!(status.rejected.is_empty(), "{:?}", status.rejected);
         let switched = case.proposal();
@@ -2237,20 +2204,20 @@ async fn a_proposal_whose_candidates_fail_or_prove_nothing_opens_no_pull_request
     let unproven = "Candidate strict could not be tried in the cluster: Deployment store/shop: the current version never became ready in a trial pod";
     let kept = format!("PR #7 keeps the previous change: {failed}");
     let cases = [
-        (ProposalPhase::TrialFailed, None, failed.to_string(), Phase::Waiting, format!("No pull request: {failed}"), vec![HARDENING.to_string()]),
-        (ProposalPhase::Inconclusive, None, unproven.to_string(), Phase::Waiting, format!("No pull request: {unproven}"), Vec::new()),
-        (ProposalPhase::Repeated, None, REPEATED.to_string(), Phase::Waiting, format!("No pull request: {REPEATED}"), Vec::new()),
-        (ProposalPhase::TrialFailed, Some(opened()), kept.clone(), Phase::Proposed, kept.clone(), Vec::new()),
+        (ProposalPhase::TrialFailed, None, failed.to_string(), Reason::TrialFailed, format!("No pull request: {failed}"), vec![HARDENING.to_string()]),
+        (ProposalPhase::Inconclusive, None, unproven.to_string(), Reason::Inconclusive, format!("No pull request: {unproven}"), Vec::new()),
+        (ProposalPhase::Repeated, None, REPEATED.to_string(), Reason::Repeated, format!("No pull request: {REPEATED}"), Vec::new()),
+        (ProposalPhase::TrialFailed, Some(opened()), failed.to_string(), Reason::Open, kept, Vec::new()),
     ];
     for (phase, pull, reason, settled, message, rejected) in cases {
         let case = Case::hardening();
-        case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+        case.settle(Reason::Testing, "Checking the change before opening a pull request");
         let earlier_change = pull.is_some();
         case.propose(false, 2, ProposalStatus { phase, message: Some(reason), pull_request: pull, earlier_change, ..ProposalStatus::default() });
         let (status, forge) = case.reconcile(&policy(false, |_| {})).await;
-        assert_eq!(status.phase, Some(settled));
+        assert_eq!(status.reason, Some(settled));
         assert_eq!(status.message.as_deref(), Some(message.as_str()));
-        assert_eq!(status.rejections, (!rejected.is_empty()).then(Vec::new));
+        assert!(status.rejections.is_empty(), "{:?}", status.rejections);
         assert_eq!(status.rejected, rejected);
         assert!(forge.proposed.lock().unwrap().is_empty());
         assert!(forge.closed.lock().unwrap().is_empty());
@@ -2285,20 +2252,19 @@ fn hardening(changes: Vec<ValueChange>) -> Case {
     let mut case = Case::hardening();
     case.files = [(SHOP.to_string(), UNHARDENED.to_string())].into();
     case.decision.changes = changes;
-    case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+    case.settle(Reason::Testing, "Checking the change before opening a pull request");
     case.propose(false, 2, ProposalStatus { observed_generation: Some(1), ..ProposalStatus::default() });
     case
 }
 
-fn closed_elsewhere(case: &Case, rejections: Option<Vec<Rejection>>) -> String {
+fn closed_elsewhere(case: &Case, rejections: Vec<Rejection>) {
     let release = crate::api::ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: "HelmRelease".into(), namespace: Some("store".into()), name: "shop".into() };
     let target = Target::release(release);
     let name = target.slug();
-    let mut other = Remediation::new(&name, RemediationSpec { target, suspend: false });
+    let mut other = Remediation::new(&name, RemediationSpec { target, findings: Some(Vec::new()), suspend: false });
     other.metadata = meta(&name, 1);
-    other.status = Some(RemediationStatus { phase: Some(Phase::Waiting), rejected: vec![HARDENING.into()], rejections, ..RemediationStatus::default() });
+    other.status = Some(RemediationStatus { reason: Some(Reason::Rejected), rejected: vec![HARDENING.into()], rejections, ..RemediationStatus::default() });
     case.cluster.put(&other);
-    name
 }
 
 #[tokio::test]
@@ -2310,14 +2276,14 @@ async fn a_closed_change_does_not_return_under_another_option() {
     let forge = Arc::new(Repository { files: case.files.clone(), state: Some(PullState::Closed), unmerged: unmerged(7), ..Repository::default() });
     case.evaluate(&allowed, forge.clone()).await;
     let closed = case.reconcile_on(&allowed, forge.clone()).await;
-    assert_eq!((closed.phase, closed.message.clone()), (Some(Phase::Rejected), Some(format!("PR #7 was closed, option {HARDENING} will not be proposed again"))));
+    assert_eq!((closed.reason, closed.message.clone()), (Some(Reason::Rejected), Some(format!("PR #7 was closed, option {HARDENING} will not be proposed again"))));
     assert_eq!(closed.rejected, [HARDENING]);
-    assert_eq!(closed.rejections, Some(vec![closed_with(7, &HARDENED)]));
+    assert_eq!(closed.rejections, [closed_with(7, &HARDENED)]);
 
     let review = RemediationOption { id: "harden-review:C-0016+C-0013+C-0017".into(), ..case.option() };
     let changes = vec![change("capabilities.drop", "[ALL]"), change("allowPrivilegeEscalation", "false"), change("privileged", "false"), change("seccompProfile.type", "RuntimeDefault")];
     let decision = Decision { option: review.id.clone(), changes, ..case.decision.clone() };
-    assert_eq!(case.plan(&allowed, &forge, vec![review], decision).await.phase, Some(Phase::Proposing));
+    assert_eq!(case.plan(&allowed, &forge, vec![review], decision).await.reason, Some(Reason::Testing));
     assert!(!case.proposal().spec.fallbacks.is_empty());
 
     case.evaluate(&allowed, forge.clone()).await;
@@ -2327,8 +2293,8 @@ async fn a_closed_change_does_not_return_under_another_option() {
     assert!(!refused.gate.is_empty() && refused.gate.iter().all(|check| check.passed), "{:?}", refused.gate);
     let settled = case.reconcile_on(&allowed, forge.clone()).await;
     let last = settled.history.last().cloned().unwrap_or_default();
-    assert_eq!((last.phase, last.message), ("Waiting".to_string(), format!("No pull request: {reason}")));
-    assert_eq!((settled.phase, &settled.rejected, &settled.rejections), (Some(Phase::Waiting), &closed.rejected, &closed.rejections));
+    assert_eq!((last.phase.as_str(), last.reason.as_str(), last.message), ("Waiting", "Repeated", format!("No pull request: {reason}")));
+    assert_eq!((settled.reason, &settled.rejected, &settled.rejections), (Some(Reason::Repeated), &closed.rejected, &closed.rejections));
     assert_eq!(case.reconcile_on(&allowed, forge.clone()).await, settled);
     assert!(forge.proposed.lock().unwrap().is_empty());
     assert_eq!(*forge.reads.lock().unwrap(), [(format!("remediation/{}", case.name), 7)]);
@@ -2349,19 +2315,19 @@ async fn closing_a_pull_request_rejects_its_change_and_not_the_dry_run_planned_s
     let open = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
     case.evaluate(&allowed, open.clone()).await;
     let stuck = case.reconcile_on(&allowed, open).await;
-    assert_eq!((stuck.phase, stuck.message.as_deref()), (Some(Phase::Proposed), Some("PR #7 waits for checks")));
+    assert_eq!((stuck.reason, stuck.message.as_deref()), (Some(Reason::Open), Some("PR #7 waits for checks")));
 
     let forge = Arc::new(Repository { files: case.files.clone(), state: Some(PullState::Closed), unmerged: unmerged(7), ..Repository::default() });
     case.evaluate(&allowed, forge.clone()).await;
     let closed = case.reconcile_on(&allowed, forge.clone()).await;
-    assert_eq!((closed.phase, closed.message.as_deref()), (Some(Phase::Rejected), Some("PR #7 was closed, its change will not be proposed again")));
+    assert_eq!((closed.reason, closed.message.as_deref()), (Some(Reason::Rejected), Some("PR #7 was closed, its change will not be proposed again")));
     assert!(closed.rejected.is_empty(), "{:?}", closed.rejected);
-    assert_eq!(closed.rejections, Some(vec![closed_with(7, &HARDENED)]));
+    assert_eq!(closed.rejections, [closed_with(7, &HARDENED)]);
     assert_eq!(case.reconcile_on(&allowed, forge.clone()).await, closed);
 
     case.change_status(|status| status.next_evaluation = None);
     let decision = Decision { changes: vec![change("capabilities.drop", "[ALL]"), change("allowPrivilegeEscalation", "false")], ..case.decision.clone() };
-    assert_eq!(case.plan(&allowed, &forge, vec![case.option()], decision).await.phase, Some(Phase::Proposing));
+    assert_eq!(case.plan(&allowed, &forge, vec![case.option()], decision).await.reason, Some(Reason::Testing));
     case.evaluate(&allowed, forge.clone()).await;
     let refused = case.proposal().status.unwrap_or_default();
     assert_eq!((refused.phase, refused.message), (ProposalPhase::Repeated, Some(REPEATED.replace("#5", "#7"))));
@@ -2373,26 +2339,26 @@ async fn a_pull_request_the_operator_closed_is_not_a_rejection() {
     let allowed = analysed();
     let mut case = Case::hardening();
     case.files = [(SHOP.to_string(), UNHARDENED.to_string())].into();
-    case.settle(Phase::Waiting, "No remediation option is available yet");
+    case.settle(Reason::NoFix, "No remediation option is available yet");
     case.change_status(|status| status.next_evaluation = None);
     let (option, decision) = (case.option(), Decision { changes: vec![change("allowPrivilegeEscalation", "false")], ..case.decision.clone() });
     let open = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
     case.plan(&allowed, &open, vec![option.clone()], decision.clone()).await;
     case.evaluate(&allowed, open.clone()).await;
-    assert_eq!(case.reconcile_on(&allowed, open.clone()).await.phase, Some(Phase::Proposed));
+    assert_eq!(case.reconcile_on(&allowed, open.clone()).await.reason, Some(Reason::Open));
 
     let withdrawn = Arc::new(Repository { files: case.files.clone(), state: Some(PullState::Closed), unmerged: [(7, Closed::default())].into(), ..Repository::default() });
     case.evaluate(&allowed, withdrawn.clone()).await;
     let settled = case.reconcile_on(&allowed, withdrawn.clone()).await;
-    assert_eq!((settled.phase, settled.message.as_deref()), (Some(Phase::Waiting), Some("No pull request: PR #7 was closed, but not by a person")));
-    assert_eq!((&settled.rejected, &settled.rejections), (&Vec::new(), &None));
+    assert_eq!((settled.reason, settled.message.as_deref()), (Some(Reason::Withdrawn), Some("No pull request: PR #7 was closed, but not by a person")));
+    assert!(settled.rejected.is_empty() && settled.rejections.is_empty(), "{settled:?}");
     assert_eq!(case.reconcile_on(&allowed, withdrawn.clone()).await, settled);
 
     case.change_status(|status| status.next_evaluation = None);
-    assert_eq!(case.plan(&allowed, &withdrawn, vec![option], decision).await.phase, Some(Phase::Proposing));
+    assert_eq!(case.plan(&allowed, &withdrawn, vec![option], decision).await.reason, Some(Reason::Testing));
     assert!(case.proposal().status.is_none());
     case.evaluate(&allowed, open.clone()).await;
-    assert_eq!(case.reconcile_on(&allowed, open.clone()).await.phase, Some(Phase::Proposed));
+    assert_eq!(case.reconcile_on(&allowed, open.clone()).await.reason, Some(Reason::Open));
     assert_eq!(open.proposed.lock().unwrap().len(), 2);
 }
 
@@ -2400,21 +2366,21 @@ async fn a_pull_request_the_operator_closed_is_not_a_rejection() {
 async fn a_change_closed_in_one_remediation_is_not_proposed_by_another() {
     let allowed = policy(false, |_| {});
     let passed = TrialResult { candidate: "change".into(), workload: "Deployment store/shop".into(), trial: "store-shop-0123456789".into(), phase: TrialPhase::Passed, reason: None, untested: None, start_only: None };
-    for (recorded, tried) in [(true, false), (false, false), (true, true)] {
+    for tried in [false, true] {
         let case = hardening(vec![change("capabilities.drop", "ALL"), change("allowPrivilegeEscalation", "false"), change("seccompProfile.type", "RuntimeDefault")]);
         if tried {
             let sources = Some(allowed.spec.sources.fingerprint());
             case.propose(false, 2, ProposalStatus { phase: ProposalPhase::Trialing, trials: vec![passed.clone()], sources, ..ProposalStatus::default() });
         }
-        let other = closed_elsewhere(&case, recorded.then(|| vec![closed_with(5, &HARDENED)]));
+        closed_elsewhere(&case, vec![closed_with(5, &HARDENED)]);
         let forge = Arc::new(Repository { files: case.files.clone(), unmerged: unmerged(5), ..Repository::default() });
         case.evaluate(&allowed, forge.clone()).await;
         let refused = case.proposal().status.unwrap_or_default();
         assert_eq!((refused.phase, refused.message.as_deref()), (ProposalPhase::Repeated, Some(REPEATED)));
-        assert_eq!(*forge.reads.lock().unwrap(), if recorded { Vec::new() } else { vec![(format!("remediation/{other}"), 5)] });
+        assert!(forge.reads.lock().unwrap().is_empty());
         let status = case.reconcile_on(&allowed, forge.clone()).await;
-        assert_eq!((status.phase, status.message), (Some(Phase::Waiting), Some(format!("No pull request: {REPEATED}"))));
-        assert_eq!((status.rejected, status.rejections), (Vec::new(), None));
+        assert_eq!((status.reason, status.message), (Some(Reason::Repeated), Some(format!("No pull request: {REPEATED}"))));
+        assert_eq!((status.rejected, status.rejections), (Vec::new(), Vec::new()));
         assert!(forge.proposed.lock().unwrap().is_empty());
     }
 }
@@ -2428,7 +2394,7 @@ async fn a_part_of_a_closed_change_or_another_value_may_be_proposed() {
     ];
     for (changes, expected) in proposals {
         let case = hardening(changes);
-        closed_elsewhere(&case, Some(vec![closed_with(5, &HARDENED)]));
+        closed_elsewhere(&case, vec![closed_with(5, &HARDENED)]);
         let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
         case.evaluate(&policy(false, |_| {}), forge.clone()).await;
         let opened = case.proposal().status.unwrap_or_default();
@@ -2440,97 +2406,12 @@ async fn a_part_of_a_closed_change_or_another_value_may_be_proposed() {
 }
 
 #[tokio::test]
-async fn rejections_from_before_the_upgrade_are_looked_up_by_branch() {
-    let allowed = policy(false, |_| {});
-    let case = Case::hardening();
-    case.settle(Phase::Waiting, "No remediation option is available yet");
-    let before = case.rejected_before(HARDENING);
-    for (error, again) in [(offline as fn(Option<u64>) -> Option<anyhow::Error>, true), (gone as fn(Option<u64>) -> Option<anyhow::Error>, false)] {
-        let (ctx, _root) = case.connect(&allowed, Arc::new(Repository { unreadable: Some(error), ..Repository::default() })).await;
-        let action = Orchestrator::new(&ctx, &case.remediation()).step().await.unwrap();
-        assert_eq!(action == Action::requeue(REREAD), again, "{action:?}");
-        assert_eq!(case.remediation().status.as_ref(), Some(&before));
-    }
-
-    let closings = || unmerged(4).into_iter().chain([(5, Closed::default())]).chain(unmerged(6)).chain(unmerged(7)).collect();
-    let forge = Arc::new(Repository { unmerged: closings(), unreadable: Some(|number| gone(number).filter(|_| number == Some(6))), ..Repository::default() });
-    let recorded = case.reconcile_on(&allowed, forge.clone()).await;
-    assert_eq!(recorded.rejections, Some(vec![closed_with(4, &HARDENED), closed_with(7, &HARDENED)]));
-    assert_eq!((recorded.phase, &recorded.message, &recorded.rejected, &recorded.history), (before.phase, &before.message, &before.rejected, &before.history));
-    assert_eq!(case.reconcile_on(&allowed, forge.clone()).await, recorded);
-    let branch = format!("remediation/{}", case.name);
-    assert_eq!(*forge.reads.lock().unwrap(), [4, 5, 6, 7].map(|number| (branch.clone(), number)));
-
-    case.change_status(|status| status.rejections = None);
-    let nothing = case.reconcile_on(&allowed, Arc::new(Repository::default())).await;
-    assert_eq!((nothing.rejections, nothing.rejected, nothing.phase), (Some(Vec::new()), before.rejected, before.phase));
-
-    case.change_status(|status| (status.rejections, status.unobserved_since) = (None, Some(now())));
-    case.cluster.remove::<Finding>(&format!("{}-kubescape", case.name));
-    let unobserved = case.reconcile_on(&allowed, Arc::new(Repository { unmerged: unmerged(7), ..Repository::default() })).await;
-    assert_eq!(unobserved.rejections, Some(vec![closed_with(7, &HARDENED)]));
-}
-
-#[tokio::test]
-async fn a_rejection_its_closed_pull_request_never_contained_is_lifted() {
-    let allowed = policy(false, |_| {});
-    let closing = format!("PR #7 was closed, option {BUMP} will not be proposed again");
-    let image = |tag: &str| Some(format!("image: {IMAGE}:{tag}\n"));
-    let bumped = MergedFile { path: SHOP.into(), before: image("1.0.0"), after: image("1.1.0") };
-    let cases = [
-        (closing.clone(), unmerged(7), true),
-        (format!("PR #7 was closed; {closing}"), unmerged(7), true),
-        (closing.clone(), [(7, Closed::default())].into(), true),
-        (closing.clone(), [(7, Closed { declined: true, files: vec![bumped] })].into(), false),
-        (closing.clone(), unmerged(8), false),
-        ("No remediation option is available yet".to_string(), unmerged(7), false),
-    ];
-    for (message, unmerged, lifted) in cases {
-        let case = Case::hardening();
-        case.settle(Phase::Rejected, &message);
-        let before = case.rejected_before(BUMP);
-        let status = case.reconcile_on(&allowed, Arc::new(Repository { unmerged, ..Repository::default() })).await;
-        assert!(status.rejections.is_some());
-        let note = format!("Lifted the rejection of {BUMP}: it does not follow from closed PR #7");
-        assert_eq!(status.history.iter().any(|entry| entry.message == note), lifted, "{:?}", status.history);
-        assert_eq!(status.rejected, if lifted { Vec::new() } else { before.rejected });
-        assert_eq!(status.phase, Some(if lifted { Phase::Researching } else { Phase::Rejected }));
-    }
-}
-
-fn offline(_number: Option<u64>) -> Option<anyhow::Error> {
-    Some(anyhow::anyhow!("the forge answered 502"))
-}
-
-fn gone(_number: Option<u64>) -> Option<anyhow::Error> {
-    Some(Refused("the forge answered 404".into()).into())
-}
-
-#[tokio::test]
-async fn a_proposal_waits_until_closed_pull_requests_can_be_read() {
-    let cases = [(offline as fn(Option<u64>) -> Option<anyhow::Error>, ProposalPhase::Pending, 0), (gone as fn(Option<u64>) -> Option<anyhow::Error>, ProposalPhase::Draft, 1)];
-    for (error, phase, proposed) in cases {
-        let case = hardening(vec![change("capabilities.drop", "ALL"), change("allowPrivilegeEscalation", "false")]);
-        let other = closed_elsewhere(&case, None);
-        let forge = Arc::new(Repository { files: case.files.clone(), unreadable: Some(error), ..Repository::default() });
-        case.evaluate(&policy(false, |_| {}), forge.clone()).await;
-        let status = case.proposal().status.unwrap_or_default();
-        let message = match phase {
-            ProposalPhase::Pending => format!("Retrying in 5 minutes: compare the change with the closed pull requests of {other}: the forge answered 502"),
-            _ => "PR #7 waits for checks".into(),
-        };
-        assert_eq!((status.phase, status.message), (phase, Some(message)));
-        assert_eq!(forge.proposed.lock().unwrap().len(), proposed);
-    }
-}
-
-#[tokio::test]
 async fn a_pull_request_a_person_closes_while_its_check_finds_nothing_left_is_rejected() {
     let allowed = analysed();
     let cases = [
-        (true, false, Phase::Clean, "No serious findings remain"),
-        (false, false, Phase::Waiting, "No remediation option is available yet"),
-        (true, true, Phase::Clean, "No serious findings remain"),
+        (true, false, Reason::Clean, "No serious findings remain"),
+        (false, false, Reason::NoFix, "No remediation option is available yet"),
+        (true, true, Reason::Clean, "No serious findings remain"),
     ];
     for (clean, earlier_change, phase, left) in cases {
         let mut case = Case::hardening();
@@ -2538,14 +2419,14 @@ async fn a_pull_request_a_person_closes_while_its_check_finds_nothing_left_is_re
         case.build = Some("b2".into());
         case.report(ProposalStatus { earlier_change, ..case.proposal().status.unwrap_or_default() });
         let planned = case.remediation().status.and_then(|status| status.decision);
-        assert_eq!(case.reconcile(&allowed).await.0.phase, Some(Phase::Researching));
+        assert_eq!(case.reconcile(&allowed).await.0.reason, Some(Reason::Researching));
         case.change_status(|status| status.decision = planned);
         case.researched(completed(clean, Vec::new(), EVIDENCE));
         let forge = Arc::new(Repository { state: Some(PullState::Closed), unmerged: unmerged(7), ..Repository::default() });
         let status = case.reconcile_on(&allowed, forge.clone()).await;
         let (what, rejected) = if earlier_change { ("its change".to_string(), Vec::new()) } else { (format!("option {HARDENING}"), vec![HARDENING.to_string()]) };
-        assert_eq!((status.phase, status.message), (Some(phase), Some(format!("PR #7 was closed, {what} will not be proposed again; {left}"))));
-        assert_eq!((status.rejected, status.rejections), (rejected, Some(vec![closed_with(7, &HARDENED)])));
+        assert_eq!((status.reason, status.message), (Some(phase), Some(format!("PR #7 was closed, {what} will not be proposed again; {left}"))));
+        assert_eq!((status.rejected, status.rejections), (rejected, vec![closed_with(7, &HARDENED)]));
         assert!(!status.refreshing && forge.closed.lock().unwrap().is_empty());
         assert!(case.touched("verifications").iter().any(|request| request.starts_with("DELETE ")), "{:?}", case.cluster.requests());
     }
@@ -2556,7 +2437,7 @@ async fn an_open_pull_request_does_not_take_over_a_closed_change() {
     let allowed = policy(false, |_| {});
     let kept = format!("PR #7 keeps the previous change: {REPEATED}");
     let retired = format!("{REPEATED}; PR #7 with a candidate that failed its trial was closed");
-    let cases = [(Vec::new(), kept.clone(), Phase::Proposed, kept, 0), (vec!["strict".to_string()], retired.clone(), Phase::Waiting, format!("No pull request: {retired}"), 1)];
+    let cases = [(Vec::new(), REPEATED.to_string(), Reason::Open, kept, 0), (vec!["strict".to_string()], retired.clone(), Reason::Repeated, format!("No pull request: {retired}"), 1)];
     for (failed, message, phase, note, closed) in cases {
         let mut case = Case::hardening();
         case.files = [(SHOP.to_string(), UNHARDENED.to_string())].into();
@@ -2565,13 +2446,13 @@ async fn an_open_pull_request_does_not_take_over_a_closed_change() {
         let mut proposal = case.proposal();
         proposal.spec.failed_candidates = failed;
         case.cluster.put(&proposal);
-        closed_elsewhere(&case, Some(vec![closed_with(5, &HARDENED)]));
+        closed_elsewhere(&case, vec![closed_with(5, &HARDENED)]);
         case.evaluate(&allowed, forge.clone()).await;
         let status = case.proposal().status.unwrap_or_default();
         assert_eq!((status.phase, status.message), (ProposalPhase::Repeated, Some(message)));
         assert_eq!(status.pull_request.is_some(), closed == 0);
         let settled = case.reconcile_on(&allowed, forge.clone()).await;
-        assert_eq!((settled.phase, settled.message), (Some(phase), Some(note)));
+        assert_eq!((settled.reason, settled.message), (Some(phase), Some(note)));
         assert!(forge.proposed.lock().unwrap().is_empty());
         assert_eq!(forge.closed.lock().unwrap().len(), closed);
     }
@@ -2587,14 +2468,14 @@ async fn a_pull_request_merged_just_before_the_operator_closes_it_is_verified() 
     let mut proposal = case.proposal();
     proposal.spec.failed_candidates = vec!["strict".into()];
     case.cluster.put(&proposal);
-    closed_elsewhere(&case, Some(vec![closed_with(5, &HARDENED)]));
+    closed_elsewhere(&case, vec![closed_with(5, &HARDENED)]);
     let states = Mutex::new(vec![PullState::Open]);
     let forge = Arc::new(Repository { files: case.files.clone(), own: Some(opened()), states, state: Some(PullState::Merged), ..Repository::default() });
     case.evaluate(&allowed, forge.clone()).await;
     let status = case.proposal().status.unwrap_or_default();
     assert_eq!((status.phase, status.earlier_change), (ProposalPhase::Merged, true), "{:?}", status.message);
     assert!(forge.states.lock().unwrap().is_empty() && forge.closed.lock().unwrap().is_empty());
-    assert_eq!(case.reconcile_on(&allowed, forge).await.phase, Some(Phase::Verifying));
+    assert_eq!(case.reconcile_on(&allowed, forge).await.reason, Some(Reason::Verifying));
 }
 
 #[tokio::test]
@@ -2605,16 +2486,16 @@ async fn a_merge_just_before_closing_is_not_taken_for_a_plan_the_pull_request_ne
     for (generation, status, earlier) in cases {
         let mut case = Case::hardening();
         case.files = [(SHOP.to_string(), applied.clone())].into();
-        case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+        case.settle(Reason::Testing, "Checking the change before opening a pull request");
         case.propose(false, generation, status);
         let forge = Arc::new(Repository { files: case.files.clone(), state: Some(PullState::Merged), ..Repository::default() });
         case.evaluate(&allowed, forge.clone()).await;
         let ended = case.proposal().status.unwrap_or_default();
         assert_eq!((ended.phase, ended.earlier_change), (ProposalPhase::Merged, earlier), "{:?}", ended.message);
-        assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.phase, Some(Phase::Verifying));
+        assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.reason, Some(Reason::Verifying));
         case.cluster.put(&verified(&case, VerificationPhase::Failed, "the outcome"));
         let judged = case.reconcile_on(&allowed, forge).await;
-        assert_eq!((judged.phase, judged.rejected.is_empty()), (Some(Phase::Reverting), earlier), "{:?}", judged.rejected);
+        assert_eq!((judged.reason, judged.rejected.is_empty()), (Some(Reason::Reverting), earlier), "{:?}", judged.rejected);
     }
 }
 
@@ -2623,8 +2504,8 @@ async fn a_pull_request_a_person_closes_just_before_the_operator_is_remembered()
     let allowed = policy(false, |_| {});
     let retired = format!("{REPEATED}; PR #7 with a candidate that failed its trial was closed");
     let cases = [
-        (unmerged(7), ProposalPhase::Closed, "PR #7 was closed without merging".to_string(), Phase::Pending, Some(vec![closed_with(7, &HARDENED)])),
-        ([(7, Closed::default())].into(), ProposalPhase::Repeated, retired, Phase::Waiting, None),
+        (unmerged(7), ProposalPhase::Closed, "PR #7 was closed without merging".to_string(), Reason::Starting, vec![closed_with(7, &HARDENED)]),
+        ([(7, Closed::default())].into(), ProposalPhase::Repeated, retired, Reason::Repeated, Vec::new()),
     ];
     for (unmerged, phase, message, settled, rejections) in cases {
         let mut case = Case::hardening();
@@ -2634,14 +2515,14 @@ async fn a_pull_request_a_person_closes_just_before_the_operator_is_remembered()
         let mut proposal = case.proposal();
         proposal.spec.failed_candidates = vec!["strict".into()];
         case.cluster.put(&proposal);
-        closed_elsewhere(&case, Some(vec![closed_with(5, &HARDENED)]));
+        closed_elsewhere(&case, vec![closed_with(5, &HARDENED)]);
         let states = Mutex::new(vec![PullState::Open]);
         let forge = Arc::new(Repository { files: case.files.clone(), own: Some(opened()), states, state: Some(PullState::Closed), unmerged, ..Repository::default() });
         case.evaluate(&allowed, forge.clone()).await;
         let ended = case.proposal().status.unwrap_or_default();
         assert_eq!((ended.phase, ended.message), (phase, Some(message)));
         let after = case.reconcile_on(&allowed, forge.clone()).await;
-        assert_eq!((after.phase, after.rejections), (Some(settled), rejections), "{:?}", after.message);
+        assert_eq!((after.reason, after.rejections), (Some(settled), rejections), "{:?}", after.message);
         assert!(after.rejected.is_empty() && forge.closed.lock().unwrap().is_empty(), "{:?}", after.rejected);
     }
 }
@@ -2650,7 +2531,7 @@ async fn a_pull_request_a_person_closes_just_before_the_operator_is_remembered()
 async fn a_pull_request_that_could_not_be_closed_keeps_the_plan_it_carries() {
     for (generation, earlier) in [(2, false), (3, true)] {
         let case = seccomp_only();
-        case.settle(Phase::Proposed, "PR #7 waits for checks");
+        case.settle(Reason::Open, "PR #7 waits for checks");
         case.propose(false, generation, ProposalStatus { candidate: Some("change".into()), ..followed(ProposalPhase::Draft, false) });
         let nodes = nodes_apply_seccomp(policy(false, |_| {}));
         let offline = Arc::new(Repository { files: case.files.clone(), unclosable: true, ..Repository::default() });
@@ -2679,16 +2560,16 @@ async fn a_pull_request_that_ends_while_its_change_is_rendered_is_closed_only_wh
     let mut allowed = policy(false, |_| {});
     allowed.spec.trial.enabled = true;
     let cases = [
-        (PullState::Open, unmerged(7), ProposalPhase::Blocked, Phase::Pending),
-        (PullState::Merged, BTreeMap::new(), ProposalPhase::Merged, Phase::Verifying),
-        (PullState::Closed, unmerged(7), ProposalPhase::Closed, Phase::Rejected),
-        (PullState::Closed, [(7, Closed::default())].into(), ProposalPhase::Blocked, Phase::Pending),
+        (PullState::Open, unmerged(7), ProposalPhase::Blocked, Reason::Starting),
+        (PullState::Merged, BTreeMap::new(), ProposalPhase::Merged, Reason::Verifying),
+        (PullState::Closed, unmerged(7), ProposalPhase::Closed, Reason::Rejected),
+        (PullState::Closed, [(7, Closed::default())].into(), ProposalPhase::Blocked, Reason::Starting),
     ];
     for (state, unmerged, phase, settled) in cases {
         let mut case = Case::hardening();
         case.kustomize = kustomize.clone();
         case.files = [(format!("{app}/deployment.yaml"), deployment.to_string()), (format!("{app}/kustomization.yaml"), "resources:\n  - deployment.yaml\n".to_string())].into();
-        case.settle(Phase::Proposed, "PR #7 waits for checks");
+        case.settle(Reason::Open, "PR #7 waits for checks");
         case.propose(false, 2, followed(ProposalPhase::Draft, false));
         let mut proposal = case.proposal();
         let find = "            readOnlyRootFilesystem: true".to_string();
@@ -2706,7 +2587,7 @@ async fn a_pull_request_that_ends_while_its_change_is_rendered_is_closed_only_wh
         let closed: Vec<(u64, String)> = (state == PullState::Open).then(|| (7, rejections::INVALID.to_string())).into_iter().collect();
         assert_eq!(*forge.closed.lock().unwrap(), closed);
         let after = case.reconcile_on(&allowed, forge).await;
-        assert_eq!(after.phase, Some(settled), "{:?}", after.message);
+        assert_eq!(after.reason, Some(settled), "{:?}", after.message);
     }
 }
 
@@ -2714,8 +2595,8 @@ async fn a_pull_request_that_ends_while_its_change_is_rendered_is_closed_only_wh
 async fn a_pull_request_that_ends_while_its_new_change_is_checked_gets_no_successor() {
     let allowed = policy(false, |_| {});
     for (state, phase, settled, rejections) in [
-        (PullState::Merged, ProposalPhase::Merged, Phase::Verifying, None),
-        (PullState::Closed, ProposalPhase::Closed, Phase::Pending, Some(vec![closed_with(7, &HARDENED)])),
+        (PullState::Merged, ProposalPhase::Merged, Reason::Verifying, Vec::new()),
+        (PullState::Closed, ProposalPhase::Closed, Reason::Starting, vec![closed_with(7, &HARDENED)]),
     ] {
         let mut case = Case::hardening();
         case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
@@ -2727,7 +2608,7 @@ async fn a_pull_request_that_ends_while_its_new_change_is_checked_gets_no_succes
         assert!(forge.proposed.lock().unwrap().is_empty(), "{:?}", ended.message);
         assert_eq!((ended.phase, ended.earlier_change), (phase, true), "{:?}", ended.message);
         let after = case.reconcile_on(&allowed, forge).await;
-        assert_eq!((after.phase, after.rejections), (Some(settled), rejections), "{:?}", after.message);
+        assert_eq!((after.reason, after.rejections), (Some(settled), rejections), "{:?}", after.message);
     }
 }
 
@@ -2735,12 +2616,12 @@ async fn a_pull_request_that_ends_while_its_new_change_is_checked_gets_no_succes
 async fn a_change_that_cannot_be_tried_waits_for_the_next_evaluation() {
     for dry_run in [false, true] {
         let case = Case::hardening();
-        case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+        case.settle(Reason::Testing, "Checking the change before opening a pull request");
         let reason = "Candidate strict could not be tried in the cluster: DaemonSet store/shop: the pod cannot be tried safely";
         case.propose(dry_run, 2, ProposalStatus { phase: ProposalPhase::Inconclusive, message: Some(reason.into()), ..ProposalStatus::default() });
         let allowed = policy(dry_run, |_| {});
         let (waiting, _) = case.reconcile(&allowed).await;
-        assert_eq!((waiting.phase, waiting.message), (Some(Phase::Waiting), Some(format!("No pull request: {reason}"))));
+        assert_eq!((waiting.reason, waiting.message), (Some(Reason::Inconclusive), Some(format!("No pull request: {reason}"))));
         assert!(waiting.next_evaluation.is_some());
         let (before, writes) = (case.remediation().status, case.cluster.writes());
         case.reconcile(&allowed).await;
@@ -2754,21 +2635,21 @@ async fn only_a_change_refused_for_hostnames_of_the_cluster_is_not_rejected() {
     let reason = "public-text: the title has the internal hostname web.shop";
     for (dry_run, blocked_by_hostnames) in [(false, true), (true, true), (false, false), (true, false)] {
         let case = Case::hardening();
-        case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+        case.settle(Reason::Testing, "Checking the change before opening a pull request");
         case.propose(dry_run, 2, ProposalStatus { phase: ProposalPhase::Blocked, message: Some(reason.into()), blocked_by_hostnames, ..ProposalStatus::default() });
         let allowed = policy(dry_run, |_| {});
         let (status, _) = case.reconcile(&allowed).await;
         if blocked_by_hostnames {
-            assert_eq!((status.phase, status.message), (Some(Phase::Waiting), Some(format!("No pull request: {reason}"))));
+            assert_eq!((status.reason, status.message), (Some(Reason::Blocked), Some(format!("No pull request: {reason}"))));
             assert!(status.rejected.is_empty() && status.next_evaluation.is_some(), "{:?}", status.rejected);
             let writes = case.cluster.writes();
             case.reconcile(&allowed).await;
             assert_eq!(case.cluster.writes(), writes);
         } else {
-            assert_eq!((status.phase, status.rejected), (Some(Phase::Pending), vec![HARDENING.to_string()]));
+            assert_eq!((status.reason, status.rejected), (Some(Reason::Starting), vec![HARDENING.to_string()]));
         }
         let (ctx, _root) = case.connect(&allowed, Arc::new(Repository::default())).await;
-        Orchestrator::new(&ctx, &case.remediation()).clear_stale_proposal(&case.name).await.unwrap();
+        case.clear_proposal(&ctx, &allowed).await;
         assert_eq!(case.cluster.has::<Proposal>(&case.name), !blocked_by_hostnames, "dry run {dry_run}");
     }
 }
@@ -2776,10 +2657,10 @@ async fn only_a_change_refused_for_hostnames_of_the_cluster_is_not_rejected() {
 async fn evaluate_again(case: &Case, ctx: &Context, options: Vec<RemediationOption>) {
     case.change_status(|status| status.next_evaluation = Some("2026-12-01T10:00:00Z".into()));
     case.step(ctx).await;
-    assert_eq!(case.remediation().status.unwrap_or_default().phase, Some(Phase::Researching));
+    assert_eq!(case.remediation().status.unwrap_or_default().reason, Some(Reason::Researching));
     case.researched(completed(false, options, EVIDENCE));
     case.step(ctx).await;
-    assert_eq!(case.remediation().status.unwrap_or_default().phase, Some(Phase::Analyzing));
+    assert_eq!(case.remediation().status.unwrap_or_default().reason, Some(Reason::Analyzing));
     case.step(ctx).await;
 }
 
@@ -2789,7 +2670,7 @@ async fn a_change_refused_for_a_hostname_is_proposed_once_the_cluster_no_longer_
     let target = Target::workload(WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "shop".into(), name: "web.shop".into(), container: None });
     let mut case = Case::new(target, template.option(), template.decision.clone(), Evidence::default());
     case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
-    case.settle(Phase::Analyzing, "Weighing 1 options");
+    case.settle(Reason::Analyzing, "Weighing 1 options");
     let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
     let (ctx, _root) = case.connect(&analysed(), forge.clone()).await;
     let asked: Analysis = case.cluster.get(&case.name);
@@ -2799,7 +2680,7 @@ async fn a_change_refused_for_a_hostname_is_proposed_once_the_cluster_no_longer_
         proposal::step(&ctx, &case.proposal()).await.unwrap();
         case.step(&ctx).await;
         let status = case.remediation().status.unwrap_or_default();
-        assert_eq!(status.phase, Some(Phase::Waiting), "{round}: {:?}", status.message);
+        assert_eq!(status.reason, Some(Reason::Blocked), "{round}: {:?}", status.message);
         assert!(status.message.as_deref().is_some_and(|message| message.starts_with(NO_PULL) && message.contains("the internal hostname web.shop")), "{:?}", status.message);
         assert!(status.rejected.is_empty() && forge.proposed.lock().unwrap().is_empty());
         if round == 1 {
@@ -2811,7 +2692,7 @@ async fn a_change_refused_for_a_hostname_is_proposed_once_the_cluster_no_longer_
     proposal::step(&ctx, &case.proposal()).await.unwrap();
     case.step(&ctx).await;
     let status = case.remediation().status.unwrap_or_default();
-    assert_eq!((status.phase, status.pull_request), (Some(Phase::Proposed), Some(7)), "{:?}", status.message);
+    assert_eq!((status.reason, status.pull_request), (Some(Reason::Open), Some(7)), "{:?}", status.message);
     assert_eq!(forge.proposed.lock().unwrap().len(), 1);
     let kept: Analysis = case.cluster.get(&case.name);
     assert_eq!((kept.metadata.generation, kept.status), (asked.metadata.generation, asked.status));
@@ -2823,7 +2704,7 @@ async fn a_patch_refused_for_a_hostname_is_not_built_again() {
     let mut allowed = analysed();
     allowed.spec.actions.image_patch = Mode::Propose;
     allowed.spec.patching = Some(serde_json::from_value(json!({"registryPrefix": PATCHED})).unwrap());
-    case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+    case.settle(Reason::Testing, "Checking the change before opening a pull request");
     let reason = "public-files: the added lines have the internal hostname web.shop".to_string();
     case.propose(false, 1, ProposalStatus { phase: ProposalPhase::Blocked, message: Some(reason), blocked_by_hostnames: true, ..ProposalStatus::default() });
     let built: Patch = case.cluster.get(&case.name);
@@ -2831,7 +2712,7 @@ async fn a_patch_refused_for_a_hostname_is_not_built_again() {
     let (ctx, _root) = case.connect(&allowed, forge.clone()).await;
     case.step(&ctx).await;
     evaluate_again(&case, &ctx, vec![case.option()]).await;
-    assert_eq!(case.remediation().status.unwrap_or_default().phase, Some(Phase::Patching));
+    assert_eq!(case.remediation().status.unwrap_or_default().reason, Some(Reason::Patching));
     let kept: Patch = case.cluster.get(&case.name);
     assert_eq!((kept.metadata.generation, kept.status), (built.metadata.generation, built.status));
     case.step(&ctx).await;
@@ -2854,7 +2735,7 @@ fn verified(case: &Case, phase: VerificationPhase, message: &str) -> Verificatio
 
 fn merged_case() -> Case {
     let case = Case::hardening();
-    case.settle(Phase::Verifying, "PR #7 merged, checking the rollout");
+    case.settle(Reason::Verifying, "PR #7 merged, checking the rollout");
     case.propose(false, 2, followed(ProposalPhase::Merged, false));
     let mut remediation = case.remediation();
     remediation.status.get_or_insert_default().pull_request = Some(7);
@@ -2868,7 +2749,7 @@ async fn an_inconclusive_verification_settles_unverified_without_a_revert() {
     let reason = "the change never became live within 30 minutes: flux rollout: Kustomization flux-system/shop is applying 0748786";
     case.cluster.put(&verified(&case, VerificationPhase::Inconclusive, reason));
     let (status, forge) = case.reconcile(&policy(false, |_| {})).await;
-    assert_eq!(status.phase, Some(Phase::Unverified));
+    assert_eq!(status.reason, Some(Reason::Unverified));
     assert_eq!(status.message.as_deref(), Some(format!("Not verified, no revert: {reason}").as_str()));
     assert!(status.rejected.is_empty(), "{:?}", status.rejected);
     assert!(case.cluster.writes().iter().all(|write| !write.contains("-revert")), "{:?}", case.cluster.writes());
@@ -2881,7 +2762,7 @@ async fn a_failed_verification_opens_a_revert_and_rejects_the_option() {
     let reason = "after the change: permission errors: 1 new permission error line: mkdir /config/cache: permission denied";
     case.cluster.put(&verified(&case, VerificationPhase::Failed, reason));
     let (status, _) = case.reconcile(&policy(false, |_| {})).await;
-    assert_eq!(status.phase, Some(Phase::Reverting));
+    assert_eq!(status.reason, Some(Reason::Reverting));
     assert_eq!(status.rejected, [HARDENING]);
     let revert: Proposal = case.cluster.get(&format!("{}-revert", case.name));
     assert_eq!((revert.spec.revert_of, revert.spec.title.as_str()), (Some(7), "Revert \"Set the security context of shop\""));
@@ -2891,10 +2772,10 @@ async fn a_failed_verification_opens_a_revert_and_rejects_the_option() {
 #[tokio::test]
 async fn an_open_pull_request_records_a_baseline_until_it_closes() {
     let case = Case::hardening();
-    case.settle(Phase::Proposed, "PR #7 waits for checks");
+    case.settle(Reason::Open, "PR #7 waits for checks");
     case.propose(false, 2, followed(ProposalPhase::Open, false));
     let (status, _) = case.reconcile(&policy(false, |_| {})).await;
-    assert_eq!(status.phase, Some(Phase::Proposed));
+    assert_eq!(status.reason, Some(Reason::Open));
     let pending: Verification = case.cluster.get(&case.name);
     assert_eq!((pending.spec.pull_request, pending.spec.merged_sha.as_str(), pending.spec.soak_minutes), (Some(7), "", 10));
     assert_eq!(pending.spec.proposal, case.name);
@@ -2904,7 +2785,7 @@ async fn an_open_pull_request_records_a_baseline_until_it_closes() {
     assert_eq!(applies(&case), 1);
     case.report(followed(ProposalPhase::Closed, false));
     let (closed, _) = case.reconcile(&policy(false, |_| {})).await;
-    assert_eq!(closed.phase, Some(Phase::Rejected));
+    assert_eq!(closed.reason, Some(Reason::Rejected));
     assert!(case.cluster.writes().iter().any(|write| write.starts_with("DELETE ") && write.contains("/verifications/")), "{:?}", case.cluster.writes());
 }
 
@@ -2917,10 +2798,10 @@ async fn a_merged_change_is_checked_on_the_workloads_of_its_pull_request_once_th
         let mut pending: Verification = case.cluster.get(&case.name);
         (pending.spec.pull_request, pending.spec.workloads) = (Some(number), vec![workload.clone(), workload.clone()]);
         case.cluster.put(&pending);
-        case.cluster.remove::<Finding>(&format!("{}-kubescape", case.name));
+        case.observe(Vec::clear);
         case.report(ProposalStatus { observed_generation: Some(1), ..followed(ProposalPhase::Merged, false) });
         let (verifying, _) = case.reconcile(&policy(false, |_| {})).await;
-        assert_eq!(verifying.phase, Some(Phase::Verifying));
+        assert_eq!(verifying.reason, Some(Reason::Verifying));
         let verification: Verification = case.cluster.get(&case.name);
         assert_eq!((verification.spec.pull_request, verification.spec.workloads), (Some(7), workloads));
     }
@@ -2939,198 +2820,36 @@ async fn a_check_whose_findings_disappear_leaves_the_pull_request_followed() {
         pending.spec.workloads = vec![workload.clone()];
         case.cluster.put(&pending);
         let forge = Arc::new(Repository { state: Some(state), ..Repository::default() });
-        assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.phase, Some(Phase::Researching));
+        assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.reason, Some(Reason::Researching));
         if analyzing {
             case.researched(completed(false, vec![option], EVIDENCE));
-            assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.phase, Some(Phase::Analyzing));
+            assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.reason, Some(Reason::Analyzing));
         }
-        let finding: Finding = case.cluster.get(&format!("{}-kubescape", case.name));
-        case.cluster.remove::<Finding>(&finding.name_any());
+        let findings = case.findings();
+        case.observe(Vec::clear);
         for _ in 0..2 {
             let kept = case.reconcile_on(&allowed, forge.clone()).await;
-            assert_eq!((kept.phase, kept.refreshing, kept.pull_request), (Some(Phase::Proposed), false, Some(7)), "{:?}", kept.message);
+            assert_eq!((kept.reason, kept.refreshing, kept.pull_request), (Some(Reason::Open), false, Some(7)), "{:?}", kept.message);
             assert_eq!((kept.unobserved_since, kept.decision.map(|decision| decision.option).as_deref()), (None, Some(HARDENING)));
         }
         assert!(forge.closed.lock().unwrap().is_empty());
         if state == PullState::Open {
-            case.cluster.put(&finding);
+            case.observe(|observed| *observed = findings);
             let again = case.reconcile_on(&allowed, forge).await;
-            assert_eq!((again.phase, again.refreshing, again.pull_request), (Some(Phase::Researching), true, Some(7)));
+            assert_eq!((again.reason, again.refreshing, again.pull_request), (Some(Reason::Researching), true, Some(7)));
             continue;
         }
         case.evaluate(&allowed, forge.clone()).await;
-        assert_eq!(case.reconcile_on(&allowed, forge).await.phase, Some(Phase::Verifying));
+        assert_eq!(case.reconcile_on(&allowed, forge).await.reason, Some(Reason::Verifying));
         let verification: Verification = case.cluster.get(&case.name);
         assert_eq!((verification.spec.merged_sha.as_str(), verification.spec.workloads), ("c0ffee", vec![workload]));
     }
 }
 
-const STALE: &str = "flux rollout still failing after 30 minutes: Kustomization flux-system/shop is applying 86c7cec";
-
-fn reverted_earlier(case: &Case, phase: Phase, decision: &str) {
-    let mut remediation = case.remediation();
-    let status = remediation.status.get_or_insert_default();
-    let entry = |phase: &str, message: &str| Transition { at: "2026-12-15T01:36:16Z".into(), phase: phase.into(), message: message.into() };
-    status.history = vec![
-        entry("Verifying", "PR #7 merged, checking the rollout"),
-        entry("Reverting", &format!("Rollout failed ({STALE}), opening a revert")),
-        entry("Reverted", "Revert PR #8 merged"),
-        entry("Researching", "Collecting evidence and remediation options"),
-        entry("Analyzing", "Weighing 2 options"),
-        entry(&format!("{phase:?}"), "Keeping the current configuration"),
-    ];
-    status.phase = Some(phase);
-    status.message = Some("Keeping the current configuration".into());
-    status.rejected = vec!["harden:seccomp".into(), HARDENING.into()];
-    if let Some(summary) = status.decision.as_mut() {
-        summary.option = decision.into();
-    }
-    case.cluster.put(&remediation);
-}
-
-const DIGEST: &str = "latest@sha256:095ead0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
-
-fn on_flux() -> RemediationPolicy {
-    let mut policy = policy(false, |_| {});
-    policy.spec.platform = Platform::Flux;
-    policy
-}
-
-fn deploy(case: &Case, applied: &str, crashing: bool) {
-    let mut finding: Finding = case.cluster.get(&format!("{}-kubescape", case.name));
-    finding.spec.workloads = case.remediation().spec.target.workload.into_iter().collect();
-    case.cluster.put(&finding);
-    let (ready, state) = if crashing { ("False", json!({"waiting": {"reason": "CrashLoopBackOff"}})) } else { ("True", json!({"running": {}})) };
-    let owner = json!({"kustomize.toolkit.fluxcd.io/name": "shop", "kustomize.toolkit.fluxcd.io/namespace": "flux-system"});
-    let objects = [
-        (
-            "/apis/apps/v1/namespaces/store/deployments/shop",
-            json!({
-                "apiVersion": "apps/v1",
-                "kind": "Deployment",
-                "metadata": {"name": "shop", "namespace": "store", "generation": 1, "labels": owner},
-                "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "shop"}}, "template": {"metadata": {"labels": {"app": "shop"}}, "spec": {"containers": [{"name": "app", "image": "shop:4"}]}}},
-                "status": {"observedGeneration": 1, "replicas": 1, "updatedReplicas": 1, "readyReplicas": 1, "availableReplicas": 1}
-            }),
-        ),
-        (
-            "/api/v1/namespaces/store/pods/shop-6d9f7c9b8-x2k4p",
-            json!({
-                "apiVersion": "v1",
-                "kind": "Pod",
-                "metadata": {"name": "shop-6d9f7c9b8-x2k4p", "namespace": "store"},
-                "spec": {"containers": [{"name": "app", "image": "shop:4"}]},
-                "status": {
-                    "conditions": [{"type": "Ready", "status": ready}],
-                    "containerStatuses": [{"name": "app", "image": "shop", "imageID": "", "ready": !crashing, "restartCount": 0, "state": state}]
-                }
-            }),
-        ),
-        (
-            "/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/flux-system/kustomizations/shop",
-            json!({
-                "apiVersion": "kustomize.toolkit.fluxcd.io/v1",
-                "kind": "Kustomization",
-                "metadata": {"name": "shop", "namespace": "flux-system"},
-                "spec": {"sourceRef": {"kind": "ExternalArtifact", "name": "store-shop"}},
-                "status": {"lastAppliedRevision": applied, "lastAttemptedRevision": applied, "conditions": [{"type": "Ready", "status": "True"}]}
-            }),
-        ),
-        (
-            "/apis/source.toolkit.fluxcd.io/v1/namespaces/flux-system/externalartifacts/store-shop",
-            json!({"apiVersion": "source.toolkit.fluxcd.io/v1", "kind": "ExternalArtifact", "metadata": {"name": "store-shop", "namespace": "flux-system"}, "status": {"artifact": {"revision": DIGEST}}}),
-        ),
-    ];
-    let mut stored = case.cluster.objects.lock().unwrap();
-    stored.extend(objects.map(|(path, object)| (path.to_string(), object)));
-}
-
-#[tokio::test]
-async fn a_rejection_from_the_stale_origin_wait_stays_while_the_workloads_are_not_well() {
-    for (applied, crashing) in [(DIGEST, true), ("latest@sha256:77aa00", false)] {
-        let case = Case::hardening();
-        reverted_earlier(&case, Phase::Waiting, "wait");
-        deploy(&case, applied, crashing);
-        let (status, _) = case.reconcile(&on_flux()).await;
-        assert_eq!(status.rejected, ["harden:seccomp", HARDENING], "{applied} {crashing}");
-        assert!(status.history.iter().all(|entry| !entry.message.starts_with(FORGOTTEN)), "{:?}", status.history);
-    }
-    let unknown = Case::hardening();
-    reverted_earlier(&unknown, Phase::Waiting, "wait");
-    let (status, _) = unknown.reconcile(&on_flux()).await;
-    assert_eq!(status.rejected, ["harden:seccomp", HARDENING]);
-}
-
-#[tokio::test]
-async fn a_rejection_from_the_stale_origin_wait_is_forgotten_once() {
-    let case = Case::hardening();
-    reverted_earlier(&case, Phase::Waiting, "wait");
-    deploy(&case, DIGEST, false);
-    let (status, _) = case.reconcile(&on_flux()).await;
-    assert_eq!(status.rejected, ["harden:seccomp"]);
-    let note = format!("Forgot the rejection of {HARDENING}: its rollout check only waited for a later commit, and the workloads run well on the current state");
-    assert!(status.history.iter().any(|entry| entry.message == note), "{:?}", status.history);
-    assert_eq!(status.phase, Some(Phase::Researching));
-    assert!(case.touched("verifications").is_empty(), "{:?}", case.cluster.requests());
-    let mut remediation = case.remediation();
-    remediation.status.get_or_insert_default().rejected.push(HARDENING.into());
-    case.cluster.put(&remediation);
-    let (again, _) = case.reconcile(&on_flux()).await;
-    assert_eq!(again.rejected, ["harden:seccomp", HARDENING]);
-}
-
-#[tokio::test]
-async fn a_later_rejection_keeps_the_stale_one_to_avoid_forgetting_the_wrong_option() {
-    let case = Case::hardening();
-    reverted_earlier(&case, Phase::Waiting, "wait");
-    let mut remediation = case.remediation();
-    let status = remediation.status.get_or_insert_default();
-    let trial = "No pull request: Candidate app failed its trial in the cluster (exit 1); PR #9 was closed";
-    status.history.push(Transition { at: "2026-12-15T02:10:00Z".into(), phase: "Waiting".into(), message: trial.into() });
-    status.rejected.push("harden:C-0017".into());
-    case.cluster.put(&remediation);
-    deploy(&case, DIGEST, false);
-    let (status, _) = case.reconcile(&on_flux()).await;
-    assert_eq!(status.rejected, ["harden:seccomp", HARDENING, "harden:C-0017"]);
-    assert!(status.history.iter().all(|entry| !entry.message.starts_with("Forgot the rejection")), "{:?}", status.history);
-}
-
-#[tokio::test]
-async fn a_revert_still_open_after_the_stale_origin_wait_forgets_the_chosen_option() {
-    let case = Case::hardening();
-    reverted_earlier(&case, Phase::Reverting, HARDENING);
-    let mut remediation = case.remediation();
-    let status = remediation.status.get_or_insert_default();
-    status.history.truncate(2);
-    status.rejected = vec![HARDENING.into(), "harden:seccomp".into()];
-    case.cluster.put(&remediation);
-    let revert = ProposalSpec { remediation: case.name.clone(), title: "Revert \"Set the security context of shop\"".into(), revert_of: Some(7), ..ProposalSpec::default() };
-    let open = ProposalStatus { observed_generation: Some(1), phase: ProposalPhase::Open, message: Some("PR #8 reverts PR #7".into()), pull_request: Some(opened()), ..ProposalStatus::default() };
-    case.cluster.put(&Proposal { metadata: meta(&format!("{}-revert", case.name), 1), spec: revert, status: Some(open) });
-    deploy(&case, DIGEST, false);
-    let (status, _) = case.reconcile(&on_flux()).await;
-    assert_eq!(status.rejected, ["harden:seccomp"]);
-    assert_eq!(status.phase, Some(Phase::Reverting));
-}
-
-#[tokio::test]
-async fn a_stale_failure_while_verifying_checks_the_rollout_again_without_a_revert() {
-    let case = merged_case();
-    case.cluster.put(&verified(&case, VerificationPhase::Failed, STALE));
-    let (status, _) = case.reconcile(&policy(false, |_| {})).await;
-    assert_eq!(status.phase, Some(Phase::Verifying));
-    assert_eq!(status.message.as_deref(), Some("Checking the rollout again: the earlier check only waited for a later commit"));
-    assert!(status.rejected.is_empty());
-    let again: Verification = case.cluster.get(&case.name);
-    assert!(again.status.is_none());
-    assert_eq!(again.spec.merged_sha, "0748786");
-    assert!(case.cluster.writes().iter().all(|write| !write.contains("-revert")), "{:?}", case.cluster.writes());
-}
-
 #[tokio::test]
 async fn a_closed_revert_keeps_the_change_and_forgets_its_rejection() {
     let case = merged_case();
-    case.settle(Phase::Reverting, "Revert PR #7 is ready for review");
+    case.settle(Reason::Reverting, "Revert PR #7 is ready for review");
     let mut remediation = case.remediation();
     remediation.status.get_or_insert_default().rejected = vec![HARDENING.into()];
     case.cluster.put(&remediation);
@@ -3138,7 +2857,7 @@ async fn a_closed_revert_keeps_the_change_and_forgets_its_rejection() {
     let closed = ProposalStatus { observed_generation: Some(1), phase: ProposalPhase::Closed, message: Some("PR #7 was closed without merging".into()), pull_request: Some(opened()), ..ProposalStatus::default() };
     case.cluster.put(&Proposal { metadata: meta(&format!("{}-revert", case.name), 1), spec: revert, status: Some(closed) });
     let (status, _) = case.reconcile(&policy(false, |_| {})).await;
-    assert_eq!(status.phase, Some(Phase::Unverified));
+    assert_eq!(status.reason, Some(Reason::Unverified));
     assert_eq!(status.message.as_deref(), Some("Revert PR #7 was closed, the change stays"));
     assert!(status.rejected.is_empty(), "{:?}", status.rejected);
 }
@@ -3155,4 +2874,121 @@ async fn open_reverts_are_followed_every_minute() {
     assert_eq!(proposal::step(&ctx, &revert).await.unwrap(), Action::requeue(Duration::from_secs(60)));
     let followed: Proposal = case.cluster.get(&format!("{}-revert", case.name));
     assert_eq!(followed.status.unwrap_or_default().phase, ProposalPhase::Open);
+}
+
+#[tokio::test]
+async fn a_research_waits_until_the_first_scan_has_stored_the_findings() {
+    for case in [Case::hardening(), Case::patched()] {
+        case.await_first_scan();
+        let (ctx, _root) = case.connect(&policy(false, |_| {}), Arc::new(Repository::default())).await;
+        let research: Research = case.cluster.get(&case.name);
+        let answer = investigate(&ctx, &research).await.map(|status| status.message);
+        let waiting = answer.as_ref().err().and_then(unavailable).map(ToString::to_string);
+        assert_eq!(waiting.as_deref(), Some("Waiting for the findings: no scan has stored them yet"), "{answer:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_open_pull_request_and_its_rollout_do_not_wait_for_the_first_scan() {
+    let allowed = policy(false, |_| {});
+    let opened = Case::hardening();
+    opened.open_pull(None);
+    opened.report(ProposalStatus { observed_generation: Some(1), ..followed(ProposalPhase::Merged, false) });
+    let broken = merged_case();
+    broken.cluster.put(&verified(&broken, VerificationPhase::Failed, "Deployment store/shop crashes"));
+    let settled = Case::hardening();
+    settled.settle(Reason::NoFix, "No remediation option is available yet");
+    for (case, reason) in [(opened, Reason::Verifying), (broken, Reason::Reverting), (settled, Reason::NoFix)] {
+        let counted = Serious { critical: 2, high: 3 };
+        case.change_status(|status| status.serious = Some(counted));
+        case.await_first_scan();
+        let (status, _) = case.reconcile(&allowed).await;
+        assert_eq!((status.reason, status.serious), (Some(reason), Some(counted)), "{:?}", status.message);
+    }
+}
+
+#[tokio::test]
+async fn a_result_an_older_version_stored_is_no_news() {
+    for reason in ["NoFix", ""] {
+        let case = Case::hardening();
+        let allowed = policy(false, |_| {});
+        case.fail("C-0016");
+        case.know_the_findings();
+        case.settle(Reason::NoFix, "No remediation option is available yet");
+        case.change_status(|status| {
+            status.history[0].reason = reason.into();
+            status.next_evaluation = Some("2026-12-12T10:00:00Z".into());
+        });
+        assert_eq!(case.reconcile(&allowed).await.0.reason, Some(Reason::Researching));
+        case.researched(completed(false, Vec::new(), EVIDENCE));
+        let ((settled, _), logs) = captured(case.reconcile(&allowed)).await;
+        assert_eq!((settled.reason, settled.history.len()), (Some(Reason::NoFix), 1), "{:?}", settled.history);
+        assert_eq!(named(&logs, "remediation.phase")[0]["fields"]["news"], json!(false));
+    }
+}
+
+#[tokio::test]
+async fn a_pull_request_counts_as_opened_once() {
+    let allowed = analysed();
+    let mut case = Case::hardening();
+    case.files = [(SHOP.to_string(), UNHARDENED.to_string())].into();
+    case.fail("C-0016");
+    case.know_the_findings();
+    case.open_pull(Some("b0"));
+    case.build = Some("b0".into());
+    let forge = Arc::new(Repository { files: case.files.clone(), own: Some(opened()), ..Repository::default() });
+    let ready = ProposalStatus { observed_generation: Some(1), phase: ProposalPhase::Open, message: Some("PR #7 is ready for review".into()), pull_request: Some(opened()), ..ProposalStatus::default() };
+    case.report(ready.clone());
+    let followed = case.reconcile_on(&allowed, forge.clone()).await;
+    assert_eq!((followed.message.as_deref(), followed.history.len()), (Some("PR #7 is ready for review"), 1));
+
+    case.build = Some("b1".into());
+    let testing = case.plan(&allowed, &forge, vec![case.option()], case.decision.clone()).await;
+    assert_eq!((testing.reason, testing.refreshing), (Some(Reason::Testing), true), "{:?}", testing.message);
+    case.report(ProposalStatus { observed_generation: case.proposal().metadata.generation, ..ready });
+    let (again, logs) = captured(case.reconcile_on(&allowed, forge.clone())).await;
+    assert_eq!((again.reason, again.pull_request, again.history.len()), (Some(Reason::Open), Some(7), 1), "{:?}", again.history);
+    assert_eq!(named(&logs, "remediation.phase")[0]["fields"]["news"], json!(false));
+}
+
+#[tokio::test]
+async fn a_renewed_exception_is_no_news() {
+    let case = Case::exception();
+    let mut allowed = analysed();
+    allowed.spec.actions.exception = Mode::Propose;
+    allowed.spec.actions.apply_exceptions = true;
+    case.know_the_findings();
+    let evidence = case.cluster.get::<Research>(&case.name).status.unwrap().evidence;
+    let option = case.option();
+    let yesterday = (Utc::now() + chrono::Duration::days(13)).format("%Y-%m-%d");
+    case.settle(Reason::Excepted, &format!("Exception until {yesterday} for catalog"));
+    case.change_status(|status| status.next_evaluation = Some("2026-12-12T10:00:00Z".into()));
+    assert_eq!(case.reconcile(&allowed).await.0.reason, Some(Reason::Researching));
+    case.researched(ResearchStatus { evidence, ..completed(false, vec![option], EVIDENCE) });
+    assert_eq!(case.reconcile(&allowed).await.0.reason, Some(Reason::Analyzing));
+    case.analysed(case.decision.clone());
+    let ((settled, _), logs) = captured(case.reconcile(&allowed)).await;
+    assert_eq!((settled.reason, settled.history.len()), (Some(Reason::Excepted), 1), "{:?}", settled.history);
+    assert_eq!(named(&logs, "remediation.phase")[0]["fields"]["news"], json!(false));
+}
+
+#[tokio::test]
+async fn a_target_nobody_reports_any_more_is_clean_and_is_checked_anew_when_it_returns() {
+    let allowed = policy(false, |_| {});
+    for known in [false, true] {
+        let case = Case::hardening();
+        case.know_the_findings();
+        case.change_status(|status| {
+            (status.phase, status.reason) = (Some(Phase::Deciding), Some(Reason::Researching));
+            status.unobserved_since = known.then(now);
+        });
+        let findings = case.findings();
+        case.observe(Vec::clear);
+        let (gone, _) = case.reconcile(&allowed).await;
+        assert_eq!((gone.phase, gone.reason, gone.unobserved_since.is_some()), (Some(Phase::Done), Some(Reason::Clean), true), "{:?}", gone.message);
+        assert_eq!(gone.message.as_deref(), Some("No finding names this target any more"));
+        case.observe(|observed| *observed = findings);
+        let (back, _) = case.reconcile(&allowed).await;
+        assert_eq!((back.reason, back.unobserved_since), (Some(Reason::Researching), None), "{:?}", back.message);
+    }
 }

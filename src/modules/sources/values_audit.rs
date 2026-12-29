@@ -6,7 +6,7 @@ use kube::api::Api;
 use tracing::warn;
 
 use super::{Observed, Source};
-use crate::api::{FailedControl, FindingSpec, FindingType, FixPath, ObjectRef, RemediationPolicy, Target, WorkloadRef};
+use crate::api::{FailedControl, Finding, FindingType, FixPath, ObjectRef, RemediationPolicy, Target, WorkloadRef};
 use crate::base::Cluster;
 use crate::modules::platforms;
 use crate::tools::posture::{self, Check, Gap, Workload};
@@ -86,11 +86,8 @@ pub fn finding(owner: &ObjectRef, reference: &WorkloadRef, workload: &Workload, 
         return None;
     }
     let name = format!("{SOURCE}-{}", Target::workload(reference.clone()).slug());
-    Some(Observed {
-        name,
-        target: Target::release(owner.clone()),
-        spec: FindingSpec { source: SOURCE.into(), kind: FindingType::Posture, workloads: vec![reference.clone()], controls, ..FindingSpec::default() },
-    })
+    let finding = Finding { name, source: SOURCE.into(), kind: FindingType::Posture, workloads: vec![reference.clone()], controls, ..Finding::default() };
+    Some(Observed { target: Target::release(owner.clone()), finding })
 }
 
 #[cfg(test)]
@@ -113,17 +110,17 @@ mod tests {
         let item = finding(&owner, &reference, &workload, &gaps).unwrap();
         assert_eq!(item.target.kind, TargetType::Release);
         assert_eq!(item.target.release.as_ref().map(|release| release.name.as_str()), Some("logstore"));
-        assert!(item.name.starts_with("values-audit-monitoring-logstore-gateway-"));
-        assert_eq!(item.spec.workloads[0].name, "logstore-gateway");
-        let ids: Vec<&str> = item.spec.controls.iter().map(|control| control.id.as_str()).collect();
+        assert!(item.finding.name.starts_with("values-audit-monitoring-logstore-gateway-"));
+        assert_eq!(item.finding.workloads[0].name, "logstore-gateway");
+        let ids: Vec<&str> = item.finding.controls.iter().map(|control| control.id.as_str()).collect();
         assert!(ids.contains(&"seccomp") && ids.contains(&"service-account-token") && ids.contains(&"read-only-root"), "{ids:?}");
         assert!(!ids.contains(&"resources"));
-        let seccomp = item.spec.controls.iter().find(|control| control.id == "seccomp").unwrap();
+        let seccomp = item.finding.controls.iter().find(|control| control.id == "seccomp").unwrap();
         assert_eq!(seccomp.severity, "Medium");
         assert_eq!(seccomp.container.as_deref(), Some("nginx"));
         assert_eq!(seccomp.fixes[0].path, "spec.template.spec.containers[0].securityContext.seccompProfile.type");
         assert_eq!(seccomp.fixes[0].value, "RuntimeDefault");
-        let root = item.spec.controls.iter().find(|control| control.id == "root-group").unwrap();
+        let root = item.finding.controls.iter().find(|control| control.id == "root-group").unwrap();
         assert_eq!(root.severity, "Low");
         let only_resources = vec![Gap { check: Check::Resources, container: Some("nginx".into()), detail: String::new() }];
         assert!(finding(&owner, &reference, &workload, &only_resources).is_none());

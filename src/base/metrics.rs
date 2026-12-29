@@ -13,8 +13,9 @@ use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::registry::{Metric, Registry, Unit};
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub struct PhaseLabel {
+pub struct StateLabels {
     pub phase: String,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -32,6 +33,13 @@ pub struct ReconcileLabels {
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct TransitionLabels {
+    pub phase: String,
+    pub reason: String,
+    pub action: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct ProposalLabels {
     pub phase: String,
     pub action: String,
 }
@@ -115,7 +123,7 @@ fn timed<M: Metric + Clone>(registry: &mut Registry, name: &str, help: &str, met
 
 pub struct Metrics {
     registry: Registry,
-    pub remediations: Family<PhaseLabel, Gauge>,
+    pub remediations: Family<StateLabels, Gauge>,
     pub findings: Family<FindingLabels, Gauge>,
     pub open_pull_requests: Gauge,
     pub reconciles: Family<ReconcileLabels, Counter>,
@@ -130,7 +138,7 @@ pub struct Metrics {
     pub analyst_requests: Family<AnalystLabels, Counter>,
     pub analyst_duration: Histograms<AnalystLabel>,
     pub decisions: Family<DecisionLabels, Counter>,
-    pub proposal_transitions: Family<TransitionLabels, Counter>,
+    pub proposal_transitions: Family<ProposalLabels, Counter>,
     pub gate_checks: Family<CheckLabels, Counter>,
     pub trials: Family<TrialLabels, Counter>,
     pub verifications: Family<ResultLabel, Counter>,
@@ -141,11 +149,11 @@ impl Metrics {
         let mut registry = Registry::with_prefix("remediator");
         let own = &mut registry;
         Metrics {
-            remediations: listed(own, "remediations", "Remediations by phase"),
+            remediations: listed(own, "remediations", "Remediations by phase and reason"),
             findings: listed(own, "findings", "Findings by source, type and severity"),
             open_pull_requests: listed(own, "open_pull_requests", "Pull requests opened by the operator and still open"),
             reconciles: listed(own, "reconciles", "Reconciliations by controller and result"),
-            transitions: listed(own, "transitions", "Remediation phase changes by phase and action"),
+            transitions: listed(own, "transitions", "Remediation state changes by phase, reason and action"),
             finding_changes: listed(own, "finding_changes", "Findings that appeared, changed or were resolved, by source, type and change"),
             research_requests: listed(own, "research_requests", "Research runs requested by the reason that triggered them"),
             research_duration: timed(own, "research_duration", "Duration of research runs by outcome", Family::new_with_constructor(research_histogram)),
@@ -257,7 +265,7 @@ mod tests {
         metrics.gate_checks.get_or_create(&CheckLabels { check: "yaml".into(), result: "passed".into() }).inc();
         metrics.trials.get_or_create(&TrialLabels { result: "Failed".into(), candidate: "strict".into() }).inc();
         metrics.verifications.get_or_create(&ResultLabel { result: "Inconclusive".into() }).inc();
-        metrics.proposal_transitions.get_or_create(&TransitionLabels { phase: "DryRun".into(), action: "Hardening".into() }).inc();
+        metrics.proposal_transitions.get_or_create(&ProposalLabels { phase: "DryRun".into(), action: "Hardening".into() }).inc();
         metrics.finding_changes.get_or_create(&ChangeLabels { source: "kubescape".into(), kind: "Posture".into(), change: "new".into() }).inc();
         metrics.research_active.inc();
         let text = metrics.render();

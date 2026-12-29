@@ -32,7 +32,7 @@ async fn audited(input: &Input<'_>, owner: &ObjectRef, workload: Option<&Workloa
     platforms::share(client, &input.policy.spec.repository, files, &mut deployed).await?;
     let workloads: BTreeSet<WorkloadRef> = match workload {
         Some(workload) => BTreeSet::from([workload.clone()]),
-        None => input.findings.iter().flat_map(|finding| finding.spec.workloads.iter().cloned()).collect(),
+        None => input.findings.iter().flat_map(|finding| finding.workloads.iter().cloned()).collect(),
     };
     let evidence = collect_evidence(client, workloads.iter()).await;
     let scope = workload.map(|workload| format!("{}/{}", workload.kind, workload.name));

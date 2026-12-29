@@ -1,14 +1,13 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use kube::api::ListParams;
 use tracing::warn;
 
-use crate::api::{Phase, Remediation, RemediationPolicy, RemediationPolicyStatus};
+use crate::api::{Phase, Reason, Remediation, RemediationPolicy, RemediationPolicyStatus, RemediationStatus};
 use crate::base::now;
+use crate::base::metrics::StateLabels;
 use crate::context::Context;
-use crate::base::metrics::PhaseLabel;
 
 pub async fn run(ctx: Arc<Context>) {
     let mut last: Option<RemediationPolicyStatus> = None;
@@ -21,21 +20,21 @@ pub async fn run(ctx: Arc<Context>) {
     }
 }
 
-pub fn summarize(phases: &[Phase]) -> RemediationPolicyStatus {
-    let mut counts: BTreeMap<String, u32> = BTreeMap::new();
-    for phase in phases {
-        *counts.entry(format!("{phase:?}")).or_default() += 1;
-    }
-    let count = |phase: Phase| counts.get(&format!("{phase:?}")).copied().unwrap_or(0);
-    RemediationPolicyStatus {
-        remediations: phases.len() as u32,
-        open_pull_requests: count(Phase::Proposed),
-        waiting: count(Phase::Waiting),
-        verified: count(Phase::Verified) + count(Phase::Excepted),
-        failed: count(Phase::Failed) + count(Phase::Reverting) + count(Phase::Reverted),
-        phases: counts,
+pub fn summarize(reasons: &[Reason]) -> RemediationPolicyStatus {
+    let count = |wanted: fn(Reason) -> bool| reasons.iter().filter(|reason| wanted(**reason)).count() as u32;
+    let mut status = RemediationPolicyStatus {
+        remediations: reasons.len() as u32,
+        open_pull_requests: count(|reason| reason == Reason::Open),
+        waiting: count(|reason| reason.phase() == Phase::Waiting),
+        verified: count(|reason| matches!(reason, Reason::Verified | Reason::Excepted)),
+        failed: count(|reason| reason == Reason::Reverting || reason.phase() == Phase::Failed),
         ..RemediationPolicyStatus::default()
+    };
+    for reason in reasons {
+        *status.phases.entry(format!("{:?}", reason.phase())).or_default() += 1;
+        *status.reasons.entry(format!("{reason:?}")).or_default() += 1;
     }
+    status
 }
 
 async fn problems(ctx: &Context, policy: &RemediationPolicy) -> Vec<String> {
@@ -71,11 +70,11 @@ fn secret_problem(name: &str, found: anyhow::Result<bool>) -> Option<String> {
 async fn refresh(ctx: &Context, last: Option<&RemediationPolicyStatus>) -> anyhow::Result<RemediationPolicyStatus> {
     let policy = ctx.policy().await?;
     let remediations = ctx.api::<Remediation>().list(&ListParams::default()).await?;
-    let phases: Vec<Phase> = remediations.iter().map(|item| item.status.as_ref().and_then(|status| status.phase).unwrap_or_default()).collect();
-    let mut status = summarize(&phases);
+    let reasons: Vec<Reason> = remediations.iter().map(|item| item.status.as_ref().map(RemediationStatus::state).unwrap_or_default()).collect();
+    let mut status = summarize(&reasons);
     ctx.metrics.remediations.clear();
-    for (phase, count) in &status.phases {
-        ctx.metrics.remediations.get_or_create(&PhaseLabel { phase: phase.clone() }).set(i64::from(*count));
+    for reason in reasons {
+        ctx.metrics.remediations.get_or_create(&StateLabels { phase: format!("{:?}", reason.phase()), reason: format!("{reason:?}") }).inc();
     }
     ctx.metrics.open_pull_requests.set(i64::from(status.open_pull_requests));
     let problems = problems(ctx, &policy).await;
@@ -98,14 +97,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn summary_counts_each_phase() {
-        let status = summarize(&[Phase::Proposed, Phase::Waiting, Phase::Waiting, Phase::Verified, Phase::Reverted, Phase::Failed]);
-        assert_eq!(status.remediations, 6);
+    fn summary_counts_each_phase_and_reason() {
+        let status = summarize(&[Reason::Open, Reason::NoFix, Reason::NoFix, Reason::DryRun, Reason::Verified, Reason::Clean, Reason::Reverting, Reason::ResearchFailed]);
+        assert_eq!(status.remediations, 8);
         assert_eq!(status.open_pull_requests, 1);
-        assert_eq!(status.waiting, 2);
+        assert_eq!(status.waiting, 3);
         assert_eq!(status.verified, 1);
         assert_eq!(status.failed, 2);
-        assert_eq!(status.phases.get("Waiting"), Some(&2));
+        assert_eq!((status.phases.get("Waiting"), status.phases.get("Done"), status.phases.get("Checking")), (Some(&3), Some(&2), Some(&1)));
+        assert_eq!((status.reasons.get("NoFix"), status.reasons.get("DryRun"), status.reasons.get("Blocked")), (Some(&2), Some(&1), None));
     }
 
     #[test]

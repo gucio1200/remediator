@@ -1,6 +1,6 @@
 use tracing::info;
 
-use crate::api::{FailedControl, FindingSpec, Severities, Target};
+use crate::api::{FailedControl, Finding, Severities, Target};
 use crate::tools::text::list;
 
 fn severities(severities: &Severities) -> String {
@@ -21,58 +21,51 @@ fn control(control: &FailedControl) -> String {
     }
 }
 
-fn describe(spec: &FindingSpec) -> String {
-    if spec.controls.is_empty() {
-        return severities(&spec.severities);
+fn describe(finding: &Finding) -> String {
+    if finding.controls.is_empty() {
+        return severities(&finding.severities);
     }
-    format!("{} failed controls: {}", spec.controls.len(), spec.controls.iter().map(|item| item.id.as_str()).collect::<Vec<_>>().join(", "))
+    format!("{} failed controls: {}", finding.controls.len(), finding.controls.iter().map(|item| item.id.as_str()).collect::<Vec<_>>().join(", "))
 }
 
-fn subject(spec: &FindingSpec) -> String {
-    match (&spec.image, spec.workloads.first()) {
-        (Some(image), _) => image.name.clone(),
-        (None, Some(workload)) => workload.to_string(),
-        (None, None) => "unknown target".into(),
-    }
-}
-
-pub fn finding_observed(remediation: &str, target: &Target, finding: &str, spec: &FindingSpec, previous: Option<&FindingSpec>) {
+pub fn finding_observed(remediation: &str, target: &Target, finding: &Finding, previous: Option<&Finding>) {
     let change = if previous.is_some() { "changed" } else { "new" };
-    let found = &spec.severities;
+    let found = &finding.severities;
     info!(
         event = "finding.observed",
         remediation,
         target = %target,
-        finding,
-        source = %spec.source,
-        kind = ?spec.kind,
+        finding = %finding.name,
+        source = %finding.source,
+        kind = ?finding.kind,
         change,
-        image = spec.image.as_ref().map(ToString::to_string),
-        workloads = %list(spec.workloads.iter().map(ToString::to_string)),
+        image = finding.image.as_ref().map(ToString::to_string),
+        workloads = %list(finding.workloads.iter().map(ToString::to_string)),
         critical = found.critical,
         high = found.high,
         medium = found.medium,
         low = found.low,
         relevant_critical = found.relevant_critical,
         relevant_high = found.relevant_high,
-        failed_controls = spec.controls.len(),
-        controls = %list(spec.controls.iter().map(control)),
+        failed_controls = finding.controls.len(),
+        controls = %list(finding.controls.iter().map(control)),
         before = previous.map(describe),
-        "{change} finding {finding} for {target}: {}",
-        describe(spec)
+        "{change} finding {} for {target}: {}",
+        finding.name,
+        describe(finding)
     );
 }
 
-pub fn finding_resolved(remediation: &str, finding: &str, spec: &FindingSpec) {
-    let target = subject(spec);
+pub fn finding_resolved(remediation: &str, target: &Target, finding: &Finding) {
     info!(
         event = "finding.resolved",
         remediation,
         target = %target,
-        finding,
-        source = %spec.source,
-        kind = ?spec.kind,
-        before = %describe(spec),
-        "finding {finding} for {target} is no longer observed"
+        finding = %finding.name,
+        source = %finding.source,
+        kind = ?finding.kind,
+        before = %describe(finding),
+        "finding {} for {target} is no longer observed",
+        finding.name
     );
 }

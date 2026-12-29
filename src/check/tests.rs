@@ -23,7 +23,7 @@ use super::baseline::{SHAPES, record, unproven};
 use super::expected::{Expected, NOT_RENDERED, checked_workloads, matching};
 use super::facts::{Facts, JobFacts, Logs, PodFacts, WorkloadFacts};
 use super::inspect::{UNFIXABLE, inspect, others, own_images, pod_facts};
-use super::live::{Events, Workload, crashed_again, deployed_as, examine, healthy, missing_images, pod_selector, restarted, restarts};
+use super::live::{Events, Workload, crashed_again, deployed_as, examine, missing_images, pod_selector, restarted, restarts};
 use super::observe::{UNSURVEYED, compare, involves, markers, observe};
 use super::pull_request::{Fate, Step, fate, resume, step_for};
 use super::signals::events::{FailedCalls, Seen, failures};
