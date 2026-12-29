@@ -11,6 +11,5 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 data:
-  remediator.json: |-
-    {{- .Files.Get "dashboards/remediator.json" | nindent 4 }}
+  {{- (.Files.Glob "dashboards/*.json").AsConfig | nindent 2 }}
 {{- end }}
