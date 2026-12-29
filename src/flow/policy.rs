@@ -20,17 +20,17 @@ pub async fn run(ctx: Arc<Context>) {
     }
 }
 
-pub fn summarize(reasons: &[Reason]) -> RemediationPolicyStatus {
-    let count = |wanted: fn(Reason) -> bool| reasons.iter().filter(|reason| wanted(**reason)).count() as u32;
+pub fn summarize(statuses: &[RemediationStatus]) -> RemediationPolicyStatus {
+    let count = |wanted: fn(Reason) -> bool| statuses.iter().filter(|status| wanted(status.state())).count() as u32;
     let mut status = RemediationPolicyStatus {
-        remediations: reasons.len() as u32,
-        open_pull_requests: count(|reason| reason == Reason::Open),
+        remediations: statuses.len() as u32,
+        open_pull_requests: statuses.iter().filter(|status| status.has_open_pull_request()).count() as u32,
         waiting: count(|reason| reason.phase() == Phase::Waiting),
         verified: count(|reason| matches!(reason, Reason::Verified | Reason::Excepted)),
         failed: count(|reason| reason == Reason::Reverting || reason.phase() == Phase::Failed),
         ..RemediationPolicyStatus::default()
     };
-    for reason in reasons {
+    for reason in statuses.iter().map(RemediationStatus::state) {
         *status.phases.entry(format!("{:?}", reason.phase())).or_default() += 1;
         *status.reasons.entry(format!("{reason:?}")).or_default() += 1;
     }
@@ -70,10 +70,10 @@ fn secret_problem(name: &str, found: anyhow::Result<bool>) -> Option<String> {
 async fn refresh(ctx: &Context, last: Option<&RemediationPolicyStatus>) -> anyhow::Result<RemediationPolicyStatus> {
     let policy = ctx.policy().await?;
     let remediations = ctx.api::<Remediation>().list(&ListParams::default()).await?;
-    let reasons: Vec<Reason> = remediations.iter().map(|item| item.status.as_ref().map(RemediationStatus::state).unwrap_or_default()).collect();
-    let mut status = summarize(&reasons);
+    let statuses: Vec<RemediationStatus> = remediations.into_iter().map(|item| item.status.unwrap_or_default()).collect();
+    let mut status = summarize(&statuses);
     ctx.metrics.remediations.clear();
-    for reason in reasons {
+    for reason in statuses.iter().map(RemediationStatus::state) {
         ctx.metrics.remediations.get_or_create(&StateLabels { phase: format!("{:?}", reason.phase()), reason: format!("{reason:?}") }).inc();
     }
     ctx.metrics.open_pull_requests.set(i64::from(status.open_pull_requests));
@@ -98,7 +98,8 @@ mod tests {
 
     #[test]
     fn summary_counts_each_phase_and_reason() {
-        let status = summarize(&[Reason::Open, Reason::NoFix, Reason::NoFix, Reason::DryRun, Reason::Verified, Reason::Clean, Reason::Reverting, Reason::ResearchFailed]);
+        let reasons = [Reason::Open, Reason::NoFix, Reason::NoFix, Reason::DryRun, Reason::Verified, Reason::Clean, Reason::Reverting, Reason::ResearchFailed];
+        let status = summarize(&reasons.map(|reason| RemediationStatus { reason: Some(reason), ..RemediationStatus::default() }));
         assert_eq!(status.remediations, 8);
         assert_eq!(status.open_pull_requests, 1);
         assert_eq!(status.waiting, 3);
@@ -106,6 +107,19 @@ mod tests {
         assert_eq!(status.failed, 2);
         assert_eq!((status.phases.get("Waiting"), status.phases.get("Done"), status.phases.get("Checking")), (Some(&3), Some(&2), Some(&1)));
         assert_eq!((status.reasons.get("NoFix"), status.reasons.get("DryRun"), status.reasons.get("Blocked")), (Some(&2), Some(&1), None));
+    }
+
+    #[test]
+    fn a_pull_request_that_is_checked_again_or_takes_a_change_back_counts_as_open() {
+        let with = |reason: Reason, change: fn(&mut RemediationStatus)| {
+            let mut status = RemediationStatus { reason: Some(reason), pull_request: Some(7), ..RemediationStatus::default() };
+            change(&mut status);
+            summarize(&[status]).open_pull_requests
+        };
+        let again = [Reason::Researching, Reason::Analyzing, Reason::Testing].map(|reason| with(reason, |status| status.refreshing = true));
+        assert_eq!(again, [1, 1, 1]);
+        assert_eq!((with(Reason::Reverting, |status| status.revert_pull_request = Some(8)), with(Reason::Reverting, |_| {})), (1, 0));
+        assert_eq!([Reason::Verifying, Reason::Verified, Reason::Rejected].map(|reason| with(reason, |_| {})), [0, 0, 0]);
     }
 
     #[test]

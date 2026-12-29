@@ -31,6 +31,7 @@ use crate::modules::notifiers::{self, Message};
 const SOON: Duration = Duration::from_secs(5);
 const UNREADY: Duration = Duration::from_secs(60);
 const UNRULED: Duration = Duration::from_secs(600);
+const CLEAN_HOURS: i64 = 24;
 const FORGET_DAYS: i64 = 7;
 const GONE: &str = "No finding names this target any more";
 
@@ -166,18 +167,19 @@ impl<'a> Orchestrator<'a> {
     }
 
     async fn unobserved(mut self) -> Result<Action> {
-        if !self.phase().settled() {
+        let since = self.status.unobserved_since.as_deref().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.with_timezone(&Utc));
+        let for_good = since.is_some_and(|since| Utc::now() - since >= chrono::Duration::hours(CLEAN_HOURS));
+        if !self.phase().settled() || for_good && !self.status.state().outlasts_the_target() {
             self.settle(Reason::Clean, GONE);
             self.status.seed = None;
         }
-        let since = self.status.unobserved_since.as_deref().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
         let Some(since) = since else {
             self.status.unobserved_since = Some(now());
             let note = format!("The target is no longer observed, the remediation is removed after {FORGET_DAYS} days unless it returns");
             self.ctx.event(self.remediation, false, "Unobserved", &note).await;
             return self.save(Some(Duration::from_secs(6 * 3600))).await;
         };
-        let left = since.with_timezone(&Utc) + chrono::Duration::days(FORGET_DAYS) - Utc::now();
+        let left = since + chrono::Duration::days(FORGET_DAYS) - Utc::now();
         if let Ok(left) = left.to_std()
             && !left.is_zero()
         {

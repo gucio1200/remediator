@@ -24,7 +24,7 @@ use super::finding::Finding;
     printcolumn = r#"{"name":"Critical","type":"integer","priority":1,"jsonPath":".status.serious.critical"}"#,
     printcolumn = r#"{"name":"High","type":"integer","priority":1,"jsonPath":".status.serious.high"}"#,
     printcolumn = r#"{"name":"Risk","type":"string","priority":1,"jsonPath":".status.decision.risk"}"#,
-    printcolumn = r#"{"name":"Next","type":"date","priority":1,"jsonPath":".status.nextEvaluation"}"#,
+    printcolumn = r#"{"name":"Next","type":"string","priority":1,"jsonPath":".status.nextEvaluation"}"#,
     printcolumn = r#"{"name":"Problem","type":"string","priority":1,"jsonPath":".status.problem"}"#,
     printcolumn = r#"{"name":"Message","type":"string","priority":1,"jsonPath":".status.message"}"#,
     printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#
@@ -125,6 +125,10 @@ impl Reason {
 
     pub fn retried(self) -> bool {
         matches!(self, Reason::ResearchFailed | Reason::AnalysisFailed | Reason::ProposalFailed | Reason::RevertFailed)
+    }
+
+    pub fn outlasts_the_target(self) -> bool {
+        self.phase() == Phase::Done || self == Reason::RevertFailed
     }
 
     pub fn warns(self) -> bool {
@@ -247,5 +251,13 @@ pub struct RemediationStatus {
 impl RemediationStatus {
     pub fn state(&self) -> Reason {
         self.reason.unwrap_or_default()
+    }
+
+    pub fn has_open_pull_request(&self) -> bool {
+        match self.state() {
+            Reason::Open => true,
+            Reason::Reverting => self.revert_pull_request.is_some(),
+            _ => self.refreshing,
+        }
     }
 }

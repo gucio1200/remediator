@@ -14,6 +14,8 @@ A target is one of three things:
 
 `sources.excludeNamespaces` of the policy leaves workloads out. The pods the operator starts for its own trials never count, although a scanner reports them like any other pod.
 
+A target without findings keeps its state for a day, in case it comes back. Then it is `Done`, `Clean`, and after seven days its Remediation is removed.
+
 ## Sources
 
 ### Kubescape
