@@ -4,7 +4,8 @@ use std::time::Duration;
 use anyhow::Result;
 use kube::api::DeleteParams;
 
-use super::deciding::{Choice, DISABLED};
+use super::deciding::{Choice, disabled};
+use super::pull_request::{NO_PULL, kept};
 use super::{Orchestrator, SOON};
 use crate::api::*;
 use crate::base::{child_meta, current};
@@ -16,7 +17,6 @@ use crate::r#try::proposal::trials::{self, Outcome};
 use crate::tools::repo::Snapshot;
 
 pub const UNOBSERVED: &str = "No finding names this target any more, so no pull request opens";
-pub const NO_PULL: &str = "No pull request: ";
 
 fn ended_without_pull(phase: ProposalPhase) -> bool {
     matches!(
@@ -26,26 +26,25 @@ fn ended_without_pull(phase: ProposalPhase) -> bool {
 }
 
 impl Orchestrator<'_> {
-    pub async fn propose(
-        &mut self,
-        policy: &RemediationPolicy,
-        research: &Research,
-        findings: &[Finding],
-        option: RemediationOption,
-        decision: Option<Decision>,
-        dry_run: bool,
-    ) -> Result<()> {
+    pub async fn trying(&mut self, round: &Round) -> Result<Option<Duration>> {
+        match self.status.state() {
+            Reason::Patching => self.patching().await,
+            _ => self.following(round).await,
+        }
+    }
+
+    pub async fn propose(&mut self, research: &Research, option: RemediationOption, decision: Option<Decision>, dry_run: bool) -> Result<()> {
         let Some(module) = actions::find(option.action) else {
-            self.settle(policy, Phase::Failed, format!("No module handles {:?}", option.action));
+            self.settle(Reason::ProposalFailed, format!("No module handles {:?}", option.action));
             return Ok(());
         };
         self.ctx.ready_to_publish().await?;
-        let ControlFlow::Continue(withdrawn) = self.make_way(policy, research, &option, dry_run).await? else {
+        let ControlFlow::Continue(withdrawn) = self.make_way(research, &option, dry_run).await? else {
             return Ok(());
         };
-        let snapshot = self.ctx.snapshot(policy).await?;
+        let snapshot = self.ctx.snapshot(self.policy).await?;
         let status = research.status.clone().unwrap_or_default();
-        let rendered = module.render(&self.input(policy, findings, &snapshot, &status), &option, decision.as_ref()).await;
+        let rendered = module.render(&self.input(&snapshot, &status), &option, decision.as_ref()).await;
         let rendered = match rendered {
             Ok(rendered) => rendered,
             Err(error) => {
@@ -60,25 +59,25 @@ impl Orchestrator<'_> {
             return Ok(());
         }
         self.clear_stale_proposal(&self.name).await?;
-        self.ctx.apply(&self.proposal(policy, &option, rendered, dry_run)).await?;
+        self.ctx.apply(&self.proposal(&option, rendered, dry_run)).await?;
         self.status.proposal = Some(self.name.clone());
         self.status.proposed_decision = None;
         self.status.build = self.ctx.settings.build.clone();
-        self.status.sources = Some(policy.spec.fingerprint());
-        self.transition(Phase::Proposing, if dry_run { "Checking the change (dry run)" } else { "Checking the change before opening a pull request" });
+        self.status.sources = Some(self.policy.spec.fingerprint());
+        self.transition(Reason::Testing, if dry_run { "Checking the change (dry run)" } else { "Checking the change before opening a pull request" });
         if let Some(note) = withdrawn {
             self.explain(&note);
         }
         Ok(())
     }
 
-    pub fn input<'b>(&'b self, policy: &'b RemediationPolicy, findings: &'b [Finding], snapshot: &'b Snapshot, research: &'b ResearchStatus) -> Input<'b> {
+    pub fn input<'b>(&'b self, snapshot: &'b Snapshot, research: &'b ResearchStatus) -> Input<'b> {
         Input {
             ctx: self.ctx,
-            policy,
+            policy: self.policy,
             name: &self.name,
             target: &self.remediation.spec.target,
-            findings,
+            findings: self.findings,
             snapshot,
             locations: &research.locations,
             evidence: &research.evidence,
@@ -86,7 +85,7 @@ impl Orchestrator<'_> {
         }
     }
 
-    fn proposal(&self, policy: &RemediationPolicy, option: &RemediationOption, rendered: Rendered, dry_run: bool) -> Proposal {
+    fn proposal(&self, option: &RemediationOption, rendered: Rendered, dry_run: bool) -> Proposal {
         Proposal {
             metadata: child_meta(self.remediation, &self.name),
             spec: ProposalSpec {
@@ -94,10 +93,9 @@ impl Orchestrator<'_> {
                 action: option.action,
                 title: rendered.title,
                 body: rendered.body,
-                branch: self.branch(policy),
+                branch: self.branch(),
                 replacements: rendered.replacements,
                 changes: rendered.changes,
-                files: rendered.files,
                 names: actions::names(option),
                 dry_run,
                 candidate: rendered.candidate,
@@ -108,7 +106,7 @@ impl Orchestrator<'_> {
         }
     }
 
-    pub async fn patching(&mut self, policy: &RemediationPolicy, findings: &[Finding]) -> Result<Option<Duration>> {
+    async fn patching(&mut self) -> Result<Option<Duration>> {
         let patch = self.ctx.api::<Patch>().get_opt(&self.name).await?;
         let research = self.ctx.api::<Research>().get_opt(&self.name).await?;
         let (Some(patch), Some(research)) = (patch, research) else {
@@ -118,7 +116,7 @@ impl Orchestrator<'_> {
             return Ok(None);
         };
         match status.phase {
-            PatchPhase::Succeeded => self.patched(policy, findings, &research, status.patched).await,
+            PatchPhase::Succeeded => self.patched(&research, status.patched).await,
             PatchPhase::NothingToPatch | PatchPhase::Failed => {
                 let reason = status.message.unwrap_or_else(|| format!("{:?}", status.phase));
                 self.setback(&self.chosen(), format!("Patching did not help: {reason}"));
@@ -128,7 +126,7 @@ impl Orchestrator<'_> {
         }
     }
 
-    async fn patched(&mut self, policy: &RemediationPolicy, findings: &[Finding], research: &Research, image: Option<ImageTarget>) -> Result<Option<Duration>> {
+    async fn patched(&mut self, research: &Research, image: Option<ImageTarget>) -> Result<Option<Duration>> {
         let chosen = self.chosen();
         let option = research.status.clone().and_then(|status| status.options.into_iter().find(|option| option.id == chosen));
         let decision = self.ctx.api::<Analysis>().get_opt(&self.name).await?.and_then(|analysis| analysis.status).and_then(|status| status.decision);
@@ -137,18 +135,18 @@ impl Orchestrator<'_> {
             return Ok(Some(SOON));
         };
         let option = RemediationOption { target: Some(image), ..option };
-        match policy.spec.mode(ActionKind::ImagePatch) {
-            Mode::Disabled => self.held(policy, Phase::Waiting, format!("{:?}{DISABLED}", ActionKind::ImagePatch)),
-            mode => self.propose(policy, research, findings, option, decision, mode == Mode::DryRun).await?,
+        match self.policy.spec.mode(ActionKind::ImagePatch) {
+            Mode::Disabled => self.held(Reason::Disabled, disabled(ActionKind::ImagePatch)),
+            mode => self.propose(research, option, decision, mode == Mode::DryRun).await?,
         }
         Ok(None)
     }
 
-    pub async fn proposing(&mut self, policy: &RemediationPolicy, findings: &[Finding], round: &Round) -> Result<Option<Duration>> {
+    pub async fn following(&mut self, round: &Round) -> Result<Option<Duration>> {
         let Some(proposal) = self.ctx.api::<Proposal>().get_opt(&self.name).await? else {
             return self.restart("The proposal disappeared, starting again".into()).await;
         };
-        if self.withheld(policy, &proposal).await? {
+        if self.withheld(&proposal).await? {
             return Ok(None);
         }
         let Some(status) = proposal.status.clone().filter(|status| current(&proposal, status.observed_generation)) else {
@@ -159,12 +157,12 @@ impl Orchestrator<'_> {
             self.status.pull_request_url = Some(pull.url.clone());
         }
         let opened = status.pull_request.is_some();
-        if status.phase == ProposalPhase::Outdated && findings.is_empty() && !opened {
-            self.settle(policy, Phase::Clean, UNOBSERVED);
+        if status.phase == ProposalPhase::Outdated && self.findings.is_empty() && !opened {
+            self.settle(Reason::Clean, UNOBSERVED);
             return Ok(None);
         }
-        if let Some(cause) = self.news(policy, &status, findings, round).await? {
-            return self.refresh(policy, findings, round, cause).await;
+        if let Some(cause) = self.news(&status, round).await? {
+            return self.refresh(round, cause).await;
         }
         if matches!(status.phase, ProposalPhase::Merged | ProposalPhase::Closed) {
             self.status.refreshing = false;
@@ -173,56 +171,55 @@ impl Orchestrator<'_> {
             self.drop_pending_verification().await?;
         }
         match status.phase {
-            ProposalPhase::Draft | ProposalPhase::Open => self.opened(policy, findings, &proposal, &status).await?,
-            ProposalPhase::Merged => self.merged(policy, findings, &proposal, &status).await?,
-            ProposalPhase::Closed => return self.closed(policy, &status).await,
-            phase if opened && ended_without_pull(phase) => self.transition(Phase::Proposed, status.message.unwrap_or_default()),
-            _ => return self.unopened(policy, &proposal.spec, &status).await,
+            ProposalPhase::Draft | ProposalPhase::Open => self.opened(&proposal, &status).await?,
+            ProposalPhase::Merged => self.merged(&proposal, &status).await?,
+            ProposalPhase::Closed => return self.closed(&status).await,
+            phase if opened && ended_without_pull(phase) => self.transition(Reason::Open, kept(&status)),
+            _ => return self.unopened(&proposal.spec, &status).await,
         }
         Ok(None)
     }
 
-    async fn news(&self, policy: &RemediationPolicy, status: &ProposalStatus, findings: &[Finding], round: &Round) -> Result<Option<Cause>> {
+    async fn news(&self, status: &ProposalStatus, round: &Round) -> Result<Option<Cause>> {
         match status.phase {
-            ProposalPhase::Outdated => plan::outdated(self.ctx, policy, &self.name, &self.status, findings, round).await,
+            ProposalPhase::Outdated => plan::outdated(self.ctx, self.policy, &self.name, &self.status, self.findings, round).await,
             ProposalPhase::Pending | ProposalPhase::Gated | ProposalPhase::Trialing | ProposalPhase::Merged | ProposalPhase::Closed => Ok(None),
-            _ if self.phase() == Phase::Proposed && status.pull_request.is_some() => Ok(plan::stale(self.ctx, policy, &self.status, findings, round)),
+            _ if self.status.state() == Reason::Open && status.pull_request.is_some() => Ok(plan::stale(self.ctx, self.policy, &self.status, self.findings, round)),
             _ => Ok(None),
         }
     }
 
-    async fn unopened(&mut self, policy: &RemediationPolicy, spec: &ProposalSpec, status: &ProposalStatus) -> Result<Option<Duration>> {
+    async fn unopened(&mut self, spec: &ProposalSpec, status: &ProposalStatus) -> Result<Option<Duration>> {
         let reason = status.message.clone().unwrap_or_default();
         match status.phase {
-            ProposalPhase::Blocked if status.blocked_by_hostnames => self.held(policy, Phase::Waiting, format!("{NO_PULL}{reason}")),
+            ProposalPhase::Blocked if status.blocked_by_hostnames => self.held(Reason::Blocked, format!("{NO_PULL}{reason}")),
             ProposalPhase::Blocked => {
                 self.reject(&self.chosen());
                 return self.restart(format!("The change did not pass the checks: {reason}")).await;
             }
-            ProposalPhase::DryRun if policy.spec.mode(spec.action) == Mode::Disabled => {
-                self.settle(policy, Phase::Waiting, format!("{:?}{DISABLED}", spec.action))
-            }
-            ProposalPhase::DryRun => self.settle(policy, Phase::DryRun, format!("Would open: {}", spec.title)),
+            ProposalPhase::DryRun if self.policy.spec.mode(spec.action) == Mode::Disabled => self.settle(Reason::Disabled, disabled(spec.action)),
+            ProposalPhase::DryRun => self.settle(Reason::DryRun, format!("Would open: {}", spec.title)),
             ProposalPhase::TrialFailed => {
                 self.reject(&self.chosen());
-                self.settle(policy, Phase::Waiting, format!("{NO_PULL}{reason}"));
+                self.settle(Reason::TrialFailed, format!("{NO_PULL}{reason}"));
             }
-            ProposalPhase::Inconclusive | ProposalPhase::Repeated => self.settle(policy, Phase::Waiting, format!("{NO_PULL}{reason}")),
+            ProposalPhase::Inconclusive => self.settle(Reason::Inconclusive, format!("{NO_PULL}{reason}")),
+            ProposalPhase::Repeated => self.settle(Reason::Repeated, format!("{NO_PULL}{reason}")),
             ProposalPhase::Unneeded => {
                 self.status.refreshing = false;
-                self.settle(policy, Phase::Clean, reason);
+                self.settle(Reason::Clean, reason);
             }
-            ProposalPhase::Failed if reason.is_empty() => self.settle(policy, Phase::Failed, "The pull request failed"),
-            ProposalPhase::Failed => self.settle(policy, Phase::Failed, reason),
-            _ if !reason.is_empty() => self.transition(self.phase(), reason),
+            ProposalPhase::Failed if reason.is_empty() => self.settle(Reason::ProposalFailed, "The pull request failed"),
+            ProposalPhase::Failed => self.settle(Reason::ProposalFailed, reason),
+            _ if !reason.is_empty() => self.transition(self.status.state(), reason),
             _ => {}
         }
         Ok(None)
     }
 
-    pub async fn switch(&mut self, policy: &RemediationPolicy, findings: &[Finding], proposal: &Proposal, status: &ProposalStatus) -> Result<Option<String>> {
+    pub async fn switch(&mut self, proposal: &Proposal, status: &ProposalStatus) -> Result<Option<String>> {
         let spec = &proposal.spec;
-        if !policy.spec.trial.enabled || spec.dry_run || spec.revert_of.is_some() {
+        if !self.policy.spec.trial.enabled || spec.dry_run || spec.revert_of.is_some() {
             return Ok(None);
         }
         let current = status.candidate.clone().unwrap_or_else(|| spec.candidate_name().to_string());
@@ -235,7 +232,7 @@ impl Orchestrator<'_> {
         let next = spec.candidates().into_iter().skip_while(|candidate| candidate.name != current).nth(1);
         let switched = match next {
             Some(next) => spec.promoted(&next.name),
-            None if spec.candidate.is_empty() && spec.fallbacks.is_empty() => self.laddered(policy, findings, spec).await?,
+            None if spec.candidate.is_empty() && spec.fallbacks.is_empty() => self.laddered(spec).await?,
             None => None,
         };
         let Some(mut switched) = switched else {
@@ -249,7 +246,7 @@ impl Orchestrator<'_> {
         Ok(Some(note))
     }
 
-    async fn laddered(&self, policy: &RemediationPolicy, findings: &[Finding], spec: &ProposalSpec) -> Result<Option<ProposalSpec>> {
+    async fn laddered(&self, spec: &ProposalSpec) -> Result<Option<ProposalSpec>> {
         let Some(decided) = self.status.decision.clone() else {
             return Ok(None);
         };
@@ -264,9 +261,9 @@ impl Orchestrator<'_> {
             Choice::Fallback(_) => None,
         };
         self.ctx.ready_to_publish().await?;
-        let snapshot = self.ctx.snapshot(policy).await?;
+        let snapshot = self.ctx.snapshot(self.policy).await?;
         let status = research.status.clone().unwrap_or_default();
-        let Ok(rendered) = module.render(&self.input(policy, findings, &snapshot, &status), &option, decision.as_ref()).await else {
+        let Ok(rendered) = module.render(&self.input(&snapshot, &status), &option, decision.as_ref()).await else {
             return Ok(None);
         };
         if rendered.fallbacks.is_empty() {
@@ -277,7 +274,6 @@ impl Orchestrator<'_> {
             body: rendered.body,
             replacements: rendered.replacements,
             changes: rendered.changes,
-            files: rendered.files,
             names: actions::names(&option),
             candidate: rendered.candidate,
             fallbacks: rendered.fallbacks,
@@ -314,15 +310,15 @@ impl Orchestrator<'_> {
         Ok(())
     }
 
-    async fn withheld(&mut self, policy: &RemediationPolicy, proposal: &Proposal) -> Result<bool> {
+    async fn withheld(&mut self, proposal: &Proposal) -> Result<bool> {
         let action = proposal.spec.action;
-        let mode = policy.spec.mode(action);
+        let mode = self.policy.spec.mode(action);
         let waiting = match &proposal.status {
             Some(status) if current(proposal, status.observed_generation) => matches!(status.phase, ProposalPhase::Pending | ProposalPhase::Outdated | ProposalPhase::Gated),
             Some(status) => !matches!(status.phase, ProposalPhase::Draft | ProposalPhase::Open),
             None => true,
         };
-        if self.phase() != Phase::Proposing || proposal.spec.dry_run || mode == Mode::Propose || !waiting {
+        if self.status.state() != Reason::Testing || proposal.spec.dry_run || mode == Mode::Propose || !waiting {
             return Ok(false);
         }
         let dry_run = Proposal {
@@ -332,10 +328,10 @@ impl Orchestrator<'_> {
         };
         self.ctx.apply(&dry_run).await?;
         let message = match mode {
-            Mode::Disabled => format!("{action:?}{DISABLED}, withdrawing the change"),
+            Mode::Disabled => format!("{}, withdrawing the change", disabled(action)),
             _ => format!("Policy no longer allows {action:?} pull requests, checking the change as a dry run"),
         };
-        self.transition(Phase::Proposing, message);
+        self.transition(Reason::Testing, message);
         Ok(true)
     }
 }

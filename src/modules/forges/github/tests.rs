@@ -535,17 +535,3 @@ async fn only_a_person_declines_a_pull_request() {
         assert_eq!(read, Some(Closed { declined, files: Vec::new() }), "{items:?}");
     }
 }
-
-#[tokio::test]
-async fn closed_pull_requests_of_the_branch_are_listed_without_the_merged_ones() {
-    use crate::tools::endpoint::tests::reply;
-    let pulls = json!([
-        closed(9, "o:remediation/app", None),
-        closed(8, "o:remediation/app", Some("2026-12-15T00:30:00Z")),
-        closed(7, "o:remediation/app", None),
-        closed(6, "someone:remediation/app", None),
-        closed(5, "o:revert-8-remediation/app", None),
-    ]);
-    let github = forge(vec![reply("200 OK", &[("content-type", "application/json")], &pulls.to_string())]).await;
-    assert_eq!(github.unmerged("remediation/app").await.unwrap(), [7, 9]);
-}

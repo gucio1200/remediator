@@ -430,6 +430,12 @@ spec:
               ready:
                 default: false
                 type: boolean
+              reasons:
+                additionalProperties:
+                  minimum: 0.0
+                  type: integer
+                default: {}
+                type: object
               remediations:
                 default: 0
                 minimum: 0.0
@@ -449,197 +455,6 @@ spec:
         required:
         - spec
         title: RemediationPolicy
-        type: object
-    served: true
-    storage: true
-    subresources:
-      status: {}
----
-apiVersion: apiextensions.k8s.io/v1
-kind: CustomResourceDefinition
-metadata:
-  name: findings.remediation.gucio1200.github.io
-spec:
-  group: remediation.gucio1200.github.io
-  names:
-    categories:
-    - remediator
-    kind: Finding
-    plural: findings
-    shortNames:
-    - fnd
-    singular: finding
-  scope: Namespaced
-  versions:
-  - additionalPrinterColumns:
-    - jsonPath: .spec.type
-      name: Type
-      type: string
-    - jsonPath: .spec.image.name
-      name: Image
-      type: string
-    - jsonPath: .spec.workloads[0].name
-      name: Workload
-      type: string
-    - jsonPath: .spec.severities.critical
-      name: Critical
-      type: integer
-    - jsonPath: .spec.severities.high
-      name: High
-      type: integer
-    - jsonPath: .status.failedControls
-      name: Controls
-      type: integer
-    - jsonPath: .metadata.creationTimestamp
-      name: Age
-      type: date
-    name: v1alpha1
-    schema:
-      openAPIV3Schema:
-        description: Auto-generated derived type for FindingSpec via `CustomResource`
-        properties:
-          spec:
-            properties:
-              controls:
-                default: []
-                items:
-                  properties:
-                    container:
-                      nullable: true
-                      type: string
-                    fixes:
-                      default: []
-                      items:
-                        properties:
-                          path:
-                            type: string
-                          value:
-                            default: ""
-                            type: string
-                        required:
-                        - path
-                        type: object
-                      type: array
-                    id:
-                      type: string
-                    name:
-                      type: string
-                    severity:
-                      type: string
-                  required:
-                  - id
-                  - name
-                  - severity
-                  type: object
-                type: array
-              image:
-                nullable: true
-                properties:
-                  digest:
-                    nullable: true
-                    type: string
-                  name:
-                    type: string
-                  tag:
-                    nullable: true
-                    type: string
-                required:
-                - name
-                type: object
-              severities:
-                default:
-                  critical: 0
-                  high: 0
-                  low: 0
-                  medium: 0
-                properties:
-                  critical:
-                    default: 0
-                    minimum: 0.0
-                    type: integer
-                  high:
-                    default: 0
-                    minimum: 0.0
-                    type: integer
-                  low:
-                    default: 0
-                    minimum: 0.0
-                    type: integer
-                  medium:
-                    default: 0
-                    minimum: 0.0
-                    type: integer
-                  relevantCritical:
-                    minimum: 0.0
-                    nullable: true
-                    type: integer
-                  relevantHigh:
-                    minimum: 0.0
-                    nullable: true
-                    type: integer
-                type: object
-              source:
-                type: string
-              sourceRefs:
-                default: []
-                items:
-                  properties:
-                    apiVersion:
-                      type: string
-                    kind:
-                      type: string
-                    name:
-                      type: string
-                    namespace:
-                      nullable: true
-                      type: string
-                  required:
-                  - kind
-                  - name
-                  type: object
-                type: array
-              type:
-                enum:
-                - Vulnerability
-                - Posture
-                type: string
-              workloads:
-                default: []
-                items:
-                  properties:
-                    apiVersion:
-                      type: string
-                    container:
-                      nullable: true
-                      type: string
-                    kind:
-                      type: string
-                    name:
-                      type: string
-                    namespace:
-                      type: string
-                  required:
-                  - apiVersion
-                  - kind
-                  - name
-                  - namespace
-                  type: object
-                type: array
-            required:
-            - source
-            - type
-            type: object
-          status:
-            nullable: true
-            properties:
-              failedControls:
-                default: 0
-                minimum: 0.0
-                type: integer
-            type: object
-        required:
-        - spec
-        title: Finding
         type: object
     served: true
     storage: true
@@ -669,15 +484,23 @@ spec:
     - jsonPath: .status.phase
       name: Phase
       type: string
+    - jsonPath: .status.reason
+      name: Reason
+      type: string
     - jsonPath: .status.decision.action
       name: Action
       type: string
     - jsonPath: .status.pullRequest
       name: PR
       type: integer
-    - jsonPath: .status.message
-      name: Message
-      type: string
+    - jsonPath: .status.serious.critical
+      name: Critical
+      priority: 1
+      type: integer
+    - jsonPath: .status.serious.high
+      name: High
+      priority: 1
+      type: integer
     - jsonPath: .status.decision.risk
       name: Risk
       priority: 1
@@ -686,6 +509,14 @@ spec:
       name: Next
       priority: 1
       type: date
+    - jsonPath: .status.problem
+      name: Problem
+      priority: 1
+      type: string
+    - jsonPath: .status.message
+      name: Message
+      priority: 1
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -696,6 +527,140 @@ spec:
         properties:
           spec:
             properties:
+              findings:
+                items:
+                  properties:
+                    controls:
+                      items:
+                        properties:
+                          container:
+                            nullable: true
+                            type: string
+                          fixes:
+                            default: []
+                            items:
+                              properties:
+                                path:
+                                  type: string
+                                value:
+                                  default: ""
+                                  type: string
+                              required:
+                              - path
+                              type: object
+                            type: array
+                          id:
+                            type: string
+                          name:
+                            type: string
+                          severity:
+                            type: string
+                        required:
+                        - id
+                        - name
+                        - severity
+                        type: object
+                      type: array
+                    image:
+                      nullable: true
+                      properties:
+                        digest:
+                          nullable: true
+                          type: string
+                        name:
+                          type: string
+                        tag:
+                          nullable: true
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    name:
+                      type: string
+                    severities:
+                      default:
+                        critical: 0
+                        high: 0
+                        low: 0
+                        medium: 0
+                      properties:
+                        critical:
+                          default: 0
+                          minimum: 0.0
+                          type: integer
+                        high:
+                          default: 0
+                          minimum: 0.0
+                          type: integer
+                        low:
+                          default: 0
+                          minimum: 0.0
+                          type: integer
+                        medium:
+                          default: 0
+                          minimum: 0.0
+                          type: integer
+                        relevantCritical:
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        relevantHigh:
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                      type: object
+                    source:
+                      type: string
+                    sourceRefs:
+                      items:
+                        properties:
+                          apiVersion:
+                            type: string
+                          kind:
+                            type: string
+                          name:
+                            type: string
+                          namespace:
+                            nullable: true
+                            type: string
+                        required:
+                        - kind
+                        - name
+                        type: object
+                      type: array
+                    type:
+                      enum:
+                      - Vulnerability
+                      - Posture
+                      type: string
+                    workloads:
+                      items:
+                        properties:
+                          apiVersion:
+                            type: string
+                          container:
+                            nullable: true
+                            type: string
+                          kind:
+                            type: string
+                          name:
+                            type: string
+                          namespace:
+                            type: string
+                        required:
+                        - apiVersion
+                        - kind
+                        - name
+                        - namespace
+                        type: object
+                      type: array
+                  required:
+                  - name
+                  - source
+                  - type
+                  type: object
+                nullable: true
+                type: array
               suspend:
                 type: boolean
               target:
@@ -814,6 +779,8 @@ spec:
                       type: string
                     phase:
                       type: string
+                    reason:
+                      type: string
                   required:
                   - at
                   - phase
@@ -855,25 +822,17 @@ spec:
                 type: string
               phase:
                 enum:
-                - Pending
-                - Researching
-                - Analyzing
-                - Patching
-                - Proposing
-                - Proposed
-                - DryRun
-                - Verifying
-                - Reverting
-                - Verified
-                - Unverified
-                - Reverted
-                - Rejected
-                - Excepted
+                - Deciding
+                - Trying
+                - PullRequest
+                - Checking
+                - Done
                 - Waiting
-                - Clean
-                - Unmanaged
                 - Failed
                 - null
+                nullable: true
+                type: string
+              problem:
                 nullable: true
                 type: string
               proposal:
@@ -919,6 +878,40 @@ spec:
               pullRequestUrl:
                 nullable: true
                 type: string
+              reason:
+                enum:
+                - Starting
+                - Researching
+                - Analyzing
+                - Patching
+                - Testing
+                - Open
+                - Verifying
+                - Reverting
+                - Clean
+                - Verified
+                - Excepted
+                - NoFix
+                - Deferred
+                - NoAnalyst
+                - Disabled
+                - DryRun
+                - NotInRepository
+                - Blocked
+                - TrialFailed
+                - Inconclusive
+                - Repeated
+                - Withdrawn
+                - Rejected
+                - Unverified
+                - ResearchFailed
+                - AnalysisFailed
+                - ProposalFailed
+                - Reverted
+                - RevertFailed
+                - null
+                nullable: true
+                type: string
               refreshing:
                 type: boolean
               rejected:
@@ -959,7 +952,6 @@ spec:
                   required:
                   - pullRequest
                   type: object
-                nullable: true
                 type: array
               research:
                 nullable: true
@@ -971,6 +963,18 @@ spec:
               seed:
                 nullable: true
                 type: string
+              serious:
+                nullable: true
+                properties:
+                  critical:
+                    default: 0
+                    minimum: 0.0
+                    type: integer
+                  high:
+                    default: 0
+                    minimum: 0.0
+                    type: integer
+                type: object
               sources:
                 nullable: true
                 type: string
@@ -1520,6 +1524,8 @@ spec:
                   - id
                   type: object
                 type: array
+              paused:
+                type: boolean
               phase:
                 default: Pending
                 enum:
@@ -2005,19 +2011,6 @@ spec:
                         - value
                         type: object
                       type: array
-                    files:
-                      default: []
-                      items:
-                        properties:
-                          content:
-                            nullable: true
-                            type: string
-                          path:
-                            type: string
-                        required:
-                        - path
-                        type: object
-                      type: array
                     name:
                       type: string
                     replacements:
@@ -2043,19 +2036,6 @@ spec:
                   required:
                   - body
                   - name
-                  type: object
-                type: array
-              files:
-                default: []
-                items:
-                  properties:
-                    content:
-                      nullable: true
-                      type: string
-                    path:
-                      type: string
-                  required:
-                  - path
                   type: object
                 type: array
               labels:
@@ -2125,6 +2105,9 @@ spec:
                       type: string
                     passed:
                       type: boolean
+                    since:
+                      nullable: true
+                      type: string
                   required:
                   - name
                   - passed
@@ -2682,6 +2665,9 @@ spec:
                     type: boolean
                   change:
                     type: string
+                  complete:
+                    default: false
+                    type: boolean
                   excerpts:
                     items:
                       type: string
@@ -2852,6 +2838,9 @@ spec:
                       type: string
                     passed:
                       type: boolean
+                    since:
+                      nullable: true
+                      type: string
                   required:
                   - name
                   - passed

@@ -19,7 +19,9 @@ pub struct Rendered {
 impl Rendered {
     fn parse(manifests: &str) -> Rendered {
         let documents = posture::documents(manifests);
-        Rendered { workloads: posture::workloads(&documents), accounts: posture::service_accounts(&documents), invalid: schema::problems_in(&documents) }
+        let mut workloads = posture::workloads(&documents);
+        workloads.sort_by_key(Workload::key);
+        Rendered { workloads, accounts: posture::service_accounts(&documents), invalid: schema::problems_in(&documents) }
     }
 
     pub fn workload(&self, key: &str) -> Option<&Workload> {

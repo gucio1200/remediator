@@ -27,13 +27,10 @@ use conditions::failure;
 use delivery::{Directories, directory};
 use helm_release::{VALUES, declared, flux_release, helm_locations, helm_release_of, intact_documents, inventory, resolve, values_place};
 use owner::{HELM_LABELS, KUSTOMIZE_LABELS, Releases, owner_key, owners, release_name};
-use rollout::{helm_release_rollout, kustomization_rollout, up_to_date};
-use source::kustomization_source;
+use rollout::{helm_release_rollout, kustomization_rollout};
 use values::reads_config_maps;
 
 pub use helm_release::deployed;
-
-const APPLYING: [&str; 2] = [": Kustomization ", " is applying "];
 
 pub struct Flux;
 
@@ -182,10 +179,6 @@ impl Platform for Flux {
         Ok(combine(upgraded))
     }
 
-    fn still_applying(&self, message: &str) -> bool {
-        APPLYING.iter().all(|part| message.contains(part))
-    }
-
     async fn health(&self, cluster: &Cluster, workloads: &[WorkloadRef]) -> Result<Vec<String>> {
         let owners = owners(cluster, workloads).await?;
         let mut failing = Vec::new();
@@ -199,24 +192,6 @@ impl Platform for Flux {
             }
         }
         Ok(failing)
-    }
-
-    async fn in_sync(&self, cluster: &Cluster, workloads: &[WorkloadRef]) -> Result<bool> {
-        let owners = owners(cluster, workloads).await?;
-        for key in &owners.kustomizations {
-            let Some(kustomization) = fetch(cluster, &kustomizations(), key).await? else {
-                return Ok(false);
-            };
-            if !up_to_date(&kustomization, &kustomization_source(cluster, &kustomization).await?) {
-                return Ok(false);
-            }
-        }
-        for key in &owners.releases {
-            if helm_release_rollout(cluster, key).await? != Rollout::Applied {
-                return Ok(false);
-            }
-        }
-        Ok(!owners.kustomizations.is_empty() || !owners.releases.is_empty())
     }
 }
 

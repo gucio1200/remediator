@@ -10,7 +10,6 @@ rules:
       - remediation.gucio1200.github.io
     resources:
       - analyses
-      - findings
       - patches
       - proposals
       - remediations
@@ -36,7 +35,6 @@ rules:
       - remediation.gucio1200.github.io
     resources:
       - analyses/status
-      - findings/status
       - patches/status
       - proposals/status
       - remediationpolicies/status

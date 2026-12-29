@@ -32,7 +32,7 @@ pub fn rank(found: Vec<(usize, RemediationOption)>, rejected: &[String]) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{Evidence, Finding, FindingSpec, ImageTarget, PatchingSpec, RemediationPolicy, Target};
+    use crate::api::{Evidence, Finding, ImageTarget, PatchingSpec, RemediationPolicy, Target};
     use crate::context::tests::{OFFLINE, calls, context};
     use crate::tools::repo::Snapshot;
 
@@ -87,7 +87,7 @@ mod tests {
         let policy = RemediationPolicy::new("default", Default::default());
         let target = Target::image("ghcr.io/example/catalog");
         let image = ImageTarget { name: "ghcr.io/example/catalog".into(), tag: Some("3.1.0.5799".into()), digest: Some(DIGEST.into()) };
-        let findings = vec![Finding::new("catalog", FindingSpec { source: "kubescape".into(), image: Some(image), ..FindingSpec::default() })];
+        let findings = vec![Finding { name: "catalog".into(), source: "kubescape".into(), image: Some(image), ..Finding::default() }];
         let evidence = Evidence::default();
         let pinned = snapshot(format!("image: ghcr.io/example/catalog:3.1.0.5799@{DIGEST}\n"));
         let input = Input { ctx: &ctx, policy: &policy, name: "catalog-0a1b2c3d4e", target: &target, findings: &findings, snapshot: &pinned, locations: &[], evidence: &evidence, rejected: &[] };
@@ -112,7 +112,7 @@ mod tests {
         let target = Target::image("ghcr.io/nginxinc/nginx-unprivileged");
         let running = "sha256:c0b9a4ee62daf4e8b59c39215d0d5184859a0e0e169dd73bd1f057e3e70d0f73";
         let image = ImageTarget { name: "ghcr.io/nginxinc/nginx-unprivileged".into(), tag: Some("1.27.4-alpine".into()), digest: Some(running.into()) };
-        let findings = vec![Finding::new("nginx", FindingSpec { source: "kubescape".into(), image: Some(image), ..FindingSpec::default() })];
+        let findings = vec![Finding { name: "nginx".into(), source: "kubescape".into(), image: Some(image), ..Finding::default() }];
         let values = "spec:\n  values:\n    gateway:\n      image:\n        registry: ghcr.io\n        repository: nginxinc/nginx-unprivileged\n        tag: 1.27.4-alpine\n";
         let snapshot = Snapshot { sha: "abc".into(), files: [("k8s/apps/monitoring/logstore/app/helmrelease.yaml".to_string(), values.to_string())].into() };
         let evidence = Evidence::default();

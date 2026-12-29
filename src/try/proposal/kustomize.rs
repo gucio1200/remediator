@@ -32,19 +32,23 @@ fn is_kustomization(path: &str) -> bool {
 pub async fn render_check(renderer: &dyn Render, base: &Files, files: &Files, changed: &Files) -> Result<GateCheck> {
     let directories = app_directories(files, changed);
     if directories.is_empty() {
-        return Ok(GateCheck { name: "render".into(), passed: true, message: "no kustomization covers the changed files".into() });
+        return Ok(rendered(true, "no kustomization covers the changed files".into()));
     }
     let broken = renderer.render(files, &directories).await?;
     if broken.is_empty() {
-        return Ok(GateCheck { name: "render".into(), passed: true, message: format!("kustomize build passed for {}", directories.join(", ")) });
+        return Ok(rendered(true, format!("kustomize build passed for {}", directories.join(", "))));
     }
-    let existing: Vec<String> = broken.iter().map(|item| item.directory.clone()).filter(|directory| has_kustomization(base, directory)).collect();
-    let inherited = renderer.render(base, &existing).await?;
+    let failed: Vec<String> = broken.iter().map(|item| item.directory.clone()).collect();
+    let inherited = renderer.render(base, &failed).await?;
     let caused: Vec<Broken> = broken.into_iter().filter(|item| !inherited.iter().any(|old| old.directory == item.directory)).collect();
     if caused.is_empty() {
         bail!("The base does not render: {}", describe(&inherited));
     }
-    Ok(GateCheck { name: "render".into(), passed: false, message: describe(&caused) })
+    Ok(rendered(false, describe(&caused)))
+}
+
+fn rendered(passed: bool, message: String) -> GateCheck {
+    GateCheck { name: "render".into(), passed, message, since: None }
 }
 
 fn describe(broken: &[Broken]) -> String {
@@ -67,7 +71,7 @@ pub fn nearest_kustomization(files: &Files, path: &str) -> Option<String> {
     None
 }
 
-pub fn has_kustomization(files: &Files, directory: &str) -> bool {
+fn has_kustomization(files: &Files, directory: &str) -> bool {
     KUSTOMIZATIONS.iter().any(|name| files.contains_key(&format!("{directory}/{name}")))
 }
 

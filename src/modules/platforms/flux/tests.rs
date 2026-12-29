@@ -237,38 +237,6 @@ fn kustomization(attempted: &str, applied: &str, origin: &str, ready: (&str, &st
 }
 
 #[tokio::test]
-async fn owners_are_in_sync_once_they_applied_the_newest_artifact() {
-    let workload = WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: "ai".into(), name: "remote".into(), container: None };
-    let deployment = |owned: bool| {
-        let labels = if owned { json!({KUSTOMIZE_LABELS.0: "remote", KUSTOMIZE_LABELS.1: "flux-system"}) } else { json!({}) };
-        json!({"apiVersion": "meta.k8s.io/v1", "kind": "PartialObjectMetadata", "metadata": {"name": "remote", "namespace": "ai", "labels": labels}})
-    };
-    let ready = ("True", "ReconciliationSucceeded", "Applied revision");
-    let older = ARTIFACT.replace("095ead", "77aa00");
-    for (owned, applied, ready, expected) in [
-        (true, ARTIFACT, ready, true),
-        (true, older.as_str(), ready, false),
-        (true, ARTIFACT, ("Unknown", "Progressing", "Running health checks"), false),
-        (true, ARTIFACT, ("False", "HealthCheckFailed", "timeout waiting for: [Deployment/ai/remote status: 'InProgress']"), false),
-        (false, ARTIFACT, ready, false),
-    ] {
-        let mut reconciled = kustomization(ARTIFACT, applied, HEAD, ready);
-        reconciled["apiVersion"] = json!(KUSTOMIZATION_API);
-        let mut source = artifact(HEAD);
-        source["apiVersion"] = json!("source.toolkit.fluxcd.io/v1");
-        let objects = vec![
-            ("/apis/apps/v1/namespaces/ai/deployments/remote", axum::http::StatusCode::OK, deployment(owned)),
-            ("/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/flux-system/kustomizations/remote", axum::http::StatusCode::OK, reconciled),
-            ("/apis/source.toolkit.fluxcd.io/v1/namespaces/flux-system/externalartifacts/ai-remote", axum::http::StatusCode::OK, source),
-        ];
-        let root = tempfile::tempdir().unwrap();
-        let mut ctx = crate::context::tests::context(root.path(), "exit 0");
-        ctx.client = crate::modules::sources::kubescape::tests::storage(objects).await.0;
-        assert_eq!(Flux.in_sync(&ctx, std::slice::from_ref(&workload)).await.unwrap(), expected, "{owned} {applied} {ready:?}");
-    }
-}
-
-#[tokio::test]
 async fn unreadable_workloads_have_no_owner_but_a_failing_api_is_an_error() {
     let refused = |status: axum::http::StatusCode| json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure", "message": "no", "reason": "no", "code": status.as_u16()});
     let (forbidden, broken) = (axum::http::StatusCode::FORBIDDEN, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
@@ -465,19 +433,6 @@ fn a_chart_is_rendered_with_the_inputs_its_release_declares() {
     for (content, expected) in cases {
         let found = Flux.render_inputs(&files(&[("release.yaml", &content)]), &location);
         assert_eq!(found.as_ref().map(|found| (found.name.as_str(), found.namespace.as_str(), found.values.as_str())), expected, "{content}");
-    }
-}
-
-#[test]
-fn only_a_rollout_in_progress_is_still_applying() {
-    let cases = [
-        ("Kustomization flux-system/web is applying 3333333", true),
-        ("Kustomization flux-system/web has not reconciled 3333333 yet", false),
-        ("Kustomization flux-system/web: HealthCheckFailed: timeout", false),
-        ("HelmRelease shop/web is Progressing", false),
-    ];
-    for (state, expected) in cases {
-        assert_eq!(Flux.still_applying(&format!("flux rollout still failing after 30 minutes: {state}")), expected, "{state}");
     }
 }
 

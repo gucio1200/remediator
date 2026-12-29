@@ -1,13 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result};
-use kube::ResourceExt;
 use kube::api::ListParams;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
-use crate::api::{RejectedChange, Rejection, Remediation, RemediationStatus, Transition};
+use crate::api::{RejectedChange, Rejection, Remediation};
 use crate::context::Context;
 use crate::modules::forges::{Forge, MergedFile, Refused};
 use crate::modules::platforms::release;
@@ -21,7 +20,6 @@ pub const APPLIED: &str = "The repository already has this change, so nothing is
 pub const DROPPED: &str = "The remediation no longer proposes this change";
 const VALUE_LIMIT: usize = 200;
 const WITHDRAWALS: [&str; 6] = [WITHDRAWN, INVALID, UNNEEDED, APPLIED, DROPPED, REFRESHED];
-const CLOSED: (&str, &str) = (" was closed, option ", " will not be proposed again");
 const DIGEST: &str = "sha256:";
 
 type Place = (Option<String>, String);
@@ -42,10 +40,6 @@ impl Closing {
             Closing::Rejected(rejection) => made(option, &rejection.changes),
         }
     }
-}
-
-pub fn owed(status: &RemediationStatus) -> bool {
-    status.rejections.is_none() && !status.rejected.is_empty()
 }
 
 pub async fn read(forge: &dyn Forge, branch: &str, number: u64) -> Result<Closing> {
@@ -76,35 +70,6 @@ pub fn applied(files: &[MergedFile], base: &Files) -> bool {
     !changes.is_empty() && changes.iter().all(|change| holds(&now, change))
 }
 
-pub async fn look_up(forge: &dyn Forge, branch: &str) -> Result<BTreeMap<u64, Closing>> {
-    let mut found = BTreeMap::new();
-    for number in forge.unmerged(branch).await? {
-        found.insert(number, read(forge, branch, number).await?);
-    }
-    Ok(found)
-}
-
-pub fn recorded(closings: BTreeMap<u64, Closing>) -> Vec<Rejection> {
-    closings
-        .into_values()
-        .filter_map(|closing| match closing {
-            Closing::Rejected(rejection) => Some(rejection),
-            Closing::Unread | Closing::Withdrawn => None,
-        })
-        .collect()
-}
-
-pub fn mistaken(history: &[Transition], closings: &BTreeMap<u64, Closing>) -> Vec<(u64, String)> {
-    let named: Vec<(u64, &str)> = history.iter().filter_map(|entry| named(&entry.message)).collect();
-    let covered = |option: &str| named.iter().any(|(number, other)| *other == option && closings.get(number).is_none_or(|closing| closing.covers(option)));
-    named.iter().filter(|(_, option)| !covered(option)).map(|(number, option)| (*number, option.to_string())).collect()
-}
-
-fn named(message: &str) -> Option<(u64, &str)> {
-    let (pull, rest) = message.split_once(CLOSED.0)?;
-    Some((pull.rsplit_once("PR #")?.1.parse().ok()?, rest.strip_suffix(CLOSED.1)?))
-}
-
 fn made(option: &str, changes: &[RejectedChange]) -> bool {
     let (kind, version) = option.split_once(':').unwrap_or((option, ""));
     let mut values = changes.iter().flat_map(|change| &change.values);
@@ -115,22 +80,9 @@ fn made(option: &str, changes: &[RejectedChange]) -> bool {
     }
 }
 
-pub async fn repeated(ctx: &Context, forge: &dyn Forge, branch_prefix: &str, base: &Files, changed: &Files) -> Result<Option<u64>> {
+pub async fn repeated(ctx: &Context, base: &Files, changed: &Files) -> Result<Option<u64>> {
     let remediations = ctx.api::<Remediation>().list(&ListParams::default()).await.context("list the remediations with closed pull requests")?;
-    let mut rejections = Vec::new();
-    for remediation in remediations.items {
-        let name = remediation.name_any();
-        let status = remediation.status.unwrap_or_default();
-        if !owed(&status) {
-            rejections.extend(status.rejections.unwrap_or_default());
-            continue;
-        }
-        match look_up(forge, &format!("{branch_prefix}{name}")).await {
-            Ok(closings) => rejections.extend(recorded(closings)),
-            Err(error) if error.downcast_ref::<Refused>().is_some() => warn!(remediation = %name, "its closed pull requests cannot be compared with the change: {error:#}"),
-            Err(error) => return Err(error.context(format!("compare the change with the closed pull requests of {name}"))),
-        }
-    }
+    let rejections: Vec<Rejection> = remediations.items.into_iter().filter_map(|remediation| remediation.status).flat_map(|status| status.rejections).collect();
     Ok(matching(&rejections, base, changed))
 }
 
@@ -428,34 +380,5 @@ mod tests {
             assert_eq!(Closing::Rejected(rejection(5, changes.clone())).covers(option), expected);
             assert!(Closing::Unread.covers(option) && !Closing::Withdrawn.covers(option));
         }
-    }
-
-    #[test]
-    fn only_rejections_no_named_pull_request_contains_are_mistaken() {
-        let history = |messages: &[&str]| messages.iter().map(|message| Transition { message: message.to_string(), ..Transition::default() }).collect::<Vec<_>>();
-        let hardened = Closing::Rejected(rejection(5, vec![change("capabilities.drop", &["ALL"])]));
-        let closings: BTreeMap<u64, Closing> = [(5, hardened), (6, Closing::Withdrawn), (7, Closing::Unread)].into();
-        let wrong = [
-            ("PR #5 was closed, option bump:1.2.3 will not be proposed again", (5, "bump:1.2.3")),
-            ("PR #5 was closed; PR #5 was closed, option bump:1.2.3 will not be proposed again", (5, "bump:1.2.3")),
-            ("Policy now allows Hardening pull requests; PR #6 was closed, option harden:seccomp will not be proposed again", (6, "harden:seccomp")),
-        ];
-        for (message, (number, option)) in wrong {
-            assert_eq!(mistaken(&history(&[message]), &closings), [(number, option.to_string())]);
-            assert_eq!(mistaken(&history(&[message]), &BTreeMap::new()), []);
-        }
-        let right = [
-            "PR #5 was closed, option harden:drop-capabilities will not be proposed again",
-            "PR #5 was closed, its change will not be proposed again",
-            "PR #7 was closed, option bump:1.2.3 will not be proposed again",
-            "PR #8 was closed, option bump:1.2.3 will not be proposed again",
-            "PR was closed, option bump:1.2.3 will not be proposed again",
-            "PR #5 with an earlier change was closed, checking the findings again",
-            "PR #5 was closed; No serious findings remain",
-            "Revert PR #5 was closed, the change stays",
-        ];
-        assert_eq!(mistaken(&history(&right), &closings), []);
-        let both = ["PR #5 was closed, option bump:1.2.3 will not be proposed again", "PR #7 was closed, option bump:1.2.3 will not be proposed again"];
-        assert_eq!(mistaken(&history(&both), &closings), []);
     }
 }

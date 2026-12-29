@@ -1,40 +1,24 @@
-use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::common::{ImageTarget, ObjectRef, Severities, WorkloadRef};
 
-#[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
-#[kube(
-    group = "remediation.gucio1200.github.io",
-    version = "v1alpha1",
-    kind = "Finding",
-    namespaced,
-    shortname = "fnd",
-    category = "remediator",
-    status = "FindingStatus",
-    printcolumn = r#"{"name":"Type","type":"string","jsonPath":".spec.type"}"#,
-    printcolumn = r#"{"name":"Image","type":"string","jsonPath":".spec.image.name"}"#,
-    printcolumn = r#"{"name":"Workload","type":"string","jsonPath":".spec.workloads[0].name"}"#,
-    printcolumn = r#"{"name":"Critical","type":"integer","jsonPath":".spec.severities.critical"}"#,
-    printcolumn = r#"{"name":"High","type":"integer","jsonPath":".spec.severities.high"}"#,
-    printcolumn = r#"{"name":"Controls","type":"integer","jsonPath":".status.failedControls"}"#,
-    printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#
-)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct FindingSpec {
+pub struct Finding {
+    pub name: String,
     pub source: String,
     #[serde(rename = "type")]
     pub kind: FindingType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<ImageTarget>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workloads: Vec<WorkloadRef>,
     #[serde(default)]
     pub severities: Severities,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controls: Vec<FailedControl>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_refs: Vec<ObjectRef>,
 }
 
@@ -63,11 +47,4 @@ pub struct FixPath {
     pub path: String,
     #[serde(default)]
     pub value: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct FindingStatus {
-    #[serde(default)]
-    pub failed_controls: u32,
 }

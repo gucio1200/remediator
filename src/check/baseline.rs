@@ -79,8 +79,8 @@ struct LogSource {
 impl<'a> Recorder<'a> {
     async fn start(ctx: &'a Context, policy: &'a RemediationPolicy, spec: &'a VerificationSpec, earlier: Option<&'a Baseline>, now: DateTime<Utc>) -> Recorder<'a> {
         let (change, expected) = expect(ctx, policy, spec, earlier).await;
-        let Expected { fields, workloads, known, summary } = expected;
-        let baseline = Baseline { at: stamp(now), pull_request: spec.pull_request, change, fields, workloads, rendered: summary, ..Baseline::default() };
+        let Expected { fields, workloads, known, summary, complete } = expected;
+        let baseline = Baseline { at: stamp(now), pull_request: spec.pull_request, change, fields, workloads, rendered: summary, complete, ..Baseline::default() };
         Recorder { ctx, policy, spec, earlier, now, baseline, known, comparable: false, carried: false, operators: Vec::new(), consumers: Vec::new(), logs: Vec::new() }
     }
 
@@ -120,11 +120,11 @@ impl<'a> Recorder<'a> {
         let Some(job) = last_finished(&jobs) else {
             return;
         };
-        let outcome = match job_state(job) {
-            JobState::Failed(reason) => format!("failed: {reason}"),
-            _ => "succeeded".to_string(),
-        };
-        self.baseline.jobs.push(format!("{}: Job {} {outcome}", label(workload), job.name_any()));
+        let run = format!("{}: Job {}", label(workload), job.name_any());
+        if let JobState::Failed(reason) = job_state(job) {
+            self.baseline.problems.push(format!("{run} failed: {reason}"));
+        }
+        self.baseline.jobs.push(run);
         let pods = job_pods(self.ctx, &workload.namespace, &job.name_any()).await;
         self.logs.push(LogSource::of(workload, &pods));
     }

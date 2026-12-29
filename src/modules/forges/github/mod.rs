@@ -239,10 +239,6 @@ impl Forge for GitHub {
         Ok(merged)
     }
 
-    async fn unmerged(&self, branch: &str) -> Result<Vec<u64>> {
-        Ok(self.closed_pulls(branch).await?.iter().filter(|pull| pull.merged_at.is_none()).map(|pull| pull.number).collect())
-    }
-
     async fn closed(&self, branch: &str, number: u64, withdrawals: &[&str]) -> Result<Option<Closed>> {
         let pull = retried!(format!("read PR #{number}"), self.client.pulls(&self.owner, &self.name).get(number))?;
         let unmerged = matches!(pull.state, Some(IssueState::Closed)) && pull.merged_at.is_none();

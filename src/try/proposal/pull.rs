@@ -69,8 +69,6 @@ pub async fn withdrawn(ctx: &Context, proposal: &Proposal, pull: &PullRequestRef
 }
 
 pub fn keep(status: &mut ProposalStatus, pull: PullRequestRef, wait: Option<Duration>) -> Option<Duration> {
-    let reason = status.message.take().unwrap_or_default();
-    status.message = Some(short(&format!("{}{reason}", kept(pull.number))));
     status.pull_request = Some(pull);
     status.earlier_change = true;
     wait.or(Some(POLL))
@@ -82,8 +80,7 @@ pub async fn hold(ctx: &Context, proposal: &Proposal, pull: &PullRequestRef, sta
         return Ok(wait);
     }
     if withdrawn(ctx, proposal, pull, status, &format!("{APPLIED}.")).await? {
-        let message = status.message.take().unwrap_or_default();
-        let reason = message.strip_prefix(&kept(pull.number)).unwrap_or(&message);
+        let reason = status.message.take().unwrap_or_default();
         status.message = Some(short(&format!("{reason}; PR #{} was closed, the repository already has its change", pull.number)));
         status.pull_request = None;
         status.earlier_change = false;
@@ -104,10 +101,6 @@ async fn overtaken(ctx: &Context, number: u64) -> bool {
         }
         false
     })
-}
-
-pub fn kept(number: u64) -> String {
-    format!("PR #{number} keeps the previous change: ")
 }
 
 pub async fn finished(ctx: &Context, followed: Option<&Followed>, status: &mut ProposalStatus) -> Result<bool> {

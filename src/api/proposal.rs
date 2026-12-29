@@ -2,7 +2,7 @@ use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::common::{ActionKind, FileChange, GateCheck, Replacement, ValueChange};
+use super::common::{ActionKind, GateCheck, Replacement, ValueChange};
 use super::trial::{TrialPhase, UntestedChange};
 
 #[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
@@ -34,8 +34,6 @@ pub struct ProposalSpec {
     pub replacements: Vec<Replacement>,
     #[serde(default)]
     pub changes: Vec<ValueChange>,
-    #[serde(default)]
-    pub files: Vec<FileChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
     #[serde(default)]
@@ -61,8 +59,6 @@ pub struct Candidate {
     pub replacements: Vec<Replacement>,
     #[serde(default)]
     pub changes: Vec<ValueChange>,
-    #[serde(default)]
-    pub files: Vec<FileChange>,
 }
 
 pub const DEFAULT_CANDIDATE: &str = "change";
@@ -78,7 +74,6 @@ impl ProposalSpec {
             body: self.body.clone(),
             replacements: self.replacements.clone(),
             changes: self.changes.clone(),
-            files: self.files.clone(),
         };
         std::iter::once(top).chain(self.fallbacks.iter().cloned()).collect()
     }
@@ -89,7 +84,6 @@ impl ProposalSpec {
             body: candidate.body.clone(),
             replacements: candidate.replacements.clone(),
             changes: candidate.changes.clone(),
-            files: candidate.files.clone(),
             fallbacks: Vec::new(),
             ..self.clone()
         }

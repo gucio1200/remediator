@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 
-use super::{CALLS_CHECK, Case, LOGS_CHECK, Signal, WEBHOOKS_CHECK, check, explained, named, stamped};
+use super::{CALLS_CHECK, Case, LOGS_CHECK, Signal, WEBHOOKS_CHECK, check, explained, failing, named, stamped};
 use crate::check::facts::{Fresh, JobFacts, PodFacts, WorkloadFacts};
 use crate::check::signals::jobs::JobState;
 use crate::check::signals::{SETTLED, parse_time};
@@ -136,8 +136,8 @@ impl<'a> Case<'a> {
             return;
         }
         let (since, own) = lead.unwrap_or_else(|| (self.began(&name, last), None));
+        self.status.checks.push(failing(&name, &problem, since));
         let problem = stamped(&problem, since);
-        self.status.checks.push(check(&name, false, &problem));
         if !self.applied() {
             return;
         }

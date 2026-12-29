@@ -17,7 +17,7 @@ pub const NOT_RENDERED: &str = "not rendered";
 pub async fn expect(ctx: &Context, policy: &RemediationPolicy, spec: &VerificationSpec, earlier: Option<&Baseline>) -> (String, Expected) {
     let delivered = delivered(ctx, policy, &spec.proposal).await;
     let change = delivered.as_ref().map(content).or_else(|| earlier.map(|earlier| earlier.change.clone())).unwrap_or_default();
-    let reusable = earlier.filter(|earlier| earlier.change == change && !earlier.leaves.is_empty() && !earlier.rendered.is_empty() && !earlier.rendered.starts_with(NOT_RENDERED));
+    let reusable = earlier.filter(|earlier| earlier.change == change && !earlier.leaves.is_empty() && earlier.complete);
     let expected = match (reusable, &delivered) {
         (Some(earlier), _) => Expected::recorded(earlier),
         (None, _) if !spec.merged_sha.is_empty() => Expected::missing("the merge came before the baseline"),
@@ -38,7 +38,7 @@ pub async fn delivered(ctx: &Context, policy: &RemediationPolicy, name: &str) ->
 }
 
 pub fn content(spec: &ProposalSpec) -> String {
-    fingerprint(&serde_json::to_string(&(&spec.replacements, &spec.changes, &spec.files)).unwrap_or_default())
+    fingerprint(&serde_json::to_string(&(&spec.replacements, &spec.changes)).unwrap_or_default())
 }
 
 pub fn matching(baseline: Baseline, change: Option<&str>) -> Baseline {
@@ -46,7 +46,8 @@ pub fn matching(baseline: Baseline, change: Option<&str>) -> Baseline {
         return baseline;
     };
     let leaves = baseline.leaves.into_iter().map(|entry| TemplateLeaves { rendered: false, ..entry }).collect();
-    Baseline { change: change.to_string(), fields: Vec::new(), leaves, rendered: format!("{NOT_RENDERED}: the change was replaced after the baseline"), ..baseline }
+    let rendered = format!("{NOT_RENDERED}: the change was replaced after the baseline");
+    Baseline { change: change.to_string(), fields: Vec::new(), leaves, rendered, complete: false, ..baseline }
 }
 
 pub fn checked_fields<'a>(fields: &'a [ExpectedField], label: &str) -> Vec<&'a ExpectedField> {
@@ -65,6 +66,7 @@ pub struct Expected {
     pub workloads: Vec<WorkloadRef>,
     pub known: BTreeSet<String>,
     pub summary: String,
+    pub complete: bool,
 }
 
 impl Expected {
@@ -78,6 +80,7 @@ impl Expected {
             workloads: baseline.workloads.clone(),
             known: baseline.leaves.iter().filter(|entry| entry.rendered).map(|entry| entry.workload.clone()).collect(),
             summary: baseline.rendered.clone(),
+            complete: true,
         }
     }
 
@@ -96,7 +99,7 @@ impl Expected {
         let workloads: Vec<WorkloadRef> = compared.pairs.into_iter().map(|pair| pair.workload).collect();
         let checked = if total > FIELD_LIMIT { format!(", the first {FIELD_LIMIT} are checked") } else { String::new() };
         let summary = format!("{total} changed pod template fields in {} workloads{checked}", workloads.len());
-        Expected { fields, workloads, known, summary }
+        Expected { fields, workloads, known, summary, complete: true }
     }
 }
 

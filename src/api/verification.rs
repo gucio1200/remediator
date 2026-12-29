@@ -116,6 +116,8 @@ pub struct Baseline {
     pub workloads: Vec<WorkloadRef>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub rendered: String,
+    #[serde(default)]
+    pub complete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub templates: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

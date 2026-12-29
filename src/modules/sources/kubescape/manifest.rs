@@ -44,9 +44,9 @@ pub async fn scanned(cluster: &Cluster, scans: &Scans, policy: &RemediationPolic
 fn summaries_of<'a>(findings: &'a [Finding], image: &ImageRef) -> Vec<&'a ObjectRef> {
     findings
         .iter()
-        .filter(|finding| finding.spec.source == SOURCE)
-        .filter(|finding| finding.spec.image.as_ref().and_then(|found| ImageRef::parse(&found.to_string())).is_some_and(|found| same_digest(&found, image)))
-        .flat_map(|finding| &finding.spec.source_refs)
+        .filter(|finding| finding.source == SOURCE)
+        .filter(|finding| finding.image.as_ref().and_then(|found| ImageRef::parse(&found.to_string())).is_some_and(|found| same_digest(&found, image)))
+        .flat_map(|finding| &finding.source_refs)
         .filter(|reference| reference.kind == SUMMARY_KIND)
         .collect()
 }

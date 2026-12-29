@@ -13,7 +13,7 @@ use async_trait::async_trait;
 
 pub use exception::withdraw as withdraw_exception;
 
-use crate::api::{ActionKind, Candidate, Decision, Evidence, FileChange, Finding, Location, RemediationOption, RemediationPolicy, Replacement, Target, ValueChange};
+use crate::api::{ActionKind, Candidate, Decision, Evidence, Finding, Location, RemediationOption, RemediationPolicy, Replacement, Target, ValueChange};
 use crate::context::Context;
 use crate::decide::evidence::baseline;
 use crate::decide::log;
@@ -50,7 +50,6 @@ pub struct Rendered {
     pub body: String,
     pub replacements: Vec<Replacement>,
     pub changes: Vec<ValueChange>,
-    pub files: Vec<FileChange>,
     pub candidate: String,
     pub fallbacks: Vec<Candidate>,
 }

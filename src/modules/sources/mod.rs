@@ -3,16 +3,15 @@ mod values_audit;
 
 use async_trait::async_trait;
 
-use crate::api::{Finding, FindingSpec, RemediationPolicy, Target};
+use crate::api::{Finding, RemediationPolicy, Target};
 use crate::base::Cluster;
 use crate::modules::scanners::Scans;
 use crate::tools::image::ImageRef;
 use crate::tools::scan::Report;
 
 pub struct Observed {
-    pub name: String,
     pub target: Target,
-    pub spec: FindingSpec,
+    pub finding: Finding,
 }
 
 #[async_trait]
@@ -35,7 +34,7 @@ pub fn title(name: &str) -> &str {
 }
 
 pub fn reporting(findings: &[Finding]) -> Vec<Box<dyn Source>> {
-    let (reporting, others): (Vec<_>, Vec<_>) = all().into_iter().partition(|source| findings.iter().any(|finding| finding.spec.source == source.name()));
+    let (reporting, others): (Vec<_>, Vec<_>) = all().into_iter().partition(|source| findings.iter().any(|finding| finding.source == source.name()));
     if reporting.is_empty() { others } else { reporting }
 }
 
@@ -45,7 +44,7 @@ mod tests {
 
     #[test]
     fn findings_name_their_sources() {
-        let finding = |source: &str| Finding::new("web", FindingSpec { source: source.into(), ..FindingSpec::default() });
+        let finding = |source: &str| Finding { name: "web".into(), source: source.into(), ..Finding::default() };
         let every: Vec<&str> = all().iter().map(|source| source.name()).collect();
         for source in all() {
             assert_eq!(title(source.name()), source.title());

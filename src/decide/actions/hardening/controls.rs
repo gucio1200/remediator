@@ -33,9 +33,9 @@ pub struct Control<'a> {
 
 pub fn relevant_controls(findings: &[Finding]) -> Vec<Control<'_>> {
     let mut controls: BTreeMap<&str, Control> = BTreeMap::new();
-    for finding in findings.iter().filter(|finding| finding.spec.kind == FindingType::Posture) {
-        let source = sources::title(&finding.spec.source);
-        for control in &finding.spec.controls {
+    for finding in findings.iter().filter(|finding| finding.kind == FindingType::Posture) {
+        let source = sources::title(&finding.source);
+        for control in &finding.controls {
             let fixes: Vec<Fix> = control.fixes.iter().filter_map(classify).collect();
             if !fixes.is_empty() {
                 controls.entry(control.id.as_str()).or_insert(Control { source, control, fixes });

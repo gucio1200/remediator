@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::common::{ActionKind, Risk, Target, Transition};
+use super::finding::Finding;
 
 #[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[kube(
@@ -17,16 +18,22 @@ use super::common::{ActionKind, Risk, Target, Transition};
     status = "RemediationStatus",
     printcolumn = r#"{"name":"Target","type":"string","jsonPath":".spec.target.*.name"}"#,
     printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#,
+    printcolumn = r#"{"name":"Reason","type":"string","jsonPath":".status.reason"}"#,
     printcolumn = r#"{"name":"Action","type":"string","jsonPath":".status.decision.action"}"#,
     printcolumn = r#"{"name":"PR","type":"integer","jsonPath":".status.pullRequest"}"#,
-    printcolumn = r#"{"name":"Message","type":"string","jsonPath":".status.message"}"#,
+    printcolumn = r#"{"name":"Critical","type":"integer","priority":1,"jsonPath":".status.serious.critical"}"#,
+    printcolumn = r#"{"name":"High","type":"integer","priority":1,"jsonPath":".status.serious.high"}"#,
     printcolumn = r#"{"name":"Risk","type":"string","priority":1,"jsonPath":".status.decision.risk"}"#,
     printcolumn = r#"{"name":"Next","type":"date","priority":1,"jsonPath":".status.nextEvaluation"}"#,
+    printcolumn = r#"{"name":"Problem","type":"string","priority":1,"jsonPath":".status.problem"}"#,
+    printcolumn = r#"{"name":"Message","type":"string","priority":1,"jsonPath":".status.message"}"#,
     printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#
 )]
 #[serde(rename_all = "camelCase")]
 pub struct RemediationSpec {
     pub target: Target,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings: Option<Vec<Finding>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suspend: bool,
 }
@@ -34,45 +41,94 @@ pub struct RemediationSpec {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 pub enum Phase {
     #[default]
-    Pending,
-    Researching,
-    Analyzing,
-    Patching,
-    Proposing,
-    Proposed,
-    DryRun,
-    Verifying,
-    Reverting,
-    Verified,
-    Unverified,
-    Reverted,
-    Rejected,
-    Excepted,
+    Deciding,
+    Trying,
+    PullRequest,
+    Checking,
+    Done,
     Waiting,
-    Clean,
-    Unmanaged,
     Failed,
 }
 
 impl Phase {
     pub fn active(self) -> bool {
-        matches!(self, Phase::Patching | Phase::Proposing | Phase::Proposed | Phase::Verifying | Phase::Reverting)
+        matches!(self, Phase::Trying | Phase::PullRequest | Phase::Checking)
     }
 
     pub fn settled(self) -> bool {
-        matches!(
-            self,
-            Phase::DryRun
-                | Phase::Verified
-                | Phase::Unverified
-                | Phase::Reverted
-                | Phase::Rejected
-                | Phase::Excepted
-                | Phase::Waiting
-                | Phase::Clean
-                | Phase::Unmanaged
-                | Phase::Failed
-        )
+        matches!(self, Phase::Done | Phase::Waiting | Phase::Failed)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+pub enum Reason {
+    #[default]
+    Starting,
+    Researching,
+    Analyzing,
+    Patching,
+    Testing,
+    Open,
+    Verifying,
+    Reverting,
+    Clean,
+    Verified,
+    Excepted,
+    NoFix,
+    Deferred,
+    NoAnalyst,
+    Disabled,
+    DryRun,
+    NotInRepository,
+    Blocked,
+    TrialFailed,
+    Inconclusive,
+    Repeated,
+    Withdrawn,
+    Rejected,
+    Unverified,
+    ResearchFailed,
+    AnalysisFailed,
+    ProposalFailed,
+    Reverted,
+    RevertFailed,
+}
+
+impl Reason {
+    pub fn phase(self) -> Phase {
+        match self {
+            Reason::Starting | Reason::Researching | Reason::Analyzing => Phase::Deciding,
+            Reason::Patching | Reason::Testing => Phase::Trying,
+            Reason::Open => Phase::PullRequest,
+            Reason::Verifying | Reason::Reverting => Phase::Checking,
+            Reason::Clean | Reason::Verified | Reason::Excepted => Phase::Done,
+            Reason::NoFix
+            | Reason::Deferred
+            | Reason::NoAnalyst
+            | Reason::Disabled
+            | Reason::DryRun
+            | Reason::NotInRepository
+            | Reason::Blocked
+            | Reason::TrialFailed
+            | Reason::Inconclusive
+            | Reason::Repeated
+            | Reason::Withdrawn
+            | Reason::Rejected
+            | Reason::Unverified => Phase::Waiting,
+            Reason::ResearchFailed | Reason::AnalysisFailed | Reason::ProposalFailed | Reason::Reverted | Reason::RevertFailed => Phase::Failed,
+        }
+    }
+
+    pub fn routine(self) -> bool {
+        matches!(self, Reason::Researching | Reason::Analyzing | Reason::Patching | Reason::Testing)
+    }
+
+    pub fn retried(self) -> bool {
+        matches!(self, Reason::ResearchFailed | Reason::AnalysisFailed | Reason::ProposalFailed | Reason::RevertFailed)
+    }
+
+    pub fn warns(self) -> bool {
+        self.phase() == Phase::Failed || matches!(self, Reason::Reverting | Reason::Rejected | Reason::Unverified)
     }
 }
 
@@ -137,7 +193,11 @@ pub struct RemediationStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<Phase>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Reason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub known: Option<Known>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,10 +228,12 @@ pub struct RemediationStatus {
     pub refreshing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_decision: Option<DecisionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serious: Option<Serious>,
     #[serde(default)]
     pub rejected: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rejections: Option<Vec<Rejection>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejections: Vec<Rejection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_evaluation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,4 +242,10 @@ pub struct RemediationStatus {
     pub history: Vec<Transition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+}
+
+impl RemediationStatus {
+    pub fn state(&self) -> Reason {
+        self.reason.unwrap_or_default()
+    }
 }

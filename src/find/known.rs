@@ -3,7 +3,7 @@ use std::fmt::{Display, Formatter};
 
 use sha2::{Digest, Sha256};
 
-use crate::api::{FailedControl, Finding, FindingSpec, FixPath, Known, Serious};
+use crate::api::{FailedControl, Finding, FixPath, Known, Serious};
 use crate::tools::text::list;
 
 const PASSING: [&str; 2] = ["Job", "Pod"];
@@ -35,12 +35,12 @@ impl Round {
 impl Known {
     pub fn of(findings: &[Finding]) -> Known {
         let mut known = Known::default();
-        for spec in findings.iter().map(|finding| &finding.spec) {
-            if let Some(image) = &spec.image {
-                known.count(image.to_string(), Serious { critical: spec.severities.critical, high: spec.severities.high });
+        for finding in findings {
+            if let Some(image) = &finding.image {
+                known.count(image.to_string(), Serious { critical: finding.severities.critical, high: finding.severities.high });
             }
-            known.workloads.extend(spec.workloads.iter().filter(|workload| !PASSING.contains(&workload.kind.as_str())).map(ToString::to_string));
-            known.controls.extend(spec.controls.iter().map(|control| failed(spec, control)));
+            known.workloads.extend(finding.workloads.iter().filter(|workload| !PASSING.contains(&workload.kind.as_str())).map(ToString::to_string));
+            known.controls.extend(finding.controls.iter().map(|control| failed(finding, control)));
         }
         known
     }
@@ -87,10 +87,10 @@ impl Display for Serious {
     }
 }
 
-fn failed(spec: &FindingSpec, control: &FailedControl) -> String {
+fn failed(finding: &Finding, control: &FailedControl) -> String {
     let containers = control.container.as_deref().map_or_else(|| containers(&control.fixes), |name| vec![name]);
     let place = if containers.is_empty() { String::new() } else { format!(" ({})", containers.join(", ")) };
-    match spec.workloads.first() {
+    match finding.workloads.first() {
         Some(workload) => format!("{} {} {}/{}{place}", control.id, workload.kind, workload.namespace, workload.name),
         None => format!("{}{place}", control.id),
     }
@@ -119,12 +119,12 @@ mod tests {
     fn scanned(tag: &str, critical: u32, high: u32, workloads: &[WorkloadRef]) -> Finding {
         let image = ImageTarget { name: "ghcr.io/example/shop".into(), tag: Some(tag.into()), digest: None };
         let severities = Severities { critical, high, ..Severities::default() };
-        Finding::new(&format!("shop-{tag}"), FindingSpec { image: Some(image), workloads: workloads.to_vec(), severities, ..FindingSpec::default() })
+        Finding { name: format!("shop-{tag}"), image: Some(image), workloads: workloads.to_vec(), severities, ..Finding::default() }
     }
 
     fn posture(controls: &[(&str, &str)]) -> Finding {
         let controls = controls.iter().map(|(id, container)| FailedControl { id: id.to_string(), container: Some(container.to_string()), ..FailedControl::default() }).collect();
-        Finding::new("posture-shop", FindingSpec { workloads: vec![WorkloadRef { container: None, ..workload("Deployment", "shop", "") }], controls, ..FindingSpec::default() })
+        Finding { name: "posture-shop".into(), workloads: vec![WorkloadRef { container: None, ..workload("Deployment", "shop", "") }], controls, ..Finding::default() }
     }
 
     #[test]
@@ -132,8 +132,8 @@ mod tests {
         let web = workload("Deployment", "web", "app");
         let known = Known::of(&[scanned("1.2.3", 2, 10, std::slice::from_ref(&web))]);
         let mut quiet = scanned("1.2.3", 2, 9, std::slice::from_ref(&web));
-        quiet.spec.severities = Severities { medium: 40, low: 90, relevant_critical: Some(1), relevant_high: Some(4), ..quiet.spec.severities };
-        quiet.spec.workloads.extend([workload("Job", "backup-29716310", "mover"), workload("Pod", "web-1-candidate", "app")]);
+        quiet.severities = Severities { medium: 40, low: 90, relevant_critical: Some(1), relevant_high: Some(4), ..quiet.severities };
+        quiet.workloads.extend([workload("Job", "backup-29716310", "mover"), workload("Pod", "web-1-candidate", "app")]);
         assert_eq!(Known::of(&[quiet]).news(&known), Vec::<String>::new());
         assert_eq!(Known::of(&[scanned("1.2.3", 1, 0, &[])]).news(&known), Vec::<String>::new());
     }
@@ -155,7 +155,7 @@ mod tests {
         let failing = |indexes: &[&str]| {
             let fixes = indexes.iter().map(|index| FixPath { path: format!("spec.template.spec.{index}.securityContext.privileged"), value: "false".into() }).collect();
             let control = FailedControl { id: "C-0001".into(), fixes, ..FailedControl::default() };
-            Known::of(&[Finding::new("posture-shop", FindingSpec { workloads: vec![workload("Deployment", "shop", "app")], controls: vec![control], ..FindingSpec::default() })])
+            Known::of(&[Finding { name: "posture-shop".into(), workloads: vec![workload("Deployment", "shop", "app")], controls: vec![control], ..Finding::default() }])
         };
         let known = failing(&["containers[1]", "containers[0]"]);
         assert_eq!(known.controls, BTreeSet::from(["C-0001 Deployment store/shop (containers[0], containers[1])".to_string()]));

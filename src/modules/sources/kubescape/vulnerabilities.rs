@@ -6,7 +6,7 @@ use serde::Deserialize;
 use super::SOURCE;
 use super::labels::{image_of, workload_of};
 use super::storage::{reference, spec};
-use crate::api::{FindingSpec, FindingType, ImageTarget, ObjectRef, Severities, Target, WorkloadRef, slug};
+use crate::api::{Finding, FindingType, ImageTarget, ObjectRef, Severities, Target, WorkloadRef, slug};
 use crate::modules::sources::Observed;
 use crate::tools::engine::PATCHED_SUFFIX;
 use crate::tools::image::ImageRef;
@@ -102,9 +102,9 @@ fn vulnerability_finding(image: ImageTarget, summaries: &[Summary], patched_pref
     let workloads: BTreeSet<WorkloadRef> = summaries.iter().map(|summary| summary.workload.clone()).collect();
     let references: BTreeSet<ObjectRef> = summaries.iter().map(|summary| summary.reference.clone()).collect();
     Some(Observed {
-        name: image_finding_name(&image),
         target: Target::image(&repository),
-        spec: FindingSpec {
+        finding: Finding {
+            name: image_finding_name(&image),
             source: SOURCE.into(),
             kind: FindingType::Vulnerability,
             image: Some(image),

@@ -10,7 +10,7 @@ use super::review::EVIDENCE_LIMIT;
 use super::site::flag;
 use super::text::{preview, short_key};
 use super::yaml::{Node, Segment, parse_documents, segments};
-use crate::api::{Evidence, FailedControl, Finding, FindingSpec, FindingType, FixPath, ObjectRef, RuntimeFacts, WorkloadFacts, WorkloadRef};
+use crate::api::{Evidence, FailedControl, Finding, FindingType, FixPath, ObjectRef, RuntimeFacts, WorkloadFacts, WorkloadRef};
 use crate::tools::posture::{Check, ContainerEvidence, RUNTIME_DEFAULT};
 use crate::tools::sanitize::{self, Hosts};
 use crate::tools::yamledit;
@@ -145,7 +145,7 @@ fn runtime(writes: &[&str], capabilities: &[&str], egress: &[&str]) -> Evidence 
 }
 
 fn findings(controls: Vec<FailedControl>) -> Vec<Finding> {
-    vec![Finding::new("posture", FindingSpec { source: "kubescape".into(), kind: FindingType::Posture, controls, ..FindingSpec::default() })]
+    vec![Finding { name: "posture".into(), source: "kubescape".into(), kind: FindingType::Posture, controls, ..Finding::default() }]
 }
 
 struct Case {
@@ -315,7 +315,7 @@ fn placeholder_values_need_an_analyst() {
 fn texts_name_the_source_that_reported_a_control() {
     for (source, title) in [("kubescape", "Kubescape"), ("scanner", "scanner")] {
         let mut findings = findings(vec![linux_hardening()]);
-        findings[0].spec.source = source.into();
+        findings[0].source = source.into();
         let options = Case::manifest(WEB, Evidence::default()).planned(&findings);
         assert_eq!(options[0].changes[0].reason, format!("{title} C-0055 Control C-0055"));
         let value = format!("C-0055 Control C-0055: {title} gives no value, so seccompProfile.type = RuntimeDefault is only a suggestion");

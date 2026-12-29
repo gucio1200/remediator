@@ -1,11 +1,9 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use kube::ResourceExt;
 use kube::api::DeleteParams;
-use tracing::info;
 
-use super::status::DEFERRED;
+use super::log::Trigger;
 use super::{Orchestrator, log};
 use crate::api::*;
 use crate::base::metrics::{DecisionLabels, ReasonLabel};
@@ -13,7 +11,10 @@ use crate::base::{child_meta, current};
 use crate::decide::actions::{self, ActionModule};
 use crate::decide::plan::Cause;
 use crate::find::known::Round;
-use crate::flow::log::Trigger;
+
+pub fn disabled(action: ActionKind) -> String {
+    format!("{action:?} is disabled in the policy")
+}
 
 fn policy_note(action: ActionKind, mode: Mode) -> Option<String> {
     let in_cluster = actions::find(action).is_some_and(|module| module.in_cluster());
@@ -25,17 +26,6 @@ fn policy_note(action: ActionKind, mode: Mode) -> Option<String> {
     }
 }
 
-pub const DISABLED: &str = " is disabled in the policy";
-
-fn deferred_note(action: ActionKind, mode: Mode) -> String {
-    let now = match mode {
-        Mode::Propose => "allowed",
-        Mode::DryRun => "a dry run",
-        Mode::Disabled => "disabled",
-    };
-    format!("{action:?} is now {now} in the policy")
-}
-
 #[derive(Clone)]
 pub enum Choice {
     Analyst(Box<Decision>, Option<String>),
@@ -43,10 +33,10 @@ pub enum Choice {
 }
 
 pub fn trigger(cause: Cause, before: &RemediationStatus, previous: Option<&ResearchSpec>, findings: &[Finding], rejected: &[String]) -> Trigger {
-    let names: Vec<String> = findings.iter().map(|finding| finding.name_any()).collect();
+    let names: Vec<&String> = findings.iter().map(|finding| &finding.name).collect();
     let (added, removed): (Vec<String>, Vec<String>) = match previous {
         Some(previous) => (
-            names.iter().filter(|name| !previous.findings.contains(name)).cloned().collect(),
+            names.iter().filter(|name| !previous.findings.contains(name)).map(|name| name.to_string()).collect(),
             previous.findings.iter().filter(|name| !names.contains(name)).cloned().collect(),
         ),
         None => (Vec::new(), Vec::new()),
@@ -54,9 +44,10 @@ pub fn trigger(cause: Cause, before: &RemediationStatus, previous: Option<&Resea
     let newly_rejected: Vec<&str> =
         previous.map(|previous| rejected.iter().filter(|id| !previous.rejected.contains(id)).map(String::as_str).collect()).unwrap_or_default();
     let (reason, detail) = match cause {
-        Cause::Start if before.phase.is_none() => ("new", format!("{} findings name this target", names.len())),
+        Cause::Start if before.reason.is_none() => ("new", format!("{} findings name this target", names.len())),
         Cause::Start => ("retry", before.message.clone().filter(|message| !message.is_empty()).unwrap_or_else(|| "the remediation started again".into())),
         Cause::Missing => ("research-missing", "the Research object disappeared".into()),
+        Cause::Mode => ("policy-changed", "the policy treats the chosen change differently now, and the stored answer is gone".into()),
         Cause::Due => (
             "re-evaluation",
             match &before.next_evaluation {
@@ -91,7 +82,15 @@ pub fn analysis_reason(existing: Option<&Analysis>, evidence_hash: &str) -> &'st
 }
 
 impl Orchestrator<'_> {
-    pub async fn research(&mut self, findings: &[Finding], round: &Round, cause: Cause) -> Result<Option<Duration>> {
+    pub async fn deciding(&mut self, round: &Round) -> Result<Option<Duration>> {
+        match self.status.state() {
+            Reason::Researching => self.researching(round).await,
+            Reason::Analyzing => self.analyzing().await,
+            _ => self.research(round, Cause::Start).await,
+        }
+    }
+
+    pub async fn research(&mut self, round: &Round, cause: Cause) -> Result<Option<Duration>> {
         let api = self.ctx.api::<Research>();
         let existing = api.get_opt(&self.name).await?;
         if let Some(existing) = &existing {
@@ -102,20 +101,20 @@ impl Orchestrator<'_> {
                 api.delete(&self.name, &DeleteParams::default()).await?;
             }
         }
-        let trigger = trigger(cause, &self.before, existing.as_ref().map(|research| &research.spec), findings, &self.status.rejected);
+        let trigger = trigger(cause, &self.before, existing.as_ref().map(|research| &research.spec), self.findings, &self.status.rejected);
         let research = Research {
             metadata: child_meta(self.remediation, &self.name),
             spec: ResearchSpec {
                 remediation: self.name.clone(),
                 target: self.remediation.spec.target.clone(),
-                findings: findings.iter().map(|finding| finding.name_any()).collect(),
+                findings: self.findings.iter().map(|finding| finding.name.clone()).collect(),
                 seed: round.seed.clone(),
                 rejected: self.status.rejected.clone(),
             },
             status: None,
         };
         self.ctx.apply(&research).await?;
-        log::research_requested(&self.name, &self.remediation.spec.target, &trigger, self.before.phase, findings, &self.status.rejected, &round.seed);
+        log::research_requested(&self.name, &self.remediation.spec.target, &trigger, self.before.reason, self.findings, &self.status.rejected, &round.seed);
         self.ctx.metrics.research_requests.get_or_create(&ReasonLabel { reason: trigger.reason.into() }).inc();
         self.status.known = Some(round.known.clone());
         self.status.seed = Some(round.seed.clone());
@@ -129,16 +128,16 @@ impl Orchestrator<'_> {
                 "Collecting evidence and remediation options".to_string()
             }
         };
-        self.transition(Phase::Researching, message);
+        self.transition(Reason::Researching, message);
         Ok(None)
     }
 
-    pub async fn researching(&mut self, policy: &RemediationPolicy, findings: &[Finding], round: &Round) -> Result<Option<Duration>> {
+    async fn researching(&mut self, round: &Round) -> Result<Option<Duration>> {
         let Some(research) = self.ctx.api::<Research>().get_opt(&self.name).await? else {
-            return self.research(findings, round, Cause::Missing).await;
+            return self.research(round, Cause::Missing).await;
         };
         if research.spec.seed != round.seed {
-            return self.research(findings, round, Cause::Changed).await;
+            return self.research(round, Cause::Changed).await;
         }
         let Some(status) = research.status.clone().filter(|status| current(&research, status.observed_generation)) else {
             return Ok(None);
@@ -146,16 +145,16 @@ impl Orchestrator<'_> {
         match status.phase {
             StepPhase::Completed if status.clean => {
                 self.status.decision = None;
-                self.settle(policy, Phase::Clean, "No serious findings remain");
+                self.settle(Reason::Clean, "No serious findings remain");
             }
             StepPhase::Completed if status.locations.is_empty() => {
-                self.held(policy, Phase::Unmanaged, "The target was not found in the repository".into())
+                self.held(Reason::NotInRepository, "The target was not found in the repository".into())
             }
-            StepPhase::Completed => self.choose(policy, &research, findings).await?,
-            StepPhase::Failed => self.settle(policy, Phase::Failed, status.message.unwrap_or_else(|| "Research failed".into())),
+            StepPhase::Completed => self.choose(&research).await?,
+            StepPhase::Failed => self.settle(Reason::ResearchFailed, status.message.unwrap_or_else(|| "Research failed".into())),
             StepPhase::Running => {
                 if let Some(message) = status.message.filter(|message| !message.is_empty()) {
-                    self.transition(Phase::Researching, message);
+                    self.transition(Reason::Researching, message);
                 }
             }
             _ => {}
@@ -163,20 +162,20 @@ impl Orchestrator<'_> {
         Ok(None)
     }
 
-    async fn choose(&mut self, policy: &RemediationPolicy, research: &Research, findings: &[Finding]) -> Result<()> {
+    async fn choose(&mut self, research: &Research) -> Result<()> {
         let status = research.status.clone().unwrap_or_default();
         let options: Vec<RemediationOption> = status.options.into_iter().filter(|option| !self.status.rejected.contains(&option.id)).collect();
         if options.is_empty() {
             self.status.decision = None;
-            self.settle(policy, Phase::Waiting, "No remediation option is available yet");
+            self.settle(Reason::NoFix, "No remediation option is available yet");
             return Ok(());
         }
         let actionable = options.iter().any(|option| !matches!(option.action, ActionKind::Wait | ActionKind::NoAction));
         if !actionable {
             let option = options.into_iter().next().unwrap_or_default();
-            return self.decide(policy, research, findings, option, Choice::Fallback(None)).await;
+            return self.decide(research, option, Choice::Fallback(None)).await;
         }
-        if !policy.spec.analysts.is_empty() {
+        if !self.policy.spec.analysts.is_empty() {
             let api = self.ctx.api::<Analysis>();
             let evidence_hash = status.evidence_hash.unwrap_or_default();
             let existing = api.get_opt(&self.name).await?;
@@ -199,7 +198,7 @@ impl Orchestrator<'_> {
             log::analysis_requested(&self.name, &self.remediation.spec.target, reason, &options, &evidence_hash);
             self.ctx.metrics.analysis_requests.get_or_create(&ReasonLabel { reason: reason.into() }).inc();
             self.status.analysis = Some(self.name.clone());
-            self.transition(Phase::Analyzing, format!("Weighing {} options", options.len()));
+            self.transition(Reason::Analyzing, format!("Weighing {} options", options.len()));
             return Ok(());
         }
         let why = match options.iter().filter(|option| option.requires_analyst).count() {
@@ -208,15 +207,15 @@ impl Orchestrator<'_> {
             count => Some(format!("{count} options need an analyst and the policy defines none")),
         };
         match options.into_iter().find(|option| !option.requires_analyst) {
-            Some(option) => self.decide(policy, research, findings, option, Choice::Fallback(why)).await,
+            Some(option) => self.decide(research, option, Choice::Fallback(why)).await,
             None => {
-                self.held(policy, Phase::Waiting, "The options need an analyst and none is configured".into());
+                self.held(Reason::NoAnalyst, "The options need an analyst and none is configured".into());
                 Ok(())
             }
         }
     }
 
-    pub async fn analyzing(&mut self, policy: &RemediationPolicy, findings: &[Finding]) -> Result<Option<Duration>> {
+    async fn analyzing(&mut self) -> Result<Option<Duration>> {
         let research = self.ctx.api::<Research>().get_opt(&self.name).await?;
         let analysis = self.ctx.api::<Analysis>().get_opt(&self.name).await?;
         let (Some(research), Some(analysis)) = (research, analysis) else {
@@ -228,37 +227,26 @@ impl Orchestrator<'_> {
         let options = research.status.clone().map(|status| status.options).unwrap_or_default();
         match (status.phase, status.decision) {
             (StepPhase::Completed, Some(decision)) => match options.iter().find(|option| option.id == decision.option).cloned() {
-                Some(option) => self.decide(policy, &research, findings, option, Choice::Analyst(Box::new(decision), status.analyst)).await?,
-                None => self.settle(policy, Phase::Failed, format!("The analyst chose an unknown option {}", decision.option)),
+                Some(option) => self.decide(&research, option, Choice::Analyst(Box::new(decision), status.analyst)).await?,
+                None => self.settle(Reason::AnalysisFailed, format!("The analyst chose an unknown option {}", decision.option)),
             },
             (StepPhase::Completed, None) | (StepPhase::Failed, _) => {
                 let fallback = options.into_iter().find(|option| !option.requires_analyst && !self.status.rejected.contains(&option.id));
                 let why = format!("The analysis gave no decision: {}", status.message.as_deref().unwrap_or("no reason given"));
                 match fallback {
-                    Some(option) => self.decide(policy, &research, findings, option, Choice::Fallback(Some(why))).await?,
-                    None => self.settle(policy, Phase::Failed, status.message.unwrap_or_else(|| "Analysis failed".into())),
+                    Some(option) => self.decide(&research, option, Choice::Fallback(Some(why))).await?,
+                    None => self.settle(Reason::AnalysisFailed, status.message.unwrap_or_else(|| "Analysis failed".into())),
                 }
             }
-            (StepPhase::Pending, _) => {
-                if let Some(reason) = status.message {
-                    self.note(&reason);
-                }
-            }
+            (StepPhase::Pending, _) => self.status.problem = status.message,
             _ => {}
         }
         Ok(None)
     }
 
-    async fn decide(
-        &mut self,
-        policy: &RemediationPolicy,
-        research: &Research,
-        findings: &[Finding],
-        option: RemediationOption,
-        choice: Choice,
-    ) -> Result<()> {
+    async fn decide(&mut self, research: &Research, option: RemediationOption, choice: Choice) -> Result<()> {
         let (chosen, made) = (option.clone(), choice.clone());
-        self.act(policy, research, findings, option, choice).await?;
+        self.act(research, option, choice).await?;
         let (decision, analyst, why) = match &made {
             Choice::Analyst(decision, analyst) => (Some(decision.as_ref()), analyst.as_deref(), None),
             Choice::Fallback(why) => (None, None, why.as_deref()),
@@ -273,14 +261,7 @@ impl Orchestrator<'_> {
         Ok(())
     }
 
-    async fn act(
-        &mut self,
-        policy: &RemediationPolicy,
-        research: &Research,
-        findings: &[Finding],
-        option: RemediationOption,
-        choice: Choice,
-    ) -> Result<()> {
+    async fn act(&mut self, research: &Research, option: RemediationOption, choice: Choice) -> Result<()> {
         let (decision, analyst, why) = match choice {
             Choice::Analyst(decision, analyst) => (Some(*decision), analyst, None),
             Choice::Fallback(why) => (None, None, why),
@@ -294,44 +275,34 @@ impl Orchestrator<'_> {
             analyst,
         });
         if matches!(action, ActionKind::Wait | ActionKind::NoAction) {
-            let reason = decision.map(|decision| decision.summary).filter(|summary| !summary.is_empty()).or(why);
-            self.settle(policy, Phase::Waiting, reason.unwrap_or_else(|| "Waiting for an upstream fix".into()));
+            let reason = if decision.is_some() { Reason::Deferred } else { Reason::NoFix };
+            let message = decision.map(|decision| decision.summary).filter(|summary| !summary.is_empty()).or(why);
+            self.settle(reason, message.unwrap_or_else(|| "Waiting for an upstream fix".into()));
             return Ok(());
         }
-        let mode = policy.spec.mode(action);
+        let mode = self.policy.spec.mode(action);
         if mode == Mode::Disabled {
-            self.held(policy, Phase::Waiting, format!("{action:?}{DISABLED}"));
+            self.held(Reason::Disabled, disabled(action));
             return Ok(());
         }
         match actions::find(action).filter(|module| module.in_cluster()) {
             Some(_) if mode == Mode::DryRun => {
-                let opt_in = if action == ActionKind::Exception && !policy.spec.actions.apply_exceptions { "; set actions.applyExceptions to apply it" } else { "" };
-                self.settle(policy, Phase::DryRun, format!("Would apply {action:?} in the cluster{opt_in}"));
+                let opt_in = if action == ActionKind::Exception && !self.policy.spec.actions.apply_exceptions { "; set actions.applyExceptions to apply it" } else { "" };
+                self.settle(Reason::DryRun, format!("Would apply {action:?} in the cluster{opt_in}"));
                 Ok(())
             }
-            Some(module) => self.apply_in_cluster(module.as_ref(), policy, research, findings, &option, decision.as_ref()).await,
+            Some(module) => self.apply_in_cluster(module.as_ref(), research, &option, decision.as_ref()).await,
             None if action == ActionKind::ImagePatch && mode == Mode::Propose => self.patch(option).await,
-            None => self.propose(policy, research, findings, option, decision, mode == Mode::DryRun).await,
+            None => self.propose(research, option, decision, mode == Mode::DryRun).await,
         }
     }
 
-    async fn apply_in_cluster(
-        &mut self,
-        module: &dyn ActionModule,
-        policy: &RemediationPolicy,
-        research: &Research,
-        findings: &[Finding],
-        option: &RemediationOption,
-        decision: Option<&Decision>,
-    ) -> Result<()> {
-        let snapshot = self.ctx.snapshot(policy).await?;
+    async fn apply_in_cluster(&mut self, module: &dyn ActionModule, research: &Research, option: &RemediationOption, decision: Option<&Decision>) -> Result<()> {
+        let snapshot = self.ctx.snapshot(self.policy).await?;
         let status = research.status.clone().unwrap_or_default();
-        let applied = module.apply(&self.input(policy, findings, &snapshot, &status), option, decision).await;
+        let applied = module.apply(&self.input(&snapshot, &status), option, decision).await;
         match applied {
-            Ok(message) => {
-                let phase = if option.action == ActionKind::Exception { Phase::Excepted } else { Phase::Verified };
-                self.settle(policy, phase, message);
-            }
+            Ok(message) => self.settle(Reason::Excepted, message),
             Err(error) => self.setback(&option.id, format!("Option {} could not be applied: {error:#}", option.id)),
         }
         Ok(())
@@ -349,40 +320,35 @@ impl Orchestrator<'_> {
         };
         self.ctx.apply(&patch).await?;
         self.status.patch = Some(self.name.clone());
-        self.transition(Phase::Patching, format!("Building {target}"));
+        self.transition(Reason::Patching, format!("Building {target}"));
         Ok(())
     }
 
-    pub async fn revisit(&mut self, policy: &RemediationPolicy, findings: &[Finding]) -> Result<Option<Duration>> {
+    pub async fn revisit(&mut self, round: &Round) -> Result<Option<Duration>> {
         let Some(decided) = self.status.decision.clone() else {
             return Ok(None);
         };
-        let settled = match self.phase() {
-            Phase::DryRun => Mode::DryRun,
-            Phase::Waiting if self.status.message.as_deref().is_some_and(|message| message.ends_with(DISABLED)) => Mode::Disabled,
+        let reason = self.status.state();
+        let settled = match reason {
+            Reason::DryRun => Mode::DryRun,
+            Reason::Disabled => Mode::Disabled,
             _ => return Ok(None),
         };
-        let mode = policy.spec.mode(decided.action);
+        let mode = self.policy.spec.mode(decided.action);
         if mode == settled {
-            self.defer(None);
             return Ok(None);
         }
         let Some((research, option, choice)) = self.stored(&decided).await? else {
-            let note = deferred_note(decided.action, mode);
-            if self.defer(Some(&note)) {
-                let later = DEFERRED.trim_end_matches("; ");
-                info!(remediation = %self.name, target = %self.remediation.spec.target, action = ?decided.action, mode = ?mode, "{note}{later}");
-            }
-            return Ok(None);
+            return self.research(round, Cause::Mode).await;
         };
-        let (phase, next) = (self.phase(), self.status.next_evaluation.clone());
-        self.act(policy, &research, findings, option, choice).await?;
+        let next = self.status.next_evaluation.clone();
+        self.act(&research, option, choice).await?;
         if self.phase().settled() {
             self.status.next_evaluation = next;
         }
         let note = policy_note(decided.action, mode);
-        log::replayed(&self.name, &self.remediation.spec.target, &decided, mode, phase, &self.status, note.as_deref());
-        if let Some(note) = note.filter(|_| self.phase() != phase) {
+        log::replayed(&self.name, &self.remediation.spec.target, &decided, mode, reason, &self.status, note.as_deref());
+        if let Some(note) = note.filter(|_| self.status.state() != reason) {
             self.explain(&note);
         }
         Ok(None)

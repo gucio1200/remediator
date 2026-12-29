@@ -112,7 +112,7 @@ impl<'a> Case<'a> {
     }
 
     fn began(&self, name: &str, at: DateTime<Utc>) -> DateTime<Utc> {
-        self.previous.checks.iter().find(|old| old.name == name && !old.passed).and_then(since_of).unwrap_or(at)
+        self.previous.checks.iter().find(|old| old.name == name).and_then(|old| parse_time(old.since.as_deref()?)).unwrap_or(at)
     }
 
     fn close(self, (phase, message): Verdict) -> VerificationStatus {
@@ -163,14 +163,13 @@ fn explained(problem: &str, events: &[String]) -> String {
 }
 
 fn check(name: impl Into<String>, passed: bool, message: impl Into<String>) -> GateCheck {
-    GateCheck { name: name.into(), passed, message: message.into() }
+    GateCheck { name: name.into(), passed, message: message.into(), since: None }
+}
+
+fn failing(name: &str, problem: &str, since: DateTime<Utc>) -> GateCheck {
+    GateCheck { since: Some(stamp(since)), ..check(name, false, stamped(problem, since)) }
 }
 
 fn stamped(text: &str, since: DateTime<Utc>) -> String {
     format!("{text} (since {})", stamp(since))
-}
-
-fn since_of(check: &GateCheck) -> Option<DateTime<Utc>> {
-    let (_, rest) = check.message.rsplit_once(" (since ")?;
-    parse_time(rest.strip_suffix(')')?)
 }

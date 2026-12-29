@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
-use serde_json::Value;
 use tracing::warn;
 
 use super::baseline::kinds_of;
@@ -19,10 +18,9 @@ use super::{LAG, soak_of};
 use crate::api::{Baseline, ProposalSpec, RemediationPolicy, Verification, VerificationStatus, WorkloadRef};
 use crate::context::Context;
 use crate::modules::platforms::{self, Rollout};
-use crate::tools::{dependents, posture, work};
+use crate::tools::{dependents, work};
 
 const MARKER_MIN: usize = 6;
-const ADDED_RESOURCE: &str = "resources[+]";
 pub const UNSURVEYED: &str = "custom resources: not checked, because the baseline was recorded by an earlier version of the operator that did not look for them";
 
 pub async fn observe(ctx: &Context, policy: &RemediationPolicy, verification: &Verification, change: Option<&ProposalSpec>, previous: &VerificationStatus, now: DateTime<Utc>) -> Facts {
@@ -131,21 +129,10 @@ pub async fn compare(baseline: &Baseline, label: &str, lines: Vec<Line>) -> Vec<
 pub fn markers(spec: &ProposalSpec) -> Vec<Vec<String>> {
     let mut found: BTreeSet<Vec<String>> = BTreeSet::new();
     for change in &spec.changes {
-        if change.key == ADDED_RESOURCE {
-            found.insert(vec![change.value.clone()]);
-            continue;
-        }
         let mut parts = change.key.rsplit(['.', '[', ']', '"']).filter(|part| part.chars().any(|character| character.is_ascii_alphabetic()));
         if let Some(leaf) = parts.next() {
             let parent = parts.next().filter(|_| leaf.len() < MARKER_MIN);
             found.insert(parent.into_iter().chain([leaf]).map(String::from).collect());
-        }
-    }
-    for file in &spec.files {
-        for document in posture::documents(file.content.as_deref().unwrap_or_default()) {
-            if let (Some(kind), Some(name)) = (document.get("kind").and_then(Value::as_str), document.pointer("/metadata/name").and_then(Value::as_str)) {
-                found.insert(vec![format!("{kind}/"), name.to_string()]);
-            }
         }
     }
     found.into_iter().collect()

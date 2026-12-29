@@ -41,7 +41,7 @@ pub fn kustomization_state(kustomization: &Value, source: &SourceState, wanted: 
     Rollout::Pending(format!("{name} is applying {}", short(sha)))
 }
 
-pub fn up_to_date(kustomization: &Value, source: &SourceState) -> bool {
+fn up_to_date(kustomization: &Value, source: &SourceState) -> bool {
     let applied = source.revision.is_some() && text(kustomization, "/status/lastAppliedRevision") == source.revision.as_deref();
     applied && condition_status(kustomization, "Ready") == Some("True")
 }

@@ -23,7 +23,7 @@ use super::baseline::{SHAPES, record, unproven};
 use super::expected::{Expected, NOT_RENDERED, checked_workloads, matching};
 use super::facts::{Facts, JobFacts, Logs, PodFacts, WorkloadFacts};
 use super::inspect::{UNFIXABLE, inspect, others, own_images, pod_facts};
-use super::live::{Events, Workload, crashed_again, deployed_as, examine, healthy, missing_images, pod_selector, restarted, restarts};
+use super::live::{Events, Workload, crashed_again, deployed_as, examine, missing_images, pod_selector, restarted, restarts};
 use super::observe::{UNSURVEYED, compare, involves, markers, observe};
 use super::pull_request::{Fate, Step, fate, resume, step_for};
 use super::signals::events::{FailedCalls, Seen, failures};
@@ -31,7 +31,7 @@ use super::signals::jobs::JobState;
 use super::signals::{lines, parse_time, template};
 use super::verdict::{CALLS_CHECK, LOGS_CHECK, NO_BASELINE, WEBHOOKS_CHECK, judge};
 use crate::api::{
-    Baseline, ExpectedField, FileChange, ImageTarget, Platform as PlatformKind, Proposal, ProposalPhase, ProposalSpec, ProposalStatus, PullRequestRef, RemediationPolicy,
+    Baseline, ExpectedField, ImageTarget, Platform as PlatformKind, Proposal, ProposalPhase, ProposalSpec, ProposalStatus, PullRequestRef, RemediationPolicy,
     RemediationPolicySpec, Survey, TemplateLeaves, ValueChange, VerificationSpec,
 };
 use crate::context::tests::{context, with_forge};
@@ -124,6 +124,7 @@ fn baseline() -> Baseline {
         before: true,
         fields: vec![ExpectedField { workload: SEARCH.into(), path: "/securityContext/seccompProfile/type".into(), value: Some("\"RuntimeDefault\"".into()) }],
         rendered: "1 changed pod template fields in 1 workloads".into(),
+        complete: true,
         pods: vec![format!("office/{OLD_POD}")],
         whole_logs: BTreeMap::from([(SEARCH.to_string(), true)]),
         phrases: trial::phrases(),
@@ -210,21 +211,17 @@ fn verification(generation: i64, merged_sha: &str, pull_request: Option<u64>, st
 }
 
 #[test]
-fn markers_name_the_changed_keys_and_added_objects() {
+fn markers_name_the_changed_keys() {
     let change = |key: &str| ValueChange { file: "k8s/apps/office/search/app/helmrelease.yaml".into(), key: key.into(), value: "x".into(), ..ValueChange::default() };
-    let policy = "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: search\nspec:\n  podSelector: {}\n";
     let proposal = ProposalSpec {
         changes: vec![change("spec.values.defaultPodOptions.securityContext.seccompProfile.type"), change("spec.values.controllers.search.containers.app.securityContext.runAsUser")],
-        files: vec![FileChange { path: "k8s/apps/office/search/app/networkpolicy.yaml".into(), content: Some(policy.into()) }],
         ..ProposalSpec::default()
     };
     let found = markers(&proposal);
-    assert_eq!(found, [vec!["NetworkPolicy/", "search"], vec!["runAsUser"], vec!["seccompProfile", "type"]]);
+    assert_eq!(found, [vec!["runAsUser"], vec!["seccompProfile", "type"]]);
     assert!(involves("Deployment.apps \"search\" is invalid: spec.template.spec.securityContext.seccompProfile.type: Unsupported value", &found));
-    assert!(involves("NetworkPolicy/office/search dry-run failed: field not declared in schema", &found));
     assert!(!involves("Deployment/office/search status: 'InProgress'", &found));
-    assert!(!involves("NetworkPolicy/office/other dry-run failed", &found));
-    assert!(!involves("NetworkPolicy/office/search dry-run failed: Internal error occurred: failed calling webhook \"validate.guard.svc-fail\": no endpoints available", &found));
+    assert!(!involves("Deployment/office/search dry-run failed: runAsUser: Internal error occurred: failed calling webhook \"validate.guard.svc-fail\": no endpoints available", &found));
     let tag = markers(&ProposalSpec { changes: vec![change("spec.values.controllers.search.containers[0].image.tag")], ..ProposalSpec::default() });
     assert_eq!(tag, [["image", "tag"]]);
     assert!(!involves("Helm upgrade failed: values don't meet the specifications of the schema(s): persistence: Additional property config is not allowed", &tag));
@@ -236,12 +233,6 @@ fn a_common_word_of_a_key_names_the_change_only_inside_a_path() {
     let digest = of("spec.values.controllers.search.containers.app.image.digest", DIGEST);
     assert!(!involves("HelmRelease office/search: ArtifactFailed: Could not load chart: computed digest doesn't match provided 'sha256:0f95'", &digest));
     assert!(involves("HelmRelease office/search: UpgradeFailed: values don't meet the specifications of the schema(s): at '/controllers/search/containers/app/image/digest': got null, want string", &digest));
-    let building = |file: &str| format!("Kustomization flux-system/search: BuildFailed: kustomize build failed: accumulating resources: accumulation err='accumulating resources from '{file}': no such file or directory'");
-    for path in ["./networkpolicy.yaml", "networkpolicy.yaml"] {
-        let added = of("resources[+]", path);
-        assert!(!involves(&building("./httproute.yaml"), &added));
-        assert!(involves(&building(path), &added));
-    }
     assert_eq!(of("replicaCount", "2"), [["replicaCount"]]);
     assert_eq!(of("spec.values.securityContext.capabilities.drop[+]", "NET_RAW"), [["capabilities", "drop"]]);
     let privileged = of("spec.values.securityContext.privileged", "false");
@@ -627,7 +618,7 @@ fn trouble_from_before_the_change_was_applied_is_not_blamed_on_it() {
 
 #[test]
 fn without_a_baseline_from_before_the_change_nothing_is_reverted() {
-    let after_merge = || Baseline { fields: Vec::new(), pods: Vec::new(), rendered: format!("{NOT_RENDERED}: the merge came before the baseline"), ..unproven(Baseline { before: false, ..baseline() }) };
+    let after_merge = || Baseline { fields: Vec::new(), pods: Vec::new(), rendered: format!("{NOT_RENDERED}: the merge came before the baseline"), complete: false, ..unproven(Baseline { before: false, ..baseline() }) };
     let crashing = || applied(vec![rollout(&[], vec![failing_pod(NEW_POD, "CrashLoopBackOff")])]);
     let verdict = follow(after_merge(), |minute| if minute < 3 { applied(vec![live()]) } else { crashing() });
     assert_eq!(verdict.phase, VerificationPhase::Inconclusive, "{}", message(&verdict));

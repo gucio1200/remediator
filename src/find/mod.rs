@@ -4,31 +4,43 @@ pub mod log;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use kube::api::{DeleteParams, ListParams, Patch, PatchParams};
+use anyhow::{Context as _, Result};
+use kube::api::{ListParams, Patch, PatchParams};
 use kube::{Resource, ResourceExt};
 use serde_json::json;
-use tracing::{info, warn};
+use tracing::warn;
 
-use crate::api::{Finding, FindingSpec, FindingStatus, LABEL_SOURCE, LABEL_TARGET, MANAGER, Remediation, RemediationPolicy, Target};
+use crate::api::{Finding, MANAGER, Remediation, RemediationPolicy, RemediationSpec, Target};
 use crate::base::metrics::{ChangeLabels, FindingLabels};
 use crate::context::Context;
 use crate::modules::sources::{self, Observed, Source};
 
 const MISSES: u32 = 3;
 
+type Stored = BTreeMap<String, RemediationSpec>;
 type Missed = BTreeMap<String, u32>;
 
+#[derive(Default)]
+struct Scan {
+    observed: Vec<Observed>,
+    silent: BTreeSet<&'static str>,
+}
+
+struct Wanted {
+    target: Target,
+    findings: BTreeMap<String, Finding>,
+}
+
 pub async fn run(ctx: Arc<Context>) {
-    let mut modules: Vec<(Box<dyn Source>, Missed)> = sources::all().into_iter().map(|source| (source, Missed::new())).collect();
+    let mut missed = Missed::new();
     loop {
         match ctx.policy().await {
             Ok(policy) => {
-                for (source, missed) in modules.iter_mut().filter(|(source, _)| source.enabled(&policy)) {
-                    let result = sync(&ctx, &policy, source.as_ref(), missed).await;
-                    ctx.metrics.reconciled(&format!("source-{}", source.name()), result.is_ok());
-                    if let Err(error) = result {
-                        warn!(source = source.name(), error = %format!("{error:#}"), "source sync failed");
-                    }
+                let scan = scan(&ctx, &policy, &sources::all()).await;
+                let updated = update(&ctx, scan, &mut missed).await;
+                ctx.metrics.reconciled("sources", updated.is_ok());
+                if let Err(error) = updated {
+                    warn!(error = %format!("{error:#}"), "the findings could not be stored, the next scan tries again");
                 }
             }
             Err(error) => warn!(error = %format!("{error:#}"), "sources are idle"),
@@ -37,138 +49,167 @@ pub async fn run(ctx: Arc<Context>) {
     }
 }
 
-pub fn scope(observed: Vec<Observed>, excluded: &[String]) -> Vec<Observed> {
+fn scope(observed: Vec<Observed>, excluded: &[String]) -> Vec<Observed> {
     observed
         .into_iter()
         .filter_map(|mut item| {
-            item.spec.workloads.retain(|workload| !excluded.contains(&workload.namespace));
-            (!item.spec.workloads.is_empty()).then_some(item)
+            item.finding.workloads.retain(|workload| !excluded.contains(&workload.namespace));
+            (!item.finding.workloads.is_empty()).then_some(item)
         })
         .collect()
 }
 
-async fn sync(ctx: &Context, policy: &RemediationPolicy, source: &dyn Source, missed: &mut Missed) -> anyhow::Result<()> {
-    let observed = scope(source.collect(ctx, policy).await?, &policy.spec.sources.exclude_namespaces);
-    let findings = ctx.api::<Finding>();
-    let selector = format!("{LABEL_SOURCE}={}", source.name());
-    let known: BTreeMap<String, Finding> = findings.list(&ListParams::default().labels(&selector)).await?.items.into_iter().map(|finding| (finding.name_any(), finding)).collect();
-    let mut targets: BTreeMap<String, Target> = BTreeMap::new();
-    for item in &observed {
-        let target = item.target.slug();
-        let previous = known.get(&item.name);
-        let change = change(previous.map(|finding| &finding.spec), &item.spec);
-        let status = FindingStatus { failed_controls: item.spec.controls.len() as u32 };
-        let stored = previous.is_some_and(|finding| finding.labels().get(LABEL_TARGET) == Some(&target) && finding.status.as_ref() == Some(&status));
-        if change.is_some() || !stored {
-            let labels: BTreeMap<&str, &str> = [(LABEL_SOURCE, source.name()), (LABEL_TARGET, target.as_str())].into();
-            let body = json!({
-                "apiVersion": Finding::api_version(&()),
-                "kind": Finding::kind(&()),
-                "metadata": {"name": item.name, "labels": labels},
-                "spec": item.spec,
-            });
-            findings.patch(&item.name, &PatchParams::apply(MANAGER).force(), &Patch::Apply(&body)).await?;
-            ctx.apply_status::<Finding, _>(&item.name, &status).await?;
+async fn scan(ctx: &Context, policy: &RemediationPolicy, sources: &[Box<dyn Source>]) -> Scan {
+    let mut scan = Scan::default();
+    for source in sources.iter().filter(|source| source.enabled(policy)) {
+        let found = source.collect(ctx, policy).await;
+        ctx.metrics.reconciled(&format!("source-{}", source.name()), found.is_ok());
+        match found {
+            Ok(found) => scan.observed.extend(scope(found, &policy.spec.sources.exclude_namespaces)),
+            Err(error) => {
+                warn!(source = source.name(), error = %format!("{error:#}"), "the source gave no answer, its findings stay as they are");
+                scan.silent.insert(source.name());
+            }
         }
-        if let Some(change) = change {
-            log::finding_observed(&target, &item.target, &item.name, &item.spec, previous.map(|finding| &finding.spec));
-            counted(ctx, source.name(), &item.spec, change);
-        }
-        targets.insert(target, item.target.clone());
     }
-    follow(ctx, targets).await?;
-    let current: BTreeSet<&str> = observed.iter().map(|item| item.name.as_str()).collect();
-    for name in gone(missed, known.keys().map(String::as_str), &current) {
-        info!(finding = %name, "finding no longer observed");
-        let finding = &known[&name];
-        let remediation = finding.labels().get(LABEL_TARGET).cloned().unwrap_or_default();
-        log::finding_resolved(&remediation, &name, &finding.spec);
-        counted(ctx, source.name(), &finding.spec, "resolved");
-        findings.delete(&name, &DeleteParams::default()).await?;
-    }
-    record(ctx, source.name(), &observed);
-    Ok(())
+    scan
 }
 
-async fn follow(ctx: &Context, targets: BTreeMap<String, Target>) -> anyhow::Result<()> {
-    let remediations = ctx.api::<Remediation>();
-    let followed: BTreeSet<String> = remediations.list_metadata(&ListParams::default()).await?.items.iter().map(ResourceExt::name_any).collect();
-    for (name, target) in targets.iter().filter(|(name, _)| !followed.contains(*name)) {
+async fn update(ctx: &Context, scan: Scan, missed: &mut Missed) -> Result<()> {
+    let api = ctx.api::<Remediation>();
+    let remediations = api.list(&ListParams::default()).await.context("list the remediations")?.items;
+    let stored: Stored = remediations.into_iter().map(|remediation| (remediation.name_any(), remediation.spec)).collect();
+    let gone = gone(missed, &stored, &scan);
+    let wanted = wanted(&stored, scan, &gone);
+    record(ctx, wanted.values().flat_map(|wanted| wanted.findings.values()));
+    for (name, wanted) in &wanted {
+        let known = stored.get(name);
+        let before = known.and_then(|spec| spec.findings.as_ref());
+        if before.is_some_and(|before| before.iter().eq(wanted.findings.values())) {
+            continue;
+        }
         let body = json!({
             "apiVersion": Remediation::api_version(&()),
             "kind": Remediation::kind(&()),
             "metadata": {"name": name},
-            "spec": {"target": target},
+            "spec": {"target": wanted.target, "findings": wanted.findings.values().collect::<Vec<_>>()},
         });
-        remediations.patch(name, &PatchParams::apply(MANAGER).force(), &Patch::Apply(&body)).await?;
+        api.patch(name, &PatchParams::apply(MANAGER).force(), &Patch::Apply(&body)).await.with_context(|| format!("store the findings of {name}"))?;
+        if known.is_none() || before.is_some() {
+            report(ctx, name, before.map(Vec::as_slice).unwrap_or_default(), wanted);
+        }
     }
     Ok(())
 }
 
-fn gone<'a>(missed: &mut Missed, known: impl Iterator<Item = &'a str>, current: &BTreeSet<&str>) -> Vec<String> {
-    let misses = known.filter(|name| !current.contains(name)).map(|name| (name.to_string(), missed.get(name).copied().unwrap_or_default() + 1)).collect();
-    *missed = misses;
+fn gone(missed: &mut Missed, stored: &Stored, scan: &Scan) -> BTreeSet<String> {
+    let seen: BTreeSet<&str> = scan.observed.iter().map(|observed| observed.finding.name.as_str()).collect();
+    let absent = stored.values().flat_map(|spec| spec.findings.iter().flatten()).filter(|finding| !seen.contains(finding.name.as_str()));
+    let counts = absent.map(|finding| {
+        let before = missed.get(&finding.name).copied().unwrap_or_default();
+        (finding.name.clone(), if scan.silent.contains(finding.source.as_str()) { before } else { before + 1 })
+    });
+    *missed = counts.collect();
     missed.iter().filter(|(_, count)| **count >= MISSES).map(|(name, _)| name.clone()).collect()
 }
 
-fn change(previous: Option<&FindingSpec>, current: &FindingSpec) -> Option<&'static str> {
-    match previous {
-        None => Some("new"),
-        Some(previous) if previous != current => Some("changed"),
-        Some(_) => None,
+fn wanted(stored: &Stored, scan: Scan, gone: &BTreeSet<String>) -> BTreeMap<String, Wanted> {
+    let seen: BTreeSet<String> = scan.observed.iter().map(|observed| observed.finding.name.clone()).collect();
+    let mut wanted: BTreeMap<String, Wanted> = BTreeMap::new();
+    for (name, spec) in stored.iter().filter(|(_, spec)| spec.findings.is_some() || scan.silent.is_empty()) {
+        let kept = spec.findings.iter().flatten().filter(|finding| !seen.contains(&finding.name) && !gone.contains(&finding.name));
+        let findings = kept.map(|finding| (finding.name.clone(), finding.clone())).collect();
+        wanted.insert(name.clone(), Wanted { target: spec.target.clone(), findings });
+    }
+    for Observed { target, finding } in scan.observed {
+        let entry = wanted.entry(target.slug()).or_insert_with(|| Wanted { target, findings: BTreeMap::new() });
+        entry.findings.insert(finding.name.clone(), finding);
+    }
+    wanted
+}
+
+fn report(ctx: &Context, remediation: &str, before: &[Finding], wanted: &Wanted) {
+    let counted = |finding: &Finding, change: &str| {
+        let labels = ChangeLabels { source: finding.source.clone(), kind: format!("{:?}", finding.kind), change: change.into() };
+        ctx.metrics.finding_changes.get_or_create(&labels).inc();
+    };
+    for finding in wanted.findings.values() {
+        let previous = before.iter().find(|before| before.name == finding.name);
+        if previous != Some(finding) {
+            log::finding_observed(remediation, &wanted.target, finding, previous);
+            counted(finding, if previous.is_some() { "changed" } else { "new" });
+        }
+    }
+    for finding in before.iter().filter(|finding| !wanted.findings.contains_key(&finding.name)) {
+        log::finding_resolved(remediation, &wanted.target, finding);
+        counted(finding, "resolved");
     }
 }
 
-fn counted(ctx: &Context, source: &str, spec: &FindingSpec, change: &str) {
-    let labels = ChangeLabels { source: source.into(), kind: format!("{:?}", spec.kind), change: change.into() };
-    ctx.metrics.finding_changes.get_or_create(&labels).inc();
-}
-
-fn record(ctx: &Context, source: &str, observed: &[Observed]) {
-    let mut counts: BTreeMap<(String, String), i64> = BTreeMap::new();
-    for item in observed {
-        let kind = format!("{:?}", item.spec.kind);
-        let severities = &item.spec.severities;
-        for (severity, count) in [("critical", severities.critical), ("high", severities.high), ("medium", severities.medium), ("low", severities.low)] {
-            *counts.entry((kind.clone(), severity.into())).or_default() += i64::from(count);
+fn record<'a>(ctx: &Context, findings: impl Iterator<Item = &'a Finding>) {
+    let mut counts: BTreeMap<(String, String, String), i64> = BTreeMap::new();
+    for finding in findings {
+        let mut count = |severity: &str, found: i64| *counts.entry((finding.source.clone(), format!("{:?}", finding.kind), severity.to_string())).or_default() += found;
+        let severities = &finding.severities;
+        for (severity, found) in [("critical", severities.critical), ("high", severities.high), ("medium", severities.medium), ("low", severities.low)] {
+            count(severity, i64::from(found));
         }
-        for control in &item.spec.controls {
-            *counts.entry((kind.clone(), control.severity.to_ascii_lowercase())).or_default() += 1;
+        for control in &finding.controls {
+            count(&control.severity.to_ascii_lowercase(), 1);
         }
     }
-    for ((kind, severity), count) in counts {
-        ctx.metrics.findings.get_or_create(&FindingLabels { source: source.into(), kind, severity }).set(count);
+    ctx.metrics.findings.clear();
+    for ((source, kind, severity), count) in counts {
+        ctx.metrics.findings.get_or_create(&FindingLabels { source, kind, severity }).set(count);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
+    use serde_json::Value;
+
     use super::*;
-    use crate::api::{FindingSpec, RemediationPolicySpec, WorkloadRef};
-    use crate::upgrade::tests::cluster;
+    use crate::api::{RemediationPolicySpec, Severities, WorkloadRef};
+    use crate::base::Cluster;
+    use crate::upgrade::tests::{self as fake, cluster, object};
 
-    struct Scans(Vec<(&'static str, u32)>);
+    const SHOP: &str = "ghcr.io/example/shop";
+    const CATALOG: &str = "ghcr.io/example/catalog";
 
-    #[async_trait::async_trait]
-    impl Source for Scans {
+    type Found = Vec<(&'static str, Finding)>;
+
+    struct Scanner {
+        name: &'static str,
+        enabled: bool,
+        found: Option<Found>,
+    }
+
+    fn finds(name: &'static str, found: Found) -> Box<dyn Source> {
+        Box::new(Scanner { name, enabled: true, found: Some(found) })
+    }
+
+    fn fails(name: &'static str) -> Box<dyn Source> {
+        Box::new(Scanner { name, enabled: true, found: None })
+    }
+
+    #[async_trait]
+    impl Source for Scanner {
         fn name(&self) -> &'static str {
-            "scans"
+            self.name
         }
 
         fn title(&self) -> &'static str {
-            "Scans"
+            self.name
         }
 
         fn enabled(&self, _policy: &RemediationPolicy) -> bool {
-            true
+            self.enabled
         }
 
-        async fn collect(&self, _cluster: &crate::base::Cluster, _policy: &RemediationPolicy) -> anyhow::Result<Vec<Observed>> {
-            let observed = |(name, high): &(&str, u32)| {
-                let severities = crate::api::Severities { high: *high, ..Default::default() };
-                Observed { name: name.to_string(), target: Target::image("ghcr.io/example/shop"), spec: FindingSpec { source: "scans".into(), workloads: vec![workload("store")], severities, ..FindingSpec::default() } }
-            };
-            Ok(self.0.iter().map(observed).collect())
+        async fn collect(&self, _cluster: &Cluster, _policy: &RemediationPolicy) -> Result<Vec<Observed>> {
+            let found = self.found.as_ref().context("the scanner is away")?;
+            Ok(found.iter().map(|(image, finding)| observed(image, finding.clone())).collect())
         }
     }
 
@@ -176,51 +217,123 @@ mod tests {
         WorkloadRef { api_version: "apps/v1".into(), kind: "Deployment".into(), namespace: namespace.into(), name: "app".into(), container: None }
     }
 
-    #[test]
-    fn only_new_or_changed_findings_are_reported() {
-        let spec = FindingSpec { source: "kubescape".into(), workloads: vec![workload("store")], ..FindingSpec::default() };
-        assert_eq!(change(None, &spec), Some("new"));
-        assert_eq!(change(Some(&spec.clone()), &spec), None);
-        let moved = FindingSpec { workloads: vec![workload("store"), workload("tools")], ..spec.clone() };
-        assert_eq!(change(Some(&spec), &moved), Some("changed"));
+    fn finding(source: &str, name: &str, high: u32) -> Finding {
+        Finding { name: name.into(), source: source.into(), workloads: vec![workload("store")], severities: Severities { high, ..Severities::default() }, ..Finding::default() }
+    }
+
+    fn observed(image: &str, finding: Finding) -> Observed {
+        Observed { target: Target::image(image), finding }
+    }
+
+    fn remediation(image: &str, findings: Option<Vec<Finding>>) -> Value {
+        let spec = RemediationSpec { target: Target::image(image), findings, suspend: false };
+        object("Remediation", &Target::image(image).slug(), serde_json::to_value(spec).unwrap(), json!({}))
+    }
+
+    struct Scans {
+        ctx: Context,
+        cluster: Arc<fake::Cluster>,
+        missed: Missed,
+        _root: tempfile::TempDir,
+    }
+
+    impl Scans {
+        async fn of(stored: Vec<Value>) -> Scans {
+            let (ctx, root, cluster) = cluster(stored).await;
+            Scans { ctx, cluster, missed: Missed::new(), _root: root }
+        }
+
+        async fn run(&mut self, sources: Vec<Box<dyn Source>>) -> Vec<String> {
+            let policy = RemediationPolicy::new("default", RemediationPolicySpec::default());
+            let scan = scan(&self.ctx, &policy, &sources).await;
+            update(&self.ctx, scan, &mut self.missed).await.unwrap();
+            std::mem::take(&mut *self.cluster.writes.lock().unwrap())
+        }
+
+        fn names(&self, image: &str) -> Option<Vec<String>> {
+            let stored = self.cluster.objects.lock().unwrap();
+            let findings = stored.get(&format!("/remediations/{}", Target::image(image).slug()))?["spec"]["findings"].as_array()?.clone();
+            Some(findings.iter().map(|finding| finding["name"].as_str().unwrap().to_string()).collect())
+        }
+
+        fn changes(&self) -> Vec<String> {
+            let text = self.ctx.metrics.render();
+            text.lines().filter(|line| line.starts_with("remediator_finding_changes_total{")).map(str::to_string).collect()
+        }
+    }
+
+    fn written(images: &[&str]) -> Vec<String> {
+        images.iter().map(|image| format!("PATCH /remediations/{}", Target::image(image).slug())).collect()
     }
 
     #[tokio::test]
     async fn a_scan_writes_only_what_changed() {
-        let (ctx, _root, cluster) = cluster(Vec::new()).await;
-        let policy = RemediationPolicy::new("default", RemediationPolicySpec::default());
-        let target = Target::image("ghcr.io/example/shop").slug();
-        let mut missed = Missed::new();
-        let mut scans = Vec::new();
-        for found in [vec![("a", 1), ("b", 1)], vec![("a", 1), ("b", 1)], vec![("a", 1), ("b", 2)], vec![("a", 1)], vec![("a", 1)], vec![("a", 1)], vec![("a", 1)]] {
-            sync(&ctx, &policy, &Scans(found), &mut missed).await.unwrap();
-            scans.push(std::mem::take(&mut *cluster.writes.lock().unwrap()));
+        let mut scans = Scans::of(Vec::new()).await;
+        let mut writes = Vec::new();
+        for found in [vec![("a", 1), ("b", 1)], vec![("b", 1), ("a", 1)], vec![("a", 1), ("b", 2)], vec![("a", 1)], vec![("a", 1)], vec![("a", 1)], vec![("a", 1)]] {
+            let found = found.into_iter().map(|(name, high)| (SHOP, finding("scans", name, high))).collect();
+            writes.push(scans.run(vec![finds("scans", found)]).await);
         }
-        let written = |name: &str| [format!("PATCH /findings/{name}"), format!("PATCH /findings/{name}/status")];
-        let first = [written("a").to_vec(), written("b").to_vec(), vec![format!("PATCH /remediations/{target}")]].concat();
-        assert_eq!(scans, [first, Vec::new(), written("b").to_vec(), Vec::new(), Vec::new(), vec!["DELETE /findings/b".to_string()], Vec::new()]);
+        let shop = written(&[SHOP]);
+        assert_eq!(writes, [shop.clone(), Vec::new(), shop.clone(), Vec::new(), Vec::new(), shop, Vec::new()]);
+        assert_eq!(scans.names(SHOP).unwrap(), ["a"]);
+        let change = |change: &str, count: u32| format!("remediator_finding_changes_total{{source=\"scans\",kind=\"Vulnerability\",change=\"{change}\"}} {count}");
+        let mut changes = scans.changes();
+        changes.sort();
+        assert_eq!(changes, [change("changed", 1), change("new", 2), change("resolved", 1)]);
     }
 
-    #[test]
-    fn a_finding_goes_after_three_scans_in_a_row_without_it() {
-        let mut missed = Missed::new();
-        let mut scan = |current: &[&str]| gone(&mut missed, ["a", "b"].into_iter(), &current.iter().copied().collect());
-        assert_eq!(scan(&["a"]), Vec::<String>::new());
-        assert_eq!(scan(&["a"]), Vec::<String>::new());
-        assert_eq!(scan(&["a", "b"]), Vec::<String>::new());
-        assert_eq!(scan(&["a"]), Vec::<String>::new());
-        assert_eq!(scan(&[]), Vec::<String>::new());
-        assert_eq!(scan(&["a"]), ["b"]);
+    #[tokio::test]
+    async fn a_source_without_an_answer_keeps_its_findings() {
+        let mut scans = Scans::of(vec![remediation(SHOP, Some(vec![finding("scans", "a", 1), finding("audit", "b", 0)]))]).await;
+        for _ in 0..5 {
+            assert_eq!(scans.run(vec![fails("scans"), finds("audit", vec![(SHOP, finding("audit", "b", 0))])]).await, Vec::<String>::new());
+        }
+        assert_eq!(scans.run(vec![fails("scans"), finds("audit", vec![(CATALOG, finding("audit", "b", 0))])]).await, written(&[CATALOG, SHOP]));
+        assert_eq!((scans.names(SHOP).unwrap(), scans.names(CATALOG).unwrap()), (vec!["a".to_string()], vec!["b".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn the_findings_of_a_source_that_is_off_or_gone_go_after_three_scans() {
+        for listed in [true, false] {
+            let mut scans = Scans::of(vec![remediation(SHOP, Some(vec![finding("scans", "a", 1), finding("audit", "b", 0)]))]).await;
+            let mut writes = Vec::new();
+            for _ in 0..4 {
+                let mut sources = vec![finds("audit", vec![(SHOP, finding("audit", "b", 0))])];
+                if listed {
+                    sources.push(Box::new(Scanner { name: "scans", enabled: false, found: None }));
+                }
+                writes.push(scans.run(sources).await);
+            }
+            assert_eq!(writes, [Vec::new(), Vec::new(), written(&[SHOP]), Vec::new()]);
+            assert_eq!(scans.names(SHOP).unwrap(), ["b"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finding_that_moves_leaves_its_old_target_at_once() {
+        let mut scans = Scans::of(vec![remediation(SHOP, Some(vec![finding("scans", "a", 1), finding("scans", "b", 1)]))]).await;
+        let found = vec![(CATALOG, finding("scans", "a", 1)), (SHOP, finding("scans", "b", 1))];
+        assert_eq!(scans.run(vec![finds("scans", found)]).await, written(&[CATALOG, SHOP]));
+        assert_eq!((scans.names(SHOP).unwrap(), scans.names(CATALOG).unwrap()), (vec!["b".to_string()], vec!["a".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn the_first_scan_after_the_upgrade_adds_the_findings_without_calling_them_new() {
+        let mut scans = Scans::of(vec![remediation(SHOP, None), remediation(CATALOG, None)]).await;
+        let found = || vec![(SHOP, finding("scans", "a", 1))];
+        assert_eq!(scans.run(vec![finds("scans", found()), fails("audit")]).await, written(&[SHOP]));
+        assert_eq!((scans.names(SHOP), scans.names(CATALOG)), (Some(vec!["a".to_string()]), None));
+        assert_eq!(scans.run(vec![finds("scans", found()), finds("audit", Vec::new())]).await, written(&[CATALOG]));
+        assert_eq!(scans.names(CATALOG), Some(Vec::new()));
+        assert_eq!(scans.changes(), Vec::<String>::new());
     }
 
     #[test]
     fn excluded_namespaces_drop_workloads_and_empty_findings() {
-        let observed = vec![
-            Observed { name: "a".into(), target: Target::image("ghcr.io/x/a"), spec: FindingSpec { workloads: vec![workload("kube-system"), workload("store")], ..FindingSpec::default() } },
-            Observed { name: "b".into(), target: Target::image("ghcr.io/x/b"), spec: FindingSpec { workloads: vec![workload("kube-system")], ..FindingSpec::default() } },
-        ];
-        let kept = scope(observed, &["kube-system".to_string()]);
+        let among = |namespaces: &[&str]| Finding { workloads: namespaces.iter().map(|namespace| workload(namespace)).collect(), ..Finding::default() };
+        let kept = scope(vec![observed(SHOP, among(&["kube-system", "store"])), observed(CATALOG, among(&["kube-system"]))], &["kube-system".to_string()]);
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].spec.workloads, vec![workload("store")]);
+        assert_eq!(kept[0].finding.workloads, vec![workload("store")]);
     }
 }

@@ -14,7 +14,7 @@ use super::opening::{RECHECK, SLOT_WAIT, admit, open};
 use super::pull::{failed_before, poll};
 use super::trials::Rendering;
 use crate::api::{
-    ActionKind, ActionsSpec, Candidate, FileChange, GateCheck, ImageTarget, Mode, PullRequestRef, RemediationOption, Replacement, RepositoryProvider, RepositorySpec,
+    ActionKind, ActionsSpec, Candidate, GateCheck, ImageTarget, Mode, PullRequestRef, RemediationOption, Replacement, RepositoryProvider, RepositorySpec,
     TrialPhase, TrialSettings, ValueChange,
 };
 use crate::decide::actions;
@@ -254,12 +254,6 @@ fn a_change_counts_as_applied_only_when_every_part_is_in_the_files() {
     assert!(applied(&set(value("4.0.12")), &bumped));
     assert!(!applied(&set(value("4.0.13")), &bumped));
     assert!(!applied(&set(ValueChange { file: "k8s/missing.yaml".into(), ..value("4.0.12") }), &bumped));
-    let file = FileChange { path: "k8s/policy.yaml".into(), content: Some("a: 1\n".into()) };
-    let created = ProposalSpec { files: vec![file], ..bump() };
-    assert!(!applied(&created, &bumped));
-    let mut written = bumped.clone();
-    written.insert("k8s/policy.yaml".into(), "a: 1\n".into());
-    assert!(applied(&created, &written));
     assert!(!applied(&ProposalSpec { replacements: Vec::new(), ..bump() }, &bumped));
 }
 
@@ -332,7 +326,7 @@ async fn clean_bump_passes_every_check() {
     let gate = gate(&bump(), &base(), &repository("k8s/"), &renderer).await.unwrap();
     assert!(gate.passed(), "{}", gate.problems());
     let names: Vec<&str> = gate.checks.iter().map(|check| check.name.as_str()).collect();
-    assert_eq!(names, ["paths", "replacements", "values", "new-files", "yaml", "not-empty", "public-text", "public-files", "secrets", "render"]);
+    assert_eq!(names, ["paths", "replacements", "values", "yaml", "not-empty", "public-text", "public-files", "secrets", "render"]);
     assert_eq!(*renderer.seen.lock().unwrap(), vec![APP.to_string()]);
     assert_eq!(check(&gate, "render").message, format!("kustomize build passed for {APP}"));
     assert_eq!(gate.changed.len(), 1);
@@ -349,8 +343,8 @@ async fn clean_bump_passes_every_check() {
 async fn paths_stay_under_the_prefix_and_outside_github() {
     let mut spec = bump();
     spec.replacements.push(replacement(".github/workflows/ci.yaml", "push", "pull_request", 1));
-    spec.files.push(FileChange { path: "nodes/patch.yaml".into(), content: Some("a: 1\n".into()) });
-    spec.files.push(FileChange { path: "k8s/../secret.yaml".into(), content: Some("a: 1\n".into()) });
+    spec.replacements.push(replacement("nodes/patch.yaml", "a", "b", 1));
+    spec.replacements.push(replacement("k8s/../secret.yaml", "a", "b", 1));
     let renderer = FakeRender::default();
     let blocked = gate(&spec, &base(), &repository("k8s/"), &renderer).await.unwrap();
     let paths = check(&blocked, "paths");
@@ -429,30 +423,6 @@ async fn replacements_match_exactly_their_count() {
     let gate = run_gate(&spec).await;
     assert!(gate.passed(), "{}", gate.problems());
     assert_eq!(gate.changed[&format!("{APP}/helmrelease.yaml")].matches("orders").count(), 2);
-}
-
-#[tokio::test]
-async fn new_files_may_only_be_created() {
-    let mut spec = bump();
-    spec.replacements.clear();
-    spec.files = vec![
-        FileChange { path: format!("{APP}/kustomization.yaml"), content: Some("resources: []\n".into()) },
-        FileChange { path: format!("{APP}/README.md"), content: Some("hello\n".into()) },
-        FileChange { path: format!("{APP}/empty.yaml"), content: None },
-    ];
-    let gate = run_gate(&spec).await;
-    let created = check(&gate, "new-files");
-    assert!(!created.passed);
-    assert_eq!(
-        created.message,
-        format!("{APP}/kustomization.yaml already exists; {APP}/README.md must be a .yaml or .yml file; {APP}/empty.yaml has no content")
-    );
-
-    let policy = "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: shop\n";
-    spec.files = vec![FileChange { path: format!("{APP}/networkpolicy.yaml"), content: Some(policy.into()) }];
-    let gate = run_gate(&spec).await;
-    assert!(gate.passed(), "{}", gate.problems());
-    assert_eq!(gate.diff.expect("diff"), format!("--- /dev/null\n+++ b/{APP}/networkpolicy.yaml\n@@ -0,0 +1,4 @@\n+apiVersion: networking.k8s.io/v1\n+kind: NetworkPolicy\n+metadata:\n+  name: shop\n"));
 }
 
 #[tokio::test]
@@ -675,48 +645,6 @@ async fn a_hostname_is_not_allowed_because_an_analyst_put_it_into_a_change() {
     }
 }
 
-const POLICY: &str = concat!(
-    "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: web\n  labels:\n    example.org/team: store\n",
-    "spec:\n  podSelector:\n    matchLabels:\n      app.kubernetes.io/name: web\n    matchExpressions:\n      - key: example.net/tier\n        operator: Exists\n  policyTypes:\n    - Egress\n"
-);
-
-fn network_policy(content: &str) -> ProposalSpec {
-    ProposalSpec {
-        title: "Add a network policy for web".into(),
-        body: "Solution:\n- Add a network policy for web from its observed traffic".into(),
-        replacements: vec![replacement(&format!("{APP}/kustomization.yaml"), "  - ./helmrelease.yaml", "  - ./helmrelease.yaml\n  - ./networkpolicy.yaml", 1)],
-        files: vec![FileChange { path: format!("{APP}/networkpolicy.yaml"), content: Some(content.into()) }],
-        ..bump()
-    }
-}
-
-#[tokio::test]
-async fn api_groups_and_key_prefixes_of_a_new_file_are_no_news() {
-    for host in ["shop.example.org", "*.io", "k8s.io", "*.k8s.io", "networking.k8s.io", "kubernetes.io", "example.org", "*.example.org", "example.net"] {
-        let gate = gate_with(&[host], &network_policy(POLICY)).await;
-        assert!(gate.passed(), "{host}: {}", gate.problems());
-    }
-}
-
-#[tokio::test]
-async fn names_that_a_new_file_took_from_the_cluster_stay_refused() {
-    let hosts = ["web.shop", "example.org"];
-    let cases = [
-        ("example.org/team: store", "example.org/team: web.shop", "web.shop"),
-        ("  labels:\n", "  annotations:\n    example.org/docs: https://wiki.example.org/web\n  labels:\n", "wiki.example.org"),
-        ("example.org/team: store", "example.org/web.shop: store", "web.shop"),
-        ("key: example.net/tier", "key: web.shop", "web.shop"),
-        ("operator: Exists", "operator: In\n        values: [web.shop/a]", "web.shop"),
-        ("spec:\n", "spec:\n  # talks to web.shop\n", "web.shop"),
-    ];
-    for (from, to, host) in cases {
-        assert_eq!(POLICY.matches(from).count(), 1, "{from}");
-        let gate = gate_with(&hosts, &network_policy(&POLICY.replace(from, to))).await;
-        assert_eq!(gate.problems(), format!("public-files: {APP}/networkpolicy.yaml adds the internal hostname {host}"), "{to}");
-        assert!(gate.hostnames, "{to}");
-    }
-}
-
 #[tokio::test]
 async fn only_a_change_refused_for_nothing_but_hostnames_of_the_cluster_may_be_tried_again() {
     let titled = |title: &str| ProposalSpec { title: title.into(), ..bump() };
@@ -898,23 +826,6 @@ async fn render_infrastructure_problems_are_retried() {
 }
 
 #[tokio::test]
-async fn new_directories_that_do_not_render_are_blocked() {
-    let directory = "k8s/apps/store/extra";
-    let mut spec = bump();
-    spec.replacements.clear();
-    spec.files = vec![
-        FileChange { path: format!("{directory}/kustomization.yaml"), content: Some("resources:\n  - ./policy.yaml\n".into()) },
-        FileChange { path: format!("{directory}/policy.yaml"), content: Some("kind: Broken\n".into()) },
-    ];
-    let renderer = FakeRender::breaking("kind: Broken", "no matches for kind Broken");
-    let gate = gate(&spec, &base(), &repository("k8s/"), &renderer).await.unwrap();
-    let render = check(&gate, "render");
-    assert!(!render.passed);
-    assert_eq!(render.message, format!("kustomize build {directory}: no matches for kind Broken"));
-    assert_eq!(*renderer.seen.lock().unwrap(), vec![directory.to_string()]);
-}
-
-#[tokio::test]
 async fn missing_tools_and_timeouts_are_environmental() {
     let missing = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound)).context("run kustomize");
     assert!(environmental(&missing));
@@ -984,14 +895,14 @@ fn the_tree_is_written_inside_its_root() {
 fn distant_changes_get_separate_hunks() {
     let before: String = (1..=20).map(|line| format!("line {line}\n")).collect();
     let after = before.replace("line 2\n", "line two\n").replace("line 19\n", "line nineteen\n");
-    let text = unified("k8s/a.yaml", Some(&before), &after);
+    let text = unified("k8s/a.yaml", &before, &after);
     let headers: Vec<&str> = text.lines().filter(|line| line.starts_with("@@")).collect();
     assert_eq!(headers, ["@@ -1,5 +1,5 @@", "@@ -16,5 +16,5 @@"]);
     let close = before.replace("line 5\n", "line five\n");
     let close = close.replace("line 11\n", "line eleven\n");
-    let text = unified("k8s/a.yaml", Some(&before), &close);
+    let text = unified("k8s/a.yaml", &before, &close);
     assert_eq!(text.lines().filter(|line| line.starts_with("@@")).collect::<Vec<_>>(), ["@@ -2,13 +2,13 @@"]);
-    let removed = unified("k8s/a.yaml", Some("a: 1\nb: 2\n"), "a: 1\n");
+    let removed = unified("k8s/a.yaml", "a: 1\nb: 2\n", "a: 1\n");
     assert_eq!(removed, "--- a/k8s/a.yaml\n+++ b/k8s/a.yaml\n@@ -1,2 +1 @@\n a: 1\n-b: 2\n");
 }
 

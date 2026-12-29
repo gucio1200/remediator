@@ -45,7 +45,7 @@ impl Opening<'_> {
         if !gate.passed() {
             return Ok(None);
         }
-        let number = rejections::repeated(self.ctx, self.forge, &self.policy.spec.repository.branch_prefix, base, &gate.changed).await?;
+        let number = rejections::repeated(self.ctx, base, &gate.changed).await?;
         Ok(number.map(|number| format!("The change repeats all of PR #{number}, which was closed without merging")))
     }
 

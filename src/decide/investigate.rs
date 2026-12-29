@@ -6,8 +6,8 @@ use sha2::{Digest, Sha256};
 use super::evidence::{ENTRY_LENGTH, baseline, exposure, limited, locations, releases, runtime, shorten, workload};
 use super::options;
 use crate::api::{
-    Evidence, Finding, Location, RemediationOption, RemediationPolicy, Research, ResearchStatus, RuntimeFacts, StepPhase, Target, TargetType, WorkloadFacts,
-    WorkloadRef,
+    Evidence, Finding, Location, Remediation, RemediationOption, RemediationPolicy, Research, ResearchSpec, ResearchStatus, RuntimeFacts, StepPhase, Target,
+    TargetType, WorkloadFacts, WorkloadRef,
 };
 use crate::context::Context;
 use crate::decide::actions::Input;
@@ -16,6 +16,7 @@ use crate::tools::engine::{PATCHED_SUFFIX, upstream_of};
 use crate::tools::image::ImageRef;
 use crate::tools::repo::{self, Files, Occurrence};
 use crate::tools::scan::gone;
+use crate::tools::unavailable::Unavailable;
 
 const ADVISORIES: usize = 25;
 const MAX_WORKLOADS: usize = 10;
@@ -23,7 +24,7 @@ const MESSAGE_LENGTH: usize = 480;
 
 pub async fn investigate(ctx: &Context, research: &Research) -> Result<ResearchStatus> {
     let policy = ctx.policy().await?;
-    let findings = findings(ctx, &research.spec.findings).await?;
+    let findings = findings(ctx, &research.spec).await?;
     let case = Case { ctx, policy: &policy, name: &research.spec.remediation, target: &research.spec.target, findings: &findings };
     let workloads = workloads(case.target, &findings);
     let images = match case.images(&workloads) {
@@ -128,7 +129,7 @@ impl Case<'_> {
                 let patched = image.is_some_and(|image| patched_image(self.policy, image));
                 !patched && evidence.baseline.as_ref().is_some_and(|baseline| baseline.serious == 0)
             }
-            TargetType::Workload | TargetType::Release => self.findings.iter().all(|finding| finding.spec.controls.is_empty()),
+            TargetType::Workload | TargetType::Release => self.findings.iter().all(|finding| finding.controls.is_empty()),
         }
     }
 }
@@ -142,21 +143,20 @@ fn failed(message: impl Into<String>) -> ResearchStatus {
     ResearchStatus { phase: StepPhase::Failed, message: Some(shorten(&message.into(), MESSAGE_LENGTH)), ..ResearchStatus::default() }
 }
 
-async fn findings(ctx: &Context, names: &[String]) -> Result<Vec<Finding>> {
-    let api = ctx.api::<Finding>();
-    let mut found = Vec::new();
-    for name in names {
-        if let Some(finding) = api.get_opt(name).await.with_context(|| format!("read finding {name}"))? {
-            found.push(finding);
-        }
-    }
-    Ok(found)
+async fn findings(ctx: &Context, research: &ResearchSpec) -> Result<Vec<Finding>> {
+    let name = &research.remediation;
+    let remediation = ctx.api::<Remediation>().get_opt(name).await.with_context(|| format!("read the findings of {name}"))?;
+    let Some(remediation) = remediation else {
+        return Ok(Vec::new());
+    };
+    let found = remediation.spec.findings.ok_or_else(|| Unavailable::new("the findings", "no scan has stored them yet", None))?;
+    Ok(found.into_iter().filter(|finding| research.findings.contains(&finding.name)).collect())
 }
 
 fn workloads(target: &Target, findings: &[Finding]) -> Vec<WorkloadRef> {
     let found: BTreeSet<WorkloadRef> = match target.kind {
         TargetType::Workload => target.workload.iter().cloned().collect(),
-        TargetType::Image | TargetType::Release => findings.iter().flat_map(|finding| finding.spec.workloads.iter().cloned()).collect(),
+        TargetType::Image | TargetType::Release => findings.iter().flat_map(|finding| finding.workloads.iter().cloned()).collect(),
     };
     found.into_iter().collect()
 }
@@ -167,7 +167,7 @@ fn images(wanted: &ImageRef, findings: &[Finding], prefix: Option<&str>) -> Vec<
     };
     let mut found: Vec<ImageRef> = findings
         .iter()
-        .filter_map(|finding| finding.spec.image.as_ref())
+        .filter_map(|finding| finding.image.as_ref())
         .filter_map(|image| ImageRef::parse(&image.to_string()))
         .filter(follows)
         .collect();
@@ -296,7 +296,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    use crate::api::{ActionKind, Advisory, FindingSpec, ImageTarget, ScanSummary};
+    use crate::api::{ActionKind, Advisory, ImageTarget, ScanSummary};
     use crate::context::tests::context;
 
     const DIGEST: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
@@ -307,7 +307,7 @@ mod tests {
     }
 
     fn finding(name: &str, image: Option<ImageTarget>, workloads: Vec<WorkloadRef>) -> Finding {
-        Finding::new(name, FindingSpec { source: "kubescape".into(), image, workloads, ..FindingSpec::default() })
+        Finding { name: name.into(), source: "kubescape".into(), image, workloads, ..Finding::default() }
     }
 
     fn evidence() -> Evidence {

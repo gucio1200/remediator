@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-pub const WAITING: &str = "Waiting for ";
+const WAITING: &str = "Waiting for ";
 
 #[derive(Debug)]
 pub struct Unavailable {

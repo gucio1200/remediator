@@ -243,24 +243,3 @@ async fn other_kinds_are_followed_like_a_deployment_or_skipped_with_the_reason()
     assert_eq!(skipped, None);
     assert!(problem.as_ref().is_some_and(|problem| problem.starts_with("could not be read: reading Worker shop/web: ")), "{problem:?}");
 }
-
-#[tokio::test]
-async fn only_workloads_that_could_be_checked_are_healthy() {
-    let (deployment, worker, unserved) = (web("apps/v1", "Deployment"), web("example.com/v1", "Worker"), web("example.com/v1", "Database"));
-    let (forbidden, broken) = (web("apps/v1", "StatefulSet"), web("apps/v1", "DaemonSet"));
-    let gone = WorkloadRef { name: "api".into(), ..deployment.clone() };
-    let cases = [
-        ("a custom kind", vec![&worker], true, true),
-        ("a pod that is not ready", vec![&worker], false, false),
-        ("only a kind the cluster does not serve", vec![&unserved], true, false),
-        ("a kind the cluster does not serve next to a healthy workload", vec![&deployment, &unserved], true, true),
-        ("a workload that is gone next to a healthy one", vec![&deployment, &gone], true, false),
-        ("a built-in kind the operator may not read next to a healthy workload", vec![&deployment, &forbidden], true, false),
-        ("an error of the API next to a healthy workload", vec![&deployment, &broken], true, false),
-    ];
-    for (case, workloads, ready, expected) in cases {
-        let (ctx, _root) = shop(StatusCode::OK, &rolled_out(), ready).await;
-        let workloads: Vec<WorkloadRef> = workloads.into_iter().cloned().collect();
-        assert_eq!(healthy(&ctx, &workloads).await, expected, "{case}");
-    }
-}

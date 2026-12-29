@@ -14,7 +14,6 @@ pub fn proposal_phase(target: &str, proposal: &Proposal, from: ProposalPhase, st
         .iter()
         .map(|replacement| replacement.file.as_str())
         .chain(spec.changes.iter().map(|change| change.file.as_str()))
-        .chain(spec.files.iter().map(|file| file.path.as_str()))
         .collect();
     let failed: Vec<String> = status.gate.iter().filter(|check| !check.passed).map(|check| format!("{}: {}", check.name, check.message)).collect();
     let pull = status.pull_request.as_ref();
@@ -121,8 +120,8 @@ mod tests {
         let spec = ProposalSpec { remediation: NAME.into(), action: ActionKind::Hardening, title: "Harden app".into(), branch: "remediation/app".into(), changes: vec![change], ..ProposalSpec::default() };
         let proposal = Proposal::new(NAME, spec);
         let gate = vec![
-            GateCheck { name: "paths".into(), passed: true, message: "every path is under k8s/".into() },
-            GateCheck { name: "yaml".into(), passed: false, message: "k8s/apps/store/app/helmrelease.yaml does not parse".into() },
+            GateCheck { name: "paths".into(), passed: true, message: "every path is under k8s/".into(), since: None },
+            GateCheck { name: "yaml".into(), passed: false, message: "k8s/apps/store/app/helmrelease.yaml does not parse".into(), since: None },
         ];
         let blocked = ProposalStatus { phase: ProposalPhase::Blocked, gate, message: Some("yaml: k8s/apps/store/app/helmrelease.yaml does not parse".into()), ..ProposalStatus::default() };
         let opened = ProposalStatus {

@@ -19,7 +19,7 @@ use kube::runtime::controller::{Action, Config as ControllerConfig, Controller};
 use kube::runtime::watcher;
 
 use crate::api::{Proposal, ProposalPhase, ProposalSpec, ProposalStatus, RemediationPolicySpec};
-use crate::base::metrics::TransitionLabels;
+use crate::base::metrics::ProposalLabels;
 use crate::base::{Error, current, retry};
 use crate::context::Context;
 use crate::decide::actions::hardening::node_defaults;
@@ -166,7 +166,7 @@ async fn save(ctx: &Context, proposal: &Proposal, before: &ProposalStatus, statu
     if status.phase != before.phase {
         let target = ctx.target_of(&proposal.spec.remediation).await;
         log::proposal_phase(&target, proposal, before.phase, status);
-        let labels = TransitionLabels { phase: format!("{:?}", status.phase), action: format!("{:?}", proposal.spec.action) };
+        let labels = ProposalLabels { phase: format!("{:?}", status.phase), action: format!("{:?}", proposal.spec.action) };
         ctx.metrics.proposal_transitions.get_or_create(&labels).inc();
         let warning = matches!(status.phase, ProposalPhase::Blocked | ProposalPhase::TrialFailed | ProposalPhase::Closed | ProposalPhase::Failed);
         ctx.event(proposal, warning, &format!("{:?}", status.phase), status.message.as_deref().unwrap_or_default()).await;

@@ -9,7 +9,7 @@ use super::container::{names_containers, with_container};
 use super::labels::workload_of;
 use super::level::Level;
 use super::storage::{reference, spec};
-use crate::api::{FailedControl, FindingSpec, FindingType, FixPath, ObjectRef, Severities, Target, WorkloadRef};
+use crate::api::{FailedControl, Finding, FindingType, FixPath, ObjectRef, Severities, Target, WorkloadRef};
 use crate::base::Cluster;
 use crate::modules::sources::Observed;
 use crate::tools::workload::{self, Builtin};
@@ -92,10 +92,11 @@ fn seccomp_control(fixes: &[FixPath]) -> bool {
 
 pub fn posture_finding(scan: Scan, live: Option<&Value>) -> Observed {
     let target = Target::workload(scan.workload.clone());
+    let name = format!("kubescape-posture-{}", target.slug());
     Observed {
-        name: format!("kubescape-posture-{}", target.slug()),
         target,
-        spec: FindingSpec {
+        finding: Finding {
+            name,
             source: SOURCE.into(),
             kind: FindingType::Posture,
             image: None,

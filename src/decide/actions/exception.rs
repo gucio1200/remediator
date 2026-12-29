@@ -100,9 +100,9 @@ fn eligible(findings: &[Finding], evidence: &Evidence) -> bool {
 }
 
 fn not_relevant(findings: &[Finding]) -> bool {
-    let vulnerabilities: Vec<&Finding> = findings.iter().filter(|finding| finding.spec.kind == FindingType::Vulnerability).collect();
+    let vulnerabilities: Vec<&Finding> = findings.iter().filter(|finding| finding.kind == FindingType::Vulnerability).collect();
     !vulnerabilities.is_empty()
-        && vulnerabilities.iter().all(|finding| finding.spec.severities.relevant_critical == Some(0) && finding.spec.severities.relevant_high == Some(0))
+        && vulnerabilities.iter().all(|finding| finding.severities.relevant_critical == Some(0) && finding.severities.relevant_high == Some(0))
 }
 
 fn not_loaded(evidence: &Evidence, serious: &[&Advisory]) -> bool {
@@ -172,7 +172,7 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
-    use crate::api::{FindingSpec, RemediationPolicy, RuntimeFacts, ScanSummary, Severities, Target};
+    use crate::api::{RemediationPolicy, RuntimeFacts, ScanSummary, Severities, Target};
     use crate::context::tests::context;
     use crate::tools::repo::Snapshot;
 
@@ -203,15 +203,13 @@ mod tests {
     }
 
     fn finding(relevant_high: Option<u32>) -> Finding {
-        Finding::new(
-            "scan",
-            FindingSpec {
-                source: "kubescape".into(),
-                kind: FindingType::Vulnerability,
-                severities: Severities { high: 2, relevant_critical: relevant_high.map(|_| 0), relevant_high, ..Severities::default() },
-                ..FindingSpec::default()
-            },
-        )
+        Finding {
+            name: "scan".into(),
+            source: "kubescape".into(),
+            kind: FindingType::Vulnerability,
+            severities: Severities { high: 2, relevant_critical: relevant_high.map(|_| 0), relevant_high, ..Severities::default() },
+            ..Finding::default()
+        }
     }
 
     fn decision(days: Option<u32>, justification: Option<&str>) -> Decision {
@@ -251,7 +249,7 @@ mod tests {
         let snapshot = Snapshot { sha: "abc".into(), files: Default::default() };
         for (source, note) in [("kubescape", Some("Applies a ClusterSecurityException in the cluster that expires and ends once a fix exists")), ("scanner", None)] {
             let mut findings = [finding(Some(0))];
-            findings[0].spec.source = source.into();
+            findings[0].source = source.into();
             let input = Input { ctx: &ctx, policy: &policy, name: "catalog", target: &target, findings: &findings, snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[] };
             let options = Exception.options(&input).await.unwrap();
             assert_eq!(options.iter().map(|option| option.notes[2].as_str()).next(), note, "{source}");
@@ -264,7 +262,7 @@ mod tests {
         assert!(!eligible(&[finding(None)], &evidence(unfixed.clone(), &[])));
         assert!(!eligible(&[finding(Some(0)), finding(None)], &evidence(unfixed.clone(), &[])));
         let mut partial = finding(Some(0));
-        partial.spec.severities.relevant_critical = None;
+        partial.severities.relevant_critical = None;
         assert!(!eligible(&[partial], &evidence(unfixed, &[])));
     }
 
