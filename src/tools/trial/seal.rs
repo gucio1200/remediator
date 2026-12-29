@@ -7,7 +7,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 
-use super::{Clock, PULLING, STUCK};
+use super::status::{Clock, PULLING, STUCK};
 
 pub const COMMAND: &str = "await-isolation";
 pub const NAME: &str = "trial-isolation";

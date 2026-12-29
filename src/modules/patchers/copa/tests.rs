@@ -1,0 +1,511 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use k8s_openapi::ByteString;
+use k8s_openapi::api::batch::v1::{Job, JobCondition, JobStatus};
+use k8s_openapi::api::core::v1::{ContainerState, ContainerStateRunning, ContainerStateTerminated, ContainerStateWaiting, ContainerStatus, Pod, PodStatus, Secret};
+
+use super::*;
+use super::cluster::{Jobs, LABEL_PATCH_UID, Rejected};
+use super::job::{BUILDKIT, RUNNER};
+use super::runner::Request;
+use super::settings::{DEFAULT_NAMESPACE, JobSettings};
+use super::start::{ANNOTATION_PATCH, DOCKER_CONFIG_TYPE, LABEL_GENERATION, job_name};
+use super::verify::Images;
+use crate::api::{PatchSpec, RegistryAuthSpec, RegistryAuthType, SigningSpec};
+use crate::tools::scan::{Finding, Report};
+use crate::tools::unavailable::Unavailable;
+
+const BASE: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
+const PATCHED: &str = "sha256:7d3ac4c5b2a1e0f9d8c7b6a5948372615f4e3d2c1b0a99887766554433221100";
+const TARGET: &str = "ghcr.io/gucio1200/patched/ghcr.io/example/catalog:3.2.0-patched";
+const JOB: &str = "remediator-patch/catalog-0a1b2c3d4e-00000000";
+
+#[derive(Default)]
+struct FakeJobs {
+    secrets: BTreeMap<String, Secret>,
+    forbidden: bool,
+    existing: Vec<String>,
+    job: Option<Job>,
+    pod: Option<Pod>,
+    log: String,
+    refuse: bool,
+    created: Mutex<Vec<Job>>,
+    deleted: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Jobs for FakeJobs {
+    async fn secret(&self, name: &str) -> anyhow::Result<Option<Secret>> {
+        if self.forbidden {
+            anyhow::bail!("the operator may not read the Secret remediator-patch/{name}");
+        }
+        Ok(self.secrets.get(name).cloned())
+    }
+
+    async fn create(&self, job: &Job) -> anyhow::Result<()> {
+        if self.refuse {
+            return Err(Rejected("the Job was refused: spec.template.spec.containers[0].resources.limits: Invalid value".into()).into());
+        }
+        self.created.lock().unwrap().push(job.clone());
+        Ok(())
+    }
+
+    async fn job(&self, _name: &str) -> anyhow::Result<Option<Job>> {
+        Ok(self.job.clone())
+    }
+
+    async fn jobs(&self, _patch_uid: &str) -> anyhow::Result<Vec<String>> {
+        Ok(self.existing.clone())
+    }
+
+    async fn delete(&self, name: &str) -> anyhow::Result<()> {
+        self.deleted.lock().unwrap().push(name.to_string());
+        Ok(())
+    }
+
+    async fn pod(&self, _job: &str) -> anyhow::Result<Option<Pod>> {
+        Ok(self.pod.clone())
+    }
+
+    async fn log(&self, _pod: &str, container: &str) -> anyhow::Result<String> {
+        assert_eq!(container, BUILDKIT);
+        Ok(self.log.clone())
+    }
+}
+
+struct FakeImages {
+    reports: BTreeMap<String, Report>,
+    unavailable: bool,
+}
+
+#[async_trait]
+impl Images for FakeImages {
+    async fn scan(&self, reference: &str) -> anyhow::Result<Arc<Report>> {
+        if self.unavailable {
+            return Err(Unavailable::database("unable to download db: connection reset by peer").into());
+        }
+        self.reports.get(reference).cloned().map(Arc::new).ok_or_else(|| anyhow::anyhow!("{reference} was not scanned"))
+    }
+}
+
+fn report(ids: &[&str]) -> Report {
+    let finding = |id: &&str| Finding { id: id.to_string(), package: format!("pkg-{id}"), kind: "apk".into(), severity: "High".into(), fixable: true };
+    Report { findings: ids.iter().map(finding).collect(), ..Report::default() }
+}
+
+fn images(patched: &[&str]) -> FakeImages {
+    FakeImages {
+        reports: BTreeMap::from([
+            (format!("ghcr.io/example/catalog@{BASE}"), report(&["A", "B"])),
+            (format!("ghcr.io/gucio1200/patched/ghcr.io/example/catalog@{PATCHED}"), report(patched)),
+        ]),
+        unavailable: false,
+    }
+}
+
+fn base() -> ImageTarget {
+    ImageTarget { name: "ghcr.io/example/catalog".into(), tag: Some("3.2.0".into()), digest: Some(BASE.into()) }
+}
+
+fn patch(status: Option<PatchStatus>) -> Patch {
+    let mut patch = Patch::new("catalog-0a1b2c3d4e", PatchSpec { remediation: "catalog-0a1b2c3d4e".into(), base: base(), target: TARGET.into() });
+    patch.metadata.namespace = Some("remediator".into());
+    patch.metadata.uid = Some("6c1f0b9e-1d2a-4f3b-8c5d-7e6f5a4b3c2d".into());
+    patch.metadata.generation = Some(2);
+    patch.status = status;
+    patch
+}
+
+fn at(minute: i64) -> DateTime<Utc> {
+    parse_time("2026-12-10T10:00:00Z").unwrap() + TimeDelta::minutes(minute)
+}
+
+fn settings() -> JobSettings {
+    JobSettings {
+        namespace: DEFAULT_NAMESPACE.into(),
+        runner_image: "ghcr.io/gucio1200/remediator:main@sha256:1111111111111111111111111111111111111111111111111111111111111111".into(),
+        buildkit_image: "docker.io/moby/buildkit:v0.35.2-rootless@sha256:2222222222222222222222222222222222222222222222222222222222222222".into(),
+    }
+}
+
+fn patching() -> PatchingSpec {
+    PatchingSpec { registry_prefix: "ghcr.io/gucio1200/patched".into(), ..PatchingSpec::default() }
+}
+
+fn secured() -> PatchingSpec {
+    PatchingSpec {
+        registry_auth: RegistryAuthSpec { kind: RegistryAuthType::DockerConfigSecret, secret: "ghcr-push".into() },
+        signing: Some(SigningSpec { secret: "cosign-key".into(), transparency_log: false }),
+        ..patching()
+    }
+}
+
+fn secret(kind: &str, keys: &[&str]) -> Secret {
+    Secret {
+        type_: Some(kind.into()),
+        data: Some(keys.iter().map(|key| (key.to_string(), ByteString(b"x".to_vec()))).collect()),
+        ..Secret::default()
+    }
+}
+
+fn credentials() -> BTreeMap<String, Secret> {
+    BTreeMap::from([
+        ("ghcr-push".to_string(), secret(DOCKER_CONFIG_TYPE, &[".dockerconfigjson"])),
+        ("cosign-key".to_string(), secret("Opaque", &["cosign.key", "cosign.pub", "cosign.password"])),
+    ])
+}
+
+async fn advance_with(cluster: &FakeJobs, images: &FakeImages, patching: &PatchingSpec, settings: &JobSettings, patch: &Patch, minute: i64) -> PatchStatus {
+    let builder = Builder { jobs: cluster, images, patching, settings, timeout: TimeDelta::minutes(60), now: at(minute) };
+    builder.advance(patch).await.unwrap()
+}
+
+async fn advance(cluster: &FakeJobs, images: &FakeImages, patch: &Patch, minute: i64) -> PatchStatus {
+    advance_with(cluster, images, &patching(), &settings(), patch, minute).await
+}
+
+fn building() -> Option<PatchStatus> {
+    Some(PatchStatus { phase: PatchPhase::Building, job: Some(JOB.into()), started_at: Some(stamp(at(0))), ..PatchStatus::default() })
+}
+
+fn scanning() -> Option<PatchStatus> {
+    let pushed = ImageTarget { name: "ghcr.io/gucio1200/patched/ghcr.io/example/catalog".into(), tag: Some("3.2.0-patched".into()), digest: Some(PATCHED.into()) };
+    Some(PatchStatus { phase: PatchPhase::Scanning, pushed: Some(pushed), built_at: Some(stamp(at(10))), ..building().unwrap() })
+}
+
+fn job_with(condition: Option<(&str, &str)>) -> Job {
+    let conditions = condition.map(|(kind, reason)| {
+        vec![JobCondition { type_: kind.into(), status: "True".into(), reason: Some(reason.into()), ..JobCondition::default() }]
+    });
+    Job {
+        spec: Some(k8s_openapi::api::batch::v1::JobSpec { active_deadline_seconds: Some(3600), ..Default::default() }),
+        status: Some(JobStatus { conditions, ..JobStatus::default() }),
+        ..Job::default()
+    }
+}
+
+fn state(running: bool, terminated: Option<(&str, &str)>, waiting: Option<&str>) -> ContainerState {
+    ContainerState {
+        running: running.then(ContainerStateRunning::default),
+        terminated: terminated.map(|(reason, message)| ContainerStateTerminated {
+            reason: Some(reason.into()),
+            message: Some(message.into()).filter(|message: &String| !message.is_empty()),
+            exit_code: if reason == "Completed" { 0 } else { 1 },
+            ..ContainerStateTerminated::default()
+        }),
+        waiting: waiting.map(|reason| ContainerStateWaiting { reason: Some(reason.into()), message: Some("back-off pulling image".into()) }),
+    }
+}
+
+fn pod_with(buildkit: ContainerState, buildkit_restarts: i32, runner: Option<ContainerState>) -> Pod {
+    let status = |name: &str, state: ContainerState, restart_count: i32| ContainerStatus { name: name.into(), state: Some(state), restart_count, ..ContainerStatus::default() };
+    let mut pod = Pod {
+        status: Some(PodStatus {
+            init_container_statuses: Some(vec![status(BUILDKIT, buildkit, buildkit_restarts)]),
+            container_statuses: runner.map(|runner| vec![status(RUNNER, runner, 0)]),
+            ..PodStatus::default()
+        }),
+        ..Pod::default()
+    };
+    pod.metadata.name = Some("catalog-0a1b2c3d4e-00000000-x7k2p".into());
+    pod
+}
+
+fn finished_pod(message: &str) -> Pod {
+    pod_with(state(false, Some(("Completed", "")), None), 0, Some(state(false, Some(("Completed", message)), None)))
+}
+
+fn message(status: &PatchStatus) -> String {
+    status.message.clone().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn pending_patches_start_one_job_for_the_pinned_base() {
+    let cluster = FakeJobs { secrets: credentials(), ..FakeJobs::default() };
+    let patch = patch(None);
+    let status = advance_with(&cluster, &images(&[]), &secured(), &settings(), &patch, 0).await;
+    assert_eq!(status.phase, PatchPhase::Building, "{}", message(&status));
+    let name = job_name(&patch);
+    assert_eq!(status.job, Some(format!("remediator-patch/{name}")));
+    assert_eq!(status.started_at.as_deref(), Some("2026-12-10T10:00:00Z"));
+    let created = cluster.created.lock().unwrap();
+    assert_eq!(created.len(), 1);
+    let job = &created[0];
+    assert_eq!(job.metadata.name.as_deref(), Some(name.as_str()));
+    assert_eq!(job.metadata.namespace.as_deref(), Some(DEFAULT_NAMESPACE));
+    let labels = job.metadata.labels.clone().unwrap();
+    assert_eq!(labels[LABEL_PATCH_UID], "6c1f0b9e-1d2a-4f3b-8c5d-7e6f5a4b3c2d");
+    assert_eq!(labels[LABEL_GENERATION], "2");
+    assert_eq!(job.metadata.annotations.clone().unwrap()[ANNOTATION_PATCH], "remediator/catalog-0a1b2c3d4e");
+    let spec = job.spec.clone().unwrap();
+    assert_eq!(spec.active_deadline_seconds, Some(3600));
+    let runner = &spec.template.spec.unwrap().containers[0];
+    let args = runner.args.clone().unwrap();
+    let request = Request::parse(&args[1..]).unwrap();
+    assert_eq!(request.image, format!("ghcr.io/example/catalog@{BASE}"));
+    assert_eq!(request.target, TARGET);
+    assert_eq!(request.platform, "linux/amd64");
+    assert_eq!(request.timeout_seconds, 3300);
+    assert_eq!(request.key, Some(PathBuf::from(job::KEY_FILE)));
+    assert!(!request.transparency_log);
+}
+
+#[test]
+fn job_names_are_short_stable_and_change_with_the_generation() {
+    let first = job_name(&patch(None));
+    assert_eq!(first, job_name(&patch(None)));
+    assert!(first.starts_with("catalog-0a1b2c3d4e-") && first.len() == "catalog-0a1b2c3d4e-".len() + 8, "{first}");
+    let mut next = patch(None);
+    next.metadata.generation = Some(3);
+    assert_ne!(job_name(&next), first);
+    let mut long = patch(None);
+    long.metadata.name = Some(format!("{}.example", "a".repeat(80)));
+    let name = job_name(&long);
+    assert!(name.len() <= 63 && !name.contains('.'), "{name}");
+}
+
+#[tokio::test]
+async fn older_generations_of_the_job_are_removed_first() {
+    let patch = patch(None);
+    let current = job_name(&patch);
+    let cluster = FakeJobs { existing: vec!["catalog-0a1b2c3d4e-ffffffff".into(), current.clone()], ..FakeJobs::default() };
+    advance(&cluster, &images(&[]), &patch, 0).await;
+    assert_eq!(*cluster.deleted.lock().unwrap(), ["catalog-0a1b2c3d4e-ffffffff"]);
+    assert_eq!(cluster.created.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn anonymous_patching_needs_no_secrets() {
+    let cluster = FakeJobs { forbidden: true, ..FakeJobs::default() };
+    let status = advance(&cluster, &images(&[]), &patch(None), 0).await;
+    assert_eq!(status.phase, PatchPhase::Building);
+}
+
+#[tokio::test]
+async fn missing_credentials_keep_the_patch_waiting() {
+    let cluster = FakeJobs::default();
+    let status = advance_with(&cluster, &images(&[]), &secured(), &settings(), &patch(None), 0).await;
+    assert_eq!(status.phase, PatchPhase::Pending);
+    assert_eq!(message(&status), "Waiting for the Secret remediator-patch/ghcr-push with the registry credentials");
+    assert!(cluster.created.lock().unwrap().is_empty());
+    let wrong = FakeJobs { secrets: BTreeMap::from([("ghcr-push".to_string(), secret("Opaque", &["token"]))]), ..FakeJobs::default() };
+    let status = advance_with(&wrong, &images(&[]), &secured(), &settings(), &patch(None), 0).await;
+    assert!(message(&status).contains("to have the type kubernetes.io/dockerconfigjson"), "{}", message(&status));
+    let mut keyless = credentials();
+    keyless.insert("cosign-key".into(), secret("Opaque", &["cosign.pub"]));
+    let unsigned = FakeJobs { secrets: keyless, ..FakeJobs::default() };
+    let status = advance_with(&unsigned, &images(&[]), &secured(), &settings(), &patch(None), 0).await;
+    assert!(message(&status).contains("to hold cosign.key"), "{}", message(&status));
+    let hidden = FakeJobs { forbidden: true, ..FakeJobs::default() };
+    let status = advance_with(&hidden, &images(&[]), &secured(), &settings(), &patch(None), 0).await;
+    assert_eq!(status.phase, PatchPhase::Pending);
+    assert!(message(&status).contains("may not read the Secret"), "{}", message(&status));
+}
+
+#[tokio::test]
+async fn missing_operator_settings_keep_the_patch_waiting() {
+    let cluster = FakeJobs::default();
+    let unset = JobSettings { runner_image: String::new(), ..settings() };
+    let status = advance_with(&cluster, &images(&[]), &patching(), &unset, &patch(None), 0).await;
+    assert_eq!(status.phase, PatchPhase::Pending);
+    assert!(message(&status).contains("PATCH_RUNNER_IMAGE"));
+    assert!(cluster.created.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn refused_jobs_fail_with_the_reason() {
+    let cluster = FakeJobs { refuse: true, ..FakeJobs::default() };
+    let status = advance(&cluster, &images(&[]), &patch(None), 0).await;
+    assert_eq!(status.phase, PatchPhase::Failed);
+    assert!(message(&status).contains("Invalid value"));
+}
+
+#[tokio::test]
+async fn bases_without_a_digest_fail_before_a_job_starts() {
+    let cluster = FakeJobs::default();
+    let mut unpinned = patch(None);
+    unpinned.spec.base.digest = None;
+    let status = advance(&cluster, &images(&[]), &unpinned, 0).await;
+    assert_eq!(status.phase, PatchPhase::Failed);
+    assert!(message(&status).contains("is not a valid image reference with a tag and a digest"));
+    assert!(cluster.created.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unsafe_references_never_reach_a_job() {
+    let cluster = FakeJobs::default();
+    let mut flag = patch(None);
+    flag.spec.target = "--output=x.y/patched/catalog:3.2.0-patched".into();
+    let status = advance(&cluster, &images(&[]), &flag, 0).await;
+    assert_eq!(status.phase, PatchPhase::Failed);
+    assert_eq!(message(&status), "the patch target --output=x.y/patched/catalog:3.2.0-patched is not a valid image reference with a tag");
+    let mut spaced = patch(None);
+    spaced.spec.target = format!(" {TARGET}");
+    let status = advance(&cluster, &images(&[]), &spaced, 0).await;
+    assert_eq!(status.phase, PatchPhase::Failed);
+    assert_eq!(message(&status), format!(r#"no Job was created: the target: " {TARGET}" is not an image reference of the form host[:port]/path:tag"#));
+    let mut base = patch(None);
+    base.spec.base.name = "ghcr.io;id/example/catalog".into();
+    let status = advance(&cluster, &images(&[]), &base, 0).await;
+    assert_eq!(status.phase, PatchPhase::Failed);
+    assert!(message(&status).starts_with("the base image ghcr.io;id/example/catalog:3.2.0@sha256:"), "{}", message(&status));
+    assert!(message(&status).ends_with("is not a valid image reference with a tag and a digest"), "{}", message(&status));
+    assert!(cluster.created.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn running_jobs_report_their_progress() {
+    let starting = FakeJobs { job: Some(job_with(None)), pod: Some(pod_with(state(true, None, None), 0, Some(state(false, None, Some("PodInitializing"))))), ..FakeJobs::default() };
+    let status = advance(&starting, &images(&[]), &patch(building()), 2).await;
+    assert_eq!(status.phase, PatchPhase::Building);
+    assert_eq!(message(&status), format!("Job {JOB} is starting BuildKit"));
+    let running = FakeJobs { job: Some(job_with(None)), pod: Some(pod_with(state(true, None, None), 0, Some(state(true, None, None)))), ..FakeJobs::default() };
+    let status = advance(&running, &images(&[]), &patch(building()), 3).await;
+    assert!(message(&status).contains("runs Copa on ghcr.io/example/catalog:3.2.0@"), "{}", message(&status));
+    assert_eq!(status.completed_at, None);
+}
+
+#[tokio::test]
+async fn completed_jobs_record_the_pushed_digest_and_verify_it() {
+    let outcome = format!(r#"{{"patched":true,"signed":true,"digest":"{PATCHED}"}}"#);
+    let cluster = FakeJobs { job: Some(job_with(Some(("Complete", "CompletionsReached")))), pod: Some(finished_pod(&outcome)), ..FakeJobs::default() };
+    let status = advance(&cluster, &images(&["A"]), &patch(building()), 12).await;
+    assert_eq!(status.phase, PatchPhase::Succeeded, "{}", message(&status));
+    let patched = status.patched.clone().unwrap();
+    assert_eq!(patched.name, "ghcr.io/gucio1200/patched/ghcr.io/example/catalog");
+    assert_eq!(patched.tag.as_deref(), Some("3.2.0-patched"));
+    assert_eq!(patched.digest.as_deref(), Some(PATCHED));
+    assert_eq!(status.pushed, Some(patched));
+    assert!(status.signed);
+    assert_eq!(status.scan.clone().unwrap().serious, 1);
+    assert_eq!(status.built_at.as_deref(), Some("2026-12-10T10:12:00Z"));
+    assert!(message(&status).contains("is ready, signed: 2 serious findings before, 1 after"), "{}", message(&status));
+}
+
+#[tokio::test]
+async fn patches_that_do_not_remove_serious_findings_have_nothing_to_patch() {
+    let outcome = format!(r#"{{"patched":true,"signed":false,"digest":"{PATCHED}"}}"#);
+    let cluster = FakeJobs { job: Some(job_with(Some(("Complete", "CompletionsReached")))), pod: Some(finished_pod(&outcome)), ..FakeJobs::default() };
+    let same = advance(&cluster, &images(&["A", "B"]), &patch(building()), 12).await;
+    assert_eq!(same.phase, PatchPhase::NothingToPatch);
+    assert_eq!(same.patched, None);
+    let traded = advance(&cluster, &images(&["Z"]), &patch(building()), 12).await;
+    assert_eq!(traded.phase, PatchPhase::NothingToPatch);
+}
+
+#[tokio::test]
+async fn up_to_date_bases_have_nothing_to_patch() {
+    let cluster = FakeJobs { job: Some(job_with(Some(("Complete", "CompletionsReached")))), pod: Some(finished_pod(r#"{"patched":false,"signed":false}"#)), ..FakeJobs::default() };
+    let status = advance(&cluster, &images(&[]), &patch(building()), 8).await;
+    assert_eq!(status.phase, PatchPhase::NothingToPatch);
+    assert!(message(&status).starts_with("Copa found no package updates"));
+}
+
+#[tokio::test]
+async fn failed_jobs_report_the_runner_error() {
+    let outcome = r#"{"patched":false,"signed":false,"error":"copa patch failed with exit status: 1: unauthorized"}"#;
+    let pod = pod_with(state(false, Some(("Completed", "")), None), 0, Some(state(false, Some(("Error", outcome)), None)));
+    let cluster = FakeJobs { job: Some(job_with(Some(("Failed", "BackoffLimitExceeded")))), pod: Some(pod), ..FakeJobs::default() };
+    let status = advance(&cluster, &images(&[]), &patch(building()), 9).await;
+    assert_eq!(status.phase, PatchPhase::Failed);
+    assert_eq!(message(&status), format!("the Job {JOB} failed: copa patch failed with exit status: 1: unauthorized"));
+    assert!(status.completed_at.is_some());
+}
+
+#[tokio::test]
+async fn crashed_runners_report_their_log_tail() {
+    let pod = pod_with(state(false, Some(("Completed", "")), None), 0, Some(state(false, Some(("Error", "thread 'main' panicked")), None)));
+    let cluster = FakeJobs { job: Some(job_with(Some(("Failed", "BackoffLimitExceeded")))), pod: Some(pod), ..FakeJobs::default() };
+    let status = advance(&cluster, &images(&[]), &patch(building()), 9).await;
+    assert!(message(&status).ends_with("failed: thread 'main' panicked"), "{}", message(&status));
+    let killed = pod_with(state(false, Some(("Completed", "")), None), 0, Some(state(false, Some(("OOMKilled", "")), None)));
+    let cluster = FakeJobs { job: Some(job_with(Some(("Failed", "BackoffLimitExceeded")))), pod: Some(killed), ..FakeJobs::default() };
+    let status = advance(&cluster, &images(&[]), &patch(building()), 9).await;
+    assert!(message(&status).contains("stopped with OOMKilled and exit code 1"), "{}", message(&status));
+}
+
+#[tokio::test]
+async fn jobs_past_their_deadline_report_why_copa_did_not_finish() {
+    let pod = pod_with(state(false, None, Some("CrashLoopBackOff")), 2, Some(state(false, None, Some("PodInitializing"))));
+    let cluster = FakeJobs {
+        job: Some(job_with(Some(("Failed", "DeadlineExceeded")))),
+        pod: Some(pod),
+        log: "[rootlesskit:parent] error: failed to setup UID/GID map: newuidmap: write to uid_map failed: Operation not permitted\n".into(),
+        ..FakeJobs::default()
+    };
+    let status = advance(&cluster, &images(&[]), &patch(building()), 61).await;
+    assert_eq!(status.phase, PatchPhase::Failed);
+    assert!(message(&status).contains("failed: DeadlineExceeded; BuildKit log: "), "{}", message(&status));
+    assert!(message(&status).ends_with("newuidmap: write to uid_map failed: Operation not permitted"), "{}", message(&status));
+    let interrupted = pod_with(state(true, None, None), 0, Some(state(true, None, None)));
+    let cluster = FakeJobs { job: Some(job_with(Some(("Failed", "DeadlineExceeded")))), pod: Some(interrupted), ..FakeJobs::default() };
+    let status = advance(&cluster, &images(&[]), &patch(building()), 61).await;
+    assert_eq!(message(&status), format!("the Job {JOB} failed: DeadlineExceeded"));
+}
+
+#[tokio::test]
+async fn restarting_buildkit_stops_the_job_early() {
+    let pod = pod_with(state(false, None, Some("CrashLoopBackOff")), 3, Some(state(false, None, Some("PodInitializing"))));
+    let cluster = FakeJobs { job: Some(job_with(None)), pod: Some(pod), log: "rootlesskit: failed to create user namespace: no space left on device".into(), ..FakeJobs::default() };
+    let status = advance(&cluster, &images(&[]), &patch(building()), 3).await;
+    assert_eq!(status.phase, PatchPhase::Failed);
+    assert!(message(&status).contains("BuildKit keeps restarting: rootlesskit: failed to create user namespace"), "{}", message(&status));
+    assert_eq!(cluster.deleted.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn image_pull_problems_fail_after_the_start_grace() {
+    let pod = pod_with(state(false, None, Some("ImagePullBackOff")), 0, None);
+    let cluster = FakeJobs { job: Some(job_with(None)), pod: Some(pod), ..FakeJobs::default() };
+    let early = advance(&cluster, &images(&[]), &patch(building()), 5).await;
+    assert_eq!(early.phase, PatchPhase::Building);
+    assert!(message(&early).contains("buildkitd is ImagePullBackOff"), "{}", message(&early));
+    let late = advance(&cluster, &images(&[]), &patch(building()), 11).await;
+    assert_eq!(late.phase, PatchPhase::Failed);
+    assert_eq!(*cluster.deleted.lock().unwrap(), ["catalog-0a1b2c3d4e-00000000"]);
+}
+
+#[tokio::test]
+async fn vanished_jobs_fail() {
+    let cluster = FakeJobs::default();
+    let status = advance(&cluster, &images(&[]), &patch(building()), 4).await;
+    assert_eq!(status.phase, PatchPhase::Failed);
+    assert_eq!(message(&status), format!("the Job {JOB} is gone"));
+}
+
+#[tokio::test]
+async fn a_missing_vulnerability_database_never_fails_the_patch() {
+    let cluster = FakeJobs::default();
+    let unavailable = FakeImages { unavailable: true, ..images(&["A"]) };
+    for minute in [11, 61, 600] {
+        let status = advance(&cluster, &unavailable, &patch(scanning()), minute).await;
+        assert_eq!(status.phase, PatchPhase::Scanning);
+        assert_eq!(status.completed_at, None);
+        assert!(message(&status).starts_with("Waiting for the vulnerability database"), "{}", message(&status));
+    }
+    let ready = advance(&cluster, &images(&["A"]), &patch(scanning()), 601).await;
+    assert_eq!(ready.phase, PatchPhase::Succeeded);
+}
+
+#[tokio::test]
+async fn other_scan_errors_are_retried_until_the_timeout() {
+    let cluster = FakeJobs::default();
+    let unscanned = FakeImages { reports: BTreeMap::new(), unavailable: false };
+    let early = advance(&cluster, &unscanned, &patch(scanning()), 30).await;
+    assert_eq!(early.phase, PatchPhase::Scanning);
+    assert!(message(&early).starts_with("Retrying the scan of"), "{}", message(&early));
+    let late = advance(&cluster, &unscanned, &patch(scanning()), 71).await;
+    assert_eq!(late.phase, PatchPhase::Failed);
+    assert!(message(&late).contains("was not scanned"));
+}
+
+#[tokio::test]
+async fn finished_patches_are_left_alone() {
+    let cluster = FakeJobs::default();
+    let done = Some(PatchStatus { phase: PatchPhase::Succeeded, ..PatchStatus::default() });
+    let status = advance(&cluster, &images(&[]), &patch(done.clone()), 0).await;
+    assert_eq!(Some(status), done);
+    assert!(cluster.created.lock().unwrap().is_empty());
+}

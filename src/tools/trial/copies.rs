@@ -7,8 +7,8 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::ResourceExt;
 
 use super::volumes::{DELETE, PROVISIONERS};
-use crate::modules::analysts::prompt;
 use crate::tools::process;
+use crate::tools::text::clip;
 
 pub const LIMIT_SECONDS: u32 = 3_600;
 const PATIENCE_SECONDS: i64 = 60;
@@ -109,7 +109,7 @@ fn newest(events: &[Event], wanted: impl Fn(&Event) -> bool) -> Option<&Event> {
 }
 
 fn shown(text: &str) -> String {
-    prompt::clip(&process::redact(&text.split_whitespace().collect::<Vec<_>>().join(" ")), NOTE_LIMIT)
+    clip(&process::redact(&text.split_whitespace().collect::<Vec<_>>().join(" ")), NOTE_LIMIT)
 }
 
 fn code(note: &str) -> Option<&str> {

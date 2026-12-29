@@ -1,7 +1,8 @@
 use serde_json::Value;
 
+use super::api::APPLICATION;
 use super::manifest::{Manifest, same_sources};
-use super::{APPLICATION, sources};
+use super::sources::sources;
 use crate::modules::platforms::Rollout;
 use crate::modules::platforms::release::{clip, text};
 use crate::modules::platforms::shared::{MESSAGE_LIMIT, Wanted, revision_sha};

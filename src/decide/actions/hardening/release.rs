@@ -1,0 +1,187 @@
+use std::collections::BTreeSet;
+
+use anyhow::{Context as _, ensure};
+use tracing::info;
+
+use super::{audit, provenance};
+use crate::api::{ActionKind, ObjectRef, RemediationOption, WorkloadRef};
+use crate::decide::actions::Input;
+use crate::decide::evidence::runtime;
+use crate::modules::forges::Merged;
+use crate::modules::platforms::{self, Deployed, Release};
+use crate::tools::posture::Check;
+use crate::tools::repo::Files;
+use crate::tools::text::clip;
+
+const NOTE_LIMIT: usize = 12;
+const ERROR_LIMIT: usize = 200;
+const CORRECTED: &str = "corrected-ids";
+const RELEASE_GUIDANCE: &str = "allowedKeys lists the values keys that a render of the chart showed to change the pod or container securityContext, the service account token or the network policy of this release; change only fields under those keys";
+
+pub async fn release_options(input: &Input<'_>, owner: &ObjectRef, workload: Option<&WorkloadRef>) -> anyhow::Result<Vec<RemediationOption>> {
+    let found = audited(input, owner, workload).await.inspect_err(|error| {
+        info!(release = %owner.name, namespace = %owner.namespace.as_deref().unwrap_or_default(), "no hardening option: {error:#}");
+    })?;
+    Ok(audit_options(workload.map_or(&owner.name, |workload| &workload.name), &found))
+}
+
+async fn audited(input: &Input<'_>, owner: &ObjectRef, workload: Option<&WorkloadRef>) -> anyhow::Result<audit::Audit> {
+    let (client, files) = (&input.ctx.client, &input.snapshot.files);
+    let deployed = platforms::release(Some(client), &input.policy.spec.repository, files, owner).await?;
+    let mut deployed = deployed.with_context(|| format!("{} {} is not in the repository", owner.kind, owner.name))?;
+    platforms::share(client, &input.policy.spec.repository, files, &mut deployed).await?;
+    let workloads: BTreeSet<WorkloadRef> = match workload {
+        Some(workload) => BTreeSet::from([workload.clone()]),
+        None => input.findings.iter().flat_map(|finding| finding.spec.workloads.iter().cloned()).collect(),
+    };
+    let evidence = collect_evidence(client, workloads.iter()).await;
+    let scope = workload.map(|workload| format!("{}/{}", workload.kind, workload.name));
+    let (merged, unread) = merged_pulls(input, &deployed.release).await;
+    let mut found = audit_release(&deployed, files, &evidence, scope.as_deref(), mode(input), &merged).await?;
+    if let Some(scope) = scope {
+        ensure!(!found.workloads.is_empty(), "the chart renders no {scope}");
+    }
+    found.notes.extend(unread);
+    Ok(found)
+}
+
+fn mode(input: &Input<'_>) -> Mode {
+    Mode { seccomp_default: input.policy.spec.sources.seccomp_default, trial: input.policy.spec.trial.enabled }
+}
+
+async fn merged_pulls(input: &Input<'_>, release: &Release) -> (Vec<Merged>, Option<String>) {
+    let prefix = &input.policy.spec.repository.branch_prefix;
+    let paths: Vec<String> = release.sources.iter().map(|source| source.place.file.clone()).collect();
+    if prefix.is_empty() || paths.is_empty() {
+        return (Vec::new(), None);
+    }
+    let branch = format!("{prefix}{}", input.name);
+    let read = async { input.ctx.forge(input.policy).await?.merged(&branch, &paths).await };
+    match read.await {
+        Ok(merged) => (merged, None),
+        Err(error) => {
+            let reason = clip(&format!("{error:#}"), ERROR_LIMIT);
+            (Vec::new(), Some(format!("The pull requests merged from {branch} could not be read, so no run-as id they set is corrected: {reason}")))
+        }
+    }
+}
+
+pub async fn collect_evidence<'w>(client: &kube::Client, workloads: impl Iterator<Item = &'w WorkloadRef>) -> audit::RuntimeEvidence {
+    let api = runtime::ApiServer::read(client).await.ok();
+    let mut evidence = audit::RuntimeEvidence::new();
+    for workload in workloads {
+        let reference = WorkloadRef { container: None, ..workload.clone() };
+        if let Ok(found) = runtime::container_evidence(client, &reference, api.as_ref()).await {
+            evidence.entry(format!("{}/{}", reference.kind, reference.name)).or_default().extend(found);
+        }
+    }
+    evidence
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mode {
+    pub seccomp_default: bool,
+    pub trial: bool,
+}
+
+pub async fn audit_release(
+    deployed: &Deployed,
+    files: &Files,
+    evidence: &audit::RuntimeEvidence,
+    scope: Option<&str>,
+    mode: Mode,
+    merged: &[Merged],
+) -> anyhow::Result<audit::Audit> {
+    let release = &deployed.release;
+    let chart = release.chart.as_ref().with_context(|| format!("the chart of {} {} is not known", release.owner.kind, release.owner.name))?;
+    let helm = audit::HelmChart::pull(chart, &release.name, &release.namespace).await?.skipping_schema(release.skip_schema);
+    let images = audit::RegistryImages::new();
+    let owned = provenance::owned(release, merged);
+    let subject = audit::Subject {
+        files,
+        deployed,
+        evidence,
+        scope,
+        seccomp_default: mode.seccomp_default,
+        trial: mode.trial,
+        images: &images,
+        owned: &owned,
+    };
+    audit::audit(&helm, &subject).await
+}
+
+fn check_ids(checks: impl IntoIterator<Item = Check>) -> String {
+    let ids: BTreeSet<&str> = checks.into_iter().map(Check::id).collect();
+    ids.into_iter().collect::<Vec<_>>().join("+")
+}
+
+pub fn option_ids(checks: impl IntoIterator<Item = Check>, corrected: bool) -> String {
+    let checks = check_ids(checks);
+    match (checks.is_empty(), corrected) {
+        (_, false) => checks,
+        (true, true) => CORRECTED.to_string(),
+        (false, true) => format!("{checks}+{CORRECTED}"),
+    }
+}
+
+fn describe_correction(correction: &audit::Correction) -> String {
+    let key = platforms::values_key(&correction.key);
+    format!("Sets {key} from {} to {}, the id its evidence gives, as a correction of PR #{}", correction.from, correction.to, correction.pull)
+}
+
+fn describe_fixed(fixed: &audit::Fixed) -> String {
+    let field = fixed.check.field().unwrap_or_default();
+    match &fixed.container {
+        Some(container) => format!("{field} for {container} in {}", fixed.workload),
+        None => format!("{field} for {}", fixed.workload),
+    }
+}
+
+pub fn audit_options(name: &str, found: &audit::Audit) -> Vec<RemediationOption> {
+    let fixed: BTreeSet<(&str, Option<&str>, Check)> = found.fixed.iter().map(|fixed| (fixed.workload.as_str(), fixed.container.as_deref(), fixed.check)).collect();
+    let open: Vec<&audit::Found> = found
+        .gaps
+        .iter()
+        .filter(|item| item.gap.check != Check::Resources && !fixed.contains(&(item.workload.as_str(), item.gap.container.as_deref(), item.gap.check)))
+        .collect();
+    let mut options = Vec::new();
+    if !found.changes.is_empty() {
+        let checks = found.checks();
+        let fields: Vec<&str> = checks.iter().filter_map(|check| check.field()).collect();
+        let mut notes = Vec::new();
+        if !fields.is_empty() {
+            notes.push(format!("Sets {} for {name} without an analyst; a render of the chart with the new values confirmed every setting", fields.join(", ")));
+        }
+        notes.extend(found.corrections.iter().take(NOTE_LIMIT).map(describe_correction));
+        notes.extend(found.fixed.iter().take(NOTE_LIMIT).map(describe_fixed));
+        options.push(RemediationOption {
+            id: format!("harden:{}", option_ids(checks, !found.corrections.is_empty())),
+            action: ActionKind::Hardening,
+            changes: found.changes.clone(),
+            notes,
+            rank: 10,
+            ..RemediationOption::default()
+        });
+    }
+    if !open.is_empty() && !found.allowed.is_empty() {
+        let mut notes = vec![RELEASE_GUIDANCE.to_string()];
+        notes.extend(found.concerns.iter().take(NOTE_LIMIT).cloned());
+        notes.extend(open.iter().take(NOTE_LIMIT).map(|item| format!("{}: {}", item.workload, item.gap.detail)));
+        if found.waiting {
+            notes.push("Some runtime profiles are not complete yet; waiting lets the research decide more settings without an analyst".into());
+        }
+        notes.extend(found.notes.iter().cloned());
+        let checks: BTreeSet<Check> = open.iter().map(|item| item.gap.check).chain(found.checks()).collect();
+        options.push(RemediationOption {
+            id: format!("harden-review:{}", option_ids(checks, !found.corrections.is_empty())),
+            action: ActionKind::Hardening,
+            requires_analyst: true,
+            changes: found.changes.clone(),
+            notes,
+            rank: 15,
+            allowed_keys: found.allowed.clone(),
+            ..RemediationOption::default()
+        });
+    }
+    options
+}

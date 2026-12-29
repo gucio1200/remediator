@@ -5,7 +5,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
 use kube::ResourceExt;
 use kube::core::{Selector, SelectorExt};
 
-use super::{Role, labels};
+use super::pod::{Role, labels};
 use crate::api::LABEL_TRIAL;
 
 const HANDLED_SECONDS: i64 = 5;

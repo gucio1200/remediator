@@ -5,8 +5,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::http::{EXCERPT, client, credential, endpoint_url, fetch, timeout};
-use super::{Analyst, Request, Response, Usage, prompt};
+use super::{Analyst, Request, Response, Usage};
 use crate::api::AnalystSpec;
+use crate::tools::text::clip;
 
 const SCHEMA_NAME: &str = "remediation_decision";
 
@@ -100,7 +101,7 @@ fn answer(body: &str, model: &str) -> anyhow::Result<Response> {
     }
     let reply = choice.message.unwrap_or_default();
     if let Some(refusal) = reply.refusal.filter(|refusal| !refusal.trim().is_empty()) {
-        bail!("the model refused: {}", prompt::clip(&refusal, EXCERPT));
+        bail!("the model refused: {}", clip(&refusal, EXCERPT));
     }
     let model = if completion.model.trim().is_empty() { model.to_string() } else { completion.model };
     Ok(Response { text: reply.content.unwrap_or_default(), model, usage })
@@ -199,7 +200,7 @@ mod tests {
     }
 
     fn decision(body: &str) -> anyhow::Result<crate::api::Decision> {
-        answer(body, "ha-assist").and_then(|reply| prompt::parse(&reply.text))
+        answer(body, "ha-assist").and_then(|reply| crate::decide::question::parse(&reply.text))
     }
 
     #[test]

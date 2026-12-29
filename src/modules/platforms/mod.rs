@@ -8,10 +8,10 @@ use serde_json::Value;
 
 pub use release::{Deployed, Patching, Place, Release, RenderInputs};
 
-use super::Snapshot;
 use crate::api::{Location, ObjectRef, Platform as PlatformKind, RemediationPolicy, RepositorySpec, Target, WorkloadRef};
-use crate::context::Context;
-use crate::tools::repo::Files;
+use crate::base::Cluster;
+use crate::modules::forges::checkout::Checkout;
+use crate::tools::repo::{Files, Snapshot};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rollout {
@@ -24,14 +24,14 @@ pub enum Rollout {
 pub trait Platform: Send + Sync {
     fn kind(&self) -> PlatformKind;
     fn name(&self) -> &'static str;
-    async fn detect(&self, ctx: &Context) -> bool;
+    async fn detect(&self, cluster: &Cluster) -> bool;
     fn owner(&self, namespace: &str, name: &str) -> ObjectRef;
     fn owns(&self, object: &Value) -> bool;
     fn values_key<'k>(&self, key: &'k str) -> Option<&'k str>;
     async fn releases(&self, client: &kube::Client) -> anyhow::Result<Vec<(ObjectRef, Vec<WorkloadRef>)>>;
     async fn release(&self, client: Option<&kube::Client>, repository: &RepositorySpec, files: &Files, owner: &ObjectRef) -> anyhow::Result<Option<Deployed>>;
-    async fn locate(&self, ctx: &Context, repository: &RepositorySpec, snapshot: &Snapshot, target: &Target, workloads: &[WorkloadRef]) -> anyhow::Result<Vec<Location>>;
-    async fn rollout(&self, ctx: &Context, merged_sha: &str, workloads: &[WorkloadRef]) -> anyhow::Result<Rollout>;
+    async fn locate(&self, cluster: &Cluster, repository: &RepositorySpec, snapshot: &Snapshot, target: &Target, workloads: &[WorkloadRef]) -> anyhow::Result<Vec<Location>>;
+    async fn rollout(&self, cluster: &Cluster, checkout: &Checkout, merged_sha: &str, workloads: &[WorkloadRef]) -> anyhow::Result<Rollout>;
     fn version_place(&self, _files: &Files, _location: &Location) -> Option<Place> {
         None
     }
@@ -44,10 +44,10 @@ pub trait Platform: Send + Sync {
     fn still_applying(&self, _message: &str) -> bool {
         false
     }
-    async fn health(&self, _ctx: &Context, _workloads: &[WorkloadRef]) -> anyhow::Result<Vec<String>> {
+    async fn health(&self, _ctx: &Cluster, _workloads: &[WorkloadRef]) -> anyhow::Result<Vec<String>> {
         Ok(Vec::new())
     }
-    async fn in_sync(&self, _ctx: &Context, _workloads: &[WorkloadRef]) -> anyhow::Result<bool> {
+    async fn in_sync(&self, _ctx: &Cluster, _workloads: &[WorkloadRef]) -> anyhow::Result<bool> {
         Ok(false)
     }
     async fn places(&self, _client: &kube::Client, _repository: &RepositorySpec, _files: &Files) -> anyhow::Result<Vec<(ObjectRef, Vec<Place>)>> {
@@ -90,10 +90,10 @@ fn owned_elsewhere(platform: &str, object: &Value) -> bool {
     all().iter().any(|other| other.name() != platform && other.owns(object))
 }
 
-pub async fn select(ctx: &Context, policy: &RemediationPolicy) -> Vec<Box<dyn Platform>> {
+pub async fn select(cluster: &Cluster, policy: &RemediationPolicy) -> Vec<Box<dyn Platform>> {
     let mut selected = Vec::new();
     for platform in configured(policy) {
-        if policy.spec.platform != PlatformKind::Auto || platform.detect(ctx).await {
+        if policy.spec.platform != PlatformKind::Auto || platform.detect(cluster).await {
             selected.push(platform);
         }
     }

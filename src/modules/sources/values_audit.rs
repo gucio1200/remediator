@@ -7,7 +7,7 @@ use tracing::warn;
 
 use super::{Observed, Source};
 use crate::api::{FailedControl, FindingSpec, FindingType, FixPath, ObjectRef, RemediationPolicy, Target, WorkloadRef};
-use crate::context::Context;
+use crate::base::Cluster;
 use crate::modules::platforms;
 use crate::tools::posture::{self, Check, Gap, Workload};
 use crate::tools::workload;
@@ -30,22 +30,22 @@ impl Source for ValuesAudit {
         policy.spec.sources.values_audit.enabled
     }
 
-    async fn collect(&self, ctx: &Context, policy: &RemediationPolicy) -> anyhow::Result<Vec<Observed>> {
+    async fn collect(&self, cluster: &Cluster, policy: &RemediationPolicy) -> anyhow::Result<Vec<Observed>> {
         let seccomp_default = policy.spec.sources.seccomp_default;
         let mut releases = Vec::new();
         for platform in platforms::configured(policy) {
-            releases.extend(platform.releases(&ctx.client).await?);
+            releases.extend(platform.releases(&cluster.client).await?);
         }
         let mut automount: BTreeMap<(String, String), Option<bool>> = BTreeMap::new();
         let mut observed = Vec::new();
         for (owner, workloads) in &releases {
             for reference in workloads {
-                let Some(workload) = workload::readable(&ctx.client, reference).await.as_ref().and_then(Workload::from_document) else {
+                let Some(workload) = workload::readable(&cluster.client, reference).await.as_ref().and_then(Workload::from_document) else {
                     continue;
                 };
                 let account = (reference.namespace.clone(), workload.service_account().to_string());
                 if workload.pod.get("automountServiceAccountToken").is_none() && !automount.contains_key(&account) {
-                    let found = account_automount(&ctx.client, &account.0, &account.1).await;
+                    let found = account_automount(&cluster.client, &account.0, &account.1).await;
                     automount.insert(account.clone(), found);
                 }
                 let accounts: BTreeMap<String, bool> = automount.get(&account).copied().flatten().map(|value| (account.1.clone(), value)).into_iter().collect();

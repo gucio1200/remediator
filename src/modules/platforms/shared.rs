@@ -9,7 +9,8 @@ use tracing::warn;
 use super::Rollout;
 use super::release::{dotted, find_document, pointer, text};
 use crate::api::{Location, LocationForm, ObjectRef, Target, WorkloadRef};
-use crate::context::Context;
+use crate::base::Cluster;
+use crate::modules::forges::checkout::Checkout;
 use crate::modules::forges::Forge;
 use crate::tools::image::ImageRef;
 use crate::tools::repo::Files;
@@ -52,8 +53,8 @@ pub fn unique(workloads: &[WorkloadRef]) -> Vec<&WorkloadRef> {
     workloads.iter().filter(|workload| seen.insert((workload.kind.to_ascii_lowercase(), &workload.namespace, &workload.name, &workload.container))).collect()
 }
 
-pub async fn live_workload(ctx: &Context, workload: &WorkloadRef) -> Result<Option<Value>> {
-    Ok(match workload::live(&ctx.client, workload).await? {
+pub async fn live_workload(cluster: &Cluster, workload: &WorkloadRef) -> Result<Option<Value>> {
+    Ok(match workload::live(&cluster.client, workload).await? {
         Live::Found(object) => Some(object),
         Live::Missing => None,
         Live::Unreadable(reason) => {
@@ -63,8 +64,8 @@ pub async fn live_workload(ctx: &Context, workload: &WorkloadRef) -> Result<Opti
     })
 }
 
-pub async fn fetch(ctx: &Context, resource: &ApiResource, key: &Key) -> Result<Option<Value>> {
-    fetch_with(&ctx.client, resource, key).await
+pub async fn fetch(cluster: &Cluster, resource: &ApiResource, key: &Key) -> Result<Option<Value>> {
+    fetch_with(&cluster.client, resource, key).await
 }
 
 pub async fn fetch_with(client: &kube::Client, resource: &ApiResource, key: &Key) -> Result<Option<Value>> {
@@ -124,8 +125,8 @@ impl Wanted {
         Wanted { merged: merged.trim().to_ascii_lowercase(), head: head.map(|head| head.trim().to_ascii_lowercase()), forge: None, checked: BTreeMap::new() }
     }
 
-    pub async fn fetch(ctx: &Context, merged: &str) -> Wanted {
-        let forge = match base_forge(ctx).await {
+    pub async fn fetch(cluster: &Cluster, checkout: &Checkout, merged: &str) -> Wanted {
+        let forge = match base_forge(cluster, checkout).await {
             Ok(forge) => forge,
             Err(error) => {
                 warn!(error = %format!("{error:#}"), "the base branch head is not available");
@@ -176,9 +177,9 @@ impl Wanted {
     }
 }
 
-async fn base_forge(ctx: &Context) -> Result<Arc<dyn Forge>> {
-    let policy = ctx.policy().await?;
-    ctx.forge(&policy).await
+async fn base_forge(cluster: &Cluster, checkout: &Checkout) -> Result<Arc<dyn Forge>> {
+    let policy = cluster.policy().await?;
+    checkout.forge(cluster, &policy).await
 }
 
 pub fn revision_sha(revision: &str) -> Option<String> {

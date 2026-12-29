@@ -5,9 +5,10 @@ use std::sync::LazyLock;
 
 use regex::{Regex, RegexBuilder};
 
+const LAYERS: [&str; 14] = ["api", "tools", "base", "modules", "context", "find", "decide", "try", "check", "flow", "upgrade", "commands", "runner", "main"];
 const NOT_TOOLS: [&str; 7] = [
     "analysts/http",
-    "analysts/prompt",
+    "forges/checkout",
     "platforms/release",
     "platforms/shared",
     "scanners/program",
@@ -32,7 +33,7 @@ fn collect(directory: &Path, found: &mut Vec<PathBuf>) {
         let path = entry.unwrap().path();
         if path.is_dir() {
             collect(&path, found);
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
+        } else if path.extension().is_some_and(|extension| extension == "rs") && !path.ends_with("tests.rs") {
             found.push(path);
         }
     }
@@ -47,7 +48,7 @@ fn sources() -> Vec<(String, String)> {
 }
 
 fn module(path: &str) -> Option<(&str, &str)> {
-    let (kind, file) = path.strip_prefix("modules/")?.split_once('/').filter(|(kind, _)| *kind != "actions")?;
+    let (kind, file) = path.strip_prefix("modules/")?.split_once('/')?;
     Some((kind, file.split('/').next()?.trim_end_matches(".rs")))
 }
 
@@ -64,6 +65,30 @@ fn words(name: &str) -> Regex {
     let others = ALSO_CALLED.iter().filter(|(tool, _)| *tool == name).flat_map(|(_, others)| others.iter().copied());
     let words: Vec<String> = std::iter::once(name).chain(others).map(regex::escape).collect();
     RegexBuilder::new(&words.join("|")).case_insensitive(true).build().unwrap()
+}
+
+fn layer(name: &str) -> Option<usize> {
+    LAYERS.iter().position(|layer| *layer == name.trim_start_matches("r#"))
+}
+
+fn uses(code: &str) -> BTreeSet<&str> {
+    let single = Regex::new(r"crate::((?:r#)?\w+)").unwrap();
+    let grouped = Regex::new(r"crate::\{([^;]*)\};").unwrap();
+    let names = single.captures_iter(code).map(|found| found.get(1).unwrap().as_str());
+    let groups = grouped.captures_iter(code).flat_map(|found| found.get(1).unwrap().as_str().split(','));
+    names.chain(groups).filter_map(|name| name.trim().split("::").next()).filter(|name| !name.is_empty()).collect()
+}
+
+#[test]
+fn a_layer_uses_only_the_layers_below_it() {
+    let mut found = Vec::new();
+    for (path, text) in sources() {
+        let own = path.split(['/', '.']).next().and_then(layer).unwrap_or_else(|| panic!("src/{path} belongs to no layer"));
+        let code = TEST_MODULE.replace_all(&text, "");
+        let above = uses(&code).into_iter().filter(|name| layer(name).is_none_or(|layer| layer > own)).map(|name| format!("src/{path} uses {name}"));
+        found.extend(above);
+    }
+    assert!(found.is_empty(), "the order is {}:\n{}", LAYERS.join(" < "), found.join("\n"));
 }
 
 #[test]

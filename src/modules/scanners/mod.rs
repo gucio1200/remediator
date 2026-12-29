@@ -12,7 +12,7 @@ use async_trait::async_trait;
 pub use scans::Scans;
 
 use crate::api::ScannerType;
-use crate::context::Variables;
+use crate::base::settings::Variables;
 use crate::tools::scan::Report;
 
 #[async_trait]

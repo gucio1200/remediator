@@ -36,36 +36,60 @@ pub struct JobPlan<'a> {
 }
 
 pub fn build(plan: &JobPlan) -> Job {
+    Job {
+        metadata: ObjectMeta {
+            name: Some(plan.name.clone()),
+            namespace: Some(plan.namespace.clone()),
+            labels: Some(plan.labels.clone()),
+            annotations: Some(plan.annotations.clone()),
+            ..ObjectMeta::default()
+        },
+        spec: Some(JobSpec {
+            backoff_limit: Some(0),
+            active_deadline_seconds: Some(plan.deadline_seconds),
+            ttl_seconds_after_finished: Some(i32::try_from(plan.patching.ttl_seconds_after_finished).unwrap_or(i32::MAX)),
+            template: PodTemplateSpec {
+                metadata: Some(ObjectMeta { labels: Some(plan.labels.clone()), annotations: Some(plan.annotations.clone()), ..ObjectMeta::default() }),
+                spec: Some(pod(plan)),
+            },
+            ..JobSpec::default()
+        }),
+        status: None,
+    }
+}
+
+fn pod(plan: &JobPlan) -> PodSpec {
+    PodSpec {
+        restart_policy: Some("Never".into()),
+        automount_service_account_token: Some(false),
+        enable_service_links: Some(false),
+        termination_grace_period_seconds: Some(30),
+        security_context: Some(PodSecurityContext {
+            run_as_non_root: Some(true),
+            fs_group: Some(RUNNER_USER),
+            seccomp_profile: Some(SeccompProfile { type_: "RuntimeDefault".into(), localhost_profile: None }),
+            ..PodSecurityContext::default()
+        }),
+        init_containers: Some(vec![buildkit(plan)]),
+        containers: vec![runner(plan)],
+        volumes: Some(volumes(plan.patching)),
+        ..PodSpec::default()
+    }
+}
+
+fn buildkit(plan: &JobPlan) -> Container {
     let patching = plan.patching;
-    let mut volumes = vec![empty_dir("buildkit", &patching.resources.storage), empty_dir("tmp", "1Gi")];
-    let mut runner_mounts = vec![mount("tmp", SCRATCH, false)];
-    let mut env = vec![variable("HOME", SCRATCH), variable("RUST_LOG", "info")];
-    if patching.registry_auth.kind == RegistryAuthType::DockerConfigSecret {
-        let items = vec![KeyToPath { key: ".dockerconfigjson".into(), path: "config.json".into(), ..KeyToPath::default() }];
-        volumes.push(secret("docker", &patching.registry_auth.secret, Some(items)));
-        runner_mounts.push(mount("docker", DOCKER_DIR, true));
-        env.push(variable("DOCKER_CONFIG", DOCKER_DIR));
-    }
-    if let Some(signing) = &patching.signing {
-        volumes.push(secret("cosign", &signing.secret, None));
-        runner_mounts.push(mount("cosign", KEY_DIR, true));
-    }
-    let mut buildkit_mounts = vec![mount("buildkit", BUILDKIT_STATE, false)];
-    let mut buildkit_args = strings(&["--addr", BUILDKIT_ADDRESS, "--oci-worker-no-process-sandbox"]);
+    let mut mounts = vec![mount("buildkit", BUILDKIT_STATE, false)];
+    let mut args = strings(&["--addr", BUILDKIT_ADDRESS, "--oci-worker-no-process-sandbox"]);
     if !patching.buildkit_config.is_empty() {
-        volumes.push(Volume {
-            name: "buildkit-config".into(),
-            config_map: Some(ConfigMapVolumeSource { name: patching.buildkit_config.clone(), ..ConfigMapVolumeSource::default() }),
-            ..Volume::default()
-        });
-        buildkit_mounts.push(mount("buildkit-config", CONFIG_DIR, true));
-        buildkit_args.extend(strings(&["--config", &format!("{CONFIG_DIR}/buildkitd.toml")]));
+        mounts.push(mount("buildkit-config", CONFIG_DIR, true));
+        args.extend(strings(&["--config", &format!("{CONFIG_DIR}/buildkitd.toml")]));
     }
-    let buildkit = Container {
+    Container {
         name: BUILDKIT.into(),
         image: Some(plan.buildkit_image.into()),
         image_pull_policy: Some("IfNotPresent".into()),
-        args: Some(buildkit_args),
+        args: Some(args),
         restart_policy: Some("Always".into()),
         startup_probe: Some(Probe {
             exec: Some(ExecAction { command: Some(strings(&["buildctl", "--addr", BUILDKIT_ADDRESS, "debug", "workers"])) }),
@@ -83,12 +107,25 @@ pub fn build(plan: &JobPlan) -> Job {
             app_armor_profile: Some(AppArmorProfile { type_: "Unconfined".into(), localhost_profile: None }),
             ..SecurityContext::default()
         }),
-        volume_mounts: Some(buildkit_mounts),
+        volume_mounts: Some(mounts),
         ..Container::default()
-    };
+    }
+}
+
+fn runner(plan: &JobPlan) -> Container {
+    let patching = plan.patching;
+    let mut mounts = vec![mount("tmp", SCRATCH, false)];
+    let mut env = vec![variable("HOME", SCRATCH), variable("RUST_LOG", "info")];
+    if patching.registry_auth.kind == RegistryAuthType::DockerConfigSecret {
+        mounts.push(mount("docker", DOCKER_DIR, true));
+        env.push(variable("DOCKER_CONFIG", DOCKER_DIR));
+    }
+    if patching.signing.is_some() {
+        mounts.push(mount("cosign", KEY_DIR, true));
+    }
     let mut args = vec![COMMAND.to_string()];
     args.extend(plan.request.args());
-    let runner = Container {
+    Container {
         name: RUNNER.into(),
         image: Some(plan.runner_image.into()),
         image_pull_policy: Some("IfNotPresent".into()),
@@ -106,44 +143,28 @@ pub fn build(plan: &JobPlan) -> Job {
             ..SecurityContext::default()
         }),
         termination_message_policy: Some("FallbackToLogsOnError".into()),
-        volume_mounts: Some(runner_mounts),
+        volume_mounts: Some(mounts),
         ..Container::default()
-    };
-    Job {
-        metadata: ObjectMeta {
-            name: Some(plan.name.clone()),
-            namespace: Some(plan.namespace.clone()),
-            labels: Some(plan.labels.clone()),
-            annotations: Some(plan.annotations.clone()),
-            ..ObjectMeta::default()
-        },
-        spec: Some(JobSpec {
-            backoff_limit: Some(0),
-            active_deadline_seconds: Some(plan.deadline_seconds),
-            ttl_seconds_after_finished: Some(i32::try_from(patching.ttl_seconds_after_finished).unwrap_or(i32::MAX)),
-            template: PodTemplateSpec {
-                metadata: Some(ObjectMeta { labels: Some(plan.labels.clone()), annotations: Some(plan.annotations.clone()), ..ObjectMeta::default() }),
-                spec: Some(PodSpec {
-                    restart_policy: Some("Never".into()),
-                    automount_service_account_token: Some(false),
-                    enable_service_links: Some(false),
-                    termination_grace_period_seconds: Some(30),
-                    security_context: Some(PodSecurityContext {
-                        run_as_non_root: Some(true),
-                        fs_group: Some(RUNNER_USER),
-                        seccomp_profile: Some(SeccompProfile { type_: "RuntimeDefault".into(), localhost_profile: None }),
-                        ..PodSecurityContext::default()
-                    }),
-                    init_containers: Some(vec![buildkit]),
-                    containers: vec![runner],
-                    volumes: Some(volumes),
-                    ..PodSpec::default()
-                }),
-            },
-            ..JobSpec::default()
-        }),
-        status: None,
     }
+}
+
+fn volumes(patching: &PatchingSpec) -> Vec<Volume> {
+    let mut volumes = vec![empty_dir("buildkit", &patching.resources.storage), empty_dir("tmp", "1Gi")];
+    if patching.registry_auth.kind == RegistryAuthType::DockerConfigSecret {
+        let items = vec![KeyToPath { key: ".dockerconfigjson".into(), path: "config.json".into(), ..KeyToPath::default() }];
+        volumes.push(secret("docker", &patching.registry_auth.secret, Some(items)));
+    }
+    if let Some(signing) = &patching.signing {
+        volumes.push(secret("cosign", &signing.secret, None));
+    }
+    if !patching.buildkit_config.is_empty() {
+        volumes.push(Volume {
+            name: "buildkit-config".into(),
+            config_map: Some(ConfigMapVolumeSource { name: patching.buildkit_config.clone(), ..ConfigMapVolumeSource::default() }),
+            ..Volume::default()
+        });
+    }
+    volumes
 }
 
 fn resources(requests: (&str, &str), limits: (&str, &str, &str)) -> ResourceRequirements {

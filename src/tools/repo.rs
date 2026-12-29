@@ -4,10 +4,15 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result, ensure};
-use regex::Regex;
+use regex::{Captures, Regex};
 use sha2::{Digest, Sha256};
 
 use crate::tools::image::ImageRef;
+
+pub struct Snapshot {
+    pub sha: String,
+    pub files: Files,
+}
 
 pub type Files = BTreeMap<String, String>;
 
@@ -178,73 +183,75 @@ fn inline_pattern(spelling: &str) -> Regex {
 }
 
 pub fn locate(files: &Files, image: &ImageRef) -> Vec<Occurrence> {
-    let spellings = image.spellings();
-    let patterns: Vec<Regex> = spellings.iter().map(|s| inline_pattern(s)).collect();
+    let search = Search { image, spellings: image.spellings().into_iter().map(|spelling| (inline_pattern(&spelling), spelling)).collect() };
     let mut found = Vec::new();
     for (path, text) in files {
         let lines: Vec<&str> = text.lines().collect();
-        for (number, line) in lines.iter().enumerate() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with('#') {
-                continue;
-            }
-            if let Some(captures) = KEY.captures(line)
-                && &captures["key"] == "repository"
-            {
-                let column = captures.name("lead").map(|m| m.as_str().len()).unwrap_or(0);
-                let near = siblings(&lines, number, column);
-                let value = captures["value"].to_string();
-                let full = match near.get("registry") {
-                    Some((_, registry)) => format!("{registry}/{value}"),
-                    None => value.clone(),
-                };
-                let name_matches = ImageRef::parse(&full).is_some_and(|parsed| parsed.name() == image.name());
-                if name_matches
-                    && let Some((tag_line, tag_value)) = near.get("tag")
-                {
-                    let (tag, mut digest) = split_value(tag_value);
-                    let digest_line = near.get("digest").map(|(line, value)| {
-                        digest = Some(value.clone());
-                        *line
-                    });
-                    if matches(image, &tag, &digest) {
-                        found.push(Occurrence {
-                            path: path.clone(),
-                            form: Form::Split {
-                                repository: number,
-                                registry: near.get("registry").map(|(line, _)| *line),
-                                tag: *tag_line,
-                                digest: digest_line,
-                            },
-                            name: full,
-                            tag,
-                            digest,
-                        });
-                    }
-                }
-                continue;
-            }
-            for (pattern, spelling) in patterns.iter().zip(&spellings) {
-                for captures in pattern.captures_iter(line) {
-                    let whole = captures.name("ref").unwrap();
-                    let tag = captures.name("tag").map(|m| m.as_str().to_string());
-                    let digest = captures.name("digest").map(|m| m.as_str().to_string());
-                    if matches(image, &tag, &digest) {
-                        found.push(Occurrence {
-                            path: path.clone(),
-                            form: Form::Inline { line: number, start: whole.start(), end: whole.end() },
-                            name: spelling.clone(),
-                            tag,
-                            digest,
-                        });
-                    }
-                }
-            }
-        }
+        found.extend((0..lines.len()).flat_map(|number| search.line(path, &lines, number)));
     }
     found.sort_by_key(|occurrence| (occurrence.path.clone(), format!("{:?}", occurrence.form)));
     found.dedup();
     found
+}
+
+struct Search<'a> {
+    image: &'a ImageRef,
+    spellings: Vec<(Regex, String)>,
+}
+
+impl Search<'_> {
+    fn line(&self, path: &str, lines: &[&str], number: usize) -> Vec<Occurrence> {
+        let line = lines[number];
+        if line.trim_start().starts_with('#') {
+            return Vec::new();
+        }
+        match KEY.captures(line).filter(|captures| &captures["key"] == "repository") {
+            Some(repository) => self.split(path, lines, number, &repository).into_iter().collect(),
+            None => self.inline(path, number, line),
+        }
+    }
+
+    fn split(&self, path: &str, lines: &[&str], number: usize, repository: &Captures) -> Option<Occurrence> {
+        let column = repository.name("lead").map(|m| m.as_str().len()).unwrap_or(0);
+        let near = siblings(lines, number, column);
+        let value = repository["value"].to_string();
+        let name = match near.get("registry") {
+            Some((_, registry)) => format!("{registry}/{value}"),
+            None => value,
+        };
+        if !ImageRef::parse(&name).is_some_and(|parsed| parsed.name() == self.image.name()) {
+            return None;
+        }
+        let (tag_line, tag_value) = near.get("tag")?;
+        let (tag, mut digest) = split_value(tag_value);
+        let digest_line = near.get("digest").map(|(line, value)| {
+            digest = Some(value.clone());
+            *line
+        });
+        matches(self.image, &tag, &digest).then(|| Occurrence {
+            path: path.into(),
+            form: Form::Split { repository: number, registry: near.get("registry").map(|(line, _)| *line), tag: *tag_line, digest: digest_line },
+            name,
+            tag,
+            digest,
+        })
+    }
+
+    fn inline(&self, path: &str, number: usize, line: &str) -> Vec<Occurrence> {
+        let mut found = Vec::new();
+        for (pattern, spelling) in &self.spellings {
+            for captures in pattern.captures_iter(line) {
+                let whole = captures.name("ref").unwrap();
+                let tag = captures.name("tag").map(|m| m.as_str().to_string());
+                let digest = captures.name("digest").map(|m| m.as_str().to_string());
+                if matches(self.image, &tag, &digest) {
+                    let form = Form::Inline { line: number, start: whole.start(), end: whole.end() };
+                    found.push(Occurrence { path: path.into(), form, name: spelling.clone(), tag, digest });
+                }
+            }
+        }
+        found
+    }
 }
 
 #[cfg(test)]
