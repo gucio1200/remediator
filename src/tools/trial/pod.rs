@@ -8,6 +8,8 @@ use serde_json::Value;
 
 use crate::api::{LABEL_TRIAL, LABEL_TRIAL_ROLE};
 
+pub const HASH_LENGTH: usize = 10;
+
 const GRACE_SECONDS: i64 = 5;
 const SCRATCH_LIMIT: &str = "1Gi";
 const KEPT_VOLUMES: [&str; 6] = ["configMap", "secret", "projected", "downwardAPI", "emptyDir", "image"];
@@ -34,6 +36,12 @@ pub fn pod_spec(template: &Value) -> Result<PodSpec> {
 
 pub fn pod_name(trial: &str, role: Role) -> String {
     format!("{trial}-{}", role.label())
+}
+
+pub fn is_trial_pod(name: &str) -> bool {
+    let trial = [Role::Control, Role::Candidate].iter().find_map(|role| name.strip_suffix(role.label())?.strip_suffix('-'));
+    let hash = trial.and_then(|trial| trial.rsplit_once('-')).map(|(_, hash)| hash);
+    hash.is_some_and(|hash| hash.len() == HASH_LENGTH && hash.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 pub fn labels(trial: &str, role: Role) -> BTreeMap<String, String> {

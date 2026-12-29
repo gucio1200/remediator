@@ -18,7 +18,7 @@ use crate::modules::platforms::{self, release::{Release, charted, unreadable}};
 use crate::tools::posture::{self, Workload};
 use crate::tools::repo::Files;
 use crate::tools::sanitize::{self, Hosts};
-use crate::tools::trial::{self, volumes};
+use crate::tools::trial::{self, HASH_LENGTH, volumes};
 use crate::tools::workload::View;
 use crate::tools::{render, schema, work};
 
@@ -26,7 +26,6 @@ pub const MAX_WORKLOADS: usize = 10;
 pub const LABELS: &str = "labels";
 pub const ANNOTATIONS: &str = "annotations";
 const NAME_LIMIT: usize = 63;
-const HASH_LENGTH: usize = 10;
 const CHECKS: &str = "ports";
 const NOTED_CHANGES: usize = 3;
 
@@ -596,6 +595,7 @@ mod tests {
         let name = trial.name_any();
         assert!(name.len() <= NAME_LIMIT, "{name}");
         assert!(name.starts_with("a-very-long-remediation-name-for-some-workload-0a1b2-"), "{name}");
+        assert!([trial::Role::Control, trial::Role::Candidate].iter().all(|role| trial::is_trial_pod(&trial::pod_name(&name, *role))) && !trial::is_trial_pod(&name), "{name}");
         assert_eq!(trial_object(&proposal, &settings, true, "minimal", pair.clone()).name_any(), name);
         let slower = TrialSettings { timeout_seconds: 600, ..TrialSettings::default() };
         assert_ne!(trial_object(&proposal, &slower, true, "keep-startup-caps", pair.clone()).name_any(), name);

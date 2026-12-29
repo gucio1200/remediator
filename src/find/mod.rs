@@ -10,10 +10,11 @@ use kube::{Resource, ResourceExt};
 use serde_json::json;
 use tracing::warn;
 
-use crate::api::{Finding, MANAGER, Remediation, RemediationPolicy, RemediationSpec, Target};
+use crate::api::{Finding, MANAGER, Remediation, RemediationPolicy, RemediationSpec, Target, WorkloadRef};
 use crate::base::metrics::{ChangeLabels, FindingLabels};
 use crate::context::Context;
 use crate::modules::sources::{self, Observed, Source};
+use crate::tools::trial::is_trial_pod;
 
 const MISSES: u32 = 3;
 
@@ -53,10 +54,14 @@ fn scope(observed: Vec<Observed>, excluded: &[String]) -> Vec<Observed> {
     observed
         .into_iter()
         .filter_map(|mut item| {
-            item.finding.workloads.retain(|workload| !excluded.contains(&workload.namespace));
+            item.finding.workloads.retain(|workload| !excluded.contains(&workload.namespace) && !own(workload));
             (!item.finding.workloads.is_empty()).then_some(item)
         })
         .collect()
+}
+
+fn own(workload: &WorkloadRef) -> bool {
+    workload.kind == "Pod" && is_trial_pod(&workload.name)
 }
 
 async fn scan(ctx: &Context, policy: &RemediationPolicy, sources: &[Box<dyn Source>]) -> Scan {
@@ -170,7 +175,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::api::{RemediationPolicySpec, Severities, WorkloadRef};
+    use crate::api::{RemediationPolicySpec, Severities};
     use crate::base::Cluster;
     use crate::upgrade::tests::{self as fake, cluster, object};
 
@@ -327,6 +332,17 @@ mod tests {
         assert_eq!(scans.run(vec![finds("scans", found()), finds("audit", Vec::new())]).await, written(&[CATALOG]));
         assert_eq!(scans.names(CATALOG), Some(Vec::new()));
         assert_eq!(scans.changes(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_pods_of_a_trial_are_no_finding() {
+        let named = |kind: &str, name: &str| WorkloadRef { kind: kind.into(), name: name.into(), ..workload("store") };
+        let trial = ["control", "candidate"].map(|role| named("Pod", &format!("shop-0a1b2c3d4e-9f8e7d6c5b-{role}")));
+        let kept = [named("Pod", "shop-0a1b2c3d4e-9f8e7d6c5b"), named("Pod", "shop-candidate"), named("Pod", "shop-9f8e7d6c5x-control"), named("Pod", "shop-9f8e7d6c5-control"), named("Job", "shop-9f8e7d6c5b-control"), workload("store")];
+        let among = |workloads: Vec<WorkloadRef>| Finding { workloads, ..Finding::default() };
+        let found = scope(vec![observed(SHOP, among([&trial[..], &kept].concat())), observed(CATALOG, among(trial.to_vec()))], &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].finding.workloads, kept);
     }
 
     #[test]
