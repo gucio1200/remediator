@@ -16,7 +16,7 @@ use crate::tools::text::clip;
 const NOTE_LIMIT: usize = 12;
 const ERROR_LIMIT: usize = 200;
 const CORRECTED: &str = "corrected-ids";
-const RELEASE_GUIDANCE: &str = "allowedKeys lists the values keys that a render of the chart showed to change the pod or container securityContext, the service account token or the network policy of this release; change only fields under those keys";
+const RELEASE_GUIDANCE: &str = "allowedKeys lists the values keys that a render of the chart showed to change the pod or container securityContext or the service account token of this release; change only fields under those keys";
 
 pub async fn release_options(input: &Input<'_>, owner: &ObjectRef, workload: Option<&WorkloadRef>) -> anyhow::Result<Vec<RemediationOption>> {
     let found = audited(input, owner, workload).await.inspect_err(|error| {

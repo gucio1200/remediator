@@ -491,6 +491,28 @@ async fn per_component_security_context_maps_become_allowed_keys() {
     assert!(error.to_string().contains("is not a security context"), "{error}");
 }
 
+#[tokio::test]
+async fn the_question_stays_the_same_when_the_chart_prints_its_workloads_in_another_order() {
+    let runtime = evidence(SCALER.iter().map(|(_, name)| ("Deployment/scaler-operator", *name, profile())).collect());
+    let mut questions = Vec::new();
+    for turned in [false, true] {
+        let mut chart = scaler();
+        let print = std::mem::replace(&mut chart.template, Box::new(|_| Ok(Vec::new())));
+        chart.template = Box::new(move |values| {
+            let mut documents = print(values)?;
+            if turned {
+                documents.reverse();
+            }
+            Ok(documents)
+        });
+        let files = release_file("scaler", "    enableServiceLinks: false\n");
+        let found = run(&chart, &files, "scaler", &runtime, Patching::Refused("no patches in this test".into())).await;
+        questions.push(serde_json::to_value(super::super::release::audit_options("scaler", &found)).unwrap());
+    }
+    assert!(questions[0].to_string().contains("Deployment/scaler-admission-webhooks"), "{}", questions[0]);
+    assert_eq!(questions[0], questions[1]);
+}
+
 fn ids_of(found: &Audit) -> Vec<(String, Option<u32>)> {
     found.allowed.iter().map(|allowed| (allowed.key.clone(), allowed.run_as_id)).collect()
 }
