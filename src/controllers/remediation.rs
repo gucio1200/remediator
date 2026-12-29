@@ -9,7 +9,6 @@ use kube::runtime::controller::{Action, Controller};
 use kube::runtime::reflector::ObjectRef;
 use kube::runtime::{PredicateConfig, WatchStreamExt, predicates, watcher};
 use kube::ResourceExt;
-use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::api::*;
@@ -25,6 +24,10 @@ use crate::modules::forges::{PullState, Refused, Withdrawal};
 use crate::modules::notifiers::{self, Message};
 use crate::modules::platforms;
 use crate::research::files_hash;
+
+mod known;
+
+use known::Round;
 
 const HISTORY: usize = 20;
 const SOON: Duration = Duration::from_secs(5);
@@ -94,18 +97,6 @@ fn plain(message: String) -> Option<String> {
     if message.starts_with(HOSTS_UNKNOWN) { message.split_once("; ").map(|(_, rest)| rest.to_string()) } else { Some(message) }
 }
 
-pub fn seed(findings: &[Finding], rejected: &[String]) -> String {
-    let mut hasher = Sha256::new();
-    for finding in findings {
-        hasher.update(finding.name_any().as_bytes());
-        hasher.update(serde_json::to_vec(&finding.spec).unwrap_or_default());
-    }
-    for option in rejected {
-        hasher.update(option.as_bytes());
-    }
-    hex::encode(&hasher.finalize()[..8])
-}
-
 fn policy_note(action: ActionKind, mode: Mode) -> Option<String> {
     let in_cluster = actions::find(action).is_some_and(|module| module.in_cluster());
     match mode {
@@ -172,8 +163,7 @@ pub(super) async fn plan(ctx: &Context, policy: &RemediationPolicy, proposal: &P
         let opened = proposal.status.as_ref().is_some_and(|status| status.pull_request.is_some());
         return Ok(if opened { Plan::Current } else { Plan::Outdated });
     }
-    let seed = seed(&findings, &orchestrator.status.rejected);
-    let cause = orchestrator.outdated(policy, &findings, &seed).await?;
+    let cause = orchestrator.outdated(policy, &findings, &orchestrator.round(&findings)).await?;
     Ok(if cause.is_some() { Plan::Outdated } else { Plan::Current })
 }
 
@@ -204,8 +194,10 @@ fn trigger(cause: Cause, before: &RemediationStatus, previous: Option<&ResearchS
         Cause::Files => ("files-changed", "the files of the target changed since the change was planned".into()),
         Cause::Changed if before.seed.is_none() => ("new", format!("{} findings name this target", names.len())),
         Cause::Changed if !newly_rejected.is_empty() => ("option-rejected", format!("rejected {}", newly_rejected.join(", "))),
-        Cause::Changed if !added.is_empty() || !removed.is_empty() => ("findings-changed", format!("{} findings added, {} removed", added.len(), removed.len())),
-        Cause::Changed => ("scan-changed", "a new scan changed the severities, controls or workloads of the findings".into()),
+        Cause::Changed => match &before.known {
+            Some(known) => ("findings-changed", Known::of(findings).changes(known).join("; ")),
+            None => ("operator-updated", "an older version of the operator checked this target last".into()),
+        },
     };
     Trigger { reason, detail, added, removed }
 }
@@ -270,17 +262,17 @@ impl<'a> Orchestrator<'a> {
         }
         self.status.unobserved_since = None;
         self.forget_origin_wait(&policy, &findings).await;
-        let seed = seed(&findings, &self.status.rejected);
+        let round = self.round(&findings);
         let wait = match self.phase() {
-            Phase::Pending => self.research(&findings, &seed, Cause::Start).await?,
-            Phase::Researching => self.researching(&policy, &findings, &seed).await?,
+            Phase::Pending => self.research(&findings, &round, Cause::Start).await?,
+            Phase::Researching => self.researching(&policy, &findings, &round).await?,
             Phase::Analyzing => self.analyzing(&policy, &findings).await?,
             Phase::Patching => self.patching(&policy, &findings).await?,
-            Phase::Proposing | Phase::Proposed => self.proposing(&policy, &findings, &seed).await?,
+            Phase::Proposing | Phase::Proposed => self.proposing(&policy, &findings, &round).await?,
             Phase::Verifying => self.verifying(&policy).await?,
             Phase::Reverting => self.reverting(&policy).await?,
-            _ if self.status.seed.as_deref() != Some(seed.as_str()) => self.research(&findings, &seed, Cause::Changed).await?,
-            _ if self.due() => self.research(&findings, &seed, Cause::Due).await?,
+            _ if self.status.seed.as_ref() != Some(&round.seed) => self.research(&findings, &round, Cause::Changed).await?,
+            _ if self.due() => self.research(&findings, &Round::new(Known::of(&findings), &self.status.rejected), Cause::Due).await?,
             _ => self.revisit(&policy, &findings).await?,
         };
         if self.status.refreshing {
@@ -318,6 +310,13 @@ impl<'a> Orchestrator<'a> {
         let mut findings = self.ctx.api::<Finding>().list(&ListParams::default().labels(&selector)).await?.items;
         findings.sort_by_key(|finding| finding.name_any());
         Ok(findings)
+    }
+
+    fn round(&self, findings: &[Finding]) -> Round {
+        match self.phase() {
+            Phase::Proposing | Phase::Proposed => Round::new(Known::of(findings), &self.status.rejected),
+            _ => Round::next(self.status.known.as_ref(), findings, &self.status.rejected),
+        }
     }
 
     fn due(&self) -> bool {
@@ -506,14 +505,14 @@ impl<'a> Orchestrator<'a> {
         Ok(Some(SOON))
     }
 
-    async fn research(&mut self, findings: &[Finding], seed: &str, cause: Cause) -> Result<Option<Duration>> {
+    async fn research(&mut self, findings: &[Finding], round: &Round, cause: Cause) -> Result<Option<Duration>> {
         let api = self.ctx.api::<Research>();
         let existing = api.get_opt(&self.name).await?;
         if let Some(existing) = &existing {
             let finished = existing.status.as_ref().is_some_and(|status| {
                 matches!(status.phase, StepPhase::Completed | StepPhase::Failed) && current(existing, status.observed_generation)
             });
-            if finished && existing.spec.seed == seed {
+            if finished && existing.spec.seed == round.seed {
                 api.delete(&self.name, &DeleteParams::default()).await?;
             }
         }
@@ -524,15 +523,16 @@ impl<'a> Orchestrator<'a> {
                 remediation: self.name.clone(),
                 target: self.remediation.spec.target.clone(),
                 findings: findings.iter().map(|finding| finding.name_any()).collect(),
-                seed: seed.to_string(),
+                seed: round.seed.clone(),
                 rejected: self.status.rejected.clone(),
             },
             status: None,
         };
         self.ctx.apply(&research).await?;
-        flow::research_requested(&self.name, &self.remediation.spec.target, &trigger, self.before.phase, findings, &self.status.rejected, seed);
+        flow::research_requested(&self.name, &self.remediation.spec.target, &trigger, self.before.phase, findings, &self.status.rejected, &round.seed);
         self.ctx.metrics.research_requests.get_or_create(&ReasonLabel { reason: trigger.reason.into() }).inc();
-        self.status.seed = Some(seed.to_string());
+        self.status.known = Some(round.known.clone());
+        self.status.seed = Some(round.seed.clone());
         self.status.research = Some(self.name.clone());
         let message = match self.status.pull_request.filter(|_| self.status.refreshing) {
             Some(number) => format!("Checking PR #{number} again: collecting evidence and remediation options"),
@@ -547,11 +547,11 @@ impl<'a> Orchestrator<'a> {
         Ok(None)
     }
 
-    fn stale(&self, policy: &RemediationPolicy, findings: &[Finding], seed: &str) -> Option<Cause> {
+    fn stale(&self, policy: &RemediationPolicy, findings: &[Finding], round: &Round) -> Option<Cause> {
         let rebuilt = self.ctx.settings.build.as_ref().is_some_and(|build| self.status.build.as_ref() != Some(build));
         if findings.is_empty() {
             None
-        } else if self.status.seed.as_deref() != Some(seed) {
+        } else if self.status.seed.as_ref() != Some(&round.seed) {
             Some(Cause::Changed)
         } else if self.status.sources.as_deref().is_some_and(|planned| planned != policy.spec.fingerprint()) {
             Some(Cause::Sources)
@@ -560,8 +560,8 @@ impl<'a> Orchestrator<'a> {
         }
     }
 
-    async fn outdated(&self, policy: &RemediationPolicy, findings: &[Finding], seed: &str) -> Result<Option<Cause>> {
-        let cause = self.stale(policy, findings, seed);
+    async fn outdated(&self, policy: &RemediationPolicy, findings: &[Finding], round: &Round) -> Result<Option<Cause>> {
+        let cause = self.stale(policy, findings, round);
         if cause.is_some() || findings.is_empty() {
             return Ok(cause);
         }
@@ -573,11 +573,11 @@ impl<'a> Orchestrator<'a> {
         Ok((files_hash(&snapshot.files, &locations) != Some(planned)).then_some(Cause::Files))
     }
 
-    async fn refresh(&mut self, policy: &RemediationPolicy, findings: &[Finding], seed: &str, cause: Cause) -> Result<Option<Duration>> {
+    async fn refresh(&mut self, policy: &RemediationPolicy, findings: &[Finding], round: &Round, cause: Cause) -> Result<Option<Duration>> {
         self.status.refreshing = true;
         self.status.proposed_decision = self.status.decision.clone();
         self.status.sources = Some(policy.spec.fingerprint());
-        self.research(findings, seed, cause).await
+        self.research(findings, round, cause).await
     }
 
     fn resume(&mut self, message: String) {
@@ -595,6 +595,16 @@ impl<'a> Orchestrator<'a> {
     fn ended(&mut self, number: u64, state: PullState) {
         let ended = if state == PullState::Merged { "merged" } else { "closed" };
         self.resume(format!("PR #{number} was {ended} while it was checked again"));
+    }
+
+    async fn recorded_end(&self, number: u64) -> Result<Option<PullState>> {
+        let status = self.ctx.api::<Proposal>().get_opt(&self.name).await?.and_then(|proposal| proposal.status);
+        let followed = status.filter(|status| status.pull_request.as_ref().is_some_and(|pull| pull.number == number));
+        Ok(followed.and_then(|status| match status.phase {
+            ProposalPhase::Merged => Some(PullState::Merged),
+            ProposalPhase::Closed => Some(PullState::Closed),
+            _ => None,
+        }))
     }
 
     async fn withdraw(&self, policy: &RemediationPolicy, number: u64) -> Result<Withdrawal> {
@@ -645,12 +655,12 @@ impl<'a> Orchestrator<'a> {
         Ok(())
     }
 
-    async fn researching(&mut self, policy: &RemediationPolicy, findings: &[Finding], seed: &str) -> Result<Option<Duration>> {
+    async fn researching(&mut self, policy: &RemediationPolicy, findings: &[Finding], round: &Round) -> Result<Option<Duration>> {
         let Some(research) = self.ctx.api::<Research>().get_opt(&self.name).await? else {
-            return self.research(findings, seed, Cause::Missing).await;
+            return self.research(findings, round, Cause::Missing).await;
         };
-        if research.spec.seed != seed {
-            return self.research(findings, seed, Cause::Changed).await;
+        if research.spec.seed != round.seed {
+            return self.research(findings, round, Cause::Changed).await;
         }
         let Some(status) = research.status.clone().filter(|status| current(&research, status.observed_generation)) else {
             return Ok(None);
@@ -947,6 +957,12 @@ impl<'a> Orchestrator<'a> {
             },
             status: None,
         };
+        if let Some(number) = self.status.pull_request.filter(|_| self.status.refreshing)
+            && let Some(state) = self.recorded_end(number).await?
+        {
+            self.ended(number, state);
+            return Ok(());
+        }
         self.clear_stale_proposal(&self.name).await?;
         self.ctx.apply(&proposal).await?;
         self.status.proposal = Some(self.name.clone());
@@ -998,7 +1014,7 @@ impl<'a> Orchestrator<'a> {
         Ok(None)
     }
 
-    async fn proposing(&mut self, policy: &RemediationPolicy, findings: &[Finding], seed: &str) -> Result<Option<Duration>> {
+    async fn proposing(&mut self, policy: &RemediationPolicy, findings: &[Finding], round: &Round) -> Result<Option<Duration>> {
         let Some(proposal) = self.ctx.api::<Proposal>().get_opt(&self.name).await? else {
             return self.restart("The proposal disappeared, starting again".into()).await;
         };
@@ -1018,13 +1034,13 @@ impl<'a> Orchestrator<'a> {
                 self.settle(policy, Phase::Clean, UNOBSERVED);
                 return Ok(None);
             }
-            ProposalPhase::Outdated => self.outdated(policy, findings, seed).await?,
+            ProposalPhase::Outdated => self.outdated(policy, findings, round).await?,
             ProposalPhase::Pending | ProposalPhase::Gated | ProposalPhase::Trialing | ProposalPhase::Merged | ProposalPhase::Closed => None,
-            _ if self.phase() == Phase::Proposed && number.is_some() => self.stale(policy, findings, seed),
+            _ if self.phase() == Phase::Proposed && number.is_some() => self.stale(policy, findings, round),
             _ => None,
         };
         if let Some(cause) = outdated {
-            return self.refresh(policy, findings, seed, cause).await;
+            return self.refresh(policy, findings, round, cause).await;
         }
         let reason = status.message.clone().unwrap_or_default();
         if matches!(status.phase, ProposalPhase::Merged | ProposalPhase::Closed) {
@@ -1271,9 +1287,10 @@ impl<'a> Orchestrator<'a> {
         let api = self.ctx.api::<Proposal>();
         if let Some(existing) = api.get_opt(name).await? {
             let status = existing.status.as_ref().filter(|status| current(&existing, status.observed_generation));
+            let change = existing.spec.revert_of.is_none();
             let stale = status.is_some_and(|status| match status.phase {
-                ProposalPhase::Closed => existing.spec.revert_of.is_none(),
-                ProposalPhase::Merged => status.earlier_change,
+                ProposalPhase::Closed => change,
+                ProposalPhase::Merged => change || status.earlier_change,
                 _ if status.pull_request.is_some() => false,
                 ProposalPhase::Failed | ProposalPhase::Inconclusive | ProposalPhase::Unneeded | ProposalPhase::Repeated => true,
                 ProposalPhase::DryRun => !existing.spec.dry_run,
@@ -1574,15 +1591,6 @@ mod tests {
     }
 
     #[test]
-    fn seed_follows_findings_and_rejections() {
-        let first = seed(&[finding("a", 1)], &[]);
-        assert_eq!(first, seed(&[finding("a", 1)], &[]));
-        assert_ne!(first, seed(&[finding("a", 2)], &[]));
-        assert_ne!(first, seed(&[finding("a", 1)], &["bump:1.2.3".into()]));
-        assert_eq!(first.len(), 16);
-    }
-
-    #[test]
     fn research_triggers_explain_themselves() {
         let findings = [finding("a", 1), finding("b", 2)];
         let fresh = RemediationStatus::default();
@@ -1594,15 +1602,19 @@ mod tests {
         let settled = RemediationStatus {
             phase: Some(Phase::Waiting),
             seed: Some("s".into()),
+            known: Some(Known::default()),
             next_evaluation: Some("2026-12-12T10:00:00Z".into()),
             ..RemediationStatus::default()
         };
         let moved = ResearchSpec { findings: vec!["a".into(), "c".into()], ..ResearchSpec::default() };
-        let changed = trigger(Cause::Changed, &settled, Some(&moved), &findings, &[]);
-        assert_eq!((changed.reason, changed.detail.as_str()), ("findings-changed", "1 findings added, 1 removed"));
+        let mut failing = findings.clone();
+        failing[1].spec.controls.push(FailedControl { id: "C-0017".into(), ..FailedControl::default() });
+        let changed = trigger(Cause::Changed, &settled, Some(&moved), &failing, &[]);
+        assert_eq!((changed.reason, changed.detail.as_str()), ("findings-changed", "new failed controls: C-0017"));
         assert_eq!((changed.added, changed.removed), (vec!["b".to_string()], vec!["c".to_string()]));
         let same = ResearchSpec { findings: vec!["a".into(), "b".into()], ..ResearchSpec::default() };
-        assert_eq!(trigger(Cause::Changed, &settled, Some(&same), &findings, &[]).reason, "scan-changed");
+        let older = RemediationStatus { known: None, ..settled.clone() };
+        assert_eq!(trigger(Cause::Changed, &older, Some(&same), &findings, &[]).reason, "operator-updated");
         let rejected = trigger(Cause::Changed, &settled, Some(&same), &findings, &["bump-1.1.0".into()]);
         assert_eq!((rejected.reason, rejected.detail.as_str()), ("option-rejected", "rejected bump-1.1.0"));
         let due = trigger(Cause::Due, &settled, Some(&same), &findings, &[]);
@@ -1864,9 +1876,9 @@ mod tests {
             chart_bump: Mode::DryRun,
             values_image_override: Mode::DryRun,
             hardening: Mode::Propose,
-            network_policy: Mode::DryRun,
             exception: Mode::DryRun,
             apply_exceptions: false,
+            network_policy: None,
         };
         adjust(&mut actions);
         let repository = RepositorySpec {
@@ -1918,10 +1930,10 @@ mod tests {
             let mut found = Finding::new(&format!("{name}-kubescape"), spec);
             found.metadata.namespace = Some(NAMESPACE.into());
             found.metadata.labels = Some([(LABEL_TARGET.to_string(), name.clone())].into());
-            let seeded = seed(std::slice::from_ref(&found), &[]);
+            let round = Round::next(None, std::slice::from_ref(&found), &[]);
             let research = Research {
                 metadata: meta(&name, 1),
-                spec: ResearchSpec { remediation: name.clone(), target: target.clone(), findings: vec![found.name_any()], seed: seeded.clone(), rejected: Vec::new() },
+                spec: ResearchSpec { remediation: name.clone(), target: target.clone(), findings: vec![found.name_any()], seed: round.seed.clone(), rejected: Vec::new() },
                 status: Some(ResearchStatus { observed_generation: Some(1), phase: StepPhase::Completed, options: vec![option.clone()], option_count: 1, evidence, ..ResearchStatus::default() }),
             };
             let analysis = Analysis {
@@ -1937,7 +1949,8 @@ mod tests {
                 }),
             };
             let status = RemediationStatus {
-                seed: Some(seeded),
+                known: Some(round.known),
+                seed: Some(round.seed),
                 research: Some(name.clone()),
                 analysis: Some(name.clone()),
                 decision: Some(DecisionSummary { action: option.action, option: option.id.clone(), risk: decision.risk, target: None, analyst: Some("proxy".into()) }),
@@ -2116,8 +2129,26 @@ mod tests {
             let finding: Finding = self.cluster.get(&format!("{}-kubescape", self.name));
             self.change_status(|status| {
                 status.rejected = vec![option.into()];
-                status.seed = Some(seed(&[finding], &status.rejected));
+                status.seed = Some(Round::next(status.known.as_ref(), &[finding], &status.rejected).seed);
             })
+        }
+
+        fn fail(&self, control: &str) {
+            let mut finding: Finding = self.cluster.get(&format!("{}-kubescape", self.name));
+            finding.spec.controls.push(FailedControl { id: control.into(), ..FailedControl::default() });
+            self.cluster.put(&finding);
+        }
+
+        fn pass(&self, control: &str) {
+            let mut finding: Finding = self.cluster.get(&format!("{}-kubescape", self.name));
+            finding.spec.controls.retain(|failed| failed.id != control);
+            self.cluster.put(&finding);
+        }
+
+        fn know_the_findings(&self) {
+            let finding: Finding = self.cluster.get(&format!("{}-kubescape", self.name));
+            let round = Round::next(None, &[finding], &[]);
+            self.change_status(|status| (status.known, status.seed) = (Some(round.known), Some(round.seed)));
         }
 
         async fn plan(&self, policy: &RemediationPolicy, forge: &Arc<Repository>, options: Vec<RemediationOption>, decision: Decision) -> RemediationStatus {
@@ -2697,19 +2728,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_merged_pull_request_does_not_verify_a_later_plan() {
+        for dry_run in [false, true] {
+            let mut case = Case::hardening();
+            case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
+            let (option, decision) = (case.option(), case.decision.clone());
+            let mut allowed = analysed();
+            allowed.spec.dry_run = dry_run;
+            let forge = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
+            let planned = case.plan(&allowed, &forge, vec![option.clone()], decision.clone()).await;
+            assert_eq!(planned.phase, Some(Phase::Proposing), "{:?}", planned.message);
+            let merged = case.proposal();
+            case.report(ProposalStatus { observed_generation: merged.metadata.generation, phase: ProposalPhase::Merged, pull_request: Some(opened()), ..ProposalStatus::default() });
+            case.settle(Phase::Verified, "PR #7 is live");
+            case.change_status(|status| status.next_evaluation = Some("2026-12-11T10:00:00Z".into()));
+
+            let again = case.plan(&allowed, &forge, vec![option], decision).await;
+            assert_eq!(again.phase, Some(Phase::Proposing), "{:?}", again.message);
+            let (proposed, spec) = (case.proposal(), |proposal: &Proposal| serde_json::to_value(&proposal.spec).unwrap());
+            assert_eq!((spec(&proposed), proposed.status.is_none()), (spec(&merged), true));
+            assert_eq!(case.reconcile_on(&allowed, forge).await.phase, Some(Phase::Proposing));
+        }
+    }
+
+    #[tokio::test]
     async fn an_open_pull_request_is_checked_again_when_its_findings_change() {
         let mut case = Case::hardening();
         case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
         case.open_pull(None);
         let option = case.option();
-        let mut finding: Finding = case.cluster.get(&format!("{}-kubescape", case.name));
-        finding.spec.severities.high = 3;
-        case.cluster.put(&finding);
+        case.fail("C-0017");
         let allowed = analysed();
 
         let (requested, analyzing, _) = case.check_again(&allowed, completed(false, vec![option], "fedcba9876543210")).await;
         assert_eq!(requested.len(), 1);
-        assert_eq!(requested[0]["fields"]["reason"], "scan-changed");
+        assert_eq!((&requested[0]["fields"]["reason"], &requested[0]["fields"]["detail"]), (&json!("findings-changed"), &json!("new failed controls: C-0017")));
         assert_eq!((analyzing.phase, analyzing.pull_request, analyzing.refreshing), (Some(Phase::Analyzing), Some(7), true));
         let decision = Decision { changes: vec![change("allowPrivilegeEscalation", "false")], ..case.decision.clone() };
         case.analysed(decision.clone());
@@ -2730,7 +2783,7 @@ mod tests {
         let remediation = case.remediation();
         let mut orchestrator = Orchestrator::new(&ctx, &remediation);
         let findings = orchestrator.findings().await.unwrap();
-        orchestrator.proposing(&allowed, &findings, &seed(&findings, &[])).await.unwrap();
+        orchestrator.proposing(&allowed, &findings, &orchestrator.round(&findings)).await.unwrap();
         assert_eq!(orchestrator.phase(), Phase::Proposed);
         assert!(orchestrator.notice.is_none());
         let (proposed, forge) = case.reconcile(&allowed).await;
@@ -2739,6 +2792,72 @@ mod tests {
         assert_eq!((proposed.pull_request, proposed.refreshing), (Some(7), false));
         assert!(proposed.rejected.is_empty(), "{:?}", proposed.rejected);
         assert!(forge.closed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_open_pull_request_is_checked_again_when_some_of_its_findings_are_gone() {
+        let mut case = Case::hardening();
+        case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
+        case.fail("C-0017");
+        case.know_the_findings();
+        case.open_pull(Some("b1"));
+        case.build = Some("b1".into());
+        let (option, allowed) = (case.option(), analysed());
+        assert_eq!(case.reconcile(&allowed).await.0.phase, Some(Phase::Proposed));
+
+        case.pass("C-0017");
+        let (requested, analyzing, _) = case.check_again(&allowed, completed(false, vec![option], EVIDENCE)).await;
+        assert_eq!(requested.len(), 1);
+        assert_eq!((&requested[0]["fields"]["reason"], &requested[0]["fields"]["detail"]), (&json!("findings-changed"), &json!("controls that no longer fail: C-0017")));
+        assert_eq!((analyzing.phase, analyzing.pull_request, analyzing.refreshing), (Some(Phase::Analyzing), Some(7), true));
+    }
+
+    #[tokio::test]
+    async fn a_plan_opens_nothing_once_some_of_its_findings_are_gone() {
+        let mut case = Case::hardening();
+        case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
+        case.fail("C-0017");
+        case.know_the_findings();
+        case.settle(Phase::Proposing, "Checking the change before opening a pull request");
+        case.build = Some("b1".into());
+        case.change_status(|status| status.build = Some("b1".into()));
+        case.propose(false, 1, ProposalStatus { phase: ProposalPhase::Gated, ..ProposalStatus::default() });
+        let allowed = analysed();
+        let (ctx, _root) = case.connect(&allowed, Arc::new(Repository { files: case.files.clone(), ..Repository::default() })).await;
+        assert!(!matches!(plan(&ctx, &allowed, &case.proposal()).await.unwrap(), Plan::Outdated));
+        case.pass("C-0017");
+        assert!(matches!(plan(&ctx, &allowed, &case.proposal()).await.unwrap(), Plan::Outdated));
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_that_ends_while_its_new_change_is_built_is_followed_to_its_end() {
+        let allowed = analysed();
+        for (ended, phase) in [(ProposalPhase::Merged, Phase::Verifying), (ProposalPhase::Closed, Phase::Rejected)] {
+            for changed in [false, true] {
+                let mut case = Case::hardening();
+                case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
+                let (option, decision) = (case.option(), case.decision.clone());
+                let forge = Arc::new(Repository { files: case.files.clone(), own: Some(opened()), unmerged: unmerged(7), ..Repository::default() });
+                case.build = Some("b1".into());
+                case.plan(&allowed, &forge, vec![option.clone()], decision.clone()).await;
+                let reported = |phase| ProposalStatus { observed_generation: Some(1), phase, pull_request: Some(opened()), ..ProposalStatus::default() };
+                assert_eq!(case.proposal().metadata.generation, Some(1));
+                case.report(reported(ProposalPhase::Open));
+                assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.phase, Some(Phase::Proposed));
+
+                case.build = Some("b2".into());
+                assert!(case.reconcile_on(&allowed, forge.clone()).await.refreshing);
+                case.researched(completed(false, vec![option], EVIDENCE));
+                assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.phase, Some(Phase::Analyzing));
+                case.analysed(if changed { Decision { changes: vec![change("allowPrivilegeEscalation", "false")], ..decision } } else { decision });
+                case.report(reported(ended));
+                let resumed = case.reconcile_on(&allowed, forge.clone()).await;
+                assert_eq!((resumed.phase, resumed.pull_request, resumed.refreshing), (Some(Phase::Proposed), Some(7), false), "{:?}", resumed.message);
+                assert_eq!(case.proposal().metadata.generation, Some(1));
+                let next = case.reconcile_on(&allowed, forge).await;
+                assert_eq!(next.phase, Some(phase), "{:?}", next.message);
+            }
+        }
     }
 
     #[tokio::test]
@@ -2781,8 +2900,8 @@ mod tests {
         let remediation = case.remediation();
         let orchestrator = Orchestrator::new(&ctx, &remediation);
         let findings = orchestrator.findings().await.unwrap();
-        assert_eq!(orchestrator.stale(&allowed, &findings, &seed(&findings, &[])), Some(Cause::Rebuilt));
-        assert_eq!(orchestrator.stale(&allowed, &[], &seed(&[], &[])), None);
+        assert_eq!(orchestrator.stale(&allowed, &findings, &orchestrator.round(&findings)), Some(Cause::Rebuilt));
+        assert_eq!(orchestrator.stale(&allowed, &[], &orchestrator.round(&[])), None);
     }
 
     fn nodes_apply_seccomp(mut policy: RemediationPolicy) -> RemediationPolicy {
@@ -3113,16 +3232,12 @@ mod tests {
     #[tokio::test]
     async fn an_outdated_plan_is_made_again_before_its_pull_request_opens() {
         let moved = format!("{SHOP_RELEASE}    defaultPodOptions:\n      hostIPC: false\n");
-        for reason in ["scan-changed", "sources-changed", "operator-updated", "files-changed"] {
+        for reason in ["findings-changed", "sources-changed", "operator-updated", "files-changed"] {
             for still_needed in [false, true] {
                 let (mut case, mut allowed) = waiting_case(ProposalPhase::Gated, None);
                 let option = case.option();
                 match reason {
-                    "scan-changed" => {
-                        let mut finding: Finding = case.cluster.get(&format!("{}-kubescape", case.name));
-                        finding.spec.severities.high = 3;
-                        case.cluster.put(&finding);
-                    }
+                    "findings-changed" => case.fail("C-0017"),
                     "sources-changed" => allowed = nodes_apply_seccomp(allowed),
                     "operator-updated" => case.build = Some("b2".into()),
                     _ => case.files = [(SHOP.to_string(), moved.clone())].into(),
@@ -3371,10 +3486,10 @@ mod tests {
         let mut case = Case::hardening();
         case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
         case.open_pull(Some("b1"));
-        case.change_status(|status| status.decision = Some(DecisionSummary { action: ActionKind::NetworkPolicy, option: NETPOL.into(), ..DecisionSummary::default() }));
+        case.change_status(|status| status.decision = Some(DecisionSummary { action: ActionKind::ImageBump, option: BUMP.into(), ..DecisionSummary::default() }));
         case.build = Some("b2".into());
         let (_, analyzing, _) = case.check_again(&allowed, completed(false, vec![case.option()], EVIDENCE)).await;
-        assert_eq!((analyzing.phase, analyzing.proposed_decision.map(|decision| decision.option).as_deref()), (Some(Phase::Analyzing), Some(NETPOL)));
+        assert_eq!((analyzing.phase, analyzing.proposed_decision.map(|decision| decision.option).as_deref()), (Some(Phase::Analyzing), Some(BUMP)));
         case.analysed(case.decision.clone());
         let (proposing, _) = case.reconcile(&allowed).await;
         assert_eq!((proposing.phase, proposing.refreshing, proposing.proposed_decision), (Some(Phase::Proposing), true, None), "{:?}", proposing.message);
@@ -3696,7 +3811,7 @@ mod tests {
     const UNHARDENED: &str = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: shop\nspec:\n  values:\n    controllers:\n      shop:\n        containers:\n          app:\n            securityContext:\n              capabilities:\n                add:\n                  - NET_BIND_SERVICE\n";
     const HARDENED: [(&str, &str); 2] = [("allowPrivilegeEscalation", "false"), ("capabilities.drop", "ALL")];
 
-    const NETPOL: &str = "netpol:store/shop";
+    const BUMP: &str = "bump:1.1.0";
 
     fn unmerged(number: u64) -> BTreeMap<u64, Closed> {
         let after = format!("{UNHARDENED}                drop:\n                - ALL\n              allowPrivilegeEscalation: false\n");
@@ -3772,10 +3887,10 @@ mod tests {
         let mut case = Case::hardening();
         case.files = [(SHOP.to_string(), UNHARDENED.to_string())].into();
         case.open_pull(None);
-        case.change_status(|status| status.decision = Some(DecisionSummary { action: ActionKind::NetworkPolicy, option: NETPOL.into(), ..DecisionSummary::default() }));
+        case.change_status(|status| status.decision = Some(DecisionSummary { action: ActionKind::ImageBump, option: BUMP.into(), ..DecisionSummary::default() }));
         let mut turned = case.proposal();
         turned.metadata.generation = Some(2);
-        turned.spec = ProposalSpec { action: ActionKind::NetworkPolicy, title: "Add a network policy for shop".into(), changes: Vec::new(), dry_run: true, ..turned.spec };
+        turned.spec = ProposalSpec { action: ActionKind::ImageBump, title: "Update shop to 1.1.0".into(), changes: Vec::new(), dry_run: true, ..turned.spec };
         case.cluster.put(&turned);
         let open = Arc::new(Repository { files: case.files.clone(), ..Repository::default() });
         case.evaluate(&allowed, open.clone()).await;
@@ -3905,23 +4020,24 @@ mod tests {
     #[tokio::test]
     async fn a_rejection_its_closed_pull_request_never_contained_is_lifted() {
         let allowed = policy(false, |_| {});
-        let closing = format!("PR #7 was closed, option {NETPOL} will not be proposed again");
-        let policy = MergedFile { path: "k8s/apps/store/shop/app/networkpolicy.yaml".into(), before: None, after: Some("kind: NetworkPolicy\nmetadata:\n  name: shop\n".into()) };
+        let closing = format!("PR #7 was closed, option {BUMP} will not be proposed again");
+        let image = |tag: &str| Some(format!("image: {IMAGE}:{tag}\n"));
+        let bumped = MergedFile { path: SHOP.into(), before: image("1.0.0"), after: image("1.1.0") };
         let cases = [
             (closing.clone(), unmerged(7), true),
             (format!("PR #7 was closed; {closing}"), unmerged(7), true),
             (closing.clone(), [(7, Closed::default())].into(), true),
-            (closing.clone(), [(7, Closed { declined: true, files: vec![policy] })].into(), false),
+            (closing.clone(), [(7, Closed { declined: true, files: vec![bumped] })].into(), false),
             (closing.clone(), unmerged(8), false),
             ("No remediation option is available yet".to_string(), unmerged(7), false),
         ];
         for (message, unmerged, lifted) in cases {
             let case = Case::hardening();
             case.settle(Phase::Rejected, &message);
-            let before = case.rejected_before(NETPOL);
+            let before = case.rejected_before(BUMP);
             let status = case.reconcile_on(&allowed, Arc::new(Repository { unmerged, ..Repository::default() })).await;
             assert!(status.rejections.is_some());
-            let note = format!("Lifted the rejection of {NETPOL}: it does not follow from closed PR #7");
+            let note = format!("Lifted the rejection of {BUMP}: it does not follow from closed PR #7");
             assert_eq!(status.history.iter().any(|entry| entry.message == note), lifted, "{:?}", status.history);
             assert_eq!(status.rejected, if lifted { Vec::new() } else { before.rejected });
             assert_eq!(status.phase, Some(if lifted { Phase::Researching } else { Phase::Rejected }));

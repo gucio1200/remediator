@@ -32,7 +32,6 @@ spec:
     chartBump: Propose
     valuesImageOverride: Propose
     hardening: Propose
-    networkPolicy: DryRun
     exception: DryRun
     applyExceptions: false
   patching:
@@ -60,13 +59,17 @@ spec:
         name: remediator-gateway
         key: api-key
       timeoutSeconds: 300
-    - name: kagent
-      type: Kagent
-      endpoint: http://kagent-controller.kagent.svc.cluster.local:8083/api/a2a/kagent/cve-analyst/
+    - name: gateway-deep
+      type: OpenAI
+      endpoint: http://gateway.ai.svc.cluster.local:4000/v1
+      model: remediator-deep
+      credentials:
+        name: remediator-gateway
+        key: api-key
       timeoutSeconds: 600
   routing:
     defaultAnalyst: gateway
-    deepAnalyst: kagent
+    deepAnalyst: gateway-deep
   trial:
     enabled: true
     timeoutSeconds: 300

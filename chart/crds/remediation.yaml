@@ -55,7 +55,6 @@ spec:
                   hardening: Propose
                   imageBump: Propose
                   imagePatch: Propose
-                  networkPolicy: Propose
                   valuesImageOverride: Propose
                 properties:
                   applyExceptions:
@@ -97,11 +96,12 @@ spec:
                     - Propose
                     type: string
                   networkPolicy:
-                    default: Propose
                     enum:
                     - Disabled
                     - DryRun
                     - Propose
+                    - null
+                    nullable: true
                     type: string
                   valuesImageOverride:
                     default: Propose
@@ -141,7 +141,6 @@ spec:
                       default: OpenAI
                       enum:
                       - OpenAI
-                      - Kagent
                       type: string
                   required:
                   - endpoint
@@ -645,9 +644,6 @@ spec:
                 default: 0
                 minimum: 0.0
                 type: integer
-              observedAt:
-                nullable: true
-                type: string
             type: object
         required:
         - spec
@@ -675,14 +671,8 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .spec.target.image.name
-      name: Image
-      type: string
-    - jsonPath: .spec.target.workload.name
-      name: Workload
-      type: string
-    - jsonPath: .spec.target.release.name
-      name: Release
+    - jsonPath: .spec.target.*.name
+      name: Target
       type: string
     - jsonPath: .status.phase
       name: Phase
@@ -799,7 +789,6 @@ spec:
                     - ChartBump
                     - ValuesImageOverride
                     - Hardening
-                    - NetworkPolicy
                     - Exception
                     - Wait
                     - NoAction
@@ -838,6 +827,31 @@ spec:
                   - phase
                   type: object
                 type: array
+              known:
+                nullable: true
+                properties:
+                  controls:
+                    items:
+                      type: string
+                    type: array
+                  images:
+                    additionalProperties:
+                      properties:
+                        critical:
+                          default: 0
+                          minimum: 0.0
+                          type: integer
+                        high:
+                          default: 0
+                          minimum: 0.0
+                          type: integer
+                      type: object
+                    type: object
+                  workloads:
+                    items:
+                      type: string
+                    type: array
+                type: object
               message:
                 nullable: true
                 type: string
@@ -883,7 +897,6 @@ spec:
                     - ChartBump
                     - ValuesImageOverride
                     - Hardening
-                    - NetworkPolicy
                     - Exception
                     - Wait
                     - NoAction
@@ -1385,7 +1398,6 @@ spec:
                       - ChartBump
                       - ValuesImageOverride
                       - Hardening
-                      - NetworkPolicy
                       - Exception
                       - Wait
                       - NoAction
@@ -1410,7 +1422,6 @@ spec:
                             - PodSecurityContext
                             - CommonSecurityContext
                             - PodField
-                            - NetworkPolicy
                             type: string
                         required:
                         - file
@@ -1618,7 +1629,6 @@ spec:
                     - ChartBump
                     - ValuesImageOverride
                     - Hardening
-                    - NetworkPolicy
                     - Exception
                     - Wait
                     - NoAction
@@ -1939,7 +1949,6 @@ spec:
                 - ChartBump
                 - ValuesImageOverride
                 - Hardening
-                - NetworkPolicy
                 - Exception
                 - Wait
                 - NoAction

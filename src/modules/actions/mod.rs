@@ -3,7 +3,6 @@ mod exception;
 pub mod hardening;
 mod image_bump;
 mod image_patch;
-pub mod network_policy;
 mod values_image_override;
 mod wait;
 
@@ -78,7 +77,6 @@ pub fn all() -> Vec<Box<dyn ActionModule>> {
         Box::new(chart_bump::ChartBump),
         Box::new(values_image_override::ValuesImageOverride),
         Box::new(hardening::Hardening),
-        Box::new(network_policy::NetworkPolicy),
         Box::new(exception::Exception),
         Box::new(wait::Wait),
     ]

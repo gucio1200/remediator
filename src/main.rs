@@ -6,6 +6,7 @@ mod metrics;
 mod modules;
 mod research;
 mod tools;
+mod upgrade;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -48,9 +49,13 @@ async fn run() -> Result<()> {
     let port = settings.metrics_port;
     let ctx = Arc::new(context::Context::new(client, settings, metrics.clone()));
     ctx.prepare().await;
+    let controllers = async {
+        upgrade::run(&ctx).await;
+        controllers::run(ctx.clone()).await
+    };
     tokio::select! {
         result = metrics::serve(metrics, port) => result,
-        result = controllers::run(ctx) => result,
+        result = controllers => result,
         _ = shutdown() => Ok(()),
     }
 }

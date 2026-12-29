@@ -190,8 +190,8 @@ pub struct ActionsSpec {
     pub values_image_override: Mode,
     #[serde(default)]
     pub hardening: Mode,
-    #[serde(default)]
-    pub network_policy: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_policy: Option<Mode>,
     #[serde(default)]
     pub exception: Mode,
     #[serde(default)]
@@ -307,16 +307,6 @@ impl Default for PatchingSpec {
 pub enum AnalystType {
     #[default]
     OpenAI,
-    Kagent,
-}
-
-impl AnalystType {
-    pub fn stands_in(self) -> bool {
-        match self {
-            AnalystType::OpenAI => true,
-            AnalystType::Kagent => false,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -505,7 +495,6 @@ impl RemediationPolicySpec {
             ChartBump => self.actions.chart_bump,
             ValuesImageOverride => self.actions.values_image_override,
             Hardening => self.actions.hardening,
-            NetworkPolicy => self.actions.network_policy,
             Exception if !self.actions.apply_exceptions && self.actions.exception == Mode::Propose => Mode::DryRun,
             Exception => self.actions.exception,
             Wait | NoAction => Mode::Propose,
@@ -530,7 +519,7 @@ impl RemediationPolicySpec {
             .as_ref()
             .and_then(|name| self.analysts.iter().find(|analyst| &analyst.name == name))
             .filter(|analyst| analyst.name != used)
-            .or_else(|| self.analysts.iter().find(|analyst| analyst.name != used && analyst.kind.stands_in()))
+            .or_else(|| self.analysts.iter().find(|analyst| analyst.name != used))
     }
 }
 
@@ -569,15 +558,15 @@ mod tests {
     }
 
     #[test]
-    fn the_fallback_is_another_analyst_that_can_stand_in() {
-        let analyst = |name: &str, kind| AnalystSpec { name: name.into(), kind, ..AnalystSpec::default() };
-        let (agent, model) = (analyst("agent", AnalystType::Kagent), analyst("model", AnalystType::OpenAI));
-        let mut spec = RemediationPolicySpec { analysts: vec![agent.clone(), model.clone()], ..RemediationPolicySpec::default() };
-        assert_eq!(spec.fallback_analyst("agent"), Some(&model));
-        assert_eq!(spec.fallback_analyst("model"), None);
-        spec.routing.default_analyst = Some("agent".into());
-        assert_eq!(spec.fallback_analyst("agent"), Some(&model));
-        assert_eq!(spec.fallback_analyst("model"), Some(&agent));
+    fn the_fallback_is_another_analyst_and_the_default_one_comes_first() {
+        let analyst = |name: &str| AnalystSpec { name: name.into(), ..AnalystSpec::default() };
+        let fallback = |spec: &RemediationPolicySpec, used: &str| spec.fallback_analyst(used).map(|analyst| analyst.name.clone());
+        let mut spec = RemediationPolicySpec { analysts: vec![analyst("fast"), analyst("deep"), analyst("spare")], ..RemediationPolicySpec::default() };
+        assert_eq!(["fast", "deep", "spare"].map(|used| fallback(&spec, used)), ["deep", "fast", "fast"].map(|name| Some(name.to_string())));
+        spec.routing.default_analyst = Some("spare".into());
+        assert_eq!(["fast", "deep", "spare"].map(|used| fallback(&spec, used)), ["spare", "spare", "fast"].map(|name| Some(name.to_string())));
+        spec.analysts.truncate(1);
+        assert_eq!(fallback(&spec, "fast"), None);
     }
 
     #[test]

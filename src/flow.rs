@@ -170,7 +170,7 @@ pub fn finding_observed(remediation: &str, target: &Target, finding: &str, spec:
     );
 }
 
-pub fn finding_resolved(remediation: &str, finding: &str, spec: &FindingSpec, last_seen: Option<&str>) {
+pub fn finding_resolved(remediation: &str, finding: &str, spec: &FindingSpec) {
     let target = subject(spec);
     info!(
         event = "finding.resolved",
@@ -179,7 +179,6 @@ pub fn finding_resolved(remediation: &str, finding: &str, spec: &FindingSpec, la
         finding,
         source = %spec.source,
         kind = ?spec.kind,
-        last_seen,
         before = %describe(spec),
         "finding {finding} for {target} is no longer observed"
     );
@@ -718,7 +717,7 @@ pub mod tests {
         };
         let events = capture(|| {
             finding_observed(NAME, &target(), "app-finding", &finding, None);
-            finding_resolved(NAME, "app-finding", &finding, Some("2026-12-01T10:00:00Z"));
+            finding_resolved(NAME, "app-finding", &finding);
             research_requested(NAME, &target(), &trigger, Some(Phase::Waiting), &[], &[], "abc");
             research_started(&research, 1);
             research_finished(&research, "completed", 1, &finished, Duration::from_secs(3));

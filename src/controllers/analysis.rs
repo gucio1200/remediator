@@ -339,9 +339,9 @@ mod tests {
     #[test]
     fn completed_status_names_earlier_failures() {
         let answer = Answer { decision: Decision { option: "wait".into(), action: ActionKind::Wait, ..Decision::default() }, model: "gpt-6".into() };
-        let status = completed(&spec("fallback"), answer, 2, &["kagent: no answer within 300 seconds".to_string()]);
+        let status = completed(&spec("fallback"), answer, 2, &["proxy: no answer within 300 seconds".to_string()]);
         assert_eq!(status.phase, StepPhase::Completed);
-        assert_eq!(status.message.as_deref(), Some("Chose wait after kagent: no answer within 300 seconds"));
+        assert_eq!(status.message.as_deref(), Some("Chose wait after proxy: no answer within 300 seconds"));
         assert_eq!(status.analyst.as_deref(), Some("fallback"));
         assert_eq!(status.model.as_deref(), Some("gpt-6"));
         assert_eq!(status.attempts, 2);

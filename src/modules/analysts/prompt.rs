@@ -227,7 +227,6 @@ fn scoped(scope: KeyScope, rest: &str, run_as_id: Option<u32>) -> Option<Allowed
     let plain = parts.iter().all(|(_, brackets)| brackets.is_empty());
     match scope {
         KeyScope::PodField => rest.is_empty().then_some(Allowed::Exactly("false")),
-        KeyScope::NetworkPolicy => (plain && names == ["enabled"]).then_some(Allowed::Exactly("true")),
         KeyScope::PodSecurityContext | KeyScope::CommonSecurityContext if plain => match names.as_slice() {
             ["runAsNonRoot"] | ["enabled"] => Some(Allowed::Exactly("true")),
             ["runAsUser" | "runAsGroup"] => Some(Allowed::RunAs(run_as_id)),
@@ -407,7 +406,7 @@ fn system(policy: &RemediationPolicy) -> String {
         format!("- Choose Exception only when no fix exists and runtime evidence shows the vulnerable packages are not loaded; then set exceptionDays to at most {days} and write a justification."),
         format!("- Only an option with requiresAnalyst takes changes: propose concrete changes limited to that option's files, which must be location paths, at most {MAX_CHANGES} of them. key is a dot path such as spec.template.spec.securityContext.runAsNonRoot, with [N] for a list item by position, [name=x] for the list item named x and a trailing [+] to append to a list. value is the new YAML value as text, at most {MAX_VALUE} characters. document is null unless the option's own changes name one. Every other option gets an empty changes list."),
         "- When the chosen option lists its own changes and no allowedKeys, use only those changes and copy each one you keep with its file, document, key and value unchanged.".to_string(),
-        "- When the chosen option lists allowedKeys, a render of the chart proved that each of those keys controls a setting. Keep any of the option's own changes unchanged and add changes only below an allowed key, in its file and document: below a ContainerSecurityContext key allowPrivilegeEscalation false, privileged false, readOnlyRootFilesystem true, runAsNonRoot true, runAsUser and runAsGroup the key's runAsId, seccompProfile.type RuntimeDefault, capabilities.drop a list that contains ALL, capabilities.add [] and enabled true; below a PodSecurityContext key runAsNonRoot true, runAsUser, runAsGroup and fsGroup the key's runAsId, seccompProfile.type RuntimeDefault and enabled true; below a CommonSecurityContext key, which the chart copies into both the pod and its containers, the same without fsGroup; a PodField key itself false; below a NetworkPolicy key enabled true. runAsId comes from the rendered runAsUser or the numeric USER of the image; a key without runAsId takes no runAsUser, runAsGroup or fsGroup, and the notes say why. Set readOnlyRootFilesystem, capabilities and seccompProfile only where the runtime facts and the notes show the workload does not need what they take away.".to_string(),
+        "- When the chosen option lists allowedKeys, a render of the chart proved that each of those keys controls a setting. Keep any of the option's own changes unchanged and add changes only below an allowed key, in its file and document: below a ContainerSecurityContext key allowPrivilegeEscalation false, privileged false, readOnlyRootFilesystem true, runAsNonRoot true, runAsUser and runAsGroup the key's runAsId, seccompProfile.type RuntimeDefault, capabilities.drop a list that contains ALL, capabilities.add [] and enabled true; below a PodSecurityContext key runAsNonRoot true, runAsUser, runAsGroup and fsGroup the key's runAsId, seccompProfile.type RuntimeDefault and enabled true; below a CommonSecurityContext key, which the chart copies into both the pod and its containers, the same without fsGroup; a PodField key itself false. runAsId comes from the rendered runAsUser or the numeric USER of the image; a key without runAsId takes no runAsUser, runAsGroup or fsGroup, and the notes say why. Set readOnlyRootFilesystem, capabilities and seccompProfile only where the runtime facts and the notes show the workload does not need what they take away.".to_string(),
         "- The notes of an option with allowedKeys name the settings that are still open. A setting they do not name is already in place or is the default, so never propose it, except an enabled change that an open setting needs. When every open setting is too risky to change now, choose Wait.".to_string(),
         "- Otherwise change only these settings and only to these values: securityContext allowPrivilegeEscalation false, privileged false, readOnlyRootFilesystem true, runAsNonRoot true, capabilities.drop a list that contains ALL or one capability name appended with [+], capabilities.add [], seccompProfile.type RuntimeDefault; automountServiceAccountToken, hostNetwork, hostPID and hostIPC false. Never set a whole mapping.".to_string(),
         "- risk is how likely the change is to break the workload: Low, Medium or High.".to_string(),
@@ -729,7 +728,7 @@ pub mod tests {
         assert_eq!(properties["justification"]["type"], json!(["string", "null"]));
         assert_eq!(properties["changes"]["items"]["properties"]["document"]["type"], json!(["string", "null"]));
         let actions = properties["action"]["enum"].as_array().unwrap();
-        assert_eq!(actions.len(), 9);
+        assert_eq!(actions.len(), 8);
         for action in actions {
             serde_json::from_value::<ActionKind>(action.clone()).unwrap();
         }
@@ -979,7 +978,6 @@ pub mod tests {
             AllowedKey { run_as_id: Some(10001), ..allowed("spec.values.logstore.podSecurityContext", KeyScope::PodSecurityContext) },
             allowed("spec.values.containerSecurityContext", KeyScope::ContainerSecurityContext),
             allowed("spec.values.serviceAccount.automountServiceAccountToken", KeyScope::PodField),
-            allowed("spec.values.networkPolicy", KeyScope::NetworkPolicy),
         ];
         let research = research(vec![offering]);
         let policy = policy();
@@ -1003,7 +1001,6 @@ pub mod tests {
             ("spec.values.logstore.podSecurityContext.runAsNonRoot", "true"),
             ("spec.values.logstore.podSecurityContext.fsGroup", "10001"),
             ("spec.values.serviceAccount.automountServiceAccountToken", "false"),
-            ("spec.values.networkPolicy.enabled", "true"),
         ] {
             assert_eq!(check(key, value), None, "{key} = {value}");
         }
@@ -1016,7 +1013,6 @@ pub mod tests {
             ("spec.values.logstore.podSecurityContext.runAsGroup", "010001"),
             ("spec.values.logstore.containerSecurityContext.runAsGroup", "10001"),
             ("spec.values.serviceAccount.automountServiceAccountToken", "true"),
-            ("spec.values.networkPolicy.enabled", "false"),
             ("spec.values.logstore.podSecurityContext.seccompProfile.type", "Unconfined"),
         ] {
             assert!(check(key, value).is_some_and(|text| text.contains(" accepts only ")), "{key} = {value}");
@@ -1028,7 +1024,7 @@ pub mod tests {
             "spec.values.logstore.podSecurityContext.sysctls[0].name",
             "spec.values.logstore.containerSecurityContext.seLinuxOptions.type",
             "spec.values.sidecar.securityContext.seccompProfile.type",
-            "spec.values.networkPolicy.egress.enabled",
+            "spec.values.networkPolicy.enabled",
             "spec.values.serviceAccount.automountServiceAccountToken.extra",
             "spec.values.persistence.tmp.type",
             "spec.values.logstore.image.tag",

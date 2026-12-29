@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -13,9 +15,7 @@ use super::common::{ActionKind, Risk, Target, Transition};
     shortname = "rem",
     category = "remediator",
     status = "RemediationStatus",
-    printcolumn = r#"{"name":"Image","type":"string","jsonPath":".spec.target.image.name"}"#,
-    printcolumn = r#"{"name":"Workload","type":"string","jsonPath":".spec.target.workload.name"}"#,
-    printcolumn = r#"{"name":"Release","type":"string","jsonPath":".spec.target.release.name"}"#,
+    printcolumn = r#"{"name":"Target","type":"string","jsonPath":".spec.target.*.name"}"#,
     printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#,
     printcolumn = r#"{"name":"Action","type":"string","jsonPath":".status.decision.action"}"#,
     printcolumn = r#"{"name":"PR","type":"integer","jsonPath":".status.pullRequest"}"#,
@@ -109,6 +109,28 @@ pub struct Rejection {
     pub changes: Vec<RejectedChange>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Serious {
+    #[serde(default)]
+    pub critical: u32,
+    #[serde(default)]
+    pub high: u32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Known {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub images: BTreeMap<String, Serious>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[schemars(with = "Vec<String>")]
+    pub workloads: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[schemars(with = "Vec<String>")]
+    pub controls: BTreeSet<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RemediationStatus {
@@ -116,6 +138,8 @@ pub struct RemediationStatus {
     pub phase: Option<Phase>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<Known>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
