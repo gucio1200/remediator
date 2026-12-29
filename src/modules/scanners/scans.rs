@@ -7,9 +7,10 @@ use tokio::sync::{Mutex, RwLock, RwLockReadGuard, Semaphore};
 use tracing::{info, warn};
 
 use super::{Scanner, build, remove};
-use crate::api::ScannerType;
-use crate::context::Variables;
-use crate::metrics::Metrics;
+use crate::api::{RemediationPolicy, ScannerType};
+use crate::base::Cluster;
+use crate::base::settings::Variables;
+use crate::base::metrics::Metrics;
 use crate::tools::image::ImageRef;
 use crate::tools::scan::Report;
 use crate::tools::unavailable::Unavailable;
@@ -123,8 +124,9 @@ impl Scans {
         self.select(kind).await.database().await.map(drop)
     }
 
-    pub async fn lookup(&self, kind: ScannerType, reference: &str, timeout: Duration, metrics: &Metrics) -> anyhow::Result<(Arc<Report>, bool)> {
-        self.select(kind).await.lookup(reference, timeout, metrics).await
+    pub async fn lookup(&self, cluster: &Cluster, policy: &RemediationPolicy, reference: &str) -> anyhow::Result<(Arc<Report>, bool)> {
+        let timeout = Duration::from_secs(u64::from(policy.spec.limits.scan_timeout_seconds));
+        self.select(policy.spec.scanner.kind).await.lookup(reference, timeout, &cluster.metrics).await
     }
 
     pub async fn scanner(&self, kind: ScannerType) -> Arc<dyn Scanner> {

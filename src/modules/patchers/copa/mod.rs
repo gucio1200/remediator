@@ -19,12 +19,12 @@ use self::job::{BUILDKIT, JobPlan, RUNNER};
 use self::runner::{BUILDKIT_ADDRESS, Outcome, Request, clip};
 use super::Patcher;
 use crate::api::{ImageTarget, MANAGER, Patch, PatchPhase, PatchStatus, PatchingSpec, RegistryAuthType, RemediationPolicy, ScanSummary};
-use crate::context::Context;
-use crate::tools::engine::Engine;
+use crate::base::Cluster;
+use crate::modules::scanners::Scans;
 use crate::tools::image::ImageRef;
-use crate::tools::plan;
 use crate::tools::scan::Report;
 use crate::tools::unavailable::unavailable;
+use crate::tools::{engine, plan};
 
 pub use runner::{COMMAND, run};
 
@@ -48,13 +48,13 @@ impl Patcher for CopaJob {
         "copa-job"
     }
 
-    async fn advance(&self, ctx: &Context, policy: &RemediationPolicy, patch: &Patch) -> anyhow::Result<PatchStatus> {
+    async fn advance(&self, cluster: &Cluster, scans: &Scans, policy: &RemediationPolicy, patch: &Patch) -> anyhow::Result<PatchStatus> {
         let patching = policy.spec.patching.as_ref().context("patching is not configured")?;
         let settings = JobSettings::from_env();
-        let cluster = LiveCluster::new(ctx.client.clone(), &settings.namespace);
-        let images = LiveImages { ctx, policy };
+        let jobs = LiveJobs::new(cluster.client.clone(), &settings.namespace);
+        let images = LiveImages { cluster, scans, policy };
         let builder = Builder {
-            cluster: &cluster,
+            jobs: &jobs,
             images: &images,
             patching,
             settings: &settings,
@@ -105,7 +105,7 @@ impl std::fmt::Display for Rejected {
 impl std::error::Error for Rejected {}
 
 #[async_trait]
-trait Cluster: Send + Sync {
+trait Jobs: Send + Sync {
     async fn secret(&self, name: &str) -> anyhow::Result<Option<Secret>>;
     async fn create(&self, job: &Job) -> anyhow::Result<()>;
     async fn job(&self, name: &str) -> anyhow::Result<Option<Job>>;
@@ -115,16 +115,16 @@ trait Cluster: Send + Sync {
     async fn log(&self, pod: &str, container: &str) -> anyhow::Result<String>;
 }
 
-struct LiveCluster {
+struct LiveJobs {
     namespace: String,
     jobs: Api<Job>,
     pods: Api<Pod>,
     secrets: Api<Secret>,
 }
 
-impl LiveCluster {
-    fn new(client: kube::Client, namespace: &str) -> LiveCluster {
-        LiveCluster {
+impl LiveJobs {
+    fn new(client: kube::Client, namespace: &str) -> LiveJobs {
+        LiveJobs {
             namespace: namespace.into(),
             jobs: Api::namespaced(client.clone(), namespace),
             pods: Api::namespaced(client.clone(), namespace),
@@ -134,7 +134,7 @@ impl LiveCluster {
 }
 
 #[async_trait]
-impl Cluster for LiveCluster {
+impl Jobs for LiveJobs {
     async fn secret(&self, name: &str) -> anyhow::Result<Option<Secret>> {
         match self.secrets.get_opt(name).await {
             Ok(secret) => Ok(secret),
@@ -196,14 +196,15 @@ trait Images: Send + Sync {
 }
 
 struct LiveImages<'a> {
-    ctx: &'a Context,
+    cluster: &'a Cluster,
+    scans: &'a Scans,
     policy: &'a RemediationPolicy,
 }
 
 #[async_trait]
 impl Images for LiveImages<'_> {
     async fn scan(&self, reference: &str) -> anyhow::Result<Arc<Report>> {
-        self.ctx.scan(self.policy, reference).await
+        self.scans.lookup(self.cluster, self.policy, reference).await.map(|(report, _)| report)
     }
 }
 
@@ -213,7 +214,7 @@ enum Finished {
 }
 
 struct Builder<'a> {
-    cluster: &'a dyn Cluster,
+    jobs: &'a dyn Jobs,
     images: &'a dyn Images,
     patching: &'a PatchingSpec,
     settings: &'a JobSettings,
@@ -257,10 +258,10 @@ impl Builder<'_> {
             Err(error) => return Ok(waiting(status, format!("{error:#}"))),
         }
         let uid = patch.metadata.uid.clone().unwrap_or_default();
-        for stale in self.cluster.jobs(&uid).await?.into_iter().filter(|job| *job != name) {
-            self.cluster.delete(&stale).await?;
+        for stale in self.jobs.jobs(&uid).await?.into_iter().filter(|job| *job != name) {
+            self.jobs.delete(&stale).await?;
         }
-        if let Err(error) = self.cluster.create(&job::build(&plan)).await {
+        if let Err(error) = self.jobs.create(&job::build(&plan)).await {
             if let Some(rejected) = error.downcast_ref::<Rejected>() {
                 return Ok(self.finish(status, PatchPhase::Failed, rejected.to_string()));
             }
@@ -289,7 +290,7 @@ impl Builder<'_> {
             if name.is_empty() {
                 return Ok(Some("Waiting for patching.registryAuth.secret, which names the docker config Secret".into()));
             }
-            match self.cluster.secret(name).await? {
+            match self.jobs.secret(name).await? {
                 None => return Ok(Some(format!("Waiting for the Secret {namespace}/{name} with the registry credentials"))),
                 Some(secret) if secret.type_.as_deref() != Some(DOCKER_CONFIG_TYPE) => {
                     return Ok(Some(format!("Waiting for the Secret {namespace}/{name} to have the type {DOCKER_CONFIG_TYPE}")));
@@ -299,7 +300,7 @@ impl Builder<'_> {
         }
         if let Some(signing) = &self.patching.signing {
             let name = &signing.secret;
-            match self.cluster.secret(name).await? {
+            match self.jobs.secret(name).await? {
                 None => return Ok(Some(format!("Waiting for the Secret {namespace}/{name} with the cosign key"))),
                 Some(secret) if !secret.data.as_ref().is_some_and(|data| data.contains_key(KEY_NAME)) => {
                     return Ok(Some(format!("Waiting for the Secret {namespace}/{name} to hold {KEY_NAME}")));
@@ -350,10 +351,10 @@ impl Builder<'_> {
             return Ok(self.finish(status, PatchPhase::Failed, "the patch lost track of its Job".into()));
         };
         let name = job.rsplit('/').next().unwrap_or_default().to_string();
-        let Some(found) = self.cluster.job(&name).await? else {
+        let Some(found) = self.jobs.job(&name).await? else {
             return Ok(self.finish(status, PatchPhase::Failed, format!("the Job {job} is gone")));
         };
-        let pod = self.cluster.pod(&name).await?;
+        let pod = self.jobs.pod(&name).await?;
         match finished(&found) {
             Some(Finished::Complete) => return Ok(self.built(status, pod.as_ref().map(outcome), base, target)),
             Some(Finished::Failed(reason)) => {
@@ -383,7 +384,7 @@ impl Builder<'_> {
             problem = Some(format!("it did not finish within {} minutes", deadline.num_minutes()));
         }
         if let Some(problem) = problem {
-            if let Err(error) = self.cluster.delete(&name).await {
+            if let Err(error) = self.jobs.delete(&name).await {
                 warn!(job = %job, error = %format!("{error:#}"), "the stuck patch Job was not deleted");
             }
             return Ok(self.finish(status, PatchPhase::Failed, format!("the Job {job} was stopped: {problem}")));
@@ -392,7 +393,7 @@ impl Builder<'_> {
     }
 
     async fn buildkit_log(&self, pod: &Pod) -> Option<String> {
-        match self.cluster.log(&pod.name_any(), BUILDKIT).await {
+        match self.jobs.log(&pod.name_any(), BUILDKIT).await {
             Ok(log) => Some(clip(log.trim())).filter(|log| !log.is_empty()),
             Err(error) => Some(format!("{error:#}")),
         }
@@ -424,8 +425,8 @@ impl Builder<'_> {
             return self.finish(status, PatchPhase::Failed, "the patched image is unknown".into());
         };
         let scans = async {
-            let before = self.images.scan(&Engine::reference(base)).await?;
-            let after = self.images.scan(&Engine::reference(&patched)).await?;
+            let before = self.images.scan(&engine::reference(base)).await?;
+            let after = self.images.scan(&engine::reference(&patched)).await?;
             anyhow::Ok((before, after))
         };
         let (before, after) = match scans.await {
@@ -590,7 +591,7 @@ mod tests {
     const JOB: &str = "remediator-patch/catalog-0a1b2c3d4e-00000000";
 
     #[derive(Default)]
-    struct FakeCluster {
+    struct FakeJobs {
         secrets: BTreeMap<String, Secret>,
         forbidden: bool,
         existing: Vec<String>,
@@ -603,7 +604,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl Cluster for FakeCluster {
+    impl Jobs for FakeJobs {
         async fn secret(&self, name: &str) -> anyhow::Result<Option<Secret>> {
             if self.forbidden {
                 anyhow::bail!("the operator may not read the Secret remediator-patch/{name}");
@@ -724,12 +725,12 @@ mod tests {
         ])
     }
 
-    async fn advance_with(cluster: &FakeCluster, images: &FakeImages, patching: &PatchingSpec, settings: &JobSettings, patch: &Patch, minute: i64) -> PatchStatus {
-        let builder = Builder { cluster, images, patching, settings, timeout: TimeDelta::minutes(60), now: at(minute) };
+    async fn advance_with(cluster: &FakeJobs, images: &FakeImages, patching: &PatchingSpec, settings: &JobSettings, patch: &Patch, minute: i64) -> PatchStatus {
+        let builder = Builder { jobs: cluster, images, patching, settings, timeout: TimeDelta::minutes(60), now: at(minute) };
         builder.advance(patch).await.unwrap()
     }
 
-    async fn advance(cluster: &FakeCluster, images: &FakeImages, patch: &Patch, minute: i64) -> PatchStatus {
+    async fn advance(cluster: &FakeJobs, images: &FakeImages, patch: &Patch, minute: i64) -> PatchStatus {
         advance_with(cluster, images, &patching(), &settings(), patch, minute).await
     }
 
@@ -790,7 +791,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_patches_start_one_job_for_the_pinned_base() {
-        let cluster = FakeCluster { secrets: credentials(), ..FakeCluster::default() };
+        let cluster = FakeJobs { secrets: credentials(), ..FakeJobs::default() };
         let patch = patch(None);
         let status = advance_with(&cluster, &images(&[]), &secured(), &settings(), &patch, 0).await;
         assert_eq!(status.phase, PatchPhase::Building, "{}", message(&status));
@@ -837,7 +838,7 @@ mod tests {
     async fn older_generations_of_the_job_are_removed_first() {
         let patch = patch(None);
         let current = job_name(&patch);
-        let cluster = FakeCluster { existing: vec!["catalog-0a1b2c3d4e-ffffffff".into(), current.clone()], ..FakeCluster::default() };
+        let cluster = FakeJobs { existing: vec!["catalog-0a1b2c3d4e-ffffffff".into(), current.clone()], ..FakeJobs::default() };
         advance(&cluster, &images(&[]), &patch, 0).await;
         assert_eq!(*cluster.deleted.lock().unwrap(), ["catalog-0a1b2c3d4e-ffffffff"]);
         assert_eq!(cluster.created.lock().unwrap().len(), 1);
@@ -845,27 +846,27 @@ mod tests {
 
     #[tokio::test]
     async fn anonymous_patching_needs_no_secrets() {
-        let cluster = FakeCluster { forbidden: true, ..FakeCluster::default() };
+        let cluster = FakeJobs { forbidden: true, ..FakeJobs::default() };
         let status = advance(&cluster, &images(&[]), &patch(None), 0).await;
         assert_eq!(status.phase, PatchPhase::Building);
     }
 
     #[tokio::test]
     async fn missing_credentials_keep_the_patch_waiting() {
-        let cluster = FakeCluster::default();
+        let cluster = FakeJobs::default();
         let status = advance_with(&cluster, &images(&[]), &secured(), &settings(), &patch(None), 0).await;
         assert_eq!(status.phase, PatchPhase::Pending);
         assert_eq!(message(&status), "Waiting for the Secret remediator-patch/ghcr-push with the registry credentials");
         assert!(cluster.created.lock().unwrap().is_empty());
-        let wrong = FakeCluster { secrets: BTreeMap::from([("ghcr-push".to_string(), secret("Opaque", &["token"]))]), ..FakeCluster::default() };
+        let wrong = FakeJobs { secrets: BTreeMap::from([("ghcr-push".to_string(), secret("Opaque", &["token"]))]), ..FakeJobs::default() };
         let status = advance_with(&wrong, &images(&[]), &secured(), &settings(), &patch(None), 0).await;
         assert!(message(&status).contains("to have the type kubernetes.io/dockerconfigjson"), "{}", message(&status));
         let mut keyless = credentials();
         keyless.insert("cosign-key".into(), secret("Opaque", &["cosign.pub"]));
-        let unsigned = FakeCluster { secrets: keyless, ..FakeCluster::default() };
+        let unsigned = FakeJobs { secrets: keyless, ..FakeJobs::default() };
         let status = advance_with(&unsigned, &images(&[]), &secured(), &settings(), &patch(None), 0).await;
         assert!(message(&status).contains("to hold cosign.key"), "{}", message(&status));
-        let hidden = FakeCluster { forbidden: true, ..FakeCluster::default() };
+        let hidden = FakeJobs { forbidden: true, ..FakeJobs::default() };
         let status = advance_with(&hidden, &images(&[]), &secured(), &settings(), &patch(None), 0).await;
         assert_eq!(status.phase, PatchPhase::Pending);
         assert!(message(&status).contains("may not read the Secret"), "{}", message(&status));
@@ -873,7 +874,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_operator_settings_keep_the_patch_waiting() {
-        let cluster = FakeCluster::default();
+        let cluster = FakeJobs::default();
         let unset = JobSettings { runner_image: String::new(), ..settings() };
         let status = advance_with(&cluster, &images(&[]), &patching(), &unset, &patch(None), 0).await;
         assert_eq!(status.phase, PatchPhase::Pending);
@@ -883,7 +884,7 @@ mod tests {
 
     #[tokio::test]
     async fn refused_jobs_fail_with_the_reason() {
-        let cluster = FakeCluster { refuse: true, ..FakeCluster::default() };
+        let cluster = FakeJobs { refuse: true, ..FakeJobs::default() };
         let status = advance(&cluster, &images(&[]), &patch(None), 0).await;
         assert_eq!(status.phase, PatchPhase::Failed);
         assert!(message(&status).contains("Invalid value"));
@@ -891,7 +892,7 @@ mod tests {
 
     #[tokio::test]
     async fn bases_without_a_digest_fail_before_a_job_starts() {
-        let cluster = FakeCluster::default();
+        let cluster = FakeJobs::default();
         let mut unpinned = patch(None);
         unpinned.spec.base.digest = None;
         let status = advance(&cluster, &images(&[]), &unpinned, 0).await;
@@ -902,7 +903,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsafe_references_never_reach_a_job() {
-        let cluster = FakeCluster::default();
+        let cluster = FakeJobs::default();
         let mut flag = patch(None);
         flag.spec.target = "--output=x.y/patched/catalog:3.2.0-patched".into();
         let status = advance(&cluster, &images(&[]), &flag, 0).await;
@@ -924,11 +925,11 @@ mod tests {
 
     #[tokio::test]
     async fn running_jobs_report_their_progress() {
-        let starting = FakeCluster { job: Some(job_with(None)), pod: Some(pod_with(state(true, None, None), 0, Some(state(false, None, Some("PodInitializing"))))), ..FakeCluster::default() };
+        let starting = FakeJobs { job: Some(job_with(None)), pod: Some(pod_with(state(true, None, None), 0, Some(state(false, None, Some("PodInitializing"))))), ..FakeJobs::default() };
         let status = advance(&starting, &images(&[]), &patch(building()), 2).await;
         assert_eq!(status.phase, PatchPhase::Building);
         assert_eq!(message(&status), format!("Job {JOB} is starting BuildKit"));
-        let running = FakeCluster { job: Some(job_with(None)), pod: Some(pod_with(state(true, None, None), 0, Some(state(true, None, None)))), ..FakeCluster::default() };
+        let running = FakeJobs { job: Some(job_with(None)), pod: Some(pod_with(state(true, None, None), 0, Some(state(true, None, None)))), ..FakeJobs::default() };
         let status = advance(&running, &images(&[]), &patch(building()), 3).await;
         assert!(message(&status).contains("runs Copa on ghcr.io/example/catalog:3.2.0@"), "{}", message(&status));
         assert_eq!(status.completed_at, None);
@@ -937,7 +938,7 @@ mod tests {
     #[tokio::test]
     async fn completed_jobs_record_the_pushed_digest_and_verify_it() {
         let outcome = format!(r#"{{"patched":true,"signed":true,"digest":"{PATCHED}"}}"#);
-        let cluster = FakeCluster { job: Some(job_with(Some(("Complete", "CompletionsReached")))), pod: Some(finished_pod(&outcome)), ..FakeCluster::default() };
+        let cluster = FakeJobs { job: Some(job_with(Some(("Complete", "CompletionsReached")))), pod: Some(finished_pod(&outcome)), ..FakeJobs::default() };
         let status = advance(&cluster, &images(&["A"]), &patch(building()), 12).await;
         assert_eq!(status.phase, PatchPhase::Succeeded, "{}", message(&status));
         let patched = status.patched.clone().unwrap();
@@ -954,7 +955,7 @@ mod tests {
     #[tokio::test]
     async fn patches_that_do_not_remove_serious_findings_have_nothing_to_patch() {
         let outcome = format!(r#"{{"patched":true,"signed":false,"digest":"{PATCHED}"}}"#);
-        let cluster = FakeCluster { job: Some(job_with(Some(("Complete", "CompletionsReached")))), pod: Some(finished_pod(&outcome)), ..FakeCluster::default() };
+        let cluster = FakeJobs { job: Some(job_with(Some(("Complete", "CompletionsReached")))), pod: Some(finished_pod(&outcome)), ..FakeJobs::default() };
         let same = advance(&cluster, &images(&["A", "B"]), &patch(building()), 12).await;
         assert_eq!(same.phase, PatchPhase::NothingToPatch);
         assert_eq!(same.patched, None);
@@ -964,7 +965,7 @@ mod tests {
 
     #[tokio::test]
     async fn up_to_date_bases_have_nothing_to_patch() {
-        let cluster = FakeCluster { job: Some(job_with(Some(("Complete", "CompletionsReached")))), pod: Some(finished_pod(r#"{"patched":false,"signed":false}"#)), ..FakeCluster::default() };
+        let cluster = FakeJobs { job: Some(job_with(Some(("Complete", "CompletionsReached")))), pod: Some(finished_pod(r#"{"patched":false,"signed":false}"#)), ..FakeJobs::default() };
         let status = advance(&cluster, &images(&[]), &patch(building()), 8).await;
         assert_eq!(status.phase, PatchPhase::NothingToPatch);
         assert!(message(&status).starts_with("Copa found no package updates"));
@@ -974,7 +975,7 @@ mod tests {
     async fn failed_jobs_report_the_runner_error() {
         let outcome = r#"{"patched":false,"signed":false,"error":"copa patch failed with exit status: 1: unauthorized"}"#;
         let pod = pod_with(state(false, Some(("Completed", "")), None), 0, Some(state(false, Some(("Error", outcome)), None)));
-        let cluster = FakeCluster { job: Some(job_with(Some(("Failed", "BackoffLimitExceeded")))), pod: Some(pod), ..FakeCluster::default() };
+        let cluster = FakeJobs { job: Some(job_with(Some(("Failed", "BackoffLimitExceeded")))), pod: Some(pod), ..FakeJobs::default() };
         let status = advance(&cluster, &images(&[]), &patch(building()), 9).await;
         assert_eq!(status.phase, PatchPhase::Failed);
         assert_eq!(message(&status), format!("the Job {JOB} failed: copa patch failed with exit status: 1: unauthorized"));
@@ -984,11 +985,11 @@ mod tests {
     #[tokio::test]
     async fn crashed_runners_report_their_log_tail() {
         let pod = pod_with(state(false, Some(("Completed", "")), None), 0, Some(state(false, Some(("Error", "thread 'main' panicked")), None)));
-        let cluster = FakeCluster { job: Some(job_with(Some(("Failed", "BackoffLimitExceeded")))), pod: Some(pod), ..FakeCluster::default() };
+        let cluster = FakeJobs { job: Some(job_with(Some(("Failed", "BackoffLimitExceeded")))), pod: Some(pod), ..FakeJobs::default() };
         let status = advance(&cluster, &images(&[]), &patch(building()), 9).await;
         assert!(message(&status).ends_with("failed: thread 'main' panicked"), "{}", message(&status));
         let killed = pod_with(state(false, Some(("Completed", "")), None), 0, Some(state(false, Some(("OOMKilled", "")), None)));
-        let cluster = FakeCluster { job: Some(job_with(Some(("Failed", "BackoffLimitExceeded")))), pod: Some(killed), ..FakeCluster::default() };
+        let cluster = FakeJobs { job: Some(job_with(Some(("Failed", "BackoffLimitExceeded")))), pod: Some(killed), ..FakeJobs::default() };
         let status = advance(&cluster, &images(&[]), &patch(building()), 9).await;
         assert!(message(&status).contains("stopped with OOMKilled and exit code 1"), "{}", message(&status));
     }
@@ -996,18 +997,18 @@ mod tests {
     #[tokio::test]
     async fn jobs_past_their_deadline_report_why_copa_did_not_finish() {
         let pod = pod_with(state(false, None, Some("CrashLoopBackOff")), 2, Some(state(false, None, Some("PodInitializing"))));
-        let cluster = FakeCluster {
+        let cluster = FakeJobs {
             job: Some(job_with(Some(("Failed", "DeadlineExceeded")))),
             pod: Some(pod),
             log: "[rootlesskit:parent] error: failed to setup UID/GID map: newuidmap: write to uid_map failed: Operation not permitted\n".into(),
-            ..FakeCluster::default()
+            ..FakeJobs::default()
         };
         let status = advance(&cluster, &images(&[]), &patch(building()), 61).await;
         assert_eq!(status.phase, PatchPhase::Failed);
         assert!(message(&status).contains("failed: DeadlineExceeded; BuildKit log: "), "{}", message(&status));
         assert!(message(&status).ends_with("newuidmap: write to uid_map failed: Operation not permitted"), "{}", message(&status));
         let interrupted = pod_with(state(true, None, None), 0, Some(state(true, None, None)));
-        let cluster = FakeCluster { job: Some(job_with(Some(("Failed", "DeadlineExceeded")))), pod: Some(interrupted), ..FakeCluster::default() };
+        let cluster = FakeJobs { job: Some(job_with(Some(("Failed", "DeadlineExceeded")))), pod: Some(interrupted), ..FakeJobs::default() };
         let status = advance(&cluster, &images(&[]), &patch(building()), 61).await;
         assert_eq!(message(&status), format!("the Job {JOB} failed: DeadlineExceeded"));
     }
@@ -1015,7 +1016,7 @@ mod tests {
     #[tokio::test]
     async fn restarting_buildkit_stops_the_job_early() {
         let pod = pod_with(state(false, None, Some("CrashLoopBackOff")), 3, Some(state(false, None, Some("PodInitializing"))));
-        let cluster = FakeCluster { job: Some(job_with(None)), pod: Some(pod), log: "rootlesskit: failed to create user namespace: no space left on device".into(), ..FakeCluster::default() };
+        let cluster = FakeJobs { job: Some(job_with(None)), pod: Some(pod), log: "rootlesskit: failed to create user namespace: no space left on device".into(), ..FakeJobs::default() };
         let status = advance(&cluster, &images(&[]), &patch(building()), 3).await;
         assert_eq!(status.phase, PatchPhase::Failed);
         assert!(message(&status).contains("BuildKit keeps restarting: rootlesskit: failed to create user namespace"), "{}", message(&status));
@@ -1025,7 +1026,7 @@ mod tests {
     #[tokio::test]
     async fn image_pull_problems_fail_after_the_start_grace() {
         let pod = pod_with(state(false, None, Some("ImagePullBackOff")), 0, None);
-        let cluster = FakeCluster { job: Some(job_with(None)), pod: Some(pod), ..FakeCluster::default() };
+        let cluster = FakeJobs { job: Some(job_with(None)), pod: Some(pod), ..FakeJobs::default() };
         let early = advance(&cluster, &images(&[]), &patch(building()), 5).await;
         assert_eq!(early.phase, PatchPhase::Building);
         assert!(message(&early).contains("buildkitd is ImagePullBackOff"), "{}", message(&early));
@@ -1036,7 +1037,7 @@ mod tests {
 
     #[tokio::test]
     async fn vanished_jobs_fail() {
-        let cluster = FakeCluster::default();
+        let cluster = FakeJobs::default();
         let status = advance(&cluster, &images(&[]), &patch(building()), 4).await;
         assert_eq!(status.phase, PatchPhase::Failed);
         assert_eq!(message(&status), format!("the Job {JOB} is gone"));
@@ -1044,7 +1045,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_vulnerability_database_never_fails_the_patch() {
-        let cluster = FakeCluster::default();
+        let cluster = FakeJobs::default();
         let unavailable = FakeImages { unavailable: true, ..images(&["A"]) };
         for minute in [11, 61, 600] {
             let status = advance(&cluster, &unavailable, &patch(scanning()), minute).await;
@@ -1058,7 +1059,7 @@ mod tests {
 
     #[tokio::test]
     async fn other_scan_errors_are_retried_until_the_timeout() {
-        let cluster = FakeCluster::default();
+        let cluster = FakeJobs::default();
         let unscanned = FakeImages { reports: BTreeMap::new(), unavailable: false };
         let early = advance(&cluster, &unscanned, &patch(scanning()), 30).await;
         assert_eq!(early.phase, PatchPhase::Scanning);
@@ -1070,7 +1071,7 @@ mod tests {
 
     #[tokio::test]
     async fn finished_patches_are_left_alone() {
-        let cluster = FakeCluster::default();
+        let cluster = FakeJobs::default();
         let done = Some(PatchStatus { phase: PatchPhase::Succeeded, ..PatchStatus::default() });
         let status = advance(&cluster, &images(&[]), &patch(done.clone()), 0).await;
         assert_eq!(Some(status), done);

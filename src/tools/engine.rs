@@ -1,14 +1,12 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Result, bail};
 use tracing::{info, warn};
 
 use crate::api::ImageTarget;
-use crate::modules::scanners::Scanner;
 use crate::tools::image::ImageRef;
-use crate::tools::plan::{self, Decision, Scanned};
+use crate::tools::plan::Scanned;
 use crate::tools::registry::Registry;
 use crate::tools::repo::{self, Files, Occurrence};
 use crate::tools::scan::Report;
@@ -16,22 +14,6 @@ use crate::tools::unavailable::unavailable;
 use crate::tools::version::{self, Jump};
 
 pub const PATCHED_SUFFIX: &str = "-patched";
-
-pub struct Engine {
-    pub registry: Registry,
-    pub scanner: Arc<dyn Scanner>,
-    pub timeout: Duration,
-    pub patched_prefix: String,
-    pub patching: bool,
-}
-
-pub struct Evaluation {
-    pub current: ImageRef,
-    pub occurrences: Vec<Occurrence>,
-    pub baseline: Report,
-    pub candidates: Vec<Scanned>,
-    pub decision: Decision,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Current {
@@ -157,27 +139,6 @@ where
         }
     }
     Ok(scanned)
-}
-
-impl Engine {
-    pub fn reference(image: &ImageRef) -> String {
-        reference(image)
-    }
-
-    pub async fn evaluate(&self, files: &Files, image: &ImageRef, rejected: &[String]) -> Result<Option<Evaluation>> {
-        if image.digest.is_none() {
-            bail!("image {image} has no digest");
-        }
-        let Some(found) = pinned(files, image)? else {
-            return Ok(None);
-        };
-        let current = Current::new(found.image, Some(&self.patched_prefix));
-        let (scanner, timeout) = (&self.scanner, self.timeout);
-        let baseline = scanner.scan(&reference(&current.image), timeout).await?;
-        let scanned = scan_candidates(&self.registry, &current, |_| true, |_, image| async move { scanner.scan(&image, timeout).await.map(Arc::new) }).await?;
-        let decision = plan::decide(&baseline, &scanned, self.patching, rejected, current.patched);
-        Ok(Some(Evaluation { current: current.image, occurrences: found.occurrences, baseline, candidates: scanned, decision }))
-    }
 }
 
 #[cfg(test)]

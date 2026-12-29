@@ -9,8 +9,8 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::api::{LABEL_TRIAL, LABEL_TRIAL_ROLE, PodOutcome, TrialPhase, TrialPod, TrialPort};
-use crate::modules::analysts::prompt;
 use crate::tools::posture::{DEFAULT_CAPABILITIES, normalize_capability};
+use crate::tools::text::clip;
 use crate::tools::{process, schema};
 
 pub mod copies;
@@ -363,7 +363,7 @@ pub fn observe(name: &str, pod: Option<&Pod>, clock: &Clock, checks: &[TrialPort
         _ if clock.now < clock.deadline => (PodOutcome::Waiting, false),
         _ if !seen.scheduled => {
             let waiting = status.conditions.iter().flatten().find(|condition| condition.type_ == "PodScheduled").and_then(|condition| condition.message.as_deref());
-            seen.terminated = waiting.map(|message| prompt::clip(message, SCHEDULING_LIMIT));
+            seen.terminated = waiting.map(|message| clip(message, SCHEDULING_LIMIT));
             (PodOutcome::Unscheduled, true)
         }
         _ if seen.ready => (PodOutcome::Healthy, true),
@@ -393,7 +393,7 @@ pub fn denied(line: &str) -> bool {
 }
 
 pub fn anonymous(line: &str, pod: &str) -> String {
-    prompt::clip(&line.trim().replace(pod, POD), LINE_LIMIT)
+    clip(&line.trim().replace(pod, POD), LINE_LIMIT)
 }
 
 pub fn signature(line: &str) -> String {
@@ -427,7 +427,7 @@ pub fn new_lines<'a>(control: &[String], candidate: &'a [String]) -> Vec<&'a Str
 }
 
 pub fn excerpts<'a>(lines: impl IntoIterator<Item = &'a String>) -> Vec<String> {
-    lines.into_iter().take(EXCERPTS).map(|line| prompt::clip(&process::redact(line), EXCERPT_LIMIT)).collect()
+    lines.into_iter().take(EXCERPTS).map(|line| clip(&process::redact(line), EXCERPT_LIMIT)).collect()
 }
 
 fn describe(pod: &TrialPod) -> String {

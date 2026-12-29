@@ -1,11 +1,10 @@
 mod http;
 mod openai;
-pub mod prompt;
 
 use async_trait::async_trait;
 
 use crate::api::{AnalystSpec, AnalystType, Decision};
-use crate::context::Context;
+use crate::base::Cluster;
 
 pub struct Request {
     pub system: String,
@@ -38,9 +37,9 @@ pub trait Analyst: Send + Sync {
     async fn ask(&self, request: &Request) -> anyhow::Result<Response>;
 }
 
-pub async fn build(ctx: &Context, spec: &AnalystSpec) -> anyhow::Result<Box<dyn Analyst>> {
+pub async fn build(cluster: &Cluster, spec: &AnalystSpec) -> anyhow::Result<Box<dyn Analyst>> {
     let key = match &spec.credentials {
-        Some(reference) => Some(ctx.secret_value(&reference.name, &reference.key).await?),
+        Some(reference) => Some(cluster.secret_value(&reference.name, &reference.key).await?),
         None => None,
     };
     Ok(match spec.kind {

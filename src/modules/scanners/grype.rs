@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer};
 
 use super::program::Program;
 use super::{Scanner, remove};
-use crate::context::Variables;
+use crate::base::settings::Variables;
 use crate::tools::scan::{Detail, Finding, Report};
 use crate::tools::work;
 

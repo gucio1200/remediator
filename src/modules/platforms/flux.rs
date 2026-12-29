@@ -11,8 +11,9 @@ use super::release::{Defaults, Deployed, Patching, Place, Release, RenderInputs,
 use super::shared::{Key, Labels, MESSAGE_LIMIT, Wanted, annotations_of, combine, fetch, fetch_with, labels_of, live_workload, manifest_locations, revision_sha, short, target_image, unique};
 use super::{Platform, PlatformKind, Rollout};
 use crate::api::{ChartRef, Location, ObjectRef, RepositorySpec, Target, WorkloadRef};
-use crate::context::Context;
-use crate::modules::Snapshot;
+use crate::base::Cluster;
+use crate::modules::forges::checkout::Checkout;
+use crate::tools::repo::Snapshot;
 use crate::tools::image::ImageRef;
 use crate::tools::repo::Files;
 
@@ -45,8 +46,8 @@ impl Platform for Flux {
         PLATFORM
     }
 
-    async fn detect(&self, ctx: &Context) -> bool {
-        kube::discovery::group(&ctx.client, "kustomize.toolkit.fluxcd.io").await.is_ok()
+    async fn detect(&self, cluster: &Cluster) -> bool {
+        kube::discovery::group(&cluster.client, "kustomize.toolkit.fluxcd.io").await.is_ok()
     }
 
     fn owner(&self, namespace: &str, name: &str) -> ObjectRef {
@@ -139,9 +140,9 @@ impl Platform for Flux {
         Ok(found)
     }
 
-    async fn locate(&self, ctx: &Context, repository: &RepositorySpec, snapshot: &Snapshot, target: &Target, workloads: &[WorkloadRef]) -> Result<Vec<Location>> {
+    async fn locate(&self, cluster: &Cluster, repository: &RepositorySpec, snapshot: &Snapshot, target: &Target, workloads: &[WorkloadRef]) -> Result<Vec<Location>> {
         if let Some(owner) = &target.release {
-            let found = self.release(Some(&ctx.client), &RepositorySpec::default(), &snapshot.files, owner).await?;
+            let found = self.release(Some(&cluster.client), &RepositorySpec::default(), &snapshot.files, owner).await?;
             return Ok(found.map(|found| found.release.source_locations()).unwrap_or_default());
         }
         let image = target_image(target);
@@ -149,18 +150,18 @@ impl Platform for Flux {
         let mut locations = Vec::new();
         let mut releases = Releases::default();
         for workload in unique(workloads) {
-            let Some(live) = live_workload(ctx, workload).await? else {
+            let Some(live) = live_workload(cluster, workload).await? else {
                 continue;
             };
             let (labels, annotations) = (labels_of(&live), annotations_of(&live));
-            let release = releases.owner(&ctx.client, &labels, &annotations).await?;
+            let release = releases.owner(&cluster.client, &labels, &annotations).await?;
             let kustomization = owner_key(&labels, KUSTOMIZE_LABELS).filter(|_| release.is_none());
             let found = match (release, kustomization) {
-                (Some(release), _) => helm_locations(ctx, repository, snapshot, &release, image.as_ref(), &mut defaults).await?,
+                (Some(release), _) => helm_locations(cluster, repository, snapshot, &release, image.as_ref(), &mut defaults).await?,
                 (None, Some(kustomization)) => {
-                    let found = fetch(ctx, &kustomizations(), &kustomization).await?;
+                    let found = fetch(cluster, &kustomizations(), &kustomization).await?;
                     if let Some(found) = &found
-                        && let Some(reason) = delivered(&ctx.client, found, repository).await?
+                        && let Some(reason) = delivered(&cluster.client, found, repository).await?
                     {
                         warn!(kustomization = %kustomization.name, namespace = %kustomization.namespace, reason = %reason, "a change on the base branch would not reach the workload");
                         continue;
@@ -176,15 +177,15 @@ impl Platform for Flux {
         Ok(locations)
     }
 
-    async fn rollout(&self, ctx: &Context, merged_sha: &str, workloads: &[WorkloadRef]) -> Result<Rollout> {
-        let owners = owners(ctx, workloads).await?;
+    async fn rollout(&self, cluster: &Cluster, checkout: &Checkout, merged_sha: &str, workloads: &[WorkloadRef]) -> Result<Rollout> {
+        let owners = owners(cluster, workloads).await?;
         if owners.kustomizations.is_empty() && owners.releases.is_empty() {
             return Ok(Rollout::Applied);
         }
-        let mut wanted = Wanted::fetch(ctx, merged_sha).await;
+        let mut wanted = Wanted::fetch(cluster, checkout, merged_sha).await;
         let mut applied = Vec::new();
         for key in &owners.kustomizations {
-            applied.push(kustomization_rollout(ctx, key, &mut wanted).await?);
+            applied.push(kustomization_rollout(cluster, key, &mut wanted).await?);
         }
         let applied = combine(applied);
         if applied != Rollout::Applied {
@@ -192,7 +193,7 @@ impl Platform for Flux {
         }
         let mut upgraded = Vec::new();
         for key in &owners.releases {
-            upgraded.push(helm_release_rollout(ctx, key).await?);
+            upgraded.push(helm_release_rollout(cluster, key).await?);
         }
         Ok(combine(upgraded))
     }
@@ -201,12 +202,12 @@ impl Platform for Flux {
         APPLYING.iter().all(|part| message.contains(part))
     }
 
-    async fn health(&self, ctx: &Context, workloads: &[WorkloadRef]) -> Result<Vec<String>> {
-        let owners = owners(ctx, workloads).await?;
+    async fn health(&self, cluster: &Cluster, workloads: &[WorkloadRef]) -> Result<Vec<String>> {
+        let owners = owners(cluster, workloads).await?;
         let mut failing = Vec::new();
         for (kind, resource, keys) in [("Kustomization", kustomizations(), &owners.kustomizations), (HELM_RELEASE, helm_releases(), &owners.releases)] {
             for key in keys {
-                if let Some(object) = fetch(ctx, &resource, key).await?
+                if let Some(object) = fetch(cluster, &resource, key).await?
                     && let Some(failure) = failure(&object)
                 {
                     failing.push(format!("{kind} {}/{}: {failure}", key.namespace, key.name));
@@ -216,18 +217,18 @@ impl Platform for Flux {
         Ok(failing)
     }
 
-    async fn in_sync(&self, ctx: &Context, workloads: &[WorkloadRef]) -> Result<bool> {
-        let owners = owners(ctx, workloads).await?;
+    async fn in_sync(&self, cluster: &Cluster, workloads: &[WorkloadRef]) -> Result<bool> {
+        let owners = owners(cluster, workloads).await?;
         for key in &owners.kustomizations {
-            let Some(kustomization) = fetch(ctx, &kustomizations(), key).await? else {
+            let Some(kustomization) = fetch(cluster, &kustomizations(), key).await? else {
                 return Ok(false);
             };
-            if !up_to_date(&kustomization, &kustomization_source(ctx, &kustomization).await?) {
+            if !up_to_date(&kustomization, &kustomization_source(cluster, &kustomization).await?) {
                 return Ok(false);
             }
         }
         for key in &owners.releases {
-            if helm_release_rollout(ctx, key).await? != Rollout::Applied {
+            if helm_release_rollout(cluster, key).await? != Rollout::Applied {
                 return Ok(false);
             }
         }
@@ -617,8 +618,8 @@ async fn live_chart_with(client: &kube::Client, source: &ChartSource) -> Option<
     }
 }
 
-async fn helm_locations(ctx: &Context, repository: &RepositorySpec, snapshot: &Snapshot, key: &Key, image: Option<&ImageRef>, defaults: &mut Defaults) -> Result<Vec<Location>> {
-    let found = match resolve(&ctx.client, repository, &snapshot.files, key).await {
+async fn helm_locations(cluster: &Cluster, repository: &RepositorySpec, snapshot: &Snapshot, key: &Key, image: Option<&ImageRef>, defaults: &mut Defaults) -> Result<Vec<Location>> {
+    let found = match resolve(&cluster.client, repository, &snapshot.files, key).await {
         Err(error) if unreadable(&error).is_some() => {
             warn!(release = %key.name, namespace = %key.namespace, reason = %format!("{error:#}"), "a change on the base branch would not reach the release");
             return Ok(Vec::new());
@@ -707,17 +708,17 @@ struct Owners {
     releases: BTreeSet<Key>,
 }
 
-async fn owners(ctx: &Context, workloads: &[WorkloadRef]) -> Result<Owners> {
+async fn owners(cluster: &Cluster, workloads: &[WorkloadRef]) -> Result<Owners> {
     let mut owners = Owners::default();
     let mut releases = Releases::default();
     for workload in unique(workloads) {
-        let Some(live) = live_workload(ctx, workload).await? else {
+        let Some(live) = live_workload(cluster, workload).await? else {
             continue;
         };
         let (labels, annotations) = (labels_of(&live), annotations_of(&live));
-        if let Some(release) = releases.owner(&ctx.client, &labels, &annotations).await? {
+        if let Some(release) = releases.owner(&cluster.client, &labels, &annotations).await? {
             if !owners.releases.contains(&release)
-                && let Some(live) = fetch(ctx, &helm_releases(), &release).await?
+                && let Some(live) = fetch(cluster, &helm_releases(), &release).await?
                 && let Some(kustomization) = owner_key(&labels_of(&live), KUSTOMIZE_LABELS)
             {
                 owners.kustomizations.insert(kustomization);
@@ -753,7 +754,7 @@ fn generated_after(artifact: &Value, repository: &Value) -> bool {
     matches!((timestamp(artifact, updated), timestamp(repository, updated)), (Some(artifact), Some(repository)) if artifact >= repository)
 }
 
-async fn generator_sha(ctx: &Context, artifact: &Value) -> Result<Option<String>> {
+async fn generator_sha(cluster: &Cluster, artifact: &Value) -> Result<Option<String>> {
     let namespace = text(artifact, "/metadata/namespace").unwrap_or_default();
     let (Some("ArtifactGenerator"), Some(name), Some(generators)) =
         (text(artifact, "/spec/sourceRef/kind"), text(artifact, "/spec/sourceRef/name"), source_resource("ArtifactGenerator"))
@@ -761,7 +762,7 @@ async fn generator_sha(ctx: &Context, artifact: &Value) -> Result<Option<String>
         return Ok(None);
     };
     let key = Key::new(text(artifact, "/spec/sourceRef/namespace").unwrap_or(namespace), name);
-    let Some(generator) = fetch(ctx, &generators, &key).await? else {
+    let Some(generator) = fetch(cluster, &generators, &key).await? else {
         return Ok(None);
     };
     let git = generator.pointer("/spec/sources").and_then(Value::as_array).and_then(|sources| {
@@ -772,13 +773,13 @@ async fn generator_sha(ctx: &Context, artifact: &Value) -> Result<Option<String>
     let (Some(git), Some(repositories)) = (git, source_resource("GitRepository")) else {
         return Ok(None);
     };
-    let Some(repository) = fetch(ctx, &repositories, &git).await? else {
+    let Some(repository) = fetch(cluster, &repositories, &git).await? else {
         return Ok(None);
     };
     Ok(generated_after(artifact, &repository).then(|| text(&repository, "/status/artifact/revision").and_then(revision_sha)).flatten())
 }
 
-async fn kustomization_source(ctx: &Context, kustomization: &Value) -> Result<SourceState> {
+async fn kustomization_source(cluster: &Cluster, kustomization: &Value) -> Result<SourceState> {
     let namespace = text(kustomization, "/metadata/namespace").unwrap_or_default();
     let kind = text(kustomization, "/spec/sourceRef/kind").unwrap_or("GitRepository");
     let key = Key::new(text(kustomization, "/spec/sourceRef/namespace").unwrap_or(namespace), text(kustomization, "/spec/sourceRef/name").unwrap_or_default());
@@ -787,12 +788,12 @@ async fn kustomization_source(ctx: &Context, kustomization: &Value) -> Result<So
     let Some(resource) = source_resource(kind) else {
         return Ok(unknown);
     };
-    let Some(source) = fetch(ctx, &resource, &key).await? else {
+    let Some(source) = fetch(cluster, &resource, &key).await? else {
         return Ok(unknown);
     };
     let mut state = source_state(label, &source);
     if state.sha.is_none() && kind == "ExternalArtifact" {
-        state.sha = generator_sha(ctx, &source).await?;
+        state.sha = generator_sha(cluster, &source).await?;
     }
     Ok(state)
 }
@@ -823,11 +824,11 @@ fn up_to_date(kustomization: &Value, source: &SourceState) -> bool {
     applied && condition_status(kustomization, "Ready") == Some("True")
 }
 
-async fn kustomization_rollout(ctx: &Context, key: &Key, wanted: &mut Wanted) -> Result<Rollout> {
-    let Some(kustomization) = fetch(ctx, &kustomizations(), key).await? else {
+async fn kustomization_rollout(cluster: &Cluster, key: &Key, wanted: &mut Wanted) -> Result<Rollout> {
+    let Some(kustomization) = fetch(cluster, &kustomizations(), key).await? else {
         return Ok(Rollout::Pending(format!("Kustomization {}/{} was not found", key.namespace, key.name)));
     };
-    let source = kustomization_source(ctx, &kustomization).await?;
+    let source = kustomization_source(cluster, &kustomization).await?;
     if let Some(sha) = &source.sha {
         wanted.learn(sha).await;
     }
@@ -886,13 +887,13 @@ fn helm_release_state(release: &Value, chart: Option<&Value>) -> Rollout {
     Rollout::Pending(format!("{name} is {reason}"))
 }
 
-async fn helm_release_rollout(ctx: &Context, key: &Key) -> Result<Rollout> {
-    let Some(release) = fetch(ctx, &helm_releases(), key).await? else {
+async fn helm_release_rollout(cluster: &Cluster, key: &Key) -> Result<Rollout> {
+    let Some(release) = fetch(cluster, &helm_releases(), key).await? else {
         return Ok(Rollout::Pending(format!("HelmRelease {}/{} was not found", key.namespace, key.name)));
     };
     let chart = match release_chart_source(&release) {
         Some((kind, source)) => match source_resource(&kind) {
-            Some(resource) => fetch(ctx, &resource, &source).await?,
+            Some(resource) => fetch(cluster, &resource, &source).await?,
             None => None,
         },
         None => None,

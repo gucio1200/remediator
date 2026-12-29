@@ -1,3 +1,4 @@
+pub mod checkout;
 pub(crate) mod github;
 
 use std::collections::BTreeMap;
@@ -6,7 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::api::{PullRequestRef, RemediationPolicy, RepositoryProvider, RepositorySpec};
-use crate::context::Context;
+use crate::base::Cluster;
 use crate::modules::release_notes::ReleaseNotes;
 use crate::tools::repo::Files;
 
@@ -119,10 +120,10 @@ pub trait Forge: Send + Sync {
     }
 }
 
-pub async fn build(ctx: &Context, policy: &RemediationPolicy) -> anyhow::Result<Arc<dyn Forge>> {
+pub async fn build(cluster: &Cluster, policy: &RemediationPolicy) -> anyhow::Result<Arc<dyn Forge>> {
     let repository = &policy.spec.repository;
     Ok(match repository.provider {
-        RepositoryProvider::GitHub => Arc::new(github::GitHub::connect(ctx, repository).await?),
+        RepositoryProvider::GitHub => Arc::new(github::GitHub::connect(cluster, repository).await?),
     })
 }
 

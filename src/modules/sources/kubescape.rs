@@ -13,8 +13,8 @@ use tracing::warn;
 
 use super::{Observed, Source};
 use crate::api::{FailedControl, Finding, FindingSpec, FindingType, FixPath, ImageTarget, ObjectRef, RemediationPolicy, Severities, Target, WorkloadRef, slug};
-use crate::context::Context;
-use crate::modules::scanners::Scanner;
+use crate::base::Cluster;
+use crate::modules::scanners::{Scanner, Scans};
 use crate::tools::body::capped;
 use crate::tools::engine::PATCHED_SUFFIX;
 use crate::tools::image::ImageRef;
@@ -64,28 +64,28 @@ impl Source for Kubescape {
         policy.spec.sources.kubescape.enabled
     }
 
-    async fn collect(&self, ctx: &Context, policy: &RemediationPolicy) -> anyhow::Result<Vec<Observed>> {
+    async fn collect(&self, cluster: &Cluster, policy: &RemediationPolicy) -> anyhow::Result<Vec<Observed>> {
         let settings = &policy.spec.sources.kubescape;
         let minimum = settings.posture.then(|| minimum_severity(&settings.posture_minimum_severity)).transpose()?;
         let mut observed = Vec::new();
         if settings.vulnerabilities {
-            let summaries = list(ctx, SUMMARY_KIND, SUMMARIES, None).await?;
+            let summaries = list(cluster, SUMMARY_KIND, SUMMARIES, None).await?;
             let prefix = policy.spec.patching.as_ref().map(|patching| patching.registry_prefix.as_str());
             observed.extend(vulnerabilities(&summaries, prefix));
         }
         if let Some(minimum) = minimum {
-            let scans = list(ctx, SCAN_KIND, "workloadconfigurationscans", Some(&workload_selector())).await?;
-            observed.extend(posture(ctx, &scans, minimum, policy.spec.sources.seccomp_default).await);
+            let scans = list(cluster, SCAN_KIND, "workloadconfigurationscans", Some(&workload_selector())).await?;
+            observed.extend(posture(cluster, &scans, minimum, policy.spec.sources.seccomp_default).await);
         }
         Ok(observed)
     }
 
-    async fn scanned(&self, ctx: &Context, policy: &RemediationPolicy, findings: &[Finding], image: &ImageRef) -> anyhow::Result<Option<Report>> {
-        scanned(ctx, policy, findings, image).await
+    async fn scanned(&self, cluster: &Cluster, scans: &Scans, policy: &RemediationPolicy, findings: &[Finding], image: &ImageRef) -> anyhow::Result<Option<Report>> {
+        scanned(cluster, scans, policy, findings, image).await
     }
 }
 
-async fn list(ctx: &Context, kind: &str, plural: &str, selector: Option<&str>) -> anyhow::Result<Vec<DynamicObject>> {
+async fn list(cluster: &Cluster, kind: &str, plural: &str, selector: Option<&str>) -> anyhow::Result<Vec<DynamicObject>> {
     let resource = ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk(GROUP, VERSION, kind), plural);
     let mut items = Vec::new();
     let mut token: Option<String> = None;
@@ -93,7 +93,7 @@ async fn list(ctx: &Context, kind: &str, plural: &str, selector: Option<&str>) -
     for _ in 0..MAX_PAGES {
         let mut request = kube::core::Request::new(DynamicObject::url_path(&resource, None)).list(&page_params(selector, token.as_deref()))?;
         *request.uri_mut() = full_spec(&request.uri().to_string()).parse()?;
-        let page: ObjectList<DynamicObject> = ctx.client.request(request).await.map_err(|error| storage_error(error, plural))?;
+        let page: ObjectList<DynamicObject> = cluster.client.request(request).await.map_err(|error| storage_error(error, plural))?;
         items.extend(page.items);
         match page.metadata.continue_.filter(|next| !next.is_empty()) {
             None => return Ok(items),
@@ -104,12 +104,12 @@ async fn list(ctx: &Context, kind: &str, plural: &str, selector: Option<&str>) -
     bail!("listing Kubescape {plural}: there are more than {} objects", MAX_PAGES * PAGE_SIZE as usize)
 }
 
-pub async fn scanned(ctx: &Context, policy: &RemediationPolicy, findings: &[Finding], image: &ImageRef) -> anyhow::Result<Option<Report>> {
+async fn scanned(cluster: &Cluster, scans: &Scans, policy: &RemediationPolicy, findings: &[Finding], image: &ImageRef) -> anyhow::Result<Option<Report>> {
     for summary in summaries_of(findings, image) {
         let Some(namespace) = summary.namespace.as_deref() else {
             continue;
         };
-        let read = api(ctx, SUMMARY_KIND, SUMMARIES, namespace).get_opt(&summary.name).await;
+        let read = api(cluster, SUMMARY_KIND, SUMMARIES, namespace).get_opt(&summary.name).await;
         let Some(found) = read.with_context(|| format!("read the Kubescape summary {namespace}/{}", summary.name))? else {
             continue;
         };
@@ -117,7 +117,7 @@ pub async fn scanned(ctx: &Context, policy: &RemediationPolicy, findings: &[Find
             continue;
         };
         let namespace = if all.namespace.is_empty() { namespace } else { all.namespace.as_str() };
-        if let Some(report) = manifest(ctx, policy, namespace, &all.name, image).await? {
+        if let Some(report) = manifest(cluster, scans, policy, namespace, &all.name, image).await? {
             return Ok(Some(report));
         }
     }
@@ -138,21 +138,21 @@ fn same_digest(found: &ImageRef, wanted: &ImageRef) -> bool {
     found.name() == wanted.name() && found.digest.is_some() && found.digest == wanted.digest
 }
 
-fn api(ctx: &Context, kind: &str, plural: &str, namespace: &str) -> Api<DynamicObject> {
-    Api::namespaced_with(ctx.client.clone(), namespace, &ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk(GROUP, VERSION, kind), plural))
+fn api(cluster: &Cluster, kind: &str, plural: &str, namespace: &str) -> Api<DynamicObject> {
+    Api::namespaced_with(cluster.client.clone(), namespace, &ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk(GROUP, VERSION, kind), plural))
 }
 
-async fn manifest(ctx: &Context, policy: &RemediationPolicy, namespace: &str, name: &str, image: &ImageRef) -> anyhow::Result<Option<Report>> {
+async fn manifest(cluster: &Cluster, scans: &Scans, policy: &RemediationPolicy, namespace: &str, name: &str, image: &ImageRef) -> anyhow::Result<Option<Report>> {
     let what = || format!("read the Kubescape vulnerability manifest {namespace}/{name}");
-    let request = kube::core::Request::new(api(ctx, MANIFEST_KIND, MANIFESTS, namespace).resource_url()).get(name, &GetParams::default()).with_context(what)?;
-    let body = match ctx.client.request_stream(request).await {
+    let request = kube::core::Request::new(api(cluster, MANIFEST_KIND, MANIFESTS, namespace).resource_url()).get(name, &GetParams::default()).with_context(what)?;
+    let body = match cluster.client.request_stream(request).await {
         Ok(body) => body,
         Err(kube::Error::Api(status)) if status.is_not_found() => return Ok(None),
         Err(error) => return Err(error).with_context(what),
     };
     let body = capped(body, MAX_MANIFEST_BYTES).await.with_context(what)?;
     let body = body.with_context(|| format!("the Kubescape vulnerability manifest {name} is larger than {} MiB", MAX_MANIFEST_BYTES >> 20))?;
-    let (scanner, image) = (ctx.scanner(policy).await, image.clone());
+    let (scanner, image) = (scans.scanner(policy.spec.scanner.kind).await, image.clone());
     work::heavy(move || stored(&body, scanner.as_ref(), &image)).await?.with_context(|| format!("the Kubescape vulnerability manifest {name} is unreadable"))
 }
 
@@ -499,10 +499,10 @@ struct Scan {
     reference: ObjectRef,
 }
 
-async fn posture(ctx: &Context, objects: &[DynamicObject], minimum: Level, seccomp_default: bool) -> Vec<Observed> {
+async fn posture(cluster: &Cluster, objects: &[DynamicObject], minimum: Level, seccomp_default: bool) -> Vec<Observed> {
     let mut observed = Vec::new();
     for scan in objects.iter().filter_map(|object| scan_of(object, minimum)).filter_map(|scan| node_defaults(scan, seccomp_default)) {
-        let live = if names_containers(&scan.controls) { workload::readable(&ctx.client, &scan.workload).await } else { None };
+        let live = if names_containers(&scan.controls) { workload::readable(&cluster.client, &scan.workload).await } else { None };
         observed.push(posture_finding(scan, live.as_ref()));
     }
     observed
@@ -1157,7 +1157,7 @@ pub(crate) mod tests {
         let (client, requests) = storage(objects).await;
         ctx.client = client;
         let running = ImageRef::parse(&format!("{NGINX}:1.27.4-alpine@{RUNNING}")).unwrap();
-        let found = scanned(&ctx, &RemediationPolicy::new("default", Default::default()), findings, &running).await;
+        let found = scanned(&ctx, &ctx.scans, &RemediationPolicy::new("default", Default::default()), findings, &running).await;
         let requests = requests.lock().unwrap().clone();
         (found, requests)
     }

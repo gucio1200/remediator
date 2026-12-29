@@ -4,9 +4,9 @@ use anyhow::{Context as _, anyhow, bail};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 
-use super::prompt;
 use crate::api::AnalystSpec;
 use crate::tools::endpoint;
+use crate::tools::text::clip;
 
 pub(super) const EXCERPT: usize = 300;
 const MAX_ANSWER: usize = 4 << 20;
@@ -56,7 +56,7 @@ fn excerpt(body: &str) -> String {
         .ok()
         .and_then(|value| value.pointer("/error/message").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| body.to_string());
-    prompt::clip(&message.split_whitespace().collect::<Vec<_>>().join(" "), EXCERPT)
+    clip(&message.split_whitespace().collect::<Vec<_>>().join(" "), EXCERPT)
 }
 
 #[cfg(test)]

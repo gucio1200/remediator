@@ -10,7 +10,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 
 use crate::api::RepositorySpec;
-use crate::context::Context;
+use crate::base::Cluster;
 use crate::modules::forges::Refused;
 use crate::tools::unavailable::Unavailable;
 
@@ -51,15 +51,15 @@ pub fn secret_name(repository: &RepositorySpec) -> Option<&str> {
     Some(repository.credentials_secret.as_str()).filter(|name| !name.is_empty())
 }
 
-pub async fn credentials(ctx: &Context, secret: &str) -> Result<Credentials> {
-    let token = ctx.secret_value(secret, "token").await.ok().map(|token| SecretString::from(token.expose_secret().trim()));
+pub async fn credentials(cluster: &Cluster, secret: &str) -> Result<Credentials> {
+    let token = cluster.secret_value(secret, "token").await.ok().map(|token| SecretString::from(token.expose_secret().trim()));
     if let Some(token) = token.filter(|token| !token.expose_secret().is_empty()) {
         return Ok(Credentials::Token(token));
     }
     let missing = || format!("secret {secret} has neither a token nor app-id, installation-id and private-key");
-    let app_id = number(ctx.secret_value(secret, "app-id").await.with_context(missing)?.expose_secret(), secret, "app-id")?;
-    let installation_id = number(ctx.secret_value(secret, "installation-id").await.with_context(missing)?.expose_secret(), secret, "installation-id")?;
-    let pem = ctx.secret_value(secret, "private-key").await.with_context(missing)?;
+    let app_id = number(cluster.secret_value(secret, "app-id").await.with_context(missing)?.expose_secret(), secret, "app-id")?;
+    let installation_id = number(cluster.secret_value(secret, "installation-id").await.with_context(missing)?.expose_secret(), secret, "installation-id")?;
+    let pem = cluster.secret_value(secret, "private-key").await.with_context(missing)?;
     let key = EncodingKey::from_rsa_pem(pem.expose_secret().as_bytes()).map_err(|_| anyhow!("secret {secret} key private-key is not an RSA private key in PEM form"))?;
     Ok(Credentials::App { app_id, installation_id, key })
 }

@@ -4,7 +4,8 @@ mod values_audit;
 use async_trait::async_trait;
 
 use crate::api::{Finding, FindingSpec, RemediationPolicy, Target};
-use crate::context::Context;
+use crate::base::Cluster;
+use crate::modules::scanners::Scans;
 use crate::tools::image::ImageRef;
 use crate::tools::scan::Report;
 
@@ -19,8 +20,8 @@ pub trait Source: Send + Sync {
     fn name(&self) -> &'static str;
     fn title(&self) -> &'static str;
     fn enabled(&self, policy: &RemediationPolicy) -> bool;
-    async fn collect(&self, ctx: &Context, policy: &RemediationPolicy) -> anyhow::Result<Vec<Observed>>;
-    async fn scanned(&self, _ctx: &Context, _policy: &RemediationPolicy, _findings: &[Finding], _image: &ImageRef) -> anyhow::Result<Option<Report>> {
+    async fn collect(&self, cluster: &Cluster, policy: &RemediationPolicy) -> anyhow::Result<Vec<Observed>>;
+    async fn scanned(&self, _cluster: &Cluster, _scans: &Scans, _policy: &RemediationPolicy, _findings: &[Finding], _image: &ImageRef) -> anyhow::Result<Option<Report>> {
         Ok(None)
     }
 }

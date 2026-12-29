@@ -16,8 +16,9 @@ use super::release::{Defaults, Deployed, Patching, Place, Release, Source, Unrea
 use super::shared::{Key, Wanted, combine, fetch_with, live_workload, manifest_locations, target_image, unique};
 use super::{Platform, PlatformKind, Rollout};
 use crate::api::{ChartRef, Location, LocationForm, ObjectRef, RepositorySpec, Target, WorkloadRef};
-use crate::context::Context;
-use crate::modules::Snapshot;
+use crate::base::Cluster;
+use crate::modules::forges::checkout::Checkout;
+use crate::tools::repo::Snapshot;
 use crate::tools::repo::Files;
 use cluster::{Clusters, destination};
 use manifest::{Manifest, Parent};
@@ -45,15 +46,15 @@ impl Platform for ArgoCd {
         PLATFORM
     }
 
-    async fn detect(&self, ctx: &Context) -> bool {
-        let served = match kube::discovery::group(&ctx.client, "argoproj.io").await {
+    async fn detect(&self, cluster: &Cluster) -> bool {
+        let served = match kube::discovery::group(&cluster.client, "argoproj.io").await {
             Ok(group) => group.recommended_kind(APPLICATION).is_some(),
             Err(_) => false,
         };
         if !served {
             return false;
         }
-        let api: Api<DynamicObject> = Api::all_with(ctx.client.clone(), &applications_resource());
+        let api: Api<DynamicObject> = Api::all_with(cluster.client.clone(), &applications_resource());
         match api.list_metadata(&ListParams::default().limit(1)).await {
             Ok(list) => !list.items.is_empty(),
             Err(error) => {
@@ -118,10 +119,10 @@ impl Platform for ArgoCd {
         Ok(applications.iter().map(|application| (reference(application), read_places(application, files, repository))).filter(|(_, places)| !places.is_empty()).collect())
     }
 
-    async fn locate(&self, ctx: &Context, repository: &RepositorySpec, snapshot: &Snapshot, target: &Target, workloads: &[WorkloadRef]) -> Result<Vec<Location>> {
+    async fn locate(&self, cluster: &Cluster, repository: &RepositorySpec, snapshot: &Snapshot, target: &Target, workloads: &[WorkloadRef]) -> Result<Vec<Location>> {
         let applications = match &target.release {
             Some(owner) if !is_a(owner, APPLICATION_API, APPLICATION) => Vec::new(),
-            _ => list_applications(&ctx.client).await?,
+            _ => list_applications(&cluster.client).await?,
         };
         if applications.is_empty() {
             return Ok(Vec::new());
@@ -134,7 +135,7 @@ impl Platform for ArgoCd {
         let mut defaults = Defaults::new();
         let mut locations = Vec::new();
         for workload in unique(workloads) {
-            let Some(live) = live_workload(ctx, workload).await? else {
+            let Some(live) = live_workload(cluster, workload).await? else {
                 continue;
             };
             let application = match owner::owner(&applications, workload, Some(&live)) {
@@ -165,13 +166,13 @@ impl Platform for ArgoCd {
         Ok(locations)
     }
 
-    async fn rollout(&self, ctx: &Context, merged_sha: &str, workloads: &[WorkloadRef]) -> Result<Rollout> {
-        let applications = list_applications(&ctx.client).await?;
-        let (managed, mut states) = managing(ctx, &applications, workloads).await?;
+    async fn rollout(&self, cluster: &Cluster, checkout: &Checkout, merged_sha: &str, workloads: &[WorkloadRef]) -> Result<Rollout> {
+        let applications = list_applications(&cluster.client).await?;
+        let (managed, mut states) = managing(cluster, &applications, workloads).await?;
         if managed.is_empty() {
             return Ok(combine(states));
         }
-        let mut wanted = Wanted::fetch(ctx, merged_sha).await;
+        let mut wanted = Wanted::fetch(cluster, checkout, merged_sha).await;
         for application in managed.iter().copied().filter(|application| state::follows_git(application)) {
             let shas = state::revision_shas(application);
             if !shas.iter().any(|sha| wanted.includes(sha)) {
@@ -183,8 +184,8 @@ impl Platform for ArgoCd {
         }
         let packaged: Vec<&Value> = managed.into_iter().filter(|application| !state::follows_git(application)).collect();
         if !packaged.is_empty() {
-            let policy = ctx.policy().await?;
-            let base = ctx.snapshot(&policy).await.inspect_err(|error| warn!(error = %format!("{error:#}"), "the base branch could not be read")).ok();
+            let policy = cluster.policy().await?;
+            let base = checkout.snapshot(cluster, &policy).await.inspect_err(|error| warn!(error = %format!("{error:#}"), "the base branch could not be read")).ok();
             let merged = match &base {
                 Some(base) if wanted.reached(&base.sha).await => Some(&base.files),
                 _ => None,
@@ -200,9 +201,9 @@ impl Platform for ArgoCd {
         Ok(combine(states))
     }
 
-    async fn health(&self, ctx: &Context, workloads: &[WorkloadRef]) -> Result<Vec<String>> {
-        let applications = list_applications(&ctx.client).await?;
-        let (managed, _) = managing(ctx, &applications, workloads).await?;
+    async fn health(&self, cluster: &Cluster, workloads: &[WorkloadRef]) -> Result<Vec<String>> {
+        let applications = list_applications(&cluster.client).await?;
+        let (managed, _) = managing(cluster, &applications, workloads).await?;
         Ok(managed.into_iter().filter_map(state::failure).collect())
     }
 }
@@ -256,10 +257,10 @@ async fn list_applications(client: &kube::Client) -> Result<Vec<Value>> {
     list.items.into_iter().map(|item| serde_json::to_value(item).context("could not read an Argo CD application")).collect()
 }
 
-async fn managing<'a>(ctx: &Context, applications: &'a [Value], workloads: &[WorkloadRef]) -> Result<(Vec<&'a Value>, Vec<Rollout>)> {
+async fn managing<'a>(cluster: &Cluster, applications: &'a [Value], workloads: &[WorkloadRef]) -> Result<(Vec<&'a Value>, Vec<Rollout>)> {
     let (mut managed, mut unclear): (Vec<&Value>, _) = (Vec::new(), Vec::new());
     for workload in unique(workloads).into_iter().filter(|_| !applications.is_empty()) {
-        let live = live_workload(ctx, workload).await?;
+        let live = live_workload(cluster, workload).await?;
         match owner::owner(applications, workload, live.as_ref()) {
             Owner::Application(application) if !managed.iter().any(|known| std::ptr::eq(*known, application)) => managed.push(application),
             Owner::Application(_) | Owner::Nobody => {}

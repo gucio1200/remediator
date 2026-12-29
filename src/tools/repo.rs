@@ -9,6 +9,11 @@ use sha2::{Digest, Sha256};
 
 use crate::tools::image::ImageRef;
 
+pub struct Snapshot {
+    pub sha: String,
+    pub files: Files,
+}
+
 pub type Files = BTreeMap<String, String>;
 
 const MAX_FILE: u64 = 2 * 1024 * 1024;

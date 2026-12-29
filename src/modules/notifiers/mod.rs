@@ -5,7 +5,7 @@ use secrecy::SecretString;
 use tracing::warn;
 
 use crate::api::{NotificationSpec, NotificationType, RemediationPolicy};
-use crate::context::Context;
+use crate::base::Cluster;
 
 #[derive(Clone, Debug, Default)]
 pub struct Message {
@@ -25,10 +25,10 @@ fn build(spec: &NotificationSpec, secret: SecretString) -> Box<dyn Notifier> {
     }
 }
 
-pub async fn notify(ctx: &Context, policy: &RemediationPolicy, message: &Message) {
+pub async fn notify(cluster: &Cluster, policy: &RemediationPolicy, message: &Message) {
     for spec in &policy.spec.notifications {
         let result = async {
-            let secret = ctx.secret_value(&spec.secret.name, &spec.secret.key).await?;
+            let secret = cluster.secret_value(&spec.secret.name, &spec.secret.key).await?;
             build(spec, secret).send(message).await
         }
         .await;

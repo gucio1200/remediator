@@ -19,7 +19,7 @@ use tracing::{info, warn};
 use self::client::{Credentials, explain, retried};
 use super::{Checks, Closed, Draft, Forge, LABEL, Merged, MergedFile, PullRequestState, PullState, Refused, Withdrawal};
 use crate::api::{PullRequestRef, RepositorySpec};
-use crate::context::Context;
+use crate::base::Cluster;
 use crate::modules::release_notes::{self, ReleaseNotes};
 use crate::tools::repo::{self, Files};
 use crate::tools::work;
@@ -50,9 +50,9 @@ pub struct GitHub {
 }
 
 impl GitHub {
-    pub async fn connect(ctx: &Context, repository: &RepositorySpec) -> Result<GitHub> {
+    pub async fn connect(cluster: &Cluster, repository: &RepositorySpec) -> Result<GitHub> {
         let credentials = match client::secret_name(repository) {
-            Some(secret) => client::credentials(ctx, secret).await?,
+            Some(secret) => client::credentials(cluster, secret).await?,
             None => Credentials::Anonymous,
         };
         GitHub::with(credentials, repository)
