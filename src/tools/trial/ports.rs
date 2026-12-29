@@ -2,7 +2,7 @@ use k8s_openapi::api::core::v1::{Container, ContainerStatus, PodSpec, Probe, Ser
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::ResourceExt;
 
-use super::containers_mut;
+use super::pod::containers_mut;
 use crate::api::TrialPort;
 
 const TCP: &str = "TCP";
