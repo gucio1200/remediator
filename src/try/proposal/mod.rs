@@ -1,8 +1,10 @@
 mod attempt;
+mod candidates;
 mod diff;
 mod follow;
 pub mod gate;
 mod kustomize;
+mod opening;
 mod pull;
 pub mod trials;
 

@@ -10,7 +10,7 @@ use super::{Orchestrator, log};
 use crate::api::*;
 use crate::base::metrics::{DecisionLabels, ReasonLabel};
 use crate::base::{child_meta, current};
-use crate::decide::actions::{self, Input};
+use crate::decide::actions::{self, ActionModule};
 use crate::decide::plan::Cause;
 use crate::find::known::Round;
 use crate::flow::log::Trigger;
@@ -303,50 +303,54 @@ impl Orchestrator<'_> {
             self.held(policy, Phase::Waiting, format!("{action:?}{DISABLED}"));
             return Ok(());
         }
-        if let Some(module) = actions::find(action).filter(|module| module.in_cluster()) {
-            if mode == Mode::DryRun {
+        match actions::find(action).filter(|module| module.in_cluster()) {
+            Some(_) if mode == Mode::DryRun => {
                 let opt_in = if action == ActionKind::Exception && !policy.spec.actions.apply_exceptions { "; set actions.applyExceptions to apply it" } else { "" };
                 self.settle(policy, Phase::DryRun, format!("Would apply {action:?} in the cluster{opt_in}"));
-                return Ok(());
+                Ok(())
             }
-            let snapshot = self.ctx.snapshot(policy).await?;
-            let status = research.status.clone().unwrap_or_default();
-            let input = Input {
-                ctx: self.ctx,
-                policy,
-                name: &self.name,
-                target: &self.remediation.spec.target,
-                findings,
-                snapshot: &snapshot,
-                locations: &status.locations,
-                evidence: &status.evidence,
-                rejected: &self.status.rejected,
-            };
-            match module.apply(&input, &option, decision.as_ref()).await {
-                Ok(message) => {
-                    let phase = if action == ActionKind::Exception { Phase::Excepted } else { Phase::Verified };
-                    self.settle(policy, phase, message);
-                }
-                Err(error) => self.setback(&option.id, format!("Option {} could not be applied: {error:#}", option.id)),
+            Some(module) => self.apply_in_cluster(module.as_ref(), policy, research, findings, &option, decision.as_ref()).await,
+            None if action == ActionKind::ImagePatch && mode == Mode::Propose => self.patch(option).await,
+            None => self.propose(policy, research, findings, option, decision, mode == Mode::DryRun).await,
+        }
+    }
+
+    async fn apply_in_cluster(
+        &mut self,
+        module: &dyn ActionModule,
+        policy: &RemediationPolicy,
+        research: &Research,
+        findings: &[Finding],
+        option: &RemediationOption,
+        decision: Option<&Decision>,
+    ) -> Result<()> {
+        let snapshot = self.ctx.snapshot(policy).await?;
+        let status = research.status.clone().unwrap_or_default();
+        let applied = module.apply(&self.input(policy, findings, &snapshot, &status), option, decision).await;
+        match applied {
+            Ok(message) => {
+                let phase = if option.action == ActionKind::Exception { Phase::Excepted } else { Phase::Verified };
+                self.settle(policy, phase, message);
             }
-            return Ok(());
+            Err(error) => self.setback(&option.id, format!("Option {} could not be applied: {error:#}", option.id)),
         }
-        if action == ActionKind::ImagePatch && mode == Mode::Propose {
-            let (Some(base), Some(target)) = (option.base.clone(), option.target.clone()) else {
-                self.setback(&option.id, "The patch option has no base or target image".into());
-                return Ok(());
-            };
-            let patch = Patch {
-                metadata: child_meta(self.remediation, &self.name),
-                spec: PatchSpec { remediation: self.name.clone(), base, target: target.to_string() },
-                status: None,
-            };
-            self.ctx.apply(&patch).await?;
-            self.status.patch = Some(self.name.clone());
-            self.transition(Phase::Patching, format!("Building {target}"));
+        Ok(())
+    }
+
+    async fn patch(&mut self, option: RemediationOption) -> Result<()> {
+        let (Some(base), Some(target)) = (option.base, option.target) else {
+            self.setback(&option.id, "The patch option has no base or target image".into());
             return Ok(());
-        }
-        self.propose(policy, research, findings, option, decision, mode == Mode::DryRun).await
+        };
+        let patch = Patch {
+            metadata: child_meta(self.remediation, &self.name),
+            spec: PatchSpec { remediation: self.name.clone(), base, target: target.to_string() },
+            status: None,
+        };
+        self.ctx.apply(&patch).await?;
+        self.status.patch = Some(self.name.clone());
+        self.transition(Phase::Patching, format!("Building {target}"));
+        Ok(())
     }
 
     pub async fn revisit(&mut self, policy: &RemediationPolicy, findings: &[Finding]) -> Result<Option<Duration>> {

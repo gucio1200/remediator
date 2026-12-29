@@ -6,10 +6,12 @@ use std::path::Path;
 
 use trials::{Outcome, Templates};
 
-use super::attempt::{Attempt, RECHECK, SLOT_WAIT, admit, exhausted, held_back, misconfigured, open, schema_gate, setback};
+use super::attempt::{held_back, misconfigured, setback};
+use super::candidates::{Attempt, exhausted, schema_gate};
 use super::diff::{DIFF_LIMIT, DIFF_NOTE, cap, unified};
 use super::gate::{Gate, applied, noted, path_problem, within};
 use super::kustomize::{Broken, Kustomize, RENDER_TAIL, Render, app_directories, environmental, placeholders, relative, resolve, write_tree};
+use super::opening::{RECHECK, SLOT_WAIT, admit, open};
 use super::pull::{failed_before, poll};
 use super::trials::Rendering;
 use crate::api::{
@@ -129,7 +131,7 @@ async fn gate(spec: &ProposalSpec, base: &Files, repository: &RepositorySpec, re
 }
 
 async fn revert(spec: &ProposalSpec, number: u64, forge: &dyn Forge, status: &mut ProposalStatus) -> Result<Option<Duration>> {
-    super::attempt::revert(spec, number, forge, &Hosts::default(), status).await
+    super::opening::revert(spec, number, forge, &Hosts::default(), status).await
 }
 
 fn shared_note(paths: &[String]) -> Option<String> {
@@ -1202,7 +1204,7 @@ async fn a_revert_whose_title_names_a_host_of_the_cluster_gets_a_plain_title() {
     for (title, sent) in [(named, named), ("Revert \"Harden the Helm values of web.shop\"", "Revert PR #5")] {
         let spec = ProposalSpec { title: title.into(), revert_of: Some(5), ..bump() };
         let (forge, mut status) = (FakeForge::default(), ProposalStatus::default());
-        super::attempt::revert(&spec, 5, &forge, &hosts, &mut status).await.unwrap();
+        super::opening::revert(&spec, 5, &forge, &hosts, &mut status).await.unwrap();
         assert_eq!(status.phase, ProposalPhase::Open, "{:?}", status.message);
         assert_eq!(*forge.reverted.lock().unwrap(), vec![(5, sent.to_string(), spec.body)]);
     }

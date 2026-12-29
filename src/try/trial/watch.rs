@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Pod, PodSpec};
 use kube::ResourceExt;
 use kube::api::{Api, LogParams};
 use kube::runtime::controller::Action;
@@ -32,82 +32,116 @@ fn clock(spec: &TrialSpec, started: i64, now: i64, progress: &Progress) -> Clock
     Clock { now, deadline, ready_seconds: spec.ready_seconds, copied: progress.ready }
 }
 
+struct Side {
+    who: &'static str,
+    name: String,
+    pod: Option<Pod>,
+    data: Progress,
+    clock: Clock,
+}
+
 pub async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<Action> {
-    let spec = &trial.spec;
-    let name = trial.name_any();
     let current = Utc::now().timestamp();
     let started = epoch(status.started_at.as_deref()).unwrap_or(current);
     let seconds = u64::try_from(current - started).unwrap_or(0);
     if let Some(reason) = exposed(ctx, trial, &status).await? {
-        remove_pods(ctx, trial).await?;
-        return conclude(ctx, trial, status, TrialPhase::Inconclusive, reason, seconds).await;
+        return give_up(ctx, trial, status, reason, seconds).await;
     }
-    let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), &spec.workload.namespace);
+    let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), &trial.spec.workload.namespace);
+    let templates = trial::pod_spec(&trial.spec.control_pod).and_then(|before| Ok((before, trial::pod_spec(&trial.spec.candidate_pod)?))).ok();
+    let sides = sides(ctx, trial, &pods, templates.as_ref(), started, current).await?;
+    if let Some(reason) = sides.iter().find_map(|side| side.data.seal.stale()) {
+        return give_up(ctx, trial, status, reason.into(), seconds).await;
+    }
+    let refused: Vec<(Copied, Refusal)> = sides.iter().flat_map(|side| side.data.refused.iter().cloned()).collect();
+    if !refused.is_empty() {
+        return refuse(ctx, trial, status, &refused).await;
+    }
+    if let Some((seal, problem)) = sides.iter().find_map(|side| Some((&side.data.seal, side.data.seal.problem(&side.clock)?))) {
+        let how = format!("without data: {problem}");
+        ctx.refusals.note(if *seal == seal::State::Open { Subject::Network } else { unsealed(trial) }, problem);
+        return restart(ctx, trial, Vec::new(), &how).await;
+    }
+    if let Some(reason) = sides.iter().find_map(|side| overdue(side, trial.spec.timeout_seconds, current)) {
+        return give_up(ctx, trial, status, reason, seconds).await;
+    }
+    let [control, candidate] = &sides;
+    let (control_seen, control_settled) = observed(control, status.control.as_ref());
+    let (candidate_seen, candidate_settled) = observed(candidate, status.candidate.as_ref());
+    let hopeless = control_settled && !matches!(control_seen.outcome, PodOutcome::Healthy | PodOutcome::Running | PodOutcome::Completed);
+    if !(control_settled && candidate_settled) && !hopeless {
+        let reason = copying(&sides);
+        let latest = TrialStatus { reason, control: Some(control_seen), candidate: Some(candidate_seen), ..status.clone() };
+        if latest != status {
+            ctx.apply_status::<Trial, _>(&trial.name_any(), &latest).await?;
+        }
+        return Ok(Action::requeue(POLL));
+    }
+    let (phase, reason, finished) = compare(&pods, trial, &sides, templates.as_ref(), TrialStatus { control: Some(control_seen), candidate: Some(candidate_seen), ..status }).await;
+    let action = conclude(ctx, trial, finished, phase, reason, seconds).await?;
+    remove_pods(ctx, trial).await?;
+    Ok(action)
+}
+
+async fn give_up(ctx: &Context, trial: &Trial, status: TrialStatus, reason: String, seconds: u64) -> Result<Action> {
+    remove_pods(ctx, trial).await?;
+    conclude(ctx, trial, status, TrialPhase::Inconclusive, reason, seconds).await
+}
+
+async fn sides(ctx: &Context, trial: &Trial, pods: &Api<Pod>, templates: Option<&(PodSpec, PodSpec)>, started: i64, current: i64) -> Result<[Side; 2]> {
+    let (spec, name) = (&trial.spec, trial.name_any());
     let control_name = trial::pod_name(&name, Role::Control);
     let candidate_name = trial::pod_name(&name, Role::Candidate);
     let control_pod = pods.get_opt(&control_name).await.with_context(|| format!("read pod {control_name}"))?;
     let candidate_pod = pods.get_opt(&candidate_name).await.with_context(|| format!("read pod {candidate_name}"))?;
-    let templates = trial::pod_spec(&spec.control_pod).and_then(|before| Ok((before, trial::pod_spec(&spec.candidate_pod)?))).ok();
-    let changed = templates.as_ref().map(|(before, after)| trial::changed_images(before, after)).unwrap_or_default();
+    let changed = templates.map(|(before, after)| trial::changed_images(before, after)).unwrap_or_default();
     let control_data = data::follow(ctx, control_pod.as_ref(), current, &BTreeSet::new(), spec.timeout_seconds).await?;
     let candidate_data = data::follow(ctx, candidate_pod.as_ref(), current, &changed, spec.timeout_seconds).await?;
-    if let Some(reason) = [&control_data.seal, &candidate_data.seal].into_iter().find_map(seal::State::stale) {
-        remove_pods(ctx, trial).await?;
-        return conclude(ctx, trial, status, TrialPhase::Inconclusive, reason.into(), seconds).await;
-    }
-    let refused = [control_data.refused.as_slice(), &candidate_data.refused].concat();
-    if !refused.is_empty() {
-        return refuse(ctx, trial, status, &refused).await;
-    }
-    let [control_clock, candidate_clock] = [&control_data, &candidate_data].map(|data| clock(spec, started, current, data));
-    for (seal, clock) in [(&control_data.seal, &control_clock), (&candidate_data.seal, &candidate_clock)] {
-        if let Some(problem) = seal.problem(clock) {
-            let how = format!("without data: {problem}");
-            ctx.refusals.note(if *seal == seal::State::Open { Subject::Network } else { unsealed(trial) }, problem);
-            return restart(ctx, trial, Vec::new(), &how).await;
-        }
-    }
-    for (who, pod, data) in [("the current version", &control_pod, &control_data), ("the candidate", &candidate_pod, &candidate_data)] {
-        if let Some(what) = data.held()
-            && let Some(waited) = pod.as_ref().and_then(|pod| trial::waited_out(pod, spec.timeout_seconds, current))
-        {
-            remove_pods(ctx, trial).await?;
-            let waited = if waited < 120 { format!("{waited} s") } else { format!("{} minutes", waited / 60) };
-            let reason = format!("{who} still waited for {what} {waited} after its pod started");
-            return conclude(ctx, trial, status, TrialPhase::Inconclusive, reason, seconds).await;
-        }
-    }
-    let checks = |pod: Option<&TrialPod>| pod.map(|pod| pod.ports.clone()).unwrap_or_default();
-    let (control, control_settled) = trial::observe(&control_name, control_pod.as_ref(), &control_clock, &checks(status.control.as_ref()));
-    let (candidate, candidate_settled) = trial::observe(&candidate_name, candidate_pod.as_ref(), &candidate_clock, &checks(status.candidate.as_ref()));
-    let hopeless = control_settled && !matches!(control.outcome, PodOutcome::Healthy | PodOutcome::Running | PodOutcome::Completed);
-    if !(control_settled && candidate_settled) && !hopeless {
-        let copying: Vec<String> = control_data.copying.union(&candidate_data.copying).cloned().collect();
-        let reason = (!copying.is_empty()).then(|| clip(&format!("Copying {}", volumes::listed(&copying)), REASON_LIMIT));
-        let observed = TrialStatus { reason, control: Some(control), candidate: Some(candidate), ..status.clone() };
-        if observed != status {
-            ctx.apply_status::<Trial, _>(&name, &observed).await?;
-        }
-        return Ok(Action::requeue(POLL));
-    }
-    let control_lines = permission_lines(&pods, control_pod.as_ref()).await;
-    let candidate_lines = permission_lines(&pods, candidate_pod.as_ref()).await;
+    let side = |who, name, pod, data: Progress| Side { who, name, pod, clock: clock(spec, started, current, &data), data };
+    Ok([side("the current version", control_name, control_pod, control_data), side("the candidate", candidate_name, candidate_pod, candidate_data)])
+}
+
+fn overdue(side: &Side, timeout_seconds: u32, now: i64) -> Option<String> {
+    let what = side.data.held()?;
+    let waited = trial::waited_out(side.pod.as_ref()?, timeout_seconds, now)?;
+    let waited = if waited < 120 { format!("{waited} s") } else { format!("{} minutes", waited / 60) };
+    Some(format!("{} still waited for {what} {waited} after its pod started", side.who))
+}
+
+fn observed(side: &Side, before: Option<&TrialPod>) -> (TrialPod, bool) {
+    let ports = before.map(|pod| pod.ports.clone()).unwrap_or_default();
+    trial::observe(&side.name, side.pod.as_ref(), &side.clock, &ports)
+}
+
+fn copying(sides: &[Side; 2]) -> Option<String> {
+    let copying: BTreeSet<String> = sides.iter().flat_map(|side| side.data.copying.iter().cloned()).collect();
+    let copying: Vec<String> = copying.into_iter().collect();
+    (!copying.is_empty()).then(|| clip(&format!("Copying {}", volumes::listed(&copying)), REASON_LIMIT))
+}
+
+async fn compare(
+    pods: &Api<Pod>,
+    trial: &Trial,
+    [control, candidate]: &[Side; 2],
+    templates: Option<&(PodSpec, PodSpec)>,
+    status: TrialStatus,
+) -> (TrialPhase, String, TrialStatus) {
+    let control_lines = permission_lines(pods, control.pod.as_ref()).await;
+    let candidate_lines = permission_lines(pods, candidate.pod.as_ref()).await;
     let new = trial::new_lines(&control_lines, &candidate_lines);
-    let control = TrialPod { permission_errors: count(control_lines.len()), excerpts: trial::excerpts(&control_lines), ..control };
-    let candidate = TrialPod { permission_errors: count(candidate_lines.len()), excerpts: trial::excerpts(new.iter().copied()), ..candidate };
-    let exposure = match &templates {
-        Some((before, after)) => volumes::exposure(before, after, &spec.workload, &status.volumes, &volumes::users(candidate_pod.as_ref())),
+    let seen_control = TrialPod { permission_errors: count(control_lines.len()), excerpts: trial::excerpts(&control_lines), ..status.control.unwrap_or_default() };
+    let seen_candidate = TrialPod { permission_errors: count(candidate_lines.len()), excerpts: trial::excerpts(new.iter().copied()), ..status.candidate.unwrap_or_default() };
+    let exposure = match templates {
+        Some((before, after)) => volumes::exposure(before, after, &trial.spec.workload, &status.volumes, &volumes::users(candidate.pod.as_ref())),
         None => Exposure::default(),
     };
-    let (phase, reason) = match (trial::verdict(&control, &candidate, new.len()), exposure.problem) {
+    let (phase, reason) = match (trial::verdict(&seen_control, &seen_candidate, new.len()), exposure.problem) {
         ((TrialPhase::Passed, _), Some(problem)) => (TrialPhase::Untested, problem),
         (verdict, _) => verdict,
     };
-    let start_only = Some(trial::start_only(&control));
-    let finished = TrialStatus { control: Some(control), candidate: Some(candidate), untested: Some(exposure.untested), start_only, ..status };
-    let action = conclude(ctx, trial, finished, phase, reason, seconds).await?;
-    remove_pods(ctx, trial).await?;
-    Ok(action)
+    let start_only = Some(trial::start_only(&seen_control));
+    let finished = TrialStatus { control: Some(seen_control), candidate: Some(seen_candidate), untested: Some(exposure.untested), start_only, ..status };
+    (phase, reason, finished)
 }
 
 async fn exposed(ctx: &Context, trial: &Trial, status: &TrialStatus) -> Result<Option<String>> {
