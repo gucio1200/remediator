@@ -30,6 +30,15 @@ pub struct Corrected {
     pub found: Vec<Correction>,
 }
 
+impl Corrected {
+    fn add(&mut self, owned: &Owned, spot: Spot, id: u32, leaves: BTreeSet<(String, String)>) {
+        let value = id.to_string();
+        self.leaves.extend(leaves.into_iter().map(|leaf| (leaf, value.clone())));
+        self.bundle.push(ValueChange { file: spot.file.clone(), document: spot.document.clone(), key: spot.key.clone(), value, reason: format!("{CORRECTION}{}", owned.pull) });
+        self.found.push(Correction { pull: owned.pull, file: spot.file, key: spot.key, from: scalar(&owned.value), to: id });
+    }
+}
+
 pub async fn corrections(renderer: &Renderer<'_>, subject: &Subject<'_>, audit: &mut Audit) -> Corrected {
     let mut corrected = Corrected::default();
     let release = &subject.deployed.release;
@@ -45,49 +54,46 @@ pub async fn corrections(renderer: &Renderer<'_>, subject: &Subject<'_>, audit: 
         }
     };
     let ids = derive_ids(&bare, subject.images).await;
+    let search = Search { renderer, subject, own: &own, bare: &bare, ids: &ids };
     for (index, owned) in own.iter().enumerate() {
-        let field = id_field(owned).unwrap_or_default();
-        let written = source_place(release, &owned.file);
-        let spot = Spot::at(written, subject.files, &owned.path);
-        let from = scalar(&owned.value);
-        let shown = dotted(&owned.path);
-        let kept = |reason: String| format!("{shown} keeps {from}, which PR #{} set, because {reason}", owned.pull);
-        let readers = subject.deployed.readers_of(written);
-        if !readers.is_empty() {
-            audit.notes.push(kept(format!("{} {}, too", read_by(&readers), written.file)));
-            continue;
+        match search.right_id(index, owned).await {
+            Ok(Some((id, leaves))) => corrected.add(owned, Spot::at(source_place(release, &owned.file), subject.files, &owned.path), id, leaves),
+            Ok(None) => {}
+            Err(reason) => audit.notes.push(format!("{} keeps {}, which PR #{} set, because {reason}", dotted(&owned.path), scalar(&owned.value), owned.pull)),
         }
-        let alone = match renderer.rendered(&restored(release, &own, Some(index)), &[]).await {
-            Ok(alone) => alone,
-            Err(error) => {
-                audit.notes.push(kept(format!("the chart could not be rendered with it alone: {}", clip(&format!("{error:#}"), ERROR_LIMIT))));
-                continue;
-            }
-        };
-        let Some(Reach { slots, leaves }) = id_slots(&bare, &alone, field) else {
-            audit.notes.push(kept(format!("it changes more than {field}")));
-            continue;
-        };
-        if slots.iter().any(|slot| subject.scope.is_some_and(|scope| scope != slot.0)) {
-            continue;
-        }
-        if slots.is_empty() {
-            audit.notes.push(kept("no container takes its value".into()));
-            continue;
-        }
-        let Some(id) = common_id(&ids, &slots) else {
-            audit.notes.push(kept(missing_id(&ids, &slots)));
-            continue;
-        };
-        let value = id.to_string();
-        if from == value {
-            continue;
-        }
-        corrected.leaves.extend(leaves.into_iter().map(|leaf| (leaf, value.clone())));
-        corrected.bundle.push(ValueChange { file: spot.file.clone(), document: spot.document.clone(), key: spot.key.clone(), value, reason: format!("{CORRECTION}{}", owned.pull) });
-        corrected.found.push(Correction { pull: owned.pull, file: spot.file, key: spot.key, from, to: id });
     }
     corrected
+}
+
+struct Search<'a> {
+    renderer: &'a Renderer<'a>,
+    subject: &'a Subject<'a>,
+    own: &'a [&'a Owned],
+    bare: &'a Rendered,
+    ids: &'a BTreeMap<Slot, Ids>,
+}
+
+impl Search<'_> {
+    async fn right_id(&self, index: usize, owned: &Owned) -> Result<Option<(u32, BTreeSet<(String, String)>)>, String> {
+        let deployed = self.subject.deployed;
+        let field = id_field(owned).unwrap_or_default();
+        let written = source_place(&deployed.release, &owned.file);
+        let readers = deployed.readers_of(written);
+        if !readers.is_empty() {
+            return Err(format!("{} {}, too", read_by(&readers), written.file));
+        }
+        let alone = self.renderer.rendered(&restored(&deployed.release, self.own, Some(index)), &[]).await;
+        let alone = alone.map_err(|error| format!("the chart could not be rendered with it alone: {}", clip(&format!("{error:#}"), ERROR_LIMIT)))?;
+        let Reach { slots, leaves } = id_slots(self.bare, &alone, field).ok_or_else(|| format!("it changes more than {field}"))?;
+        if slots.iter().any(|slot| !self.subject.covers(&slot.0)) {
+            return Ok(None);
+        }
+        if slots.is_empty() {
+            return Err("no container takes its value".into());
+        }
+        let id = common_id(self.ids, &slots).ok_or_else(|| missing_id(self.ids, &slots))?;
+        Ok((scalar(&owned.value) != id.to_string()).then_some((id, leaves)))
+    }
 }
 
 fn id_field(owned: &Owned) -> Option<&'static str> {

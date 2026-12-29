@@ -4,6 +4,7 @@ use anyhow::{Context as _, Result};
 use serde_json::Value;
 
 use super::chart::Chart;
+use crate::modules::platforms::Deployed;
 use crate::tools::posture::{self, Workload};
 use crate::tools::{schema, work};
 
@@ -28,8 +29,14 @@ impl Rendered {
 
 pub struct Renderer<'a> {
     pub chart: &'a dyn Chart,
-    pub renderers: Vec<Value>,
-    pub probes: usize,
+    renderers: Vec<Value>,
+    probes: usize,
+}
+
+impl<'a> Renderer<'a> {
+    pub fn new(chart: &'a dyn Chart, deployed: &Deployed) -> Renderer<'a> {
+        Renderer { chart, renderers: deployed.live_renderers.clone(), probes: 0 }
+    }
 }
 
 impl Renderer<'_> {

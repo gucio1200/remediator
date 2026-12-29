@@ -5,10 +5,10 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::render::Rendered;
-use super::{ERROR_LIMIT, Slot};
+use super::{ERROR_LIMIT, Slot, Subject};
 use crate::modules::platforms::release::clip;
 use crate::tools::image::ImageRef;
-use crate::tools::posture::{self, Posture};
+use crate::tools::posture::{self, Check, Posture};
 use crate::tools::registry::Registry;
 
 const MAX_ID: u32 = 2_147_483_647;
@@ -56,7 +56,7 @@ impl Ids {
         }
     }
 
-    pub fn note(&self, who: &str) -> String {
+    fn note(&self, who: &str) -> String {
         match self {
             Ids::User(id) => format!("{who}: runAsUser and runAsGroup may only be {id}, the numeric USER of its image; set both together"),
             Ids::Group(id) => format!("{who}: runAsGroup may only be {id}, its runAsUser; set it next to that runAsUser"),
@@ -89,6 +89,20 @@ pub async fn derive_ids(rendered: &Rendered, images: &dyn Images) -> BTreeMap<Sl
         }
     }
     found
+}
+
+pub fn id_notes(subject: &Subject<'_>, rendered: &Rendered, ids: &BTreeMap<Slot, Ids>) -> Vec<String> {
+    let mut notes = Vec::new();
+    for workload in rendered.workloads.iter().filter(|workload| subject.covers(&workload.key())) {
+        for container in workload.containers() {
+            let posture = posture::posture(&workload.pod, container.spec);
+            let slot = (workload.key(), Some(container.name.clone()));
+            if let Some(found) = ids.get(&slot).filter(|_| !posture.compliant(Check::RootGroup)) {
+                notes.push(found.note(&format!("{} in {}", container.name, workload.key())));
+            }
+        }
+    }
+    notes
 }
 
 pub fn spec_ids(posture: &Posture) -> Option<Ids> {

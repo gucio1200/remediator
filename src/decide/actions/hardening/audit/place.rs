@@ -1,5 +1,3 @@
-use anyhow::Result;
-
 use super::Subject;
 use crate::decide::actions::hardening::yaml::{Node, parse_documents};
 use crate::modules::platforms::release::{dotted, pointer, read_by};

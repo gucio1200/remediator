@@ -21,6 +21,23 @@ pub struct Effect {
     pub tmp_mounts: BTreeSet<Slot>,
 }
 
+pub fn effect(baseline: &Rendered, probed: &Rendered) -> Effect {
+    let before: BTreeSet<String> = baseline.workloads.iter().map(Workload::key).collect();
+    let after: BTreeSet<String> = probed.workloads.iter().map(Workload::key).collect();
+    let mut effect = Effect { extra: before != after, ..Effect::default() };
+    for old in &baseline.workloads {
+        let Some(new) = probed.workload(&old.key()) else {
+            continue;
+        };
+        effect.leaves(old, new, &old.signature(&baseline.accounts), &new.signature(&probed.accounts));
+        effect.settings(old, new);
+        if old.automount(&baseline.accounts) != new.automount(&probed.accounts) {
+            effect.changed.entry(Check::ServiceAccountToken).or_default().insert((old.key(), None));
+        }
+    }
+    effect
+}
+
 impl Effect {
     pub fn absorb(&mut self, other: Effect) {
         self.pod |= other.pod;
@@ -38,10 +55,50 @@ impl Effect {
     pub fn changed(&self, check: Check) -> BTreeSet<Slot> {
         self.changed.get(&check).cloned().unwrap_or_default()
     }
-}
 
-fn leaf_container(leaf: &str) -> Option<&str> {
-    leaf.strip_prefix("container.").and_then(|rest| rest.split_once(".securityContext.")).map(|(name, _)| name)
+    fn leaves(&mut self, old: &Workload, new: &Workload, before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) {
+        let key = old.key();
+        if !stray(old, new, before, after).is_empty() {
+            self.workloads.insert(key.clone());
+            self.extra = true;
+        }
+        let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+        for leaf in names.into_iter().filter(|leaf| before.get(*leaf) != after.get(*leaf)) {
+            self.workloads.insert(key.clone());
+            match leaf_kind(leaf) {
+                Leaf::Pod => {
+                    self.pod = true;
+                    self.contexts.extend(old.containers().into_iter().map(|container| (key.clone(), Some(container.name))));
+                }
+                Leaf::Container => {
+                    self.container = true;
+                    self.contexts.extend(leaf_container(leaf).map(|name| (key.clone(), Some(name.to_string()))));
+                }
+                Leaf::Field => self.field = true,
+                Leaf::Other if benign(leaf, before.get(leaf), after.get(leaf), after) => {}
+                Leaf::Other => self.extra = true,
+            }
+        }
+    }
+
+    fn settings(&mut self, old: &Workload, new: &Workload) {
+        for container in old.containers() {
+            let Some(after) = new.posture(&container.name) else {
+                self.extra = true;
+                continue;
+            };
+            let before = posture::posture(&old.pod, container.spec);
+            let slot = (old.key(), Some(container.name.clone()));
+            for check in CONTAINER_CHECKS {
+                if check_value(check, &before) != check_value(check, &after) {
+                    self.changed.entry(check).or_default().insert(slot.clone());
+                }
+            }
+            if !covers_tmp(&before) && covers_tmp(&after) {
+                self.tmp_mounts.insert(slot);
+            }
+        }
+    }
 }
 
 enum Leaf {
@@ -65,58 +122,6 @@ fn leaf_kind(leaf: &str) -> Leaf {
     Leaf::Other
 }
 
-pub fn effect(baseline: &Rendered, probed: &Rendered) -> Effect {
-    let mut effect = Effect::default();
-    let before: BTreeSet<String> = baseline.workloads.iter().map(Workload::key).collect();
-    let after: BTreeSet<String> = probed.workloads.iter().map(Workload::key).collect();
-    effect.extra = before != after;
-    for old in &baseline.workloads {
-        let key = old.key();
-        let Some(new) = probed.workload(&key) else {
-            continue;
-        };
-        let old_leaves = old.signature(&baseline.accounts);
-        let new_leaves = new.signature(&probed.accounts);
-        if !stray(old, new, &old_leaves, &new_leaves).is_empty() {
-            effect.workloads.insert(key.clone());
-            effect.extra = true;
-        }
-        let names: BTreeSet<&String> = old_leaves.keys().chain(new_leaves.keys()).collect();
-        for leaf in names.into_iter().filter(|leaf| old_leaves.get(*leaf) != new_leaves.get(*leaf)) {
-            effect.workloads.insert(key.clone());
-            match leaf_kind(leaf) {
-                Leaf::Pod => {
-                    effect.pod = true;
-                    effect.contexts.extend(old.containers().into_iter().map(|container| (key.clone(), Some(container.name))));
-                }
-                Leaf::Container => {
-                    effect.container = true;
-                    effect.contexts.extend(leaf_container(leaf).map(|name| (key.clone(), Some(name.to_string()))));
-                }
-                Leaf::Field => effect.field = true,
-                Leaf::Other if benign(leaf, old_leaves.get(leaf), new_leaves.get(leaf), &new_leaves) => {}
-                Leaf::Other => effect.extra = true,
-            }
-        }
-        for container in old.containers() {
-            let Some(after) = new.posture(&container.name) else {
-                effect.extra = true;
-                continue;
-            };
-            let before = posture::posture(&old.pod, container.spec);
-            let slot = (key.clone(), Some(container.name.clone()));
-            for check in CONTAINER_CHECKS {
-                if check_value(check, &before) != check_value(check, &after) {
-                    effect.changed.entry(check).or_default().insert(slot.clone());
-                }
-            }
-            if !covers_tmp(&before) && covers_tmp(&after) {
-                effect.tmp_mounts.insert(slot);
-            }
-        }
-        if old.automount(&baseline.accounts) != new.automount(&probed.accounts) {
-            effect.changed.entry(Check::ServiceAccountToken).or_default().insert((key.clone(), None));
-        }
-    }
-    effect
+fn leaf_container(leaf: &str) -> Option<&str> {
+    leaf.strip_prefix("container.").and_then(|rest| rest.split_once(".securityContext.")).map(|(name, _)| name)
 }

@@ -9,8 +9,8 @@ use super::verdict::{token_verdict, verdict};
 use crate::api::{KeyScope, ObjectRef, RemediationOption};
 use crate::decide::keys::tests as keys;
 use crate::modules::forges::{Merged, MergedFile};
-use crate::modules::platforms::{Place, flux};
-use crate::tools::posture::{Posture, RUNTIME_DEFAULT, Workload};
+use crate::modules::platforms::{Patching, Place, flux};
+use crate::tools::posture::{self, Posture, RUNTIME_DEFAULT, Workload};
 use crate::tools::{schema, trial, yamledit};
 
 type Template = dyn Fn(&Value) -> Result<Vec<Value>> + Send + Sync;

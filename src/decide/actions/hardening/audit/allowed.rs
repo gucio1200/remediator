@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::candidates::Shape;
+use super::candidates::{Candidate, Shape};
 use super::effect::Effect;
 use super::ids::{Ids, common_id};
 use super::probe::Probed;
@@ -17,15 +17,7 @@ pub fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], baseline: &Rendere
         let Some(effect) = probed.effect.as_ref().filter(|effect| touches(effect)) else {
             continue;
         };
-        let scope = match probed.candidate.shape {
-            Shape::Context if effect.extra && !probed.candidate.toggled => None,
-            Shape::Context if effect.pod && effect.container => Some(KeyScope::CommonSecurityContext),
-            Shape::Context if effect.pod => Some(KeyScope::PodSecurityContext),
-            Shape::Context if effect.container => Some(KeyScope::ContainerSecurityContext),
-            Shape::PodField if effect.field && !effect.extra => Some(KeyScope::PodField),
-            _ => None,
-        };
-        if let Some(scope) = scope {
+        if let Some(scope) = key_scope(&probed.candidate, effect) {
             scoped.push((probed, effect, scope));
         }
     }
@@ -51,4 +43,15 @@ pub fn allowed_keys(subject: &Subject<'_>, probes: &[Probed], baseline: &Rendere
         }
     }
     allowed.into_iter().collect()
+}
+
+fn key_scope(candidate: &Candidate, effect: &Effect) -> Option<KeyScope> {
+    match candidate.shape {
+        Shape::Context if effect.extra && !candidate.toggled => None,
+        Shape::Context if effect.pod && effect.container => Some(KeyScope::CommonSecurityContext),
+        Shape::Context if effect.pod => Some(KeyScope::PodSecurityContext),
+        Shape::Context if effect.container => Some(KeyScope::ContainerSecurityContext),
+        Shape::PodField if effect.field && !effect.extra => Some(KeyScope::PodField),
+        _ => None,
+    }
 }

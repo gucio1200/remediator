@@ -1,7 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::Result;
 use serde_json::Value;
 
 use super::candidates::Shape;
@@ -53,9 +52,52 @@ pub struct Context<'a> {
     pub corrected: &'a BTreeMap<(String, String), String>,
 }
 
+pub struct Steps {
+    pub bundles: Vec<Bundle>,
+    pub uncovered: BTreeSet<Slot>,
+    pub blocked: BTreeMap<Slot, Vec<String>>,
+}
+
 impl Context<'_> {
-    fn in_scope(&self, slot: &Slot) -> bool {
-        self.subject.scope.is_none_or(|scope| scope == slot.0)
+    pub fn steps(&self, check: Check, targets: &BTreeSet<Slot>) -> Steps {
+        let mut bundles = Vec::new();
+        let mut uncovered: BTreeSet<Slot> = targets.iter().filter(|slot| self.subject.covers(&slot.0)).cloned().collect();
+        let mut blocked: BTreeMap<Slot, Vec<String>> = BTreeMap::new();
+        while let Some((mut step, changed)) = self.next_step(check, &uncovered, &mut blocked) {
+            for slot in &changed {
+                uncovered.remove(slot);
+                step.fixed.push(Fixed { workload: slot.0.clone(), container: slot.1.clone(), check });
+            }
+            bundles.push(step);
+        }
+        blocked.retain(|slot, _| uncovered.contains(slot));
+        Steps { bundles, uncovered, blocked }
+    }
+
+    fn next_step(&self, check: Check, uncovered: &BTreeSet<Slot>, blocked: &mut BTreeMap<Slot, Vec<String>>) -> Option<(Bundle, BTreeSet<Slot>)> {
+        for (probed, changed) in self.ranked(check, uncovered) {
+            let mut step = Bundle::default();
+            let Err(reason) = self.key_changes(&mut step, probed, check, &changed) else {
+                return Some((step, changed));
+            };
+            for slot in &changed {
+                let reasons = blocked.entry(slot.clone()).or_default();
+                if !reasons.contains(&reason) {
+                    reasons.push(reason.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn ranked(&self, check: Check, uncovered: &BTreeSet<Slot>) -> Vec<(&Probed, BTreeSet<Slot>)> {
+        let mut usable: Vec<(&Probed, BTreeSet<Slot>)> = self.probes.iter().filter_map(|probed| self.usable(probed, check, uncovered).map(|changed| (probed, changed))).collect();
+        usable.sort_by_key(|(probed, changed)| {
+            let pod_level = probed.effect.as_ref().is_some_and(|effect| effect.pod && !effect.container);
+            let covered = changed.intersection(uncovered).count();
+            (check.pod_capable() && !pod_level, probed.shared, probed.candidate.origin, Reverse(covered), probed.candidate.path.len(), probed.candidate.path.clone())
+        });
+        usable
     }
 
     fn usable(&self, probed: &Probed, check: Check, uncovered: &BTreeSet<Slot>) -> Option<BTreeSet<Slot>> {
@@ -68,7 +110,7 @@ impl Context<'_> {
             return None;
         }
         let changed = effect.changed(check);
-        if changed.is_empty() || !changed.iter().all(|slot| self.plan.accepts(check, slot) && self.in_scope(slot)) {
+        if changed.is_empty() || !changed.iter().all(|slot| self.plan.accepts(check, slot) && self.subject.covers(&slot.0)) {
             return None;
         }
         let needs_tmp = changed.iter().any(|slot| self.plan.tmp.contains(slot) && !effect.tmp_mounts.contains(slot));
@@ -76,48 +118,6 @@ impl Context<'_> {
             return None;
         }
         changed.iter().any(|slot| uncovered.contains(slot)).then_some(changed)
-    }
-
-    pub fn steps(&self, check: Check, targets: &BTreeSet<Slot>) -> (Vec<Bundle>, BTreeSet<Slot>, BTreeMap<Slot, Vec<String>>) {
-        let mut uncovered: BTreeSet<Slot> = targets.iter().filter(|slot| self.in_scope(slot)).cloned().collect();
-        let mut steps = Vec::new();
-        let mut blocked: BTreeMap<Slot, Vec<String>> = BTreeMap::new();
-        loop {
-            let mut usable: Vec<(&Probed, BTreeSet<Slot>)> = self.probes.iter().filter_map(|probed| self.usable(probed, check, &uncovered).map(|changed| (probed, changed))).collect();
-            usable.sort_by_key(|(probed, changed)| {
-                let pod_level = probed.effect.as_ref().is_some_and(|effect| effect.pod && !effect.container);
-                let covered = changed.intersection(&uncovered).count();
-                (check.pod_capable() && !pod_level, probed.shared, probed.candidate.origin, Reverse(covered), probed.candidate.path.len(), probed.candidate.path.clone())
-            });
-            let mut chosen = None;
-            for (probed, changed) in usable {
-                let mut step = Bundle::default();
-                match self.key_changes(&mut step, probed, check, &changed) {
-                    Ok(()) => {
-                        chosen = Some((step, changed));
-                        break;
-                    }
-                    Err(reason) => {
-                        for slot in &changed {
-                            let reasons = blocked.entry(slot.clone()).or_default();
-                            if !reasons.contains(&reason) {
-                                reasons.push(reason.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            let Some((mut step, changed)) = chosen else {
-                break;
-            };
-            for slot in &changed {
-                uncovered.remove(slot);
-                step.fixed.push(Fixed { workload: slot.0.clone(), container: slot.1.clone(), check });
-            }
-            steps.push(step);
-        }
-        blocked.retain(|slot, _| uncovered.contains(slot));
-        (steps, uncovered, blocked)
     }
 
     fn change(&self, spot: Spot, value: String, check: Check) -> ValueChange {

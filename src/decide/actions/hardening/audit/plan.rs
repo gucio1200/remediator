@@ -5,7 +5,7 @@ use serde_json::Value;
 use super::candidates::{Origin, Shape};
 use super::probe::Probed;
 use super::render::Rendered;
-use super::verdict::{Extra, token_verdict, verdict};
+use super::verdict::{Extra, Refusal, token_verdict, verdict};
 use super::{CONTAINER_CHECKS, RuntimeEvidence, Slot};
 use crate::modules::platforms::release::{dotted, pointer};
 use crate::tools::posture::{self, Check};
@@ -13,7 +13,7 @@ use crate::tools::trial;
 
 #[derive(Default)]
 pub struct Plan {
-    pub safe: BTreeMap<Check, BTreeSet<Slot>>,
+    safe: BTreeMap<Check, BTreeSet<Slot>>,
     pub add_back: BTreeMap<Slot, BTreeSet<String>>,
     pub tmp: BTreeSet<Slot>,
     pub concerns: BTreeMap<Slot, Vec<String>>,
@@ -23,6 +23,26 @@ pub struct Plan {
 impl Plan {
     pub fn accepts(&self, check: Check, slot: &Slot) -> bool {
         self.safe.get(&check).is_some_and(|slots| slots.contains(slot))
+    }
+
+    fn accept(&mut self, check: Check, slot: Slot, extra: Extra) {
+        match extra {
+            Extra::AddBack(capabilities) if !capabilities.is_empty() => {
+                self.add_back.insert(slot.clone(), capabilities);
+            }
+            Extra::Tmp => {
+                self.tmp.insert(slot.clone());
+            }
+            _ => {}
+        }
+        self.safe.entry(check).or_default().insert(slot);
+    }
+
+    fn refuse(&mut self, slot: Slot, refusal: Refusal) {
+        if refusal.waiting {
+            self.waiting.insert(slot.clone());
+        }
+        self.concerns.entry(slot).or_default().push(refusal.reason);
     }
 }
 
@@ -43,39 +63,15 @@ pub fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, seccomp_default: 
             seen.push((container.name.clone(), found));
             for check in CONTAINER_CHECKS.into_iter().filter(|check| !posture.compliant(*check) && !(seccomp_default && *check == Check::Seccomp)) {
                 match verdict(check, &format!("{} in {key}", container.name), &posture, found) {
-                    Ok(extra) => {
-                        plan.safe.entry(check).or_default().insert(slot.clone());
-                        match extra {
-                            Extra::AddBack(capabilities) if !capabilities.is_empty() => {
-                                plan.add_back.insert(slot.clone(), capabilities);
-                            }
-                            Extra::Tmp => {
-                                plan.tmp.insert(slot.clone());
-                            }
-                            _ => {}
-                        }
-                    }
-                    Err(refusal) => {
-                        if refusal.waiting {
-                            plan.waiting.insert(slot.clone());
-                        }
-                        plan.concerns.entry(slot.clone()).or_default().push(refusal.reason);
-                    }
+                    Ok(extra) => plan.accept(check, slot.clone(), extra),
+                    Err(refusal) => plan.refuse(slot.clone(), refusal),
                 }
             }
         }
         if workload.automount(&rendered.accounts) {
-            let slot = (key.clone(), None);
             match token_verdict(workload, &seen) {
-                Ok(()) => {
-                    plan.safe.entry(Check::ServiceAccountToken).or_default().insert(slot);
-                }
-                Err(refusal) => {
-                    if refusal.waiting {
-                        plan.waiting.insert(slot.clone());
-                    }
-                    plan.concerns.entry(slot).or_default().push(refusal.reason);
-                }
+                Ok(()) => plan.accept(Check::ServiceAccountToken, (key, None), Extra::Nothing),
+                Err(refusal) => plan.refuse((key, None), refusal),
             }
         }
     }
