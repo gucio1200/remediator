@@ -95,14 +95,6 @@ spec:
                     - DryRun
                     - Propose
                     type: string
-                  networkPolicy:
-                    enum:
-                    - Disabled
-                    - DryRun
-                    - Propose
-                    - null
-                    nullable: true
-                    type: string
                   valuesImageOverride:
                     default: Propose
                     enum:

@@ -190,8 +190,6 @@ pub struct ActionsSpec {
     pub values_image_override: Mode,
     #[serde(default)]
     pub hardening: Mode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub network_policy: Option<Mode>,
     #[serde(default)]
     pub exception: Mode,
     #[serde(default)]

@@ -112,7 +112,7 @@ Every outside tool sits behind a trait in `src/modules/<directory>/mod.rs`. The 
 | `patchers` | How does an image get OS updates without a new version? | Copa Job | `Patcher` | `select()` | `patching.type` |
 | `exceptions` | Where is an accepted risk kept? | Kubescape | `ExceptionStore` | `all()` | the source of the finding |
 | `notifiers` | Who hears about it? | Discord | `Notifier` | `build()` | `notifications[].type` |
-| `actions` | Which change fixes it? | image bump, image patch, values override, chart bump, hardening, exception, wait | `ActionModule` | `all()` | `actions.*` |
+| `actions`, in `src/decide` | Which change fixes it? | image bump, image patch, values override, chart bump, hardening, exception, wait | `ActionModule` | `all()` | `actions.*` |
 
 Helm, Kustomize and OCI registries are no modules: charts, overlays and images are the formats every one of these tools works with.
 
@@ -180,7 +180,7 @@ One `RemediationPolicy` per operator, named by the `POLICY` setting (chart value
 | `sources.valuesAudit.enabled` | `true` | Audit the security settings of every Helm release of the `platform`; workloads of these releases get no hardening of their own. |
 | `sources.excludeNamespaces` | `[]` | Workloads in these namespaces are ignored. |
 | `sources.seccompDefault` | `false` | The nodes run the kubelet with `seccompDefault`, so a container without a seccomp profile already gets RuntimeDefault; the values audit then neither reports nor sets seccomp profiles, and Kubescape controls that only set one are ignored. Proposals planned earlier lose their seccomp profile changes before their trial and pull request; one with nothing else left opens no pull request (Proposal `Unneeded`, Remediation `Clean`), and its open pull request is closed with a short comment. |
-| `actions.imageBump`, `imagePatch`, `chartBump`, `valuesImageOverride`, `hardening`, `exception` | `Propose` | `Disabled`, `DryRun` or `Propose`. `dryRun: true` turns every `Propose` into `DryRun`; `imagePatch` stays off without `patching`; `exception` stays `DryRun` without `applyExceptions`. `networkPolicy` is still accepted and has no effect. |
+| `actions.imageBump`, `imagePatch`, `chartBump`, `valuesImageOverride`, `hardening`, `exception` | `Propose` | `Disabled`, `DryRun` or `Propose`. `dryRun: true` turns every `Propose` into `DryRun`; `imagePatch` stays off without `patching`; `exception` stays `DryRun` without `applyExceptions`. |
 | `actions.applyExceptions` | `false` | Opt-in to apply exceptions in the cluster without a review; until then an exception the analyst picks only shows in the Remediation status. |
 | `patching.type` | `CopaJob` | Patcher module. |
 | `patching.registryPrefix` | required | Registry path the patched images are pushed to; the packages must be public, because scans pull without credentials. |

@@ -333,7 +333,6 @@ fn policy(dry_run: bool, adjust: impl FnOnce(&mut ActionsSpec)) -> RemediationPo
         hardening: Mode::Propose,
         exception: Mode::DryRun,
         apply_exceptions: false,
-        network_policy: None,
     };
     adjust(&mut actions);
     let repository = RepositorySpec {
