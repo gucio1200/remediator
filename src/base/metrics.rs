@@ -10,7 +10,7 @@ use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::Histogram;
-use prometheus_client::registry::{Registry, Unit};
+use prometheus_client::registry::{Metric, Registry, Unit};
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct PhaseLabel {
@@ -102,6 +102,17 @@ fn research_histogram() -> Histogram {
     Histogram::new(RESEARCH_BUCKETS)
 }
 
+fn listed<M: Metric + Clone + Default>(registry: &mut Registry, name: &str, help: &str) -> M {
+    let metric = M::default();
+    registry.register(name, help, metric.clone());
+    metric
+}
+
+fn timed<M: Metric + Clone>(registry: &mut Registry, name: &str, help: &str, metric: M) -> M {
+    registry.register_with_unit(name, help, Unit::Seconds, metric.clone());
+    metric
+}
+
 pub struct Metrics {
     registry: Registry,
     pub remediations: Family<PhaseLabel, Gauge>,
@@ -128,65 +139,28 @@ pub struct Metrics {
 impl Metrics {
     pub fn new() -> Metrics {
         let mut registry = Registry::with_prefix("remediator");
-        let remediations = Family::<PhaseLabel, Gauge>::default();
-        let findings = Family::<FindingLabels, Gauge>::default();
-        let open_pull_requests = Gauge::default();
-        let reconciles = Family::<ReconcileLabels, Counter>::default();
-        let transitions = Family::<TransitionLabels, Counter>::default();
-        registry.register("remediations", "Remediations by phase", remediations.clone());
-        registry.register("findings", "Findings by source, type and severity", findings.clone());
-        registry.register("open_pull_requests", "Pull requests opened by the operator and still open", open_pull_requests.clone());
-        registry.register("reconciles", "Reconciliations by controller and result", reconciles.clone());
-        registry.register("transitions", "Remediation phase changes by phase and action", transitions.clone());
-        let finding_changes = Family::<ChangeLabels, Counter>::default();
-        let research_requests = Family::<ReasonLabel, Counter>::default();
-        let research_duration: Histograms<OutcomeLabel> = Family::new_with_constructor(research_histogram);
-        let research_active = Gauge::default();
-        let scans = Family::<OutcomeLabel, Counter>::default();
-        let scan_duration = Histogram::new(SCAN_BUCKETS);
-        let analysis_requests = Family::<ReasonLabel, Counter>::default();
-        let analyst_requests = Family::<AnalystLabels, Counter>::default();
-        let analyst_duration: Histograms<AnalystLabel> = Family::new_with_constructor(analyst_histogram);
-        let decisions = Family::<DecisionLabels, Counter>::default();
-        let proposal_transitions = Family::<TransitionLabels, Counter>::default();
-        let gate_checks = Family::<CheckLabels, Counter>::default();
-        let trials = Family::<TrialLabels, Counter>::default();
-        let verifications = Family::<ResultLabel, Counter>::default();
-        registry.register("finding_changes", "Findings that appeared, changed or were resolved, by source, type and change", finding_changes.clone());
-        registry.register("research_requests", "Research runs requested by the reason that triggered them", research_requests.clone());
-        registry.register_with_unit("research_duration", "Duration of research runs by outcome", Unit::Seconds, research_duration.clone());
-        registry.register("research_active", "Research runs in progress", research_active.clone());
-        registry.register("scans", "Image scans by outcome: scanned, cached or failed", scans.clone());
-        registry.register_with_unit("scan_duration", "Duration of image scans that ran the scanner", Unit::Seconds, scan_duration.clone());
-        registry.register("analysis_requests", "Analyses requested by reason; evidence-unchanged and in-progress reuse an earlier answer", analysis_requests.clone());
-        registry.register("analyst_requests", "Questions to analysts by analyst and outcome: accepted, rejected or failed", analyst_requests.clone());
-        registry.register_with_unit("analyst_request_duration", "Time analysts took to answer, by analyst", Unit::Seconds, analyst_duration.clone());
-        registry.register("decisions", "Decisions by action, risk and who decided: analyst or ranking", decisions.clone());
-        registry.register("proposal_transitions", "Proposal phase changes by phase and action", proposal_transitions.clone());
-        registry.register("gate_checks", "Proposal gate check results by check and result", gate_checks.clone());
-        registry.register("trials", "Finished in-cluster trials by result and candidate", trials.clone());
-        registry.register("verifications", "Finished rollout verifications by result: Passed, Failed or Inconclusive", verifications.clone());
+        let own = &mut registry;
         Metrics {
+            remediations: listed(own, "remediations", "Remediations by phase"),
+            findings: listed(own, "findings", "Findings by source, type and severity"),
+            open_pull_requests: listed(own, "open_pull_requests", "Pull requests opened by the operator and still open"),
+            reconciles: listed(own, "reconciles", "Reconciliations by controller and result"),
+            transitions: listed(own, "transitions", "Remediation phase changes by phase and action"),
+            finding_changes: listed(own, "finding_changes", "Findings that appeared, changed or were resolved, by source, type and change"),
+            research_requests: listed(own, "research_requests", "Research runs requested by the reason that triggered them"),
+            research_duration: timed(own, "research_duration", "Duration of research runs by outcome", Family::new_with_constructor(research_histogram)),
+            research_active: listed(own, "research_active", "Research runs in progress"),
+            scans: listed(own, "scans", "Image scans by outcome: scanned, cached or failed"),
+            scan_duration: timed(own, "scan_duration", "Duration of image scans that ran the scanner", Histogram::new(SCAN_BUCKETS)),
+            analysis_requests: listed(own, "analysis_requests", "Analyses requested by reason; evidence-unchanged and in-progress reuse an earlier answer"),
+            analyst_requests: listed(own, "analyst_requests", "Questions to analysts by analyst and outcome: accepted, rejected or failed"),
+            analyst_duration: timed(own, "analyst_request_duration", "Time analysts took to answer, by analyst", Family::new_with_constructor(analyst_histogram)),
+            decisions: listed(own, "decisions", "Decisions by action, risk and who decided: analyst or ranking"),
+            proposal_transitions: listed(own, "proposal_transitions", "Proposal phase changes by phase and action"),
+            gate_checks: listed(own, "gate_checks", "Proposal gate check results by check and result"),
+            trials: listed(own, "trials", "Finished in-cluster trials by result and candidate"),
+            verifications: listed(own, "verifications", "Finished rollout verifications by result: Passed, Failed or Inconclusive"),
             registry,
-            remediations,
-            findings,
-            open_pull_requests,
-            reconciles,
-            transitions,
-            finding_changes,
-            research_requests,
-            research_duration,
-            research_active,
-            scans,
-            scan_duration,
-            analysis_requests,
-            analyst_requests,
-            analyst_duration,
-            decisions,
-            proposal_transitions,
-            gate_checks,
-            trials,
-            verifications,
         }
     }
 
