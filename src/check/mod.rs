@@ -1,9 +1,12 @@
 mod baseline;
 mod blame;
+mod expected;
 mod facts;
+mod inspect;
 pub mod live;
 pub mod log;
 mod logs;
+mod observe;
 mod pull_request;
 mod signals;
 mod verdict;
@@ -20,14 +23,16 @@ use kube::runtime::controller::{Action, Config as ControllerConfig, Controller};
 use kube::runtime::watcher;
 use tracing::info;
 
-use crate::api::{GateCheck, Verification, VerificationPhase, VerificationStatus, WorkloadRef};
+use crate::api::{GateCheck, Verification, VerificationPhase, VerificationSpec, VerificationStatus, WorkloadRef};
 use crate::base::metrics::ResultLabel;
 use crate::base::{Error, current, retry};
 use crate::context::Context;
 
-use baseline::{content, delivered, matching, record};
-use facts::observe;
+use baseline::record;
+use expected::{content, delivered, matching};
+use observe::observe;
 use pull_request::{Step, fate, forget, resume, step_for, take};
+use signals::parse_time;
 use verdict::judge;
 
 const POLL: Duration = Duration::from_secs(60);
@@ -139,6 +144,15 @@ async fn report(ctx: &Context, verification: &Verification, status: &Verificatio
 
 fn deadline(minutes: u32) -> u32 {
     if minutes == 0 { DEFAULT_DEADLINE_MINUTES } else { minutes }
+}
+
+fn deadline_of(status: &VerificationStatus, spec: &VerificationSpec, watched_since: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    let from = status.applied_at.as_deref().or(status.started_at.as_deref()).and_then(parse_time).unwrap_or(now);
+    from.max(watched_since) + TimeDelta::minutes(i64::from(deadline(spec.deadline_minutes)))
+}
+
+fn soak_of(spec: &VerificationSpec) -> TimeDelta {
+    TimeDelta::minutes(i64::from(if spec.soak_minutes == 0 { DEFAULT_SOAK_MINUTES } else { spec.soak_minutes }))
 }
 
 fn plural(count: usize, one: &str, many: &str) -> String {

@@ -10,9 +10,12 @@ use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use serde_json::Value;
 
-use super::baseline::{Expected, NOT_RENDERED, SHAPES, checked_workloads, matching, record, unproven};
-use super::facts::{Facts, JobFacts, Logs, PodFacts, UNFIXABLE, UNSURVEYED, WorkloadFacts, compare, inspect, involves, markers, observe, others, own_images, pod_facts};
+use super::baseline::{SHAPES, record, unproven};
+use super::expected::{Expected, NOT_RENDERED, checked_workloads, matching};
+use super::facts::{Facts, JobFacts, Logs, PodFacts, WorkloadFacts};
+use super::inspect::{UNFIXABLE, inspect, others, own_images, pod_facts};
 use super::live::{Events, Workload, crashed_again, deployed_as, examine, healthy, missing_images, pod_selector, restarted, restarts};
+use super::observe::{UNSURVEYED, compare, involves, markers, observe};
 use super::pull_request::{Fate, Step, fate, resume, step_for};
 use super::signals::{FailedCalls, JobState, Seen, parse_time};
 use super::verdict::{CALLS_CHECK, LOGS_CHECK, NO_BASELINE, WEBHOOKS_CHECK, judge};

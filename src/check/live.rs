@@ -155,10 +155,6 @@ pub fn started(pod: &Pod, container: &str) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(time.0.as_second(), 0)
 }
 
-pub fn pod_value(pod: &Pod) -> Value {
-    pod.spec.as_ref().and_then(|spec| serde_json::to_value(spec).ok()).unwrap_or(Value::Null)
-}
-
 #[derive(Default)]
 pub struct Events {
     pub namespaces: BTreeMap<String, Vec<Seen>>,

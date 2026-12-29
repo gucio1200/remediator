@@ -5,10 +5,9 @@ mod troubles;
 
 use chrono::{DateTime, TimeDelta, Utc};
 
-use super::baseline::soak_of;
-use super::facts::{Facts, WorkloadFacts, deadline_of};
+use super::facts::{Facts, WorkloadFacts};
 use super::signals::{SETTLED, parse_time};
-use super::{plural, stamp};
+use super::{deadline_of, plural, soak_of, stamp};
 use crate::api::{Baseline, GateCheck, VerificationSpec, VerificationStatus};
 
 use rules::{Verdict, decide};
