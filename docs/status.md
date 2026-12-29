@@ -29,7 +29,7 @@ The phase says where a target is, the reason says why. Both are fields of the st
 | `PullRequest` | `Open` | The pull request waits for its checks or for you. |
 | `Checking` | `Verifying` | The rollout after the merge is watched. |
 | | `Reverting` | The change broke something and a revert pull request is on its way or waits for you. |
-| `Done` | `Clean` | No serious finding is left, or the repository already has the change. |
+| `Done` | `Clean` | No serious finding is left, nobody has reported the target for a day, or the repository already has the change. |
 | | `Verified` | The merged change is live and healthy. |
 | | `Excepted` | The risk is accepted with an exception in the cluster. |
 | `Waiting` | `NoFix` | No fix is released yet. |

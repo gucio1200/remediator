@@ -14,7 +14,7 @@ mod wait;
 pub use errors::{anonymous, denied, excerpts, new_lines, permission_lines, phrases, signature};
 pub use fit::{added_problems, untrialable};
 pub use observe::observe;
-pub use pod::{Role, pod_name, pod_spec, trial_pod};
+pub use pod::{HASH_LENGTH, Role, is_trial_pod, pod_name, pod_spec, trial_pod};
 pub use status::{Clock, PULLING};
 pub use verdict::{start_only, verdict};
 pub use wait::{Wait, changed_images, launched, lifetime, waited_out, waiting};

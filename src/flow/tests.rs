@@ -2992,3 +2992,33 @@ async fn a_target_nobody_reports_any_more_is_clean_and_is_checked_anew_when_it_r
         assert_eq!((back.reason, back.unobserved_since), (Some(Reason::Researching), None), "{:?}", back.message);
     }
 }
+
+#[tokio::test]
+async fn a_settled_target_keeps_its_state_for_a_day_after_its_last_finding() {
+    let planned = policy(true, |_| {});
+    let gone = async |reason: Reason, hours: i64| {
+        let case = Case::hardening();
+        case.know_the_findings();
+        case.settle(reason, "Waiting for an upstream fix");
+        case.change_status(|status| {
+            status.next_evaluation = Some((Utc::now() + chrono::Duration::hours(20)).to_rfc3339());
+            status.unobserved_since = Some((Utc::now() - chrono::Duration::hours(hours)).to_rfc3339());
+        });
+        let findings = case.findings();
+        case.observe(Vec::clear);
+        let status = case.reconcile(&planned).await.0;
+        case.observe(|observed| *observed = findings);
+        (status, case.reconcile(&planned).await.0)
+    };
+    for reason in [Reason::NoFix, Reason::NotInRepository, Reason::DryRun, Reason::Rejected, Reason::ResearchFailed] {
+        let (kept, back) = gone(reason, 23).await;
+        assert_eq!((kept.reason, kept.unobserved_since.is_some()), (Some(reason), true), "{:?}", kept.message);
+        assert_eq!((back.reason, back.unobserved_since), (Some(reason), None), "{:?}", back.message);
+        let (clean, back) = gone(reason, 25).await;
+        assert_eq!((clean.reason, clean.message.as_deref(), clean.history.len()), (Some(Reason::Clean), Some(GONE), 2), "{reason:?}");
+        assert_eq!((back.reason, back.unobserved_since), (Some(Reason::Researching), None), "{reason:?} {:?}", back.message);
+    }
+    for reason in [Reason::Verified, Reason::Excepted, Reason::RevertFailed] {
+        assert_eq!(gone(reason, 25).await.0.reason, Some(reason));
+    }
+}

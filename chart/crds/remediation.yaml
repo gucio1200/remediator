@@ -508,7 +508,7 @@ spec:
     - jsonPath: .status.nextEvaluation
       name: Next
       priority: 1
-      type: date
+      type: string
     - jsonPath: .status.problem
       name: Problem
       priority: 1
