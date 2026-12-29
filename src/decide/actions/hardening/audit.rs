@@ -5,13 +5,14 @@ use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
+use super::observed::{SYSTEM_PATHS, setuid_tool, under};
 use super::provenance::Owned;
-use super::{DEFAULT_CAPABILITIES, Node, SYSTEM_PATHS, parse_documents, setuid_tool, under};
+use super::yaml::{Node, parse_documents};
 use crate::api::{AllowedKey, ChartRef, KeyScope, ValueChange};
 use crate::modules::platforms::release::{clip, dotted, pointer, read_by};
 use crate::modules::platforms::{Deployed, Patching, Place, Release};
 use crate::tools::image::ImageRef;
-use crate::tools::posture::{self, Check, ContainerEvidence, Gap, Posture, RUNTIME_DEFAULT, Workload};
+use crate::tools::posture::{self, Check, ContainerEvidence, DEFAULT_CAPABILITIES, Gap, Posture, RUNTIME_DEFAULT, Workload};
 use crate::tools::registry::Registry;
 use crate::tools::render::{self, LocalChart};
 use crate::tools::repo::Files;
@@ -2172,7 +2173,7 @@ mod tests {
     }
 
     fn analyst(name: &str, found: &Audit) -> RemediationOption {
-        super::super::audit_options(name, found).into_iter().find(|option| option.requires_analyst).expect("an analyst option")
+        super::super::release::audit_options(name, found).into_iter().find(|option| option.requires_analyst).expect("an analyst option")
     }
 
     fn proposed(key: &str, value: &str) -> ValueChange {
@@ -2647,10 +2648,10 @@ mod tests {
         let labels: BTreeSet<(String, String, String)> = found.changes.iter().map(|change| (change.key.clone(), change.value.clone(), change.reason.clone())).collect();
         let wanted: BTreeSet<(String, String, String)> = ISSUER_KEYS.iter().map(|key| (format!("spec.values.{key}"), "65532".to_string(), "correction of PR #5077".to_string())).collect();
         assert_eq!(labels, wanted);
-        let option = super::super::audit_options("issuer", &found).into_iter().find(|option| !option.requires_analyst).expect("a deterministic option");
+        let option = super::super::release::audit_options("issuer", &found).into_iter().find(|option| !option.requires_analyst).expect("a deterministic option");
         assert_eq!(option.id, "harden:corrected-ids");
         assert!(option.notes.contains(&"Sets webhook.containerSecurityContext.runAsGroup from 1000 to 65532, the id its evidence gives, as a correction of PR #5077".to_string()), "{:?}", option.notes);
-        let (title, body) = super::super::preview("issuer", &option, &Default::default()).expect("the correction renders");
+        let (title, body) = super::super::text::preview("issuer", &option, &Default::default()).expect("the correction renders");
         assert_eq!(title, "Correct the run-as ids of issuer");
         assert!(body.starts_with("Issue:\n- PR #5077 set run-as ids for issuer that differ from the ids its evidence gives\n\nSolution:\n- Set `"), "{body}");
         assert!(body.ends_with("to `65532` as a correction of PR #5077"), "{body}");
@@ -2901,7 +2902,7 @@ mod tests {
         let found = audited(&logstore(), &files, "logstore", &runtime, Patching::Refused("patches are off".into()), true).await;
         assert!(found.changes.is_empty(), "{:?}", found.changes);
         assert!(!found.gaps.iter().any(|item| item.gap.check == Check::Seccomp), "{:?}", found.gaps);
-        assert!(super::super::audit_options("logstore", &found).iter().all(|option| option.requires_analyst));
+        assert!(super::super::release::audit_options("logstore", &found).iter().all(|option| option.requires_analyst));
     }
 
     #[tokio::test]
@@ -2939,8 +2940,8 @@ mod tests {
         assert_eq!(document.pointer("/spec/values/image/tag"), Some(&json!("2")));
         let patch = document.pointer("/spec/postRenderers/0/kustomize/patches/0/patch").and_then(Value::as_str).expect("the patch is a string");
         assert!(serde_json::from_str::<Value>(patch).is_ok(), "{patch}");
-        let option = super::super::audit_options("plain", &found).into_iter().find(|option| !option.requires_analyst).expect("a deterministic option");
-        let (title, body) = super::super::preview("plain", &option, &Default::default()).expect("the proposal renders");
+        let option = super::super::release::audit_options("plain", &found).into_iter().find(|option| !option.requires_analyst).expect("a deterministic option");
+        let (title, body) = super::super::text::preview("plain", &option, &Default::default()).expect("the proposal renders");
         assert_eq!(title, "Harden the Helm values of plain");
         assert!(body.contains("- Patch Deployment `plain` with a post-renderer that sets"), "{body}");
         assert!(!body.contains("postRenderers"), "{body}");

@@ -1,7 +1,8 @@
 use serde_json::{Map, Value};
 
 use super::audit;
-use super::{CONTAINER_LISTS, CORRECTION_TITLE, RELEASE_TITLE, WORKLOAD_TITLE, body, release_body};
+use super::controls::CONTAINER_LISTS;
+use super::text::{CORRECTION_TITLE, RELEASE_TITLE, WORKLOAD_TITLE, body, release_body};
 use crate::api::{Candidate, ProposalSpec, ValueChange};
 
 const SECCOMP: &str = "seccompProfile";

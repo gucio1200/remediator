@@ -53,7 +53,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         let chart = deployed.release.chart.as_ref().map(|chart| format!("{} {}", chart.name, chart.version)).unwrap_or_default();
         println!("release   {release} chart {chart}");
         let evidence = match &client {
-            Some(client) => hardening::collect_evidence(client, deployed.workloads.iter()).await,
+            Some(client) => hardening::release::collect_evidence(client, deployed.workloads.iter()).await,
             None => hardening::audit::RuntimeEvidence::new(),
         };
         for (workload, containers) in &evidence {
@@ -82,8 +82,8 @@ pub async fn run(args: &[String]) -> Result<()> {
             println!("owned     PR #{} {} {} = {}", owned.pull, owned.file, platforms::release::dotted(&owned.path), owned.value);
         }
         let seccomp_default = policy.sources.seccomp_default || args.iter().any(|arg| arg == "--seccomp-default");
-        let mode = hardening::Mode { seccomp_default, trial: true };
-        let found = match hardening::audit_release(&deployed, &files, &evidence, None, mode, &merged).await {
+        let mode = hardening::release::Mode { seccomp_default, trial: true };
+        let found = match hardening::release::audit_release(&deployed, &files, &evidence, None, mode, &merged).await {
             Ok(found) => found,
             Err(error) => {
                 println!("failed    {error:#}");
@@ -112,10 +112,10 @@ pub async fn run(args: &[String]) -> Result<()> {
         for note in &found.notes {
             println!("note      {note}");
         }
-        for remediation in hardening::audit_options(name, &found) {
+        for remediation in hardening::release::audit_options(name, &found) {
             println!("option    {} rank={} analyst={} changes={} allowed={}", remediation.id, remediation.rank, remediation.requires_analyst, remediation.changes.len(), remediation.allowed_keys.len());
             if !remediation.requires_analyst {
-                match hardening::preview(name, &remediation, &hosts) {
+                match hardening::text::preview(name, &remediation, &hosts) {
                     Ok((title, body)) => println!("title     {title}\n{body}"),
                     Err(error) => println!("refused   {error:#}"),
                 }
