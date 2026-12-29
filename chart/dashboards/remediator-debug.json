@@ -564,7 +564,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (reason) (increase(remediator_transitions_total{namespace=~\"$namespace\"}[$__interval]))",
+          "expr": "sum by (reason) ((remediator_transitions_total{namespace=~\"$namespace\"} unless last_over_time(remediator_transitions_total{namespace=~\"$namespace\"}[$__interval] offset $__interval)) or increase(remediator_transitions_total{namespace=~\"$namespace\"}[$__interval]))",
           "legendFormat": "{{reason}}",
           "instant": false,
           "range": true
@@ -685,7 +685,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (reason) (increase(remediator_research_requests_total{namespace=~\"$namespace\"}[$__interval]))",
+          "expr": "sum by (reason) ((remediator_research_requests_total{namespace=~\"$namespace\"} unless last_over_time(remediator_research_requests_total{namespace=~\"$namespace\"}[$__interval] offset $__interval)) or increase(remediator_research_requests_total{namespace=~\"$namespace\"}[$__interval]))",
           "legendFormat": "{{reason}}",
           "instant": false,
           "range": true
@@ -755,7 +755,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (kind, change) (increase(remediator_finding_changes_total{namespace=~\"$namespace\"}[$__interval]))",
+          "expr": "sum by (kind, change) ((remediator_finding_changes_total{namespace=~\"$namespace\"} unless last_over_time(remediator_finding_changes_total{namespace=~\"$namespace\"}[$__interval] offset $__interval)) or increase(remediator_finding_changes_total{namespace=~\"$namespace\"}[$__interval]))",
           "legendFormat": "{{kind}} {{change}}",
           "instant": false,
           "range": true
@@ -825,7 +825,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (outcome) (increase(remediator_scans_total{namespace=~\"$namespace\"}[$__interval]))",
+          "expr": "sum by (outcome) ((remediator_scans_total{namespace=~\"$namespace\"} unless last_over_time(remediator_scans_total{namespace=~\"$namespace\"}[$__interval] offset $__interval)) or increase(remediator_scans_total{namespace=~\"$namespace\"}[$__interval]))",
           "legendFormat": "{{outcome}}",
           "instant": false,
           "range": true
@@ -2330,7 +2330,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (reason) (increase(remediator_analysis_requests_total{namespace=~\"$namespace\"}[$__interval]))",
+          "expr": "sum by (reason) ((remediator_analysis_requests_total{namespace=~\"$namespace\"} unless last_over_time(remediator_analysis_requests_total{namespace=~\"$namespace\"}[$__interval] offset $__interval)) or increase(remediator_analysis_requests_total{namespace=~\"$namespace\"}[$__interval]))",
           "legendFormat": "{{reason}}",
           "instant": false,
           "range": true
@@ -2401,7 +2401,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (analyst, outcome) (increase(remediator_analyst_requests_total{namespace=~\"$namespace\"}[$__interval]))",
+          "expr": "sum by (analyst, outcome) ((remediator_analyst_requests_total{namespace=~\"$namespace\"} unless last_over_time(remediator_analyst_requests_total{namespace=~\"$namespace\"}[$__interval] offset $__interval)) or increase(remediator_analyst_requests_total{namespace=~\"$namespace\"}[$__interval]))",
           "legendFormat": "{{analyst}} {{outcome}}",
           "instant": false,
           "range": true
@@ -2471,7 +2471,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.5, sum by (le, analyst) (increase(remediator_analyst_request_duration_seconds_bucket{namespace=~\"$namespace\"}[$__interval])))",
+          "expr": "histogram_quantile(0.5, sum by (le, analyst) ((remediator_analyst_request_duration_seconds_bucket{namespace=~\"$namespace\"} unless last_over_time(remediator_analyst_request_duration_seconds_bucket{namespace=~\"$namespace\"}[$__interval] offset $__interval)) or increase(remediator_analyst_request_duration_seconds_bucket{namespace=~\"$namespace\"}[$__interval])))",
           "legendFormat": "{{analyst}} p50",
           "instant": false,
           "range": true
@@ -2482,7 +2482,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (le, analyst) (increase(remediator_analyst_request_duration_seconds_bucket{namespace=~\"$namespace\"}[$__interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le, analyst) ((remediator_analyst_request_duration_seconds_bucket{namespace=~\"$namespace\"} unless last_over_time(remediator_analyst_request_duration_seconds_bucket{namespace=~\"$namespace\"}[$__interval] offset $__interval)) or increase(remediator_analyst_request_duration_seconds_bucket{namespace=~\"$namespace\"}[$__interval])))",
           "legendFormat": "{{analyst}} p95",
           "instant": false,
           "range": true
@@ -2552,7 +2552,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sort_desc(sum by (action, risk, decided_by) (increase(remediator_decisions_total{namespace=~\"$namespace\"}[$__range])))",
+          "expr": "sort_desc(sum_over_time(sum by (action, risk, decided_by) ((remediator_decisions_total{namespace=~\"$namespace\"} unless last_over_time(remediator_decisions_total{namespace=~\"$namespace\"}[1h] offset 1h)) or increase(remediator_decisions_total{namespace=~\"$namespace\"}[1h]))[$__range:1h]))",
           "legendFormat": "{{action}} {{risk}} by {{decided_by}}",
           "instant": true,
           "range": false
@@ -2981,6 +2981,21 @@
                     "targetBlank": true
                   }
                 ]
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "regex",
+                    "options": {
+                      "pattern": "^.*/(\\d+)$",
+                      "result": {
+                        "text": "#$1",
+                        "index": 0
+                      }
+                    }
+                  }
+                ]
               }
             ]
           }
@@ -3025,7 +3040,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (phase) (increase(remediator_proposal_transitions_total{namespace=~\"$namespace\"}[$__interval]))",
+          "expr": "sum by (phase) ((remediator_proposal_transitions_total{namespace=~\"$namespace\"} unless last_over_time(remediator_proposal_transitions_total{namespace=~\"$namespace\"}[$__interval] offset $__interval)) or increase(remediator_proposal_transitions_total{namespace=~\"$namespace\"}[$__interval]))",
           "legendFormat": "{{phase}}",
           "instant": false,
           "range": true
@@ -3095,7 +3110,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (check) (increase(remediator_gate_checks_total{namespace=~\"$namespace\", result=\"failed\"}[$__interval]))",
+          "expr": "sum by (check) ((remediator_gate_checks_total{namespace=~\"$namespace\", result=\"failed\"} unless last_over_time(remediator_gate_checks_total{namespace=~\"$namespace\", result=\"failed\"}[$__interval] offset $__interval)) or increase(remediator_gate_checks_total{namespace=~\"$namespace\", result=\"failed\"}[$__interval]))",
           "legendFormat": "{{check}}",
           "instant": false,
           "range": true
@@ -3123,7 +3138,8 @@
             },
             "axisSoftMin": 0,
             "spanNulls": false
-          }
+          },
+          "noValue": "No failures"
         },
         "overrides": []
       },
@@ -3336,6 +3352,21 @@
                     "title": "Open the pull request",
                     "url": "${__value.raw}",
                     "targetBlank": true
+                  }
+                ]
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "regex",
+                    "options": {
+                      "pattern": "^.*/(\\d+)$",
+                      "result": {
+                        "text": "#$1",
+                        "index": 0
+                      }
+                    }
                   }
                 ]
               }
@@ -3611,7 +3642,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (result) (increase(remediator_verifications_total{namespace=~\"$namespace\"}[$__interval]))",
+          "expr": "sum by (result) ((remediator_verifications_total{namespace=~\"$namespace\"} unless last_over_time(remediator_verifications_total{namespace=~\"$namespace\"}[$__interval] offset $__interval)) or increase(remediator_verifications_total{namespace=~\"$namespace\"}[$__interval]))",
           "legendFormat": "{{result}}",
           "instant": false,
           "range": true
@@ -4066,7 +4097,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (result, candidate) (increase(remediator_trials_total{namespace=~\"$namespace\"}[$__interval]))",
+          "expr": "sum by (result, candidate) ((remediator_trials_total{namespace=~\"$namespace\"} unless last_over_time(remediator_trials_total{namespace=~\"$namespace\"}[$__interval] offset $__interval)) or increase(remediator_trials_total{namespace=~\"$namespace\"}[$__interval]))",
           "legendFormat": "{{candidate}} {{result}}",
           "instant": false,
           "range": true
@@ -4352,7 +4383,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "sum by (api_key_alias, status_code) (increase(litellm_proxy_total_requests_metric_total{api_key_alias=~\"$key_alias\"}[$__interval]))",
+              "expr": "sum by (api_key_alias, status_code) ((litellm_proxy_total_requests_metric_total{api_key_alias=~\"$key_alias\"} unless last_over_time(litellm_proxy_total_requests_metric_total{api_key_alias=~\"$key_alias\"}[$__interval] offset $__interval)) or increase(litellm_proxy_total_requests_metric_total{api_key_alias=~\"$key_alias\"}[$__interval]))",
               "legendFormat": "{{api_key_alias}} {{status_code}}",
               "instant": false,
               "range": true
@@ -4422,7 +4453,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "sum by (api_key_alias, exception_class) (increase(litellm_proxy_failed_requests_metric_total{api_key_alias=~\"$key_alias\"}[$__interval]))",
+              "expr": "sum by (api_key_alias, exception_class) ((litellm_proxy_failed_requests_metric_total{api_key_alias=~\"$key_alias\"} unless last_over_time(litellm_proxy_failed_requests_metric_total{api_key_alias=~\"$key_alias\"}[$__interval] offset $__interval)) or increase(litellm_proxy_failed_requests_metric_total{api_key_alias=~\"$key_alias\"}[$__interval]))",
               "legendFormat": "{{api_key_alias}} {{exception_class}}",
               "instant": false,
               "range": true
@@ -4450,7 +4481,8 @@
                 },
                 "axisSoftMin": 0,
                 "spanNulls": false
-              }
+              },
+              "noValue": "No failures"
             },
             "overrides": []
           },
@@ -4492,7 +4524,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "histogram_quantile(0.5, sum by (le, api_key_alias) (increase(litellm_request_total_latency_metric_bucket{api_key_alias=~\"$key_alias\"}[$__interval])))",
+              "expr": "histogram_quantile(0.5, sum by (le, api_key_alias) ((litellm_request_total_latency_metric_bucket{api_key_alias=~\"$key_alias\"} unless last_over_time(litellm_request_total_latency_metric_bucket{api_key_alias=~\"$key_alias\"}[$__interval] offset $__interval)) or increase(litellm_request_total_latency_metric_bucket{api_key_alias=~\"$key_alias\"}[$__interval])))",
               "legendFormat": "{{api_key_alias}} p50",
               "instant": false,
               "range": true
@@ -4503,7 +4535,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "histogram_quantile(0.95, sum by (le, api_key_alias) (increase(litellm_request_total_latency_metric_bucket{api_key_alias=~\"$key_alias\"}[$__interval])))",
+              "expr": "histogram_quantile(0.95, sum by (le, api_key_alias) ((litellm_request_total_latency_metric_bucket{api_key_alias=~\"$key_alias\"} unless last_over_time(litellm_request_total_latency_metric_bucket{api_key_alias=~\"$key_alias\"}[$__interval] offset $__interval)) or increase(litellm_request_total_latency_metric_bucket{api_key_alias=~\"$key_alias\"}[$__interval])))",
               "legendFormat": "{{api_key_alias}} p95",
               "instant": false,
               "range": true
@@ -4573,7 +4605,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "sum by (api_key_alias) (increase(litellm_input_tokens_metric_total{api_key_alias=~\"$key_alias\"}[$__interval]))",
+              "expr": "sum by (api_key_alias) ((litellm_input_tokens_metric_total{api_key_alias=~\"$key_alias\"} unless last_over_time(litellm_input_tokens_metric_total{api_key_alias=~\"$key_alias\"}[$__interval] offset $__interval)) or increase(litellm_input_tokens_metric_total{api_key_alias=~\"$key_alias\"}[$__interval]))",
               "legendFormat": "{{api_key_alias}} input",
               "instant": false,
               "range": true
@@ -4584,7 +4616,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "sum by (api_key_alias) (increase(litellm_output_tokens_metric_total{api_key_alias=~\"$key_alias\"}[$__interval]))",
+              "expr": "sum by (api_key_alias) ((litellm_output_tokens_metric_total{api_key_alias=~\"$key_alias\"} unless last_over_time(litellm_output_tokens_metric_total{api_key_alias=~\"$key_alias\"}[$__interval] offset $__interval)) or increase(litellm_output_tokens_metric_total{api_key_alias=~\"$key_alias\"}[$__interval]))",
               "legendFormat": "{{api_key_alias}} output",
               "instant": false,
               "range": true
@@ -4736,8 +4768,8 @@
               },
               "expr": "100 * (1 - max by (api_key_alias) (litellm_remaining_api_key_budget_metric{api_key_alias=~\"$key_alias\"}) / max by (api_key_alias) (litellm_api_key_max_budget_metric{api_key_alias=~\"$key_alias\"}))",
               "legendFormat": "{{api_key_alias}}",
-              "instant": true,
-              "range": false
+              "instant": false,
+              "range": true
             }
           ],
           "fieldConfig": {
@@ -4806,7 +4838,7 @@
       "title": "Reconcile errors per hour",
       "gridPos": {
         "h": 8,
-        "w": 12,
+        "w": 8,
         "x": 0,
         "y": 197
       },
@@ -4821,7 +4853,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (controller) (increase(remediator_reconciles_total{namespace=~\"$namespace\", result=\"error\"}[$__interval]))",
+          "expr": "sum by (controller) ((remediator_reconciles_total{namespace=~\"$namespace\", result=\"error\"} unless last_over_time(remediator_reconciles_total{namespace=~\"$namespace\", result=\"error\"}[$__interval] offset $__interval)) or increase(remediator_reconciles_total{namespace=~\"$namespace\", result=\"error\"}[$__interval]))",
           "legendFormat": "{{controller}}",
           "instant": false,
           "range": true
@@ -4849,7 +4881,8 @@
             },
             "axisSoftMin": 0,
             "spanNulls": false
-          }
+          },
+          "noValue": "No errors"
         },
         "overrides": [
           {
@@ -4982,8 +5015,8 @@
       "title": "Reconciles per hour",
       "gridPos": {
         "h": 8,
-        "w": 12,
-        "x": 12,
+        "w": 8,
+        "x": 16,
         "y": 197
       },
       "datasource": {
@@ -4997,7 +5030,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (controller, result) (increase(remediator_reconciles_total{namespace=~\"$namespace\"}[$__interval]))",
+          "expr": "sum by (controller, result) ((remediator_reconciles_total{namespace=~\"$namespace\"} unless last_over_time(remediator_reconciles_total{namespace=~\"$namespace\"}[$__interval] offset $__interval)) or increase(remediator_reconciles_total{namespace=~\"$namespace\"}[$__interval]))",
           "legendFormat": "{{controller}} {{result}}",
           "instant": false,
           "range": true
@@ -5052,9 +5085,9 @@
       "title": "Warnings and errors per hour",
       "gridPos": {
         "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 205
+        "w": 8,
+        "x": 8,
+        "y": 197
       },
       "datasource": {
         "type": "loki",
@@ -5104,7 +5137,8 @@
             },
             "axisSoftMin": 0,
             "spanNulls": false
-          }
+          },
+          "noValue": "No warnings or errors"
         },
         "overrides": []
       },
@@ -5133,7 +5167,7 @@
         "h": 10,
         "w": 24,
         "x": 0,
-        "y": 213
+        "y": 205
       },
       "datasource": {
         "type": "loki",
@@ -5181,7 +5215,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 223
+        "y": 215
       },
       "datasource": {
         "type": "prometheus",
@@ -5272,7 +5306,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 223
+        "y": 215
       },
       "datasource": {
         "type": "prometheus",
@@ -5285,7 +5319,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (le, outcome) (increase(remediator_research_duration_seconds_bucket{namespace=~\"$namespace\"}[$__interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le, outcome) ((remediator_research_duration_seconds_bucket{namespace=~\"$namespace\"} unless last_over_time(remediator_research_duration_seconds_bucket{namespace=~\"$namespace\"}[$__interval] offset $__interval)) or increase(remediator_research_duration_seconds_bucket{namespace=~\"$namespace\"}[$__interval])))",
           "legendFormat": "research {{outcome}} p95",
           "instant": false,
           "range": true
@@ -5296,7 +5330,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (le) (increase(remediator_scan_duration_seconds_bucket{namespace=~\"$namespace\"}[$__interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) ((remediator_scan_duration_seconds_bucket{namespace=~\"$namespace\"} unless last_over_time(remediator_scan_duration_seconds_bucket{namespace=~\"$namespace\"}[$__interval] offset $__interval)) or increase(remediator_scan_duration_seconds_bucket{namespace=~\"$namespace\"}[$__interval])))",
           "legendFormat": "scan p95",
           "instant": false,
           "range": true
