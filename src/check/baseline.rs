@@ -8,7 +8,10 @@ use tracing::warn;
 use super::expected::{Expected, checked_fields, checked_workloads, expect};
 use super::live::{Events, RESTART_WINDOW, Workload, created, examine, job_pods, jobs_of, last_finished, load, missing_images};
 use super::logs::read_logs;
-use super::signals::{self, Consumer, JobState, SETTLED, parse_time};
+use super::signals::events::webhook_failures;
+use super::signals::hooks::Consumer;
+use super::signals::jobs::{JobState, job_state};
+use super::signals::{SETTLED, lines, parse_time, template};
 use super::webhooks::{hook_problems, hooks};
 use super::{LAG, label, soak_of, stamp};
 use crate::api::{Baseline, CustomKind, RemediationPolicy, Survey, TemplateLeaves, Verification, VerificationSpec, WorkloadRef};
@@ -90,7 +93,7 @@ impl<'a> Recorder<'a> {
         let images = &self.spec.expected_images;
         if !fields.is_empty() || !images.is_empty() {
             self.comparable = true;
-            self.carried |= signals::missing(&state.pod, &fields).is_empty() && missing_images(Some(&state.template), images).is_empty();
+            self.carried |= template::missing(&state.pod, &fields).is_empty() && missing_images(Some(&state.template), images).is_empty();
         }
         self.baseline.templates.push(format!("{label}={}", fingerprint(&state.pod.to_string())));
         self.baseline.leaves.push(self.leaves(&label, &state, &pods));
@@ -117,7 +120,7 @@ impl<'a> Recorder<'a> {
         let Some(job) = last_finished(&jobs) else {
             return;
         };
-        let outcome = match signals::job_state(job) {
+        let outcome = match job_state(job) {
             JobState::Failed(reason) => format!("failed: {reason}"),
             _ => "succeeded".to_string(),
         };
@@ -144,7 +147,7 @@ impl<'a> Recorder<'a> {
     async fn record_webhooks(&mut self) {
         let mut events = Events::default();
         for hook in hooks(self.ctx, &self.consumers).await {
-            let calls = signals::webhook_failures(&events.everywhere(self.ctx).await, &hook.name);
+            let calls = webhook_failures(&events.everywhere(self.ctx).await, &hook.name);
             if calls.last.is_none_or(|last| self.now - last >= SETTLED) && hook_problems(self.ctx, &hook).await.is_empty() {
                 self.baseline.webhooks.push(hook.name);
             }
@@ -166,7 +169,7 @@ impl<'a> Recorder<'a> {
                 None => (log.read > 0).then_some(log.whole),
             };
             baseline.whole_logs.extend(whole.map(|whole| (label, whole)));
-            if let Ok((found, excerpts)) = work::heavy(move || (signals::shapes(&log.lines), trial::excerpts(log.lines.iter().map(|line| &line.text)))).await {
+            if let Ok((found, excerpts)) = work::heavy(move || (lines::shapes(&log.lines), trial::excerpts(log.lines.iter().map(|line| &line.text)))).await {
                 shapes.extend(found);
                 if baseline.excerpts.is_empty() {
                     baseline.excerpts = excerpts;

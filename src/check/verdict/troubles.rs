@@ -2,7 +2,8 @@ use chrono::{DateTime, Utc};
 
 use super::{CALLS_CHECK, Case, LOGS_CHECK, Signal, WEBHOOKS_CHECK, check, explained, named, stamped};
 use crate::check::facts::{Fresh, JobFacts, PodFacts, WorkloadFacts};
-use crate::check::signals::{JobState, SETTLED, parse_time};
+use crate::check::signals::jobs::JobState;
+use crate::check::signals::{SETTLED, parse_time};
 use crate::check::{POLL, blame, plural, stamp};
 use crate::tools::trial;
 

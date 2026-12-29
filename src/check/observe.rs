@@ -10,7 +10,10 @@ use super::facts::{Facts, Fresh, JobFacts, Logs, WorkloadFacts};
 use super::inspect::inspect;
 use super::live::Events;
 use super::logs::read_logs;
-use super::signals::{self, Consumer, Line, parse_time};
+use super::signals::events::{transient, webhook_failures};
+use super::signals::hooks::Consumer;
+use super::signals::lines::{Line, fresh};
+use super::signals::parse_time;
 use super::webhooks::{hook_problems, hooks};
 use super::{LAG, soak_of};
 use crate::api::{Baseline, ProposalSpec, RemediationPolicy, Verification, VerificationStatus, WorkloadRef};
@@ -85,7 +88,7 @@ impl Facts {
         }
         for hook in hooks(ctx, consumers).await.into_iter().filter(|hook| baseline.webhooks.contains(&hook.name)) {
             self.webhooks.extend(hook_problems(ctx, &hook).await);
-            let calls = signals::webhook_failures(&events.everywhere(ctx).await, &hook.name);
+            let calls = webhook_failures(&events.everywhere(ctx).await, &hook.name);
             self.calls.insert(hook.name, calls);
         }
     }
@@ -118,7 +121,7 @@ pub async fn compare(baseline: &Baseline, label: &str, lines: Vec<Line>) -> Vec<
     };
     let scan = work::heavy(move || {
         let sure = |repeats: bool| whole.is_some_and(|whole| whole || repeats);
-        signals::fresh(&known, &lines).into_iter().map(|(line, repeats)| Fresh { line: line.text.clone(), doubt: (!sure(repeats)).then(|| doubt.clone()) }).collect()
+        fresh(&known, &lines).into_iter().map(|(line, repeats)| Fresh { line: line.text.clone(), doubt: (!sure(repeats)).then(|| doubt.clone()) }).collect()
     });
     scan.await.unwrap_or_else(|error| {
         warn!(error = %format!("{error:#}"), "the logs could not be compared");
@@ -153,5 +156,5 @@ pub fn involves(message: &str, markers: &[Vec<String>]) -> bool {
     let common = |part: &String| part.bytes().all(|byte| byte.is_ascii_lowercase());
     let in_path = |marker: &[String]| ['.', '/'].into_iter().any(|separator| message.contains(&format!("{separator}{}", marker.join(&separator.to_string()))));
     let named = |marker: &Vec<String>| if marker.iter().all(common) { in_path(marker) } else { marker.iter().all(|part| message.contains(part.as_str())) };
-    !signals::transient(message) && markers.iter().any(named)
+    !transient(message) && markers.iter().any(named)
 }

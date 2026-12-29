@@ -12,7 +12,10 @@ use super::live::{
     Events, Workload, container_errors, containers, crashed_again, created_job, deployed_as, job_pods, jobs_of, load, missing_images, pod_condition, restarts, resumed,
     rolls_out, waiting,
 };
-use super::signals::{self, Consumer, Cron, JobState, Seen, parse_time};
+use super::signals::events::{Seen, failures, replica_set};
+use super::signals::hooks::Consumer;
+use super::signals::jobs::{Cron, JobState, job_state};
+use super::signals::{parse_time, template};
 use super::{LAG, deadline_of, label};
 use crate::api::{Baseline, ExpectedField, ImageTarget, VerificationSpec, VerificationStatus, WorkloadRef};
 use crate::context::Context;
@@ -62,7 +65,7 @@ pub async fn inspect(
         facts.pods = pods.iter().map(|pod| pod_facts(pod, change.reached(pod.spec.as_ref(), &pod.name_any()), &own_images)).collect();
     }
     let objects = own_objects(workload, &facts, &seen);
-    facts.events = applied_at.map(|applied| signals::failures(&seen, &objects, applied)).unwrap_or_default();
+    facts.events = applied_at.map(|applied| failures(&seen, &objects, applied)).unwrap_or_default();
     (facts, consumer)
 }
 
@@ -104,13 +107,13 @@ impl<'a> Change<'a> {
 
     fn missing(&self, state: &Workload) -> Vec<String> {
         let images = missing_images(Some(&state.template), self.images).into_iter().map(|image| format!("image {image} is not deployed"));
-        signals::missing(&state.pod, &self.fields).into_iter().chain(images).collect()
+        template::missing(&state.pod, &self.fields).into_iter().chain(images).collect()
     }
 
     fn reached(&self, pod: Option<&PodSpec>, name: &str) -> bool {
         if self.known() {
             let value = pod.and_then(|pod| serde_json::to_value(pod).ok()).unwrap_or(Value::Null);
-            signals::missing(&value, &self.fields).is_empty() && missing_images(pod, self.images).is_empty()
+            template::missing(&value, &self.fields).is_empty() && missing_images(pod, self.images).is_empty()
         } else if self.moved && self.baseline.before {
             !self.baseline.pods.contains(&format!("{}/{name}", self.workload.namespace))
         } else {
@@ -126,14 +129,14 @@ async fn first_job(ctx: &Context, change: &Change<'_>, schedule: &Schedule, appl
     let Some(applied) = applied else {
         return Err(JobFacts::Pending);
     };
-    let template = |job: &Job| job.spec.as_ref().and_then(|spec| spec.template.spec.clone());
+    let pod = |job: &Job| job.spec.as_ref().and_then(|spec| spec.template.spec.clone());
     let jobs = jobs_of(ctx, change.workload, schedule).await;
-    let first = jobs.into_iter().find(|job| created_job(job).is_some_and(|at| at >= applied - LAG) && change.reached(template(job).as_ref(), ""));
+    let first = jobs.into_iter().find(|job| created_job(job).is_some_and(|at| at >= applied - LAG) && change.reached(pod(job).as_ref(), ""));
     first.ok_or_else(|| JobFacts::Waiting(Cron::parse(&schedule.schedule).and_then(|cron| cron.next(applied, deadline))))
 }
 
 fn job_facts(job: &Job) -> JobFacts {
-    match signals::job_state(job) {
+    match job_state(job) {
         JobState::Running => JobFacts::Running(job.name_any()),
         outcome => JobFacts::Finished(job.name_any(), outcome),
     }
@@ -144,7 +147,7 @@ fn own_objects(workload: &WorkloadRef, facts: &WorkloadFacts, seen: &[Seen]) -> 
     if let Some(JobFacts::Running(job) | JobFacts::Finished(job, _)) = &facts.job {
         objects.insert(("Job".to_string(), job.clone()));
     } else {
-        objects.extend(seen.iter().filter(|event| event.kind == "ReplicaSet" && signals::replica_set(&workload.name, &event.name)).map(|event| (event.kind.clone(), event.name.clone())));
+        objects.extend(seen.iter().filter(|event| event.kind == "ReplicaSet" && replica_set(&workload.name, &event.name)).map(|event| (event.kind.clone(), event.name.clone())));
     }
     objects.extend(facts.pods.iter().filter(|pod| pod.carries).map(|pod| ("Pod".to_string(), pod.name.clone())));
     objects
@@ -152,8 +155,8 @@ fn own_objects(workload: &WorkloadRef, facts: &WorkloadFacts, seen: &[Seen]) -> 
 
 pub fn own_images(state: &Workload, fields: &[&ExpectedField], images: &[ImageTarget]) -> BTreeSet<String> {
     let expected = |image: &Value| image.as_str().and_then(ImageRef::parse).is_some_and(|image| images.iter().any(|wanted| deployed_as(wanted, &image)));
-    let own = |path: &str, image: &Value| signals::image_path(path) && (fields.iter().any(|field| field.path == path) || expected(image));
-    signals::leaves(&state.pod).into_iter().filter(|(path, image)| own(path, image)).map(|(path, _)| path).collect()
+    let own = |path: &str, image: &Value| template::image_path(path) && (fields.iter().any(|field| field.path == path) || expected(image));
+    template::leaves(&state.pod).into_iter().filter(|(path, image)| own(path, image)).map(|(path, _)| path).collect()
 }
 
 pub fn others(state: &Workload, baseline: &Baseline, label: &str, images: &BTreeSet<String>, markers: &[Vec<String>]) -> Vec<String> {
@@ -161,7 +164,7 @@ pub fn others(state: &Workload, baseline: &Baseline, label: &str, images: &BTree
         return Vec::new();
     };
     let own: BTreeSet<&str> = baseline.fields.iter().filter(|field| field.workload == label).map(|field| field.path.as_str()).collect();
-    let mut others = signals::others(&before.leaves, &state.prints(), &own);
+    let mut others = template::others(&before.leaves, &state.prints(), &own);
     if !before.rendered {
         let named = |path: &str| markers.iter().any(|marker| marker.iter().all(|part| path.split('/').any(|segment| segment == part)));
         others.retain(|path| !images.contains(path) && !named(path));

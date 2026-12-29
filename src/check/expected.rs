@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use anyhow::bail;
 use tracing::warn;
 
-use super::signals;
+use super::signals::template::{self, FIELD_LIMIT, PATH_LIMIT};
 use super::{label, unique};
 use crate::api::{Baseline, ExpectedField, Proposal, ProposalSpec, RemediationPolicy, TemplateLeaves, VerificationSpec, WorkloadRef};
 use crate::context::Context;
@@ -82,19 +82,19 @@ impl Expected {
     }
 
     pub fn of(compared: Comparison) -> Expected {
-        let mut fields: Vec<ExpectedField> = compared.pairs.iter().flat_map(|pair| signals::changed_fields(&label(&pair.workload), &pair.control, &pair.candidate)).collect();
+        let mut fields: Vec<ExpectedField> = compared.pairs.iter().flat_map(|pair| template::changed_fields(&label(&pair.workload), &pair.control, &pair.candidate)).collect();
         let total = fields.len();
-        for field in fields.iter_mut().skip(signals::FIELD_LIMIT) {
+        for field in fields.iter_mut().skip(FIELD_LIMIT) {
             field.value = None;
         }
-        fields.extend(compared.metadata.iter().map(|change| ExpectedField { workload: label(&change.workload), path: signals::metadata_path(change.field, &change.key), value: None }));
+        fields.extend(compared.metadata.iter().map(|change| ExpectedField { workload: label(&change.workload), path: template::metadata_path(change.field, &change.key), value: None }));
         let mut known: BTreeSet<String> = compared.workloads.iter().map(label).collect();
-        if fields.len() > signals::PATH_LIMIT {
-            fields.truncate(signals::FIELD_LIMIT);
+        if fields.len() > PATH_LIMIT {
+            fields.truncate(FIELD_LIMIT);
             known.clear();
         }
         let workloads: Vec<WorkloadRef> = compared.pairs.into_iter().map(|pair| pair.workload).collect();
-        let checked = if total > signals::FIELD_LIMIT { format!(", the first {} are checked", signals::FIELD_LIMIT) } else { String::new() };
+        let checked = if total > FIELD_LIMIT { format!(", the first {FIELD_LIMIT} are checked") } else { String::new() };
         let summary = format!("{total} changed pod template fields in {} workloads{checked}", workloads.len());
         Expected { fields, workloads, known, summary }
     }

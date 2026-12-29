@@ -17,7 +17,9 @@ use super::inspect::{UNFIXABLE, inspect, others, own_images, pod_facts};
 use super::live::{Events, Workload, crashed_again, deployed_as, examine, healthy, missing_images, pod_selector, restarted, restarts};
 use super::observe::{UNSURVEYED, compare, involves, markers, observe};
 use super::pull_request::{Fate, Step, fate, resume, step_for};
-use super::signals::{FailedCalls, JobState, Seen, parse_time};
+use super::signals::events::{FailedCalls, Seen, failures};
+use super::signals::jobs::JobState;
+use super::signals::{lines, parse_time, template};
 use super::verdict::{CALLS_CHECK, LOGS_CHECK, NO_BASELINE, WEBHOOKS_CHECK, judge};
 use crate::api::{
     Baseline, ExpectedField, FileChange, ImageTarget, Platform as PlatformKind, Proposal, ProposalPhase, ProposalSpec, ProposalStatus, PullRequestRef, RemediationPolicy,
@@ -119,7 +121,7 @@ fn baseline() -> Baseline {
         pods: vec![format!("office/{OLD_POD}")],
         whole_logs: BTreeMap::from([(SEARCH.to_string(), true)]),
         phrases: trial::phrases(),
-        permission_errors: signals::shapes(&signals::permission_lines(old, OLD_POD, 0, &[])).into_iter().collect(),
+        permission_errors: lines::shapes(&lines::permission_lines(old, OLD_POD, 0, &[])).into_iter().collect(),
         survey: Some(Survey::default()),
         ..Baseline::default()
     }
@@ -197,7 +199,7 @@ fn logged(lines: &[(i64, &str)]) -> String {
 }
 
 async fn reading(baseline: &Baseline, log: &[(i64, &str)]) -> Logs {
-    let lines = signals::permission_lines(&logged(log), NEW_POD, 1, &baseline.phrases);
+    let lines = lines::permission_lines(&logged(log), NEW_POD, 1, &baseline.phrases);
     Logs { read: 2, fresh: compare(baseline, SEARCH, lines).await }
 }
 
@@ -846,11 +848,11 @@ fn fields_beyond_the_limit_are_known_but_not_checked() {
         invalid: Vec::new(),
     };
     let found = Expected::of(compared(60));
-    assert_eq!((found.fields.len(), found.fields.iter().filter(|field| field.value.is_some()).count()), (61, signals::FIELD_LIMIT));
+    assert_eq!((found.fields.len(), found.fields.iter().filter(|field| field.value.is_some()).count()), (61, template::FIELD_LIMIT));
     assert_eq!(found.fields.last().map(|field| field.path.as_str()), Some("/metadata/labels/version"));
     assert_eq!((found.known, found.summary.as_str()), (BTreeSet::from([SEARCH.to_string()]), "60 changed pod template fields in 1 workloads, the first 40 are checked"));
-    let large = Expected::of(compared(signals::PATH_LIMIT));
-    assert_eq!((large.fields.len(), large.known.len()), (signals::FIELD_LIMIT, 0));
+    let large = Expected::of(compared(template::PATH_LIMIT));
+    assert_eq!((large.fields.len(), large.known.len()), (template::FIELD_LIMIT, 0));
 }
 
 #[tokio::test]
@@ -858,7 +860,7 @@ async fn new_log_lines_count_once_they_cannot_be_old() {
     const KNOWN: &str = "chown: /etc/search/settings.yml: Operation not permitted";
     const NEW: &str = "mkdir /etc/search/cache: permission denied";
     let found = async |baseline: &Baseline, log: &[(i64, &str)]| reading(baseline, log).await.fresh.into_iter().map(|found| (found.line, found.doubt)).collect::<Vec<_>>();
-    let whole = Baseline { permission_errors: signals::shapes(&signals::permission_lines(KNOWN, OLD_POD, 0, &[])).into_iter().collect(), ..baseline() };
+    let whole = Baseline { permission_errors: lines::shapes(&lines::permission_lines(KNOWN, OLD_POD, 0, &[])).into_iter().collect(), ..baseline() };
     assert_eq!(found(&whole, &[(31, KNOWN), (32, NEW), (33, NEW)]).await, [(NEW.to_string(), None)]);
     let rotated = Baseline { whole_logs: BTreeMap::from([(SEARCH.to_string(), false)]), ..whole.clone() };
     let doubt = format!("only a part of the logs of {SEARCH} from before the change is known");
@@ -1292,7 +1294,7 @@ fn cronjobs_fail_when_the_first_job_after_the_change_fails() {
 fn a_pod_without_a_node_is_explained_but_not_blamed_on_the_change() {
     let note = "0/6 nodes are available: 6 Insufficient memory. preemption: 0/6 nodes are available: 6 No preemption victims found for incoming pod.";
     let event = Seen { kind: "Pod".into(), name: NEW_POD.into(), reason: "FailedScheduling".into(), note: note.into(), count: 1, at: Some(minutes(5)) };
-    let events = signals::failures(&[event], &BTreeSet::from([("Pod".to_string(), NEW_POD.to_string())]), minutes(1));
+    let events = failures(&[event], &BTreeSet::from([("Pod".to_string(), NEW_POD.to_string())]), minutes(1));
     let pending = || WorkloadFacts { events: events.clone(), progress: Some((false, "1/1 updated, 0 ready, 0 available".into())), ..rollout(&[], vec![PodFacts { ready: false, ..running_pod(NEW_POD, true) }]) };
     let verdict = follow(baseline(), |_| applied(vec![pending()]));
     assert_eq!(verdict.phase, VerificationPhase::Inconclusive, "{}", message(&verdict));
@@ -1611,7 +1613,7 @@ async fn operated(cluster: &Cluster, changed: &Value) -> VerificationStatus {
     cluster.asked("");
     cluster.state().fixed.extend(cluster_with(changed, Some(PodState::running(NEW_POD, at(30))), Vec::new(), "started"));
     let verification = Verification::new("search", VerificationSpec { merged_sha: "0748786".into(), ..pending().spec });
-    let fields = signals::changed_fields(SEARCH, &search_pod(977, "search:1"), changed);
+    let fields = template::changed_fields(SEARCH, &search_pod(977, "search:1"), changed);
     let mut status = started(Baseline { survey, ready, unsteady, unread, ..recorded(fields) });
     for minute in 1..=30 {
         if minute == 3 {
@@ -1665,7 +1667,7 @@ async fn soaked_with(cluster: &Cluster, until: i64, change: impl Fn(&Cluster, i6
     let Baseline { survey, ready, unsteady, records_checks, unread, .. } = record(&ctx, &policy, &pending(), None, at(-300)).await;
     cluster.state().fixed.extend(cluster_with(&hardened(), Some(PodState::running(NEW_POD, at(30))), Vec::new(), "started"));
     let verification = Verification::new("search", VerificationSpec { merged_sha: "0748786".into(), ..pending().spec });
-    let fields = signals::changed_fields(SEARCH, &search_pod(977, "search:1"), &hardened());
+    let fields = template::changed_fields(SEARCH, &search_pod(977, "search:1"), &hardened());
     let mut status = started(Baseline { survey, ready, unsteady, records_checks, unread, ..recorded(fields) });
     for minute in 1..=until {
         change(cluster, minute);

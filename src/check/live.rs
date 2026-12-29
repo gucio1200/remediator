@@ -12,7 +12,9 @@ use kube::core::Selector;
 use serde_json::Value;
 use tracing::warn;
 
-use super::signals::{self, JobState, Seen};
+use super::signals::events::{Seen, seen};
+use super::signals::jobs::{JobState, job_state};
+use super::signals::template;
 use super::{label, stamp, unique};
 use crate::api::{ImageTarget, WorkloadRef};
 use crate::context::Context;
@@ -47,7 +49,7 @@ impl Workload {
     }
 
     pub fn prints(&self) -> Vec<String> {
-        signals::prints(&self.pod, &self.labels, &self.annotations)
+        template::prints(&self.pod, &self.labels, &self.annotations)
     }
 }
 
@@ -183,7 +185,7 @@ impl Events {
 
 async fn warnings(api: Api<Event>) -> Vec<Seen> {
     match api.list(&ListParams::default().fields("type=Warning")).await {
-        Ok(list) => list.items.iter().filter_map(signals::seen).collect(),
+        Ok(list) => list.items.iter().filter_map(seen).collect(),
         Err(error) => {
             warn!(error = %format!("{error:#}"), "warning events could not be listed");
             Vec::new()
@@ -210,7 +212,7 @@ pub fn examine(workload: &WorkloadRef, state: &Workload, pods: &[Pod], now: Date
 }
 
 pub fn last_finished(jobs: &[Job]) -> Option<&Job> {
-    jobs.iter().rev().find(|job| signals::job_state(job) != JobState::Running)
+    jobs.iter().rev().find(|job| job_state(job) != JobState::Running)
 }
 
 pub async fn healthy(ctx: &Context, workloads: &[WorkloadRef]) -> bool {
@@ -222,7 +224,7 @@ pub async fn healthy(ctx: &Context, workloads: &[WorkloadRef]) -> bool {
             _ => return false,
         };
         let sound = match &state.cron {
-            Some(schedule) => last_finished(&jobs_of(ctx, workload, schedule).await).is_some_and(|job| signals::job_state(job) == JobState::Succeeded),
+            Some(schedule) => last_finished(&jobs_of(ctx, workload, schedule).await).is_some_and(|job| job_state(job) == JobState::Succeeded),
             None => examine(workload, &state, &pods, Utc::now()).is_empty(),
         };
         if !sound {

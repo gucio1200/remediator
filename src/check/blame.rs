@@ -2,11 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, TimeDelta, Utc};
 
-use super::signals::NOTE_LIMIT;
-use super::signals::{SETTLED, parse_time};
+use super::signals::{NOTE_LIMIT, SETTLED, parse_time};
 use super::{LAG, stamp};
 use crate::api::{Baseline, VerificationStatus};
-
 use crate::tools::dependents::{Dependent, kind_of};
 use crate::tools::text::clean;
 

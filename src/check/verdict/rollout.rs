@@ -1,7 +1,7 @@
 use super::{Case, Signal, check, explained, stamped};
 use crate::api::GateCheck;
 use crate::check::facts::{JobFacts, PodFacts, WorkloadFacts};
-use crate::check::signals::refused;
+use crate::check::signals::events::refused;
 use crate::check::{UNCHECKED, plural, stamp};
 use crate::modules::platforms::Rollout;
 

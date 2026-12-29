@@ -3,7 +3,7 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, LogParams};
 
 use super::live::started;
-use super::signals::{self, Line};
+use super::signals::lines::{Line, permission_lines, reaches_back};
 use crate::context::Context;
 use crate::tools::work;
 
@@ -52,7 +52,7 @@ pub async fn read_logs(ctx: &Context, namespace: &str, pods: &[String], since: O
                 found.read += 1;
                 let complete = !cut && log.len() < LOG_BYTES / 2;
                 let (name, phrases) = (name.clone(), phrases.to_vec());
-                let scan = work::heavy(move || (signals::permission_lines(&log, &name, source, &phrases), signals::reaches_back(&log, started)));
+                let scan = work::heavy(move || (permission_lines(&log, &name, source, &phrases), reaches_back(&log, started)));
                 let (lines, reaches_back) = scan.await.unwrap_or_default();
                 found.whole &= !first || (!cut && (reaches_back || since.is_some()));
                 found.lines.extend(lines);

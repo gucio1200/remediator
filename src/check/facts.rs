@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 
-use super::signals::{FailedCalls, JobState};
+use super::signals::events::FailedCalls;
+use super::signals::jobs::JobState;
 use crate::modules::platforms::Rollout;
 use crate::tools::dependents::Dependent;
 

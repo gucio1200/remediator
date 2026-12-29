@@ -8,10 +8,10 @@ use serde_json::Value;
 use tracing::warn;
 
 use super::live::Labels;
-use super::signals::{self, Consumer};
+use super::signals::hooks::{self, Consumer, Hook};
 use crate::context::Context;
 
-pub async fn hooks(ctx: &Context, consumers: &[Consumer]) -> Vec<signals::Hook> {
+pub async fn hooks(ctx: &Context, consumers: &[Consumer]) -> Vec<Hook> {
     if consumers.is_empty() {
         return Vec::new();
     }
@@ -26,7 +26,7 @@ pub async fn hooks(ctx: &Context, consumers: &[Consumer]) -> Vec<signals::Hook> 
     }
     let mut services: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let mut found = Vec::new();
-    for hook in configurations.iter().flat_map(signals::hooks) {
+    for hook in configurations.iter().flat_map(hooks::hooks) {
         let owners: Vec<&Labels> = consumers.iter().filter(|consumer| consumer.namespace == hook.namespace).map(|consumer| &consumer.labels).collect();
         if owners.is_empty() {
             continue;
@@ -36,14 +36,14 @@ pub async fn hooks(ctx: &Context, consumers: &[Consumer]) -> Vec<signals::Hook> 
             services.insert(hook.namespace.clone(), listed.map(|list| list.items.iter().filter_map(|item| serde_json::to_value(item).ok()).collect()).unwrap_or_default());
         }
         let service = services.get(&hook.namespace).and_then(|items| items.iter().find(|item| item.pointer("/metadata/name").and_then(Value::as_str) == Some(hook.service.as_str())));
-        if service.is_some_and(|service| owners.iter().any(|labels| signals::selects(service, labels))) && !found.iter().any(|known: &signals::Hook| known.name == hook.name) {
+        if service.is_some_and(|service| owners.iter().any(|labels| hooks::selects(service, labels))) && !found.iter().any(|known: &Hook| known.name == hook.name) {
             found.push(hook);
         }
     }
     found
 }
 
-pub async fn hook_problems(ctx: &Context, hook: &signals::Hook) -> Vec<String> {
+pub async fn hook_problems(ctx: &Context, hook: &Hook) -> Vec<String> {
     let mut problems = Vec::new();
     if !hook.ca {
         problems.push(format!("webhook {} has no caBundle", hook.name));
@@ -52,7 +52,7 @@ pub async fn hook_problems(ctx: &Context, hook: &signals::Hook) -> Vec<String> {
     match api.list(&ListParams::default().labels(&format!("kubernetes.io/service-name={}", hook.service))).await {
         Ok(list) => {
             let slices: Vec<Value> = list.items.iter().filter_map(|item| serde_json::to_value(item).ok()).collect();
-            if signals::ready_endpoints(&slices) == 0 {
+            if hooks::ready_endpoints(&slices) == 0 {
                 problems.push(format!("webhook {} has no ready endpoints behind service {}/{}", hook.name, hook.namespace, hook.service));
             }
         }
