@@ -2,9 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::{Application, HEAD};
-use crate::modules::platforms::release::{Place, Source, defining, layered, leaves, names_branch, normalize, same_repository, text, value_with_octals};
-use crate::tools::repo::relevant;
+use super::application::Application;
+use super::manifest::Manifest;
+use super::sources::{OCI, elsewhere};
+use crate::api::RepositorySpec;
+use crate::modules::platforms::release::{Place, Source, defining, layered, leaves, normalize, same_repository, text, value_with_octals};
+use crate::tools::repo::{Files, relevant};
 
 const PATTERN: [char; 3] = ['*', '?', '['];
 
@@ -18,12 +21,6 @@ pub(super) struct Layers {
 struct Listed {
     path: String,
     elsewhere: Option<String>,
-}
-
-pub(super) fn elsewhere(source: &Value, branch: &str) -> Option<String> {
-    let wanted = text(source, "/targetRevision").unwrap_or_default().trim();
-    let followed = branch.is_empty() || wanted.is_empty() || wanted == HEAD || names_branch(wanted, branch);
-    (!followed).then(|| format!("follows {wanted} and not the branch {branch}"))
 }
 
 fn expanded(entry: &str, variable: impl Fn(&str) -> Option<String>) -> Result<String, String> {
@@ -186,4 +183,25 @@ impl Application<'_> {
         }
         layers
     }
+}
+
+pub(super) fn read_places(application: &Value, files: &Files, repository: &RepositorySpec) -> Vec<Place> {
+    let view = Application::of(application, files, repository, Manifest::default());
+    let mut read = BTreeSet::new();
+    for (_, source) in &view.sources {
+        let Some(url) = text(source, "/repoURL") else {
+            continue;
+        };
+        if text(source, "/chart").is_some_and(|chart| !chart.is_empty()) || url.starts_with(OCI) {
+            read.extend(view.reads(source, None));
+            continue;
+        }
+        if !same_repository(url, repository) || elsewhere(source, &repository.base_branch).is_some() {
+            continue;
+        }
+        if let Some(directory) = normalize(text(source, "/path").unwrap_or_default()).filter(|directory| files.contains_key(&format!("{directory}/Chart.yaml"))) {
+            read.extend(view.reads(source, Some(&directory)));
+        }
+    }
+    read.into_iter().map(|path| Place::whole(&path)).collect()
 }

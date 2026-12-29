@@ -1,10 +1,14 @@
+use anyhow::Result;
 use serde_json::Value;
+use tracing::warn;
 
-use super::{APPLICATION, APPLICATION_API, PLATFORM};
-use crate::api::WorkloadRef;
-use crate::modules::platforms::owned_elsewhere;
+use super::api::{APPLICATION, APPLICATION_API, PLATFORM, reference};
+use super::manifest::Parent;
+use crate::api::{RepositorySpec, WorkloadRef};
+use crate::base::Cluster;
 use crate::modules::platforms::release::{group_of, text};
-use crate::modules::platforms::shared::{Key, annotations_of, labels_of};
+use crate::modules::platforms::shared::{Key, annotations_of, labels_of, live_workload, unique};
+use crate::modules::platforms::{Rollout, owned_elsewhere};
 
 const TRACKING_ANNOTATION: &str = "argocd.argoproj.io/tracking-id";
 const INSTANCE_LABEL: &str = "app.kubernetes.io/instance";
@@ -128,4 +132,34 @@ pub(super) fn tracked_by(application: &Value, live: &Value) -> bool {
 
 fn managers(object: &Value) -> impl Iterator<Item = &str> {
     object.pointer("/metadata/managedFields").and_then(Value::as_array).into_iter().flatten().filter_map(|entry| text(entry, "/manager"))
+}
+
+pub(super) async fn managing<'a>(cluster: &Cluster, applications: &'a [Value], workloads: &[WorkloadRef]) -> Result<(Vec<&'a Value>, Vec<Rollout>)> {
+    let (mut managed, mut unclear): (Vec<&Value>, _) = (Vec::new(), Vec::new());
+    for workload in unique(workloads).into_iter().filter(|_| !applications.is_empty()) {
+        let live = live_workload(cluster, workload).await?;
+        match owner(applications, workload, live.as_ref()) {
+            Owner::Application(application) if !managed.iter().any(|known| std::ptr::eq(*known, application)) => managed.push(application),
+            Owner::Application(_) | Owner::Nobody => {}
+            Owner::Unclear(reason) => unclear.push(Rollout::Pending(reason)),
+        }
+    }
+    Ok((managed, unclear))
+}
+
+pub(super) fn application_of<'a>(applications: &'a [Value], workload: &WorkloadRef, live: &Value) -> Option<&'a Value> {
+    match owner(applications, workload, Some(live)) {
+        Owner::Application(application) => Some(application),
+        Owner::Nobody => None,
+        Owner::Unclear(reason) => {
+            warn!(workload = %workload.name, namespace = %workload.namespace, reason = %reason, "the application of a workload is not known");
+            None
+        }
+    }
+}
+
+pub(super) fn parent_of(application: &Value, applications: &[Value], repository: &RepositorySpec) -> Option<Parent> {
+    let key = parent_key(application)?;
+    let parent = applications.iter().find(|parent| reference(parent) == key.reference(APPLICATION_API, APPLICATION)).filter(|parent| applies(parent, application))?;
+    Some(Parent::of(parent, repository))
 }

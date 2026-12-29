@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use serde_json::Value;
 
-use super::{kept, owner::tracked_by, workload_of};
+use super::owner::tracked_by;
+use super::resources::{kept, workload_of};
 use crate::modules::platforms::release::text;
 use crate::tools::workload::{self, Live};
 

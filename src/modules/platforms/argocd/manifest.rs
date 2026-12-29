@@ -1,6 +1,7 @@
 use serde_json::Value;
 
-use super::{APPLICATION, sources, values::elsewhere};
+use super::api::APPLICATION;
+use super::sources::{elsewhere, sources};
 use crate::api::RepositorySpec;
 use crate::modules::platforms::release::{alike, documents_with_octals, is_object, normalize, same_repository, text};
 use crate::modules::platforms::shared::Key;
