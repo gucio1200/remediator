@@ -97,6 +97,7 @@ struct FakeImages {
     gone: String,
     unavailable: bool,
     public: bool,
+    unreachable: bool,
 }
 
 #[async_trait]
@@ -113,22 +114,25 @@ impl Images for FakeImages {
 
     async fn readable(&self, image: &ImageRef) -> anyhow::Result<bool> {
         assert_eq!(image.digest.as_deref(), Some(PATCHED));
+        anyhow::ensure!(!self.unreachable, "the registry is unreachable");
         Ok(self.public)
     }
 }
 
 struct FakeForge {
     refused: Option<&'static str>,
+    silent: bool,
     result: Checks,
     ran: Mutex<Vec<String>>,
 }
 
 impl FakeForge {
     fn new() -> FakeForge {
-        FakeForge { refused: None, result: Checks::Pending, ran: Mutex::new(Vec::new()) }
+        FakeForge { refused: None, silent: false, result: Checks::Pending, ran: Mutex::new(Vec::new()) }
     }
 
     fn answer<T>(&self, call: String, answer: T) -> anyhow::Result<T> {
+        anyhow::ensure!(!self.silent, "GitHub did not answer");
         if let Some(reason) = self.refused.filter(|reason| call.starts_with(reason)) {
             return Err(Refused(format!("GitHub refused to {reason}: 404 Not Found")).into());
         }
@@ -273,10 +277,14 @@ fn workflow() -> PatchingSpec {
     PatchingSpec { package_repository: "https://github.com/example/patched".into(), package_workflow: "publish.yaml".into(), ..patching() }
 }
 
-async fn advance_on(forge: Option<&FakeForge>, cluster: &FakeJobs, images: &FakeImages, status: Option<PatchStatus>, minute: i64) -> PatchStatus {
+async fn try_on(forge: Option<&FakeForge>, cluster: &FakeJobs, images: &FakeImages, status: Option<PatchStatus>, minute: i64) -> anyhow::Result<PatchStatus> {
     let forge = forge.map(|forge| forge as &dyn Forge);
     let builder = Builder { jobs: cluster, images, forge, patching: &workflow(), settings: &settings(), timeout: TimeDelta::minutes(60), now: at(minute) };
-    builder.advance(&patch(status)).await.unwrap()
+    builder.advance(&patch(status)).await
+}
+
+async fn advance_on(forge: Option<&FakeForge>, cluster: &FakeJobs, images: &FakeImages, status: Option<PatchStatus>, minute: i64) -> PatchStatus {
+    try_on(forge, cluster, images, status, minute).await.unwrap()
 }
 
 async fn advance(cluster: &FakeJobs, images: &FakeImages, patch: &Patch, minute: i64) -> PatchStatus {
@@ -444,6 +452,7 @@ async fn refused_jobs_and_wrong_settings_need_a_person() {
     for (status, reason) in answers {
         assert_eq!((status.phase, status.waiting_for, status.failures, status.job.as_deref()), (PatchPhase::Pending, Some(PatchWait::Settings), 0, None));
         assert!(message(&status).starts_with(reason), "{}", message(&status));
+        assert_eq!(status.retry_at.is_some(), reason.starts_with("the Job was refused"), "{reason}");
     }
 }
 
@@ -745,7 +754,7 @@ async fn a_build_without_a_usable_ticket_needs_a_person() {
     let locked = FakeJobs { locked: true, ..FakeJobs::default() };
     let status = advance_on(Some(&FakeForge::new()), &locked, &images(&[]), None, 0).await;
     assert_eq!((status.phase, status.waiting_for, status.job.as_deref()), (PatchPhase::Pending, Some(PatchWait::Settings), None));
-    assert_eq!(message(&status), "the Secret with the ticket was refused: secrets is forbidden");
+    assert_eq!((message(&status).as_str(), status.retry_at.as_deref()), ("the Secret with the ticket was refused: secrets is forbidden", Some("2026-12-10T10:05:00Z")));
     assert_eq!(*locked.deleted.lock().unwrap(), [job_name(&patch(None))]);
 
     let cluster = FakeJobs { secrets: credentials(), ..FakeJobs::default() };
@@ -772,12 +781,14 @@ async fn a_finished_build_is_published_by_the_workflow_and_then_scanned() {
     let (forge, cluster) = (FakeForge::new(), handed_over());
     let status = advance_on(Some(&forge), &cluster, &images(&["A"]), building(), 10).await;
     assert_eq!((status.phase, status.workflow_run.as_deref(), status.job.as_deref()), (PatchPhase::Publishing, Some(RUN), Some(JOB)));
-    assert_eq!(message(&status), format!("Waiting for the workflow publish.yaml to publish {TARGET}@{PATCHED}: {RUN}"));
+    assert_eq!(message(&status), format!("Waiting for the workflow to publish {TARGET}@{PATCHED}: {RUN}"));
     let inputs = format!(r#"[("image", "{TARGET}"), ("digest", "{PATCHED}"), ("base", "ghcr.io/example/catalog@{BASE}"), ("file", "00000000.tar")]"#);
     assert_eq!(*forge.ran.lock().unwrap(), [format!("run publish.yaml of https://github.com/example/patched {inputs}")]);
 
-    let waiting = advance_on(Some(&forge), &cluster, &images(&["A"]), Some(status.clone()), 11).await;
-    assert_eq!(waiting, status);
+    let doubted = PatchStatus { message: Some("the registry is unreachable".into()), ..status.clone() };
+    for earlier in [status.clone(), doubted] {
+        assert_eq!(advance_on(Some(&forge), &cluster, &images(&["A"]), Some(earlier), 11).await, status);
+    }
     let public = FakeImages { public: true, ..images(&["A"]) };
     let ready = advance_on(Some(&forge), &cluster, &public, Some(status), 12).await;
     assert_eq!((ready.phase, ready.built_at.as_deref()), (PatchPhase::Succeeded, Some("2026-12-10T10:12:00Z")));
@@ -790,6 +801,7 @@ async fn an_image_that_nobody_publishes_is_noticed() {
     let step = async |forge: &FakeForge, minute: i64| advance_on(Some(forge), &cluster, &images(&["A"]), publishing(), minute).await;
     let failed = step(&FakeForge { result: Checks::Failure, ..FakeForge::new() }, 11).await;
     assert_eq!((failed.phase, message(&failed)), (PatchPhase::Failed, format!("the workflow did not publish {TARGET}@{PATCHED}: {RUN}")));
+    assert_eq!(failed.job.as_deref(), Some(JOB));
 
     let done = FakeForge { result: Checks::Success, ..FakeForge::new() };
     assert_eq!(step(&done, 19).await.phase, PatchPhase::Publishing);
@@ -801,6 +813,25 @@ async fn an_image_that_nobody_publishes_is_noticed() {
         assert_eq!(step(&quiet, 69).await.phase, PatchPhase::Publishing);
         let late = step(&quiet, 70).await;
         assert_eq!((late.phase, message(&late)), (PatchPhase::Failed, format!("the workflow published no {TARGET}@{PATCHED} within an hour: {RUN}")));
+    }
+}
+
+#[tokio::test]
+async fn a_registry_or_code_host_that_never_answers_ends_the_wait() {
+    let cluster = FakeJobs::default();
+    let unreachable = FakeImages { unreachable: true, ..images(&["A"]) };
+    let broken = FakeForge { result: Checks::Failure, ..FakeForge::new() };
+    let failed = advance_on(Some(&broken), &cluster, &unreachable, publishing(), 11).await;
+    assert_eq!((failed.phase, message(&failed)), (PatchPhase::Failed, format!("the workflow did not publish {TARGET}@{PATCHED}: {RUN}")));
+
+    let done = FakeForge { result: Checks::Success, ..FakeForge::new() };
+    let silent = FakeForge { silent: true, ..FakeForge::new() };
+    for (forge, images, cause) in [(&done, unreachable, "the registry is unreachable"), (&silent, images(&["A"]), "GitHub did not answer")] {
+        let early = try_on(Some(forge), &cluster, &images, publishing(), 69).await.unwrap_err();
+        assert_eq!(early.to_string(), cause);
+        let late = advance_on(Some(forge), &cluster, &images, publishing(), 70).await;
+        assert_eq!((late.phase, late.job.as_deref()), (PatchPhase::Failed, Some(JOB)));
+        assert_eq!(message(&late), format!("{TARGET}@{PATCHED} was not seen within an hour: {cause}"));
     }
 }
 

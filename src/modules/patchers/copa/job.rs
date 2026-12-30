@@ -120,7 +120,7 @@ fn buildkit(plan: &JobPlan) -> Container {
             failure_threshold: Some(150),
             ..Probe::default()
         }),
-        resources: Some(resources(("250m", "512Mi"), (patching.resources.cpu.as_str(), patching.resources.memory.as_str(), patching.resources.storage.as_str()))),
+        resources: Some(resources(("250m", "512Mi", &patching.resources.storage), (&patching.resources.cpu, &patching.resources.memory, &patching.resources.storage))),
         security_context: Some(SecurityContext {
             run_as_user: Some(BUILDKIT_USER),
             run_as_group: Some(BUILDKIT_USER),
@@ -156,7 +156,7 @@ fn runner(plan: &JobPlan) -> Container {
         image_pull_policy: Some("IfNotPresent".into()),
         args: Some(args),
         env: Some(env),
-        resources: Some(resources(("100m", "128Mi"), ("1", "1Gi", scratch(plan)))),
+        resources: Some(resources(("100m", "128Mi", "100Mi"), ("1", "1Gi", if plan.request.ticket.is_some() { &patching.resources.storage } else { "2Gi" }))),
         security_context: Some(SecurityContext {
             allow_privilege_escalation: Some(false),
             read_only_root_filesystem: Some(true),
@@ -173,13 +173,10 @@ fn runner(plan: &JobPlan) -> Container {
     }
 }
 
-fn scratch<'a>(plan: &'a JobPlan) -> &'a str {
-    if plan.request.ticket.is_some() { &plan.patching.resources.storage } else { "1Gi" }
-}
-
 fn volumes(plan: &JobPlan) -> Vec<Volume> {
     let patching = plan.patching;
-    let mut volumes = vec![empty_dir("buildkit", &patching.resources.storage), empty_dir("tmp", scratch(plan))];
+    let scratch: &str = if plan.request.ticket.is_some() { &patching.resources.storage } else { "1Gi" };
+    let mut volumes = vec![empty_dir("buildkit", &patching.resources.storage), empty_dir("tmp", scratch)];
     if patching.registry_auth.kind == RegistryAuthType::DockerConfigSecret {
         let items = vec![KeyToPath { key: ".dockerconfigjson".into(), path: "config.json".into(), ..KeyToPath::default() }];
         volumes.push(secret("docker", &patching.registry_auth.secret, Some(items)));
@@ -200,13 +197,9 @@ fn volumes(plan: &JobPlan) -> Vec<Volume> {
     volumes
 }
 
-fn resources(requests: (&str, &str), limits: (&str, &str, &str)) -> ResourceRequirements {
-    let quantities = |pairs: &[(&str, &str)]| pairs.iter().map(|(name, value)| (name.to_string(), Quantity(value.to_string()))).collect::<BTreeMap<_, _>>();
-    ResourceRequirements {
-        requests: Some(quantities(&[("cpu", requests.0), ("memory", requests.1)])),
-        limits: Some(quantities(&[("cpu", limits.0), ("memory", limits.1), ("ephemeral-storage", limits.2)])),
-        ..ResourceRequirements::default()
-    }
+fn resources(requests: (&str, &str, &str), limits: (&str, &str, &str)) -> ResourceRequirements {
+    let quantities = |(cpu, memory, storage): (&str, &str, &str)| Some(BTreeMap::from([("cpu", cpu), ("memory", memory), ("ephemeral-storage", storage)].map(|(name, value)| (name.to_string(), Quantity(value.to_string())))));
+    ResourceRequirements { requests: quantities(requests), limits: quantities(limits), ..ResourceRequirements::default() }
 }
 
 fn empty_dir(name: &str, size: &str) -> Volume {
@@ -323,6 +316,7 @@ mod tests {
         assert_eq!(limits["cpu"], Quantity("2".into()));
         assert_eq!(limits["memory"], Quantity("4Gi".into()));
         assert_eq!(limits["ephemeral-storage"], Quantity("20Gi".into()));
+        assert_eq!(buildkit.resources.clone().unwrap().requests.unwrap()["ephemeral-storage"], Quantity("20Gi".into()));
         let state = pod.volumes.unwrap().into_iter().find(|volume| volume.name == "buildkit").unwrap();
         assert_eq!(state.empty_dir.unwrap().size_limit, Some(Quantity("20Gi".into())));
     }
@@ -396,7 +390,9 @@ mod tests {
         assert_eq!((handover_volume.secret_name.as_deref(), handover_volume.default_mode), (Some("latest-0a1b2c3d"), Some(0o440)));
         assert_eq!(volume("tmp").empty_dir.unwrap().size_limit, Some(Quantity("20Gi".into())));
         let runner = &pod.containers[0];
-        assert_eq!(runner.resources.clone().unwrap().limits.unwrap()["ephemeral-storage"], Quantity("20Gi".into()));
+        let resources = runner.resources.clone().unwrap();
+        assert_eq!(resources.limits.unwrap()["ephemeral-storage"], Quantity("20Gi".into()));
+        assert_eq!(resources.requests.unwrap()["ephemeral-storage"], Quantity("100Mi".into()));
         assert!(runner.volume_mounts.clone().unwrap().contains(&mount("handover", TICKET_DIR, true)));
         assert!(runner.args.clone().unwrap().join(" ").ends_with("--ticket /handover/ticket"));
         assert!(pod.init_containers.unwrap()[0].volume_mounts.clone().unwrap().iter().all(|mount| mount.name != "handover"));

@@ -68,10 +68,14 @@ async fn forge(responses: Vec<String>) -> GitHub {
 }
 
 pub async fn recording(responses: Vec<String>) -> (GitHub, Arc<std::sync::Mutex<Vec<String>>>) {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (address, requests) = crate::tools::endpoint::tests::recorded(responses).await;
+    (reached(address), requests)
+}
+
+fn reached(address: std::net::SocketAddr) -> GitHub {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let client = client::build_at(Credentials::Anonymous, Some(&format!("http://{address}"))).unwrap();
-    let github = GitHub {
+    GitHub {
         app: Some(App { client: client.clone(), installation: 5.into() }),
         client,
         owner: "o".into(),
@@ -79,8 +83,7 @@ pub async fn recording(responses: Vec<String>) -> (GitHub, Arc<std::sync::Mutex<
         base: "main".into(),
         prefix: String::new(),
         branch_prefix: "remediation/".into(),
-    };
-    (github, requests)
+    }
 }
 
 fn draft() -> Draft {
@@ -113,6 +116,22 @@ async fn a_workflow_runs_on_the_default_branch_of_its_repository() {
         let error = github.run_workflow(repository, workflow, &inputs).await.unwrap_err();
         assert!(error.is::<Refused>() && requests.lock().unwrap().is_empty(), "{error:#}");
     }
+}
+
+#[tokio::test]
+async fn a_workflow_answers_with_its_run_and_a_ticket_opens_nothing_else() {
+    use crate::tools::endpoint::tests::{body, exchanged, reply};
+    let json = [("content-type", "application/json")];
+    let ok = |answer: Value| reply("200 OK", &json, &answer.to_string());
+    let shelf = json!({"id": 3, "upload_url": "https://uploads.github.com/repos/o/builds/releases/3/assets{?name,label}", "assets": []});
+    let answers = vec![ok(json!({"default_branch": "trunk"})), ok(json!({})), ok(json!({"id": 9})), ok(shelf), ok(json!({"token": "limited", "permissions": {"contents": "write"}}))];
+    let (address, bodies) = exchanged(answers, body).await;
+    let github = reached(address);
+    github.run_workflow("https://github.com/o/builds", "publish.yaml", &[("image", "ghcr.io/o/builds/app:1.0")]).await.unwrap();
+    github.ticket("https://github.com/o/builds", "publish.yaml", "0a1b2c3d.tar").await.unwrap();
+    let sent = |place: usize| serde_json::from_str::<Value>(&bodies.lock().unwrap()[place]).unwrap();
+    assert_eq!(sent(1), json!({"ref": "trunk", "inputs": {"image": "ghcr.io/o/builds/app:1.0"}, "return_run_details": true}));
+    assert_eq!(sent(4), json!({"repositories": ["builds"], "permissions": {"contents": "write"}}));
 }
 
 #[tokio::test]

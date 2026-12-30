@@ -27,7 +27,7 @@ impl Builder<'_> {
         match forge.run_workflow(&self.patching.package_repository, workflow, &inputs).await {
             Ok(run) => Ok(PatchStatus {
                 phase: PatchPhase::Publishing,
-                message: Some(format!("Waiting for the workflow {workflow} to publish {pushed}: {run}")),
+                message: Some(format!("Waiting for the workflow to publish {pushed}: {run}")),
                 built_at: Some(stamp(self.now)),
                 pushed: Some(pushed),
                 workflow_run: Some(run),
@@ -42,21 +42,27 @@ impl Builder<'_> {
         let Some(image) = status.pushed.as_ref().and_then(|pushed| ImageRef::parse(&pushed.to_string())) else {
             return Ok(self.finish(status, PatchPhase::Failed, "the published image is unknown".into()));
         };
-        if self.images.readable(&image).await? {
+        let readable = self.images.readable(&image).await;
+        if matches!(readable, Ok(true)) {
             return Ok(PatchStatus { phase: PatchPhase::Scanning, message: Some(format!("Scanning {image}")), built_at: Some(stamp(self.now)), ..status });
         }
         let run = status.workflow_run.clone().unwrap_or_default();
-        let result = match self.forge {
-            Some(forge) => forge.workflow_run(&run).await.or_else(|error| if error.is::<Refused>() { Ok(Checks::None) } else { Err(error) })?,
-            None => Checks::None,
-        };
         let waited = status.built_at.as_deref().and_then(parse_time).map_or(PATIENCE, |started| self.now - started);
-        Ok(match result {
-            Checks::Failure => self.finish(status, PatchPhase::Failed, format!("the workflow did not publish {image}: {run}")),
-            Checks::Success if waited >= VISIBLE => self.paused(status, format!("the workflow published {image}, but nobody can read it without a login: {run}")),
+        Ok(match (self.result(&run).await, readable) {
+            (Ok(Checks::Failure), _) => self.finish(status, PatchPhase::Failed, format!("the workflow did not publish {image}: {run}")),
+            (Ok(Checks::Success), Ok(_)) if waited >= VISIBLE => self.paused(status, format!("the workflow published {image}, but nobody can read it without a login: {run}")),
+            (Err(error), _) | (_, Err(error)) if waited < PATIENCE => return Err(error),
+            (Err(error), _) | (_, Err(error)) => self.finish(status, PatchPhase::Failed, format!("{image} was not seen within an hour: {error:#}")),
             _ if waited >= PATIENCE => self.finish(status, PatchPhase::Failed, format!("the workflow published no {image} within an hour: {run}")),
-            _ => status,
+            _ => PatchStatus { message: Some(format!("Waiting for the workflow to publish {image}: {run}")), ..status },
         })
+    }
+
+    async fn result(&self, run: &str) -> Result<Checks> {
+        match self.forge {
+            Some(forge) => forge.workflow_run(run).await.or_else(|error| if error.is::<Refused>() { Ok(Checks::None) } else { Err(error) }),
+            None => Ok(Checks::None),
+        }
     }
 }
 

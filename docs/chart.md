@@ -58,6 +58,13 @@ The operator converts what the version before stored when it starts, before any 
 
 - You can go back to the version before, together with its CRDs. It keeps pull requests and rejections, checks every target again whose state it cannot read, and starts the history anew.
 
+### `policy.patching.packageWorkflow`
+
+The workflow used to create an empty package, and the Job pushed the image with `registryAuth`. Now the workflow [publishes the image](try.md#a-workflow-that-publishes), and the Job needs no login. The builds wait with the reason until the parts fit together:
+
+- To publish through the workflow, replace the one in `packageRepository`, let the GitHub App write the Contents there, and remove `registryAuth` and `signing`.
+- To keep the push of the Job, remove `packageWorkflow`. The package then has to exist and to be public before the first pull request.
+
 ### `policy.actions.networkPolicy`
 
 The operator no longer proposes network policies for your apps, and the setting is gone. Remove it from your values.

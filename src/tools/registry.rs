@@ -143,7 +143,7 @@ impl Registry {
             return Ok(response);
         }
         let found = response.headers().get(WWW_AUTHENTICATE).and_then(|value| value.to_str().ok()).and_then(challenge);
-        let (realm, service) = found.ok_or_else(|| anyhow!("{} asks for credentials", image.registry))?;
+        let (realm, service) = found.ok_or_else(|| Closed(format!("{} asks for credentials", image.registry)))?;
         let token = self.token(image, &realm, service.as_deref()).await?;
         if let Ok(mut tokens) = self.tokens.lock() {
             tokens.insert(key, token.clone());

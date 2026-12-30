@@ -97,7 +97,7 @@ A build starts only when its result can go on, and `status.waitingFor` of the Pa
 | `Build` | `patching.maxConcurrent` other builds run, or another build waits for a setting that all of them need. |
 | `PullRequest` | Every place of `limits.maxOpenPullRequests` is taken by open pull requests, by changes on their way to one and by other builds. |
 | `Retry` | The build or its publication failed, or the workflow published nothing within an hour. It is tried again after 1 and after 6 more hours, then the Patch is `Failed`. |
-| `Settings` | A person has to act: a Secret or a setting is missing or wrong, the registry refuses the upload, the workflow may not be started, nobody can read what it published, or the Job does not start. The Remediation shows it as its problem, and the operator tries again by itself, a Job after 30 minutes. |
+| `Settings` | A person has to act: a Secret or a setting is missing or wrong, the registry refuses the upload, the workflow may not be started, nobody can read what it published, or the Job does not start. The Remediation shows it as its problem, and the operator tries again by itself within 30 minutes. |
 
 A waiting build is dropped when its target has no findings any more, gets other findings, or when the policy no longer allows it or names another registry. While it waits for `Build` or `PullRequest`, its target is evaluated again like any other one.
 
@@ -147,7 +147,14 @@ GHCR refuses every push of a GitHub App. It takes a personal access token (class
 
 The next build removes the files that are older than a day. The Job needs no login, and `signing` does not work this way.
 
-The `packageRepository` needs a workflow like this one on its default branch, and releases that may change after they are published:
+What it needs:
+
+- `registryPrefix` is `ghcr.io/<owner>/<repository>` of `packageRepository`, in lower case.
+- The GitHub App of `repository.credentialsSecret` is installed on that repository too and may write Actions and Contents. A plain token cannot be limited to one repository and is refused.
+- `packageRepository` is public and only for the images, because the token of a build can write everything in it.
+- Its releases may change after they are published, which is the default.
+- The original images can be pulled from the internet, because the runner of the workflow pulls them again. The new layers of one image have to stay under 2 GiB.
+- A workflow like this one is on its default branch:
 
 ```yaml
 on:
@@ -173,15 +180,17 @@ jobs:
           FILE: ${{ inputs.file }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          [[ "$IMAGE" == "ghcr.io/${GITHUB_REPOSITORY,,}/"* && "$BASE" == *@sha256:* ]] || exit 1
+          prefix="ghcr.io/${GITHUB_REPOSITORY,,}/"
+          if [[ "$IMAGE" != "$prefix"* || "$BASE" != *@sha256:* ]]; then
+            echo "::error::The image has to start with $prefix and the base needs a digest"
+            exit 1
+          fi
           skopeo copy --retry-times 3 "docker://$BASE" dir:image
           gh release download handover --repo "$GITHUB_REPOSITORY" --pattern "$FILE" --output - | tar --extract --directory image
           sha256sum --check <<< "${DIGEST#sha256:}  image/manifest.json"
           skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
           skopeo copy --retry-times 3 --preserve-digests dir:image "docker://$IMAGE"
 ```
-
-`repository.credentialsSecret` has to hold the key of a GitHub App that may write Actions and Contents there; a plain token cannot be limited to one repository and is refused.
 
 ### New versions
 

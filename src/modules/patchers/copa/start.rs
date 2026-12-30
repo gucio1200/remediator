@@ -19,7 +19,7 @@ pub const ANNOTATION_PATCH: &str = "remediation.gucio1200.github.io/patch";
 pub const DOCKER_CONFIG_TYPE: &str = "kubernetes.io/dockerconfigjson";
 const KEY_NAME: &str = "cosign.key";
 const COPA_MARGIN_SECONDS: i64 = 300;
-const TICKET_PAUSE: TimeDelta = TimeDelta::minutes(5);
+const REFUSED_PAUSE: TimeDelta = TimeDelta::minutes(5);
 
 impl Builder<'_> {
     pub async fn start(&self, status: PatchStatus, patch: &Patch, base: &ImageRef) -> anyhow::Result<PatchStatus> {
@@ -40,9 +40,7 @@ impl Builder<'_> {
             Err(error) => return Ok(waiting(status, format!("{error:#}"))),
         }
         let ticket = match self.ticket(&name).await {
-            Err(error) if error.is::<Refused>() => {
-                return Ok(PatchStatus { retry_at: Some(stamp(self.now + TICKET_PAUSE)), ..waiting(status, format!("{error:#}")) });
-            }
+            Err(error) if error.is::<Refused>() => return Ok(self.held(status, format!("{error:#}"))),
             ticket => ticket?,
         };
         let uid = patch.metadata.uid.clone().unwrap_or_default();
@@ -51,7 +49,7 @@ impl Builder<'_> {
         }
         if let Err(error) = self.submit(&job::build(&plan), ticket.as_ref()).await {
             if let Some(rejected) = error.downcast_ref::<Rejected>() {
-                return Ok(waiting(status, rejected.to_string()));
+                return Ok(self.held(status, rejected.to_string()));
             }
             return Err(error);
         }
@@ -70,6 +68,10 @@ impl Builder<'_> {
             completed_at: None,
             ..status
         })
+    }
+
+    fn held(&self, status: PatchStatus, message: String) -> PatchStatus {
+        PatchStatus { retry_at: Some(stamp(self.now + REFUSED_PAUSE)), ..waiting(status, message) }
     }
 
     async fn submit(&self, job: &Job, ticket: Option<&Ticket>) -> anyhow::Result<()> {

@@ -22,7 +22,7 @@ impl GitHub {
         let home = home(repository, workflow, &action)?;
         let found: Value = retried!(&action, self.client.get(&home, None::<&()>))?;
         let branch = found["default_branch"].as_str().with_context(|| format!("{action}: GitHub named no default branch"))?;
-        let body = json!({"ref": branch, "inputs": inputs.iter().copied().collect::<BTreeMap<_, _>>()});
+        let body = json!({"ref": branch, "inputs": inputs.iter().copied().collect::<BTreeMap<_, _>>(), "return_run_details": true});
         let started = async {
             let response = octocrab::map_github_error(self.client._post(format!("{home}/actions/workflows/{workflow}/dispatches"), Some(&body)).await?).await?;
             self.client.body_to_string(response).await
