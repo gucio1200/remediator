@@ -212,6 +212,10 @@ jobs:
           skopeo copy --retry-times 3 --preserve-digests dir:image "docker://$IMAGE"
 ```
 
-### New versions
+### Back to the publisher's image
+
+A patched image only bridges the time until its publisher has the same fixes. At every evaluation (`limits.evaluationIntervalHours`) the operator scans what the publisher offers now: the current build of the same tag and up to five newer versions. When one of them has no serious finding that the patched image does not have, the operator proposes to go back to it. That needs `actions.imageBump` and also happens when the patched image has no serious findings left. Until then `status.message` says that the patched build stays.
+
+A tag that is no version, such as `latest` or a commit hash, has no newer versions. There the operator only notices a new build under the same tag.
 
 A patched image is an image name of its own, so tools like Renovate no longer see the versions of the original. Give them a rule that looks up the original name and writes it back with the new version. The operator then patches that version when it needs it.

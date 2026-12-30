@@ -255,6 +255,9 @@ fn patched_image_follows_its_upstream_target() {
     assert_eq!(found[0].target.slug(), Target::image(CATALOG).slug());
     assert_eq!(found[0].finding.image, Some(ImageTarget { name: patched.clone(), tag: Some("3.1.0.5799-patched".into()), digest: Some(OTHER.into()) }));
     assert_eq!(vulnerabilities(&objects, None)[0].target, Target::image(&patched));
+    let untagged = vulnerabilities(&[summary("store", "catalog", "app", &format!("{patched}@{OTHER}"), &format!("{patched}@{OTHER}"), 0, 1)], Some(PREFIX));
+    assert_eq!(untagged[0].target, Target::image(CATALOG));
+    assert_eq!(untagged[0].finding.image, Some(ImageTarget { name: patched.clone(), tag: None, digest: Some(OTHER.into()) }));
     let unpatched_tag = vec![summary("store", "catalog", "app", &format!("{patched}:3.1.0.5799"), &format!("{patched}@{OTHER}"), 0, 1)];
     assert_eq!(vulnerabilities(&unpatched_tag, Some(PREFIX))[0].target, Target::image(&patched));
     let hub = format!("{PREFIX}/docker.io/library/python");
@@ -275,11 +278,13 @@ fn images_without_serious_vulnerabilities_are_skipped() {
     let serious = vulnerabilities(&[summary("tools", "python", "app", tag, &id, 0, 1)], None);
     assert_eq!(serious[0].finding.image.as_ref().map(|image| image.name.as_str()), Some("docker.io/library/python"));
     let patched = format!("{PREFIX}/docker.io/library/python");
-    let clean_patched = vec![summary("tools", "python", "app", &format!("{patched}:3.15-alpine-patched"), &format!("{patched}@{DIGEST}"), 0, 0)];
-    assert!(vulnerabilities(&clean_patched, None).is_empty());
-    let kept = vulnerabilities(&clean_patched, Some(PREFIX));
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].target, Target::image("docker.io/library/python"));
+    for tag in [format!("{patched}:3.15-alpine-patched"), format!("{patched}@{DIGEST}")] {
+        let clean_patched = vec![summary("tools", "python", "app", &tag, &format!("{patched}@{DIGEST}"), 0, 0)];
+        assert!(vulnerabilities(&clean_patched, None).is_empty());
+        let kept = vulnerabilities(&clean_patched, Some(PREFIX));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].target, Target::image("docker.io/library/python"));
+    }
 }
 
 #[test]

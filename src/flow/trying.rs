@@ -28,7 +28,7 @@ fn ended_without_pull(phase: ProposalPhase) -> bool {
 }
 
 fn elsewhere(policy: &RemediationPolicy, patch: &PatchSpec) -> bool {
-    let prefix = policy.spec.patching.as_ref().map(|patching| patching.registry_prefix.as_str()).unwrap_or_default();
+    let prefix = policy.spec.patched_prefix().unwrap_or_default();
     let target = ImageRef::parse(&patch.base.to_string()).and_then(|base| engine::patched_target(prefix, &base));
     target.is_none_or(|target| target.to_string() != patch.target)
 }

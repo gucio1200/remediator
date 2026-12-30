@@ -46,8 +46,7 @@ impl Source for Kubescape {
         let mut observed = Vec::new();
         if settings.vulnerabilities {
             let summaries = list(cluster, SUMMARY_KIND, SUMMARIES, None).await?;
-            let prefix = policy.spec.patching.as_ref().map(|patching| patching.registry_prefix.as_str());
-            observed.extend(vulnerabilities(&summaries, prefix));
+            observed.extend(vulnerabilities(&summaries, policy.spec.patched_prefix()));
         }
         if let Some(minimum) = minimum {
             let scans = list(cluster, SCAN_KIND, "workloadconfigurationscans", Some(&workload_selector())).await?;

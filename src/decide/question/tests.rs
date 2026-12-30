@@ -425,6 +425,7 @@ fn chart_proven_keys_open_upstream_layouts() {
     assert!(request.system.contains("the key's runAsId") && !request.system.contains("a numeric id from 1"), "{}", request.system);
     assert!(request.system.contains("allowedKeys"));
     assert!(request.system.contains("When every open setting is too risky to change now, choose Wait."));
+    assert!(request.system.contains("it returns from the patched image to upstream"));
 }
 
 #[test]

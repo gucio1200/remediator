@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
-use super::image_bump::{disabled, image_of, patched_prefix, pinned_current, public_fields, replacements, tagged};
+use super::image_bump::{disabled, image_of, pinned_current, public_fields, replacements, tagged};
 use super::{ActionModule, Input, Rendered};
 use crate::api::{ActionKind, Decision, ImageTarget, RemediationOption, narrowed, rejected};
 use crate::tools::engine::{self, Current};
@@ -25,7 +25,7 @@ impl ActionModule for ImagePatch {
         if disabled(input.policy, self.kind()) {
             return Ok(Vec::new());
         }
-        let Some(prefix) = patched_prefix(input.policy) else {
+        let Some(prefix) = input.policy.spec.patched_prefix() else {
             return Ok(Vec::new());
         };
         let Some((current, _)) = pinned_current(input.target, input.findings, &input.snapshot.files, Some(prefix))? else {
@@ -41,7 +41,7 @@ impl ActionModule for ImagePatch {
     async fn render(&self, input: &Input<'_>, option: &RemediationOption, _decision: Option<&Decision>) -> Result<Rendered> {
         let base = image_of(option.base.as_ref()).context("the option names no base image")?;
         let target = image_of(option.target.as_ref()).context("the option names no patched image")?;
-        let (current, occurrences) = pinned_current(input.target, input.findings, &input.snapshot.files, patched_prefix(input.policy))?
+        let (current, occurrences) = pinned_current(input.target, input.findings, &input.snapshot.files, input.policy.spec.patched_prefix())?
             .with_context(|| format!("{} is no longer pinned in the repository", base.name()))?;
         let planned = option.replaces.as_ref().map_or(Some(base.clone()), |image| image_of(Some(image))).context("the option names no running image")?;
         ensure!(unmoved(&planned, &current.image), "the repository pins {} by now, not {planned}", current.image);
