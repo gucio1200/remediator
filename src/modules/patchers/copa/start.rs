@@ -8,7 +8,7 @@ use super::cluster::{LABEL_PATCH_UID, Rejected};
 use super::job::{self, JobPlan};
 use super::runner::{BUILDKIT_ADDRESS, Request};
 use super::{Builder, stamp};
-use crate::api::{MANAGER, Patch, PatchPhase, PatchStatus, RegistryAuthType};
+use crate::api::{MANAGER, Patch, PatchPhase, PatchStatus, PatchWait, RegistryAuthType};
 use crate::tools::image::ImageRef;
 
 pub const LABEL_GENERATION: &str = "remediation.gucio1200.github.io/generation";
@@ -24,8 +24,11 @@ impl Builder<'_> {
         }
         let name = job_name(patch);
         let plan = self.plan(patch, base, &name);
-        if let Err(error) = plan.request.check() {
+        if let Err(error) = plan.request.images() {
             return Ok(self.finish(status, PatchPhase::Failed, format!("no Job was created: {error:#}")));
+        }
+        if let Err(error) = plan.request.settings() {
+            return Ok(waiting(status, format!("no Job was created: {error:#}")));
         }
         match self.credentials().await {
             Ok(None) => {}
@@ -38,7 +41,7 @@ impl Builder<'_> {
         }
         if let Err(error) = self.jobs.create(&job::build(&plan)).await {
             if let Some(rejected) = error.downcast_ref::<Rejected>() {
-                return Ok(self.finish(status, PatchPhase::Failed, rejected.to_string()));
+                return Ok(waiting(status, rejected.to_string()));
             }
             return Err(error);
         }
@@ -122,14 +125,15 @@ impl Builder<'_> {
     }
 }
 
-fn waiting(status: PatchStatus, message: String) -> PatchStatus {
-    PatchStatus { phase: PatchPhase::Pending, message: Some(message), ..status }
+pub fn waiting(status: PatchStatus, message: String) -> PatchStatus {
+    PatchStatus { phase: PatchPhase::Pending, waiting_for: Some(PatchWait::Settings), message: Some(message), ..status }
 }
 
 pub fn job_name(patch: &Patch) -> String {
     let uid = patch.metadata.uid.clone().unwrap_or_default();
     let generation = patch.metadata.generation.unwrap_or_default();
-    let hash = hex::encode(&Sha256::digest(format!("{uid}/{generation}").as_bytes())[..4]);
+    let earlier = patch.status.as_ref().and_then(|status| status.started_at.as_deref()).unwrap_or_default();
+    let hash = hex::encode(&Sha256::digest(format!("{uid}/{generation}/{earlier}").as_bytes())[..4]);
     let stem: String = patch.name_any().chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).take(50).collect();
     let stem = stem.trim_matches('-');
     if stem.is_empty() { format!("patch-{hash}") } else { format!("{stem}-{hash}") }

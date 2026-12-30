@@ -217,6 +217,7 @@ fn chart_options(site: &ChartSite, current: &ImageRef, mut candidates: Vec<Chart
             action: ActionKind::ChartBump,
             base: Some(engine::image_target(current)),
             target: Some(engine::image_target(&candidate.image)),
+            replaces: None,
             requires_analyst: candidate.jump == Jump::Major,
             chart_version: Some(candidate.version.clone()),
             changes: vec![ValueChange {

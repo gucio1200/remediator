@@ -70,6 +70,7 @@ fn pod(plan: &JobPlan) -> PodSpec {
             seccomp_profile: Some(SeccompProfile { type_: "RuntimeDefault".into(), localhost_profile: None }),
             ..PodSecurityContext::default()
         }),
+        node_selector: Some(plan.patching.node_selector.clone()).filter(|wanted| !wanted.is_empty()),
         init_containers: Some(vec![buildkit(plan)]),
         containers: vec![runner(plan)],
         volumes: Some(volumes(plan.patching)),
@@ -310,6 +311,14 @@ mod tests {
         assert_eq!(runner.termination_message_policy.as_deref(), Some("FallbackToLogsOnError"));
         let limits = runner.resources.clone().unwrap().limits.unwrap();
         assert!(limits.contains_key("cpu") && limits.contains_key("memory") && limits.contains_key("ephemeral-storage"));
+    }
+
+    #[test]
+    fn builds_run_only_on_the_nodes_that_the_policy_names() {
+        assert_eq!(pod(&job(&PatchingSpec::default(), request())).node_selector, None);
+        let wanted = BTreeMap::from([("example.com/builds".to_string(), "true".to_string())]);
+        let patching = PatchingSpec { node_selector: wanted.clone(), ..PatchingSpec::default() };
+        assert_eq!(pod(&job(&patching, request())).node_selector, Some(wanted));
     }
 
     #[test]

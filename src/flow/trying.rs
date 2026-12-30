@@ -6,7 +6,7 @@ use kube::api::DeleteParams;
 
 use super::deciding::{Choice, disabled};
 use super::pull_request::{NO_PULL, kept};
-use super::{Orchestrator, SOON};
+use super::{GONE, Orchestrator, SOON};
 use crate::api::*;
 use crate::base::{child_meta, current};
 use crate::decide::actions::{self, Input, Rendered};
@@ -14,6 +14,8 @@ use crate::decide::plan::{self, Cause};
 use crate::find::known::Round;
 use crate::r#try::proposal;
 use crate::r#try::proposal::trials::{self, Outcome};
+use crate::tools::engine;
+use crate::tools::image::ImageRef;
 use crate::tools::repo::Snapshot;
 
 pub const UNOBSERVED: &str = "No finding names this target any more, so no pull request opens";
@@ -25,10 +27,16 @@ fn ended_without_pull(phase: ProposalPhase) -> bool {
     )
 }
 
+fn elsewhere(policy: &RemediationPolicy, patch: &PatchSpec) -> bool {
+    let prefix = policy.spec.patching.as_ref().map(|patching| patching.registry_prefix.as_str()).unwrap_or_default();
+    let target = ImageRef::parse(&patch.base.to_string()).and_then(|base| engine::patched_target(prefix, &base));
+    target.is_none_or(|target| target.to_string() != patch.target)
+}
+
 impl Orchestrator<'_> {
     pub async fn trying(&mut self, round: &Round) -> Result<Option<Duration>> {
         match self.status.state() {
-            Reason::Patching => self.patching().await,
+            Reason::Patching => self.patching(round).await,
             _ => self.following(round).await,
         }
     }
@@ -48,7 +56,7 @@ impl Orchestrator<'_> {
         let rendered = match rendered {
             Ok(rendered) => rendered,
             Err(error) => {
-                self.setback(&option.id, format!("Option {} could not be rendered: {error:#}", option.id));
+                self.setback(&self.attempt(), format!("Option {} could not be rendered: {error:#}", option.id));
                 return Ok(());
             }
         };
@@ -106,7 +114,13 @@ impl Orchestrator<'_> {
         }
     }
 
-    async fn patching(&mut self) -> Result<Option<Duration>> {
+    async fn patching(&mut self, round: &Round) -> Result<Option<Duration>> {
+        if let Some(number) = self.refreshed_pull()
+            && let Some(state) = self.recorded_end(number).await?
+        {
+            self.ended(number, state);
+            return Ok(Some(SOON));
+        }
         let patch = self.ctx.api::<Patch>().get_opt(&self.name).await?;
         let research = self.ctx.api::<Research>().get_opt(&self.name).await?;
         let (Some(patch), Some(research)) = (patch, research) else {
@@ -115,15 +129,49 @@ impl Orchestrator<'_> {
         let Some(status) = patch.status.clone().filter(|status| current(&patch, status.observed_generation)) else {
             return Ok(None);
         };
+        let outdated = matches!(status.waiting_for, None | Some(PatchWait::Build | PatchWait::PullRequest)) && self.due();
         match status.phase {
+            PatchPhase::Pending | PatchPhase::Succeeded if self.findings.is_empty() => {
+                self.held(Reason::Clean, GONE.into());
+                self.status.seed = None;
+                Ok(None)
+            }
             PatchPhase::Succeeded => self.patched(&research, status.patched).await,
-            PatchPhase::NothingToPatch | PatchPhase::Failed => {
+            PatchPhase::NothingToPatch | PatchPhase::Unsupported | PatchPhase::Failed => {
                 let reason = status.message.unwrap_or_else(|| format!("{:?}", status.phase));
-                self.setback(&self.chosen(), format!("Patching did not help: {reason}"));
+                let option = if status.phase == PatchPhase::Unsupported { whole(&self.chosen()).to_string() } else { self.attempt() };
+                self.setback(&option, format!("Patching did not help: {reason}"));
                 Ok(Some(SOON))
             }
-            _ => Ok(Some(Duration::from_secs(300))),
+            PatchPhase::Pending if self.status.seed.as_ref() != Some(&round.seed) => self.research(round, Cause::Changed).await,
+            PatchPhase::Pending if self.policy.spec.mode(ActionKind::ImagePatch) != Mode::Propose => {
+                self.restart("The policy no longer builds patched images, checking the options again".into()).await
+            }
+            PatchPhase::Pending if elsewhere(self.policy, &patch.spec) => {
+                self.restart("The policy names another registry for patched images, checking the options again".into()).await
+            }
+            PatchPhase::Pending if outdated => self.research(&Round::new(Known::of(self.findings), &self.status.rejected), Cause::Due).await,
+            _ => {
+                if status.waiting_for.is_some_and(PatchWait::needs_help) {
+                    self.status.problem = status.message.clone();
+                }
+                self.transition(Reason::Patching, status.message.unwrap_or_else(|| format!("Building {}", patch.spec.target)));
+                Ok(Some(Duration::from_secs(300)))
+            }
         }
+    }
+
+    pub async fn cancel_build(&mut self) -> Result<()> {
+        if self.before.reason != Some(Reason::Patching) || self.status.state() == Reason::Patching {
+            return Ok(());
+        }
+        let patches = self.ctx.api::<Patch>();
+        let waits = |patch: Patch| patch.status.is_none_or(|status| status.phase == PatchPhase::Pending);
+        if patches.get_opt(&self.name).await?.is_some_and(waits) {
+            patches.delete(&self.name, &DeleteParams::default()).await?;
+            self.status.patch = None;
+        }
+        Ok(())
     }
 
     async fn patched(&mut self, research: &Research, image: Option<ImageTarget>) -> Result<Option<Duration>> {
@@ -131,7 +179,7 @@ impl Orchestrator<'_> {
         let option = research.status.clone().and_then(|status| status.options.into_iter().find(|option| option.id == chosen));
         let decision = self.ctx.api::<Analysis>().get_opt(&self.name).await?.and_then(|analysis| analysis.status).and_then(|status| status.decision);
         let (Some(option), Some(image)) = (option, image) else {
-            self.setback(&chosen, "The patched image is missing, trying another option".into());
+            self.setback(&self.attempt(), "The patched image is missing, trying another option".into());
             return Ok(Some(SOON));
         };
         let option = RemediationOption { target: Some(image), ..option };
@@ -194,13 +242,13 @@ impl Orchestrator<'_> {
         match status.phase {
             ProposalPhase::Blocked if status.blocked_by_hostnames => self.held(Reason::Blocked, format!("{NO_PULL}{reason}")),
             ProposalPhase::Blocked => {
-                self.reject(&self.chosen());
+                self.reject(&self.attempt());
                 return self.restart(format!("The change did not pass the checks: {reason}")).await;
             }
             ProposalPhase::DryRun if self.policy.spec.mode(spec.action) == Mode::Disabled => self.settle(Reason::Disabled, disabled(spec.action)),
             ProposalPhase::DryRun => self.settle(Reason::DryRun, format!("Would open: {}", spec.title)),
             ProposalPhase::TrialFailed => {
-                self.reject(&self.chosen());
+                self.reject(whole(&self.chosen()));
                 self.settle(Reason::TrialFailed, format!("{NO_PULL}{reason}"));
             }
             ProposalPhase::Inconclusive => self.settle(Reason::Inconclusive, format!("{NO_PULL}{reason}")),

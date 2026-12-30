@@ -3,7 +3,7 @@ mod facts;
 mod rules;
 mod schema;
 
-use crate::api::{RemediationOption, RemediationPolicy, Research};
+use crate::api::{RemediationOption, RemediationPolicy, Research, rejected};
 use crate::modules::analysts::Request;
 
 use facts::prompt;
@@ -25,7 +25,7 @@ pub fn options(research: &Research) -> Vec<&RemediationOption> {
         .status
         .iter()
         .flat_map(|status| &status.options)
-        .filter(|option| !research.spec.rejected.contains(&option.id))
+        .filter(|option| !rejected(&option.id, &research.spec.rejected))
         .collect();
     options.sort_by_key(|option| option.rank);
     options

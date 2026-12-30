@@ -270,9 +270,15 @@ pub struct PatchingSpec {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub package_repository: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub package_workflow: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub buildkit_config: String,
     #[serde(default)]
     pub resources: PatchResources,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_selector: BTreeMap<String, String>,
+    #[serde(default = "single")]
+    pub max_concurrent: u32,
     #[serde(default = "job_ttl")]
     pub ttl_seconds_after_finished: u32,
 }
@@ -294,8 +300,11 @@ impl Default for PatchingSpec {
             registry_auth: RegistryAuthSpec::default(),
             signing: None,
             package_repository: String::new(),
+            package_workflow: String::new(),
             buildkit_config: String::new(),
             resources: PatchResources::default(),
+            node_selector: BTreeMap::new(),
+            max_concurrent: single(),
             ttl_seconds_after_finished: job_ttl(),
         }
     }

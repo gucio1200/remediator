@@ -9,8 +9,12 @@ use crate::api::*;
 use crate::base::metrics::{DecisionLabels, ReasonLabel};
 use crate::base::{child_meta, current};
 use crate::decide::actions::{self, ActionModule};
+use crate::decide::log::scan;
 use crate::decide::plan::Cause;
 use crate::find::known::Round;
+use crate::tools::engine;
+use crate::tools::image::ImageRef;
+use crate::tools::unavailable::unavailable;
 
 pub fn disabled(action: ActionKind) -> String {
     format!("{action:?} is disabled in the policy")
@@ -164,7 +168,7 @@ impl Orchestrator<'_> {
 
     async fn choose(&mut self, research: &Research) -> Result<()> {
         let status = research.status.clone().unwrap_or_default();
-        let options: Vec<RemediationOption> = status.options.into_iter().filter(|option| !self.status.rejected.contains(&option.id)).collect();
+        let options: Vec<RemediationOption> = status.options.into_iter().filter(|option| !rejected(&option.id, &self.status.rejected)).collect();
         if options.is_empty() {
             self.status.decision = None;
             self.settle(Reason::NoFix, "No remediation option is available yet");
@@ -231,7 +235,7 @@ impl Orchestrator<'_> {
                 None => self.settle(Reason::AnalysisFailed, format!("The analyst chose an unknown option {}", decision.option)),
             },
             (StepPhase::Completed, None) | (StepPhase::Failed, _) => {
-                let fallback = options.into_iter().find(|option| !option.requires_analyst && !self.status.rejected.contains(&option.id));
+                let fallback = options.into_iter().find(|option| !option.requires_analyst && !rejected(&option.id, &self.status.rejected));
                 let why = format!("The analysis gave no decision: {}", status.message.as_deref().unwrap_or("no reason given"));
                 match fallback {
                     Some(option) => self.decide(&research, option, Choice::Fallback(Some(why))).await?,
@@ -313,15 +317,33 @@ impl Orchestrator<'_> {
             self.setback(&option.id, "The patch option has no base or target image".into());
             return Ok(());
         };
-        let patch = Patch {
-            metadata: child_meta(self.remediation, &self.name),
-            spec: PatchSpec { remediation: self.name.clone(), base, target: target.to_string() },
-            status: None,
-        };
-        self.ctx.apply(&patch).await?;
+        let spec = PatchSpec { remediation: self.name.clone(), option: option.id, base, target: target.to_string(), replaces: option.replaces };
+        if !self.still_patched(&spec).await? {
+            self.ctx.apply(&Patch { metadata: child_meta(self.remediation, &self.name), spec, status: None }).await?;
+        }
         self.status.patch = Some(self.name.clone());
+        if self.due() {
+            self.evaluate_in(self.policy.spec.limits.evaluation_interval_hours);
+        }
         self.transition(Reason::Patching, format!("Building {target}"));
         Ok(())
+    }
+
+    async fn still_patched(&self, wanted: &PatchSpec) -> Result<bool> {
+        let Some(patch) = self.ctx.api::<Patch>().get_opt(&self.name).await? else {
+            return Ok(false);
+        };
+        let only_findings_changed = patch.spec != *wanted && PatchSpec { option: wanted.option.clone(), ..patch.spec.clone() } == *wanted;
+        let built = patch.status.as_ref().filter(|status| only_findings_changed && current(&patch, status.observed_generation) && status.phase == PatchPhase::Succeeded);
+        let Some(image) = built.and_then(|status| status.patched.as_ref()).and_then(|image| ImageRef::parse(&image.to_string())) else {
+            return Ok(false);
+        };
+        let reference = engine::reference(&image);
+        match scan(self.ctx, self.policy, &self.name, &self.remediation.spec.target, "patched", &reference, image.tag.as_deref()).await {
+            Ok(report) => Ok(report.serious_os_fixable() == 0),
+            Err(error) if unavailable(&error).is_some() => Err(error),
+            Err(_) => Ok(false),
+        }
     }
 
     pub async fn revisit(&mut self, round: &Round) -> Result<Option<Duration>> {

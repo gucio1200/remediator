@@ -4,7 +4,7 @@ mod diff;
 mod follow;
 pub mod gate;
 mod kustomize;
-mod opening;
+pub mod opening;
 mod pull;
 pub mod trials;
 

@@ -7,6 +7,7 @@ mod graphql;
 mod pulls;
 mod push;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -68,6 +69,14 @@ impl GitHub {
     fn route(&self, path: &str) -> String {
         format!("/repos/{}/{}/{path}", self.owner, self.name)
     }
+}
+
+fn repository_of(address: &str) -> Option<(&str, &str)> {
+    address.strip_prefix("https://github.com/")?.trim_end_matches('/').split_once('/').filter(|(owner, name)| plain(owner) && plain(name))
+}
+
+fn plain(text: &str) -> bool {
+    !text.is_empty() && !text.starts_with('.') && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
 #[async_trait]
@@ -254,6 +263,17 @@ impl Forge for GitHub {
     async fn changes(&self, number: u64) -> Result<Vec<MergedFile>> {
         let pull = self.read_pull(number).await?;
         self.files_of(&pull).await
+    }
+
+    async fn run_workflow(&self, repository: &str, workflow: &str, inputs: &[(&str, &str)]) -> Result<()> {
+        let action = format!("run the workflow {workflow} of {repository}");
+        let (owner, name) = repository_of(repository)
+            .filter(|_| plain(workflow))
+            .ok_or_else(|| Refused(format!("cannot {action}: it is not a workflow file of a GitHub repository")))?;
+        let found = retried!(&action, self.client.repos(owner, name).get())?;
+        let branch = found.default_branch.with_context(|| format!("{action}: GitHub named no default branch"))?;
+        let inputs = json!(inputs.iter().copied().collect::<BTreeMap<_, _>>());
+        self.client.actions().create_workflow_dispatch(owner, name, workflow, branch).inputs(inputs).send().await.map_err(explain(action))
     }
 }
 

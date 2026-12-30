@@ -3413,7 +3413,7 @@
             "type": "loki",
             "uid": "${loki}"
           },
-          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} |~ `\"event\":\"(patch\\.phase|verification\\.phase)\"` | json event=\"fields.event\", remediation=\"fields.remediation\", target=\"fields.target\", from=\"fields.from\", to=\"fields.to\", patcher=\"fields.patcher\", base=\"fields.base\", image=\"fields.image\", patch_job=\"fields.job\", pushed=\"fields.pushed\", signed=\"fields.signed\", merged_sha=\"fields.merged_sha\", workloads=\"fields.workloads\", checks=\"fields.checks\", detail=\"fields.detail\" | __error__=\"\" | event=~\"patch\\\\.phase|verification\\\\.phase\" | remediation=~\"$remediation\"",
+          "expr": "{namespace=~\"$namespace\", container=\"remediator\"} |~ `\"event\":\"(patch\\.phase|verification\\.phase)\"` | json event=\"fields.event\", remediation=\"fields.remediation\", target=\"fields.target\", from=\"fields.from\", to=\"fields.to\", patcher=\"fields.patcher\", base=\"fields.base\", image=\"fields.image\", waiting_for=\"fields.waiting_for\", failures=\"fields.failures\", patch_job=\"fields.job\", pushed=\"fields.pushed\", signed=\"fields.signed\", merged_sha=\"fields.merged_sha\", workloads=\"fields.workloads\", checks=\"fields.checks\", detail=\"fields.detail\" | __error__=\"\" | event=~\"patch\\\\.phase|verification\\\\.phase\" | remediation=~\"$remediation\"",
           "queryType": "range",
           "maxLines": 500
         }
@@ -3432,7 +3432,7 @@
           "id": "filterFieldsByName",
           "options": {
             "include": {
-              "pattern": "^(Time|timestamp|event|target|from|to|detail|patcher|base|image|pushed|signed|patch_job|merged_sha|workloads|checks|remediation)$"
+              "pattern": "^(Time|timestamp|event|target|from|to|waiting_for|failures|detail|patcher|base|image|pushed|signed|patch_job|merged_sha|workloads|checks|remediation)$"
             }
           }
         },
@@ -3448,17 +3448,19 @@
               "target": 2,
               "from": 3,
               "to": 4,
-              "detail": 5,
-              "patcher": 6,
-              "base": 7,
-              "image": 8,
-              "pushed": 9,
-              "signed": 10,
-              "patch_job": 11,
-              "merged_sha": 12,
-              "workloads": 13,
-              "checks": 14,
-              "remediation": 15
+              "waiting_for": 5,
+              "failures": 6,
+              "detail": 7,
+              "patcher": 8,
+              "base": 9,
+              "image": 10,
+              "pushed": 11,
+              "signed": 12,
+              "patch_job": 13,
+              "merged_sha": 14,
+              "workloads": 15,
+              "checks": 16,
+              "remediation": 17
             },
             "renameByName": {
               "timestamp": "Time",
@@ -3466,6 +3468,8 @@
               "target": "Target",
               "from": "From",
               "to": "To",
+              "waiting_for": "Waiting for",
+              "failures": "Failures",
               "detail": "Detail",
               "patcher": "Patcher",
               "base": "Base",

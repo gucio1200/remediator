@@ -67,6 +67,14 @@ impl Report {
         self.findings.iter().filter(|f| SERIOUS.contains(&f.severity.as_str()) && f.fixable).count()
     }
 
+    pub fn patchable(&self) -> BTreeSet<(String, String)> {
+        self.findings
+            .iter()
+            .filter(|f| SERIOUS.contains(&f.severity.as_str()) && f.fixable && OS_PACKAGES.contains(&f.kind.as_str()))
+            .map(|f| (f.id.clone(), f.package.clone()))
+            .collect()
+    }
+
     pub fn serious_os_fixable(&self) -> usize {
         self.findings
             .iter()

@@ -35,6 +35,8 @@ use crate::tools::unavailable::unavailable;
 
 const NAMESPACE: &str = "remediator";
 const HARDENING: &str = "harden:C-0016+C-0013";
+const BUILD: &str = "patch:1.0.0#0a1b2c3d";
+const EARLIER_BUILD: &str = "patch:1.0.0#ffffffff";
 const IMAGE: &str = "ghcr.io/example/catalog";
 const PATCHED: &str = "ghcr.io/gucio1200/patched";
 const OLD: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
@@ -354,6 +356,7 @@ struct Case {
     files: Files,
     build: Option<String>,
     kustomize: PathBuf,
+    scanner: &'static str,
 }
 
 impl Case {
@@ -399,7 +402,7 @@ impl Case {
         cluster.put(&research);
         cluster.put(&analysis);
         cluster.put(&remediation);
-        Case { cluster, name, decision, files: Files::new(), build: None, kustomize: "kustomize".into() }
+        Case { cluster, name, decision, files: Files::new(), build: None, kustomize: "kustomize".into(), scanner: "exit 0" }
     }
 
     fn hardening() -> Case {
@@ -440,7 +443,7 @@ impl Case {
     fn patched() -> Case {
         let running = ImageTarget { name: IMAGE.into(), tag: Some("1.0.0".into()), digest: Some(OLD.into()) };
         let option = RemediationOption {
-            id: "patch:1.0.0".into(),
+            id: BUILD.into(),
             action: ActionKind::ImagePatch,
             base: Some(running.clone()),
             target: Some(ImageTarget { name: format!("{PATCHED}/{IMAGE}"), tag: Some("1.0.0-patched".into()), digest: None }),
@@ -453,7 +456,7 @@ impl Case {
         case.files = [("k8s/apps/default/catalog/app/helmrelease.yaml".to_string(), format!("image: {IMAGE}:1.0.0@{OLD}\n"))].into();
         let built = ImageTarget { name: format!("{PATCHED}/{IMAGE}"), tag: Some("1.0.0-patched".into()), digest: Some(NEW.into()) };
         let status = PatchStatus { observed_generation: Some(1), phase: PatchPhase::Succeeded, patched: Some(built), ..PatchStatus::default() };
-        let spec = PatchSpec { remediation: case.name.clone(), base: running, target: format!("{PATCHED}/{IMAGE}:1.0.0-patched") };
+        let spec = PatchSpec { remediation: case.name.clone(), option: BUILD.into(), base: running, target: format!("{PATCHED}/{IMAGE}:1.0.0-patched"), replaces: None };
         case.cluster.put(&Patch { metadata: meta(&case.name, 1), spec, status: Some(status) });
         case
     }
@@ -493,7 +496,7 @@ impl Case {
     async fn connect(&self, policy: &RemediationPolicy, forge: Arc<Repository>) -> (Context, tempfile::TempDir) {
         self.cluster.put(policy);
         let root = tempfile::tempdir().unwrap();
-        let base = context(root.path(), "exit 0");
+        let base = context(root.path(), self.scanner);
         let settings = Settings { build: self.build.clone(), kustomize: self.kustomize.clone(), ..base.settings.clone() };
         let ctx = Context::new(serve(self.cluster.clone()).await, settings, base.metrics.clone());
         with_forge(&ctx, policy, forge).await;
@@ -803,6 +806,128 @@ async fn a_built_patch_opens_its_pull_request_only_when_the_policy_allows_it() {
             assert_eq!(status.reason, Some(Reason::Disabled));
             assert_eq!(status.message.as_deref(), Some("ImagePatch is disabled in the policy"));
         }
+    }
+}
+
+fn building_allowed() -> RemediationPolicy {
+    let mut allowed = policy(false, |actions| actions.image_patch = Mode::Propose);
+    allowed.spec.patching = Some(serde_json::from_value(json!({"registryPrefix": PATCHED})).unwrap());
+    allowed
+}
+
+fn waiting_patch(waiting_for: PatchWait, message: &str) -> PatchStatus {
+    PatchStatus { phase: PatchPhase::Pending, waiting_for: Some(waiting_for), message: Some(message.into()), ..PatchStatus::default() }
+}
+
+#[tokio::test]
+async fn a_waiting_build_says_what_it_waits_for_and_when_a_person_is_needed() {
+    for (waiting_for, message, helped) in [(PatchWait::PullRequest, "Waiting for a free pull request slot", false), (PatchWait::Settings, "Waiting for the Secret builds/push", true)] {
+        let case = Case::patched();
+        case.settle(Reason::Patching, "Building the patched image");
+        finish_patch(&case, waiting_patch(waiting_for, message));
+        let (status, _) = case.reconcile(&building_allowed()).await;
+        assert_eq!((status.reason, status.message.as_deref()), (Some(Reason::Patching), Some(message)));
+        assert_eq!(status.problem.as_deref(), helped.then_some(message));
+        assert!(case.cluster.has::<Patch>(&case.name));
+    }
+}
+
+#[tokio::test]
+async fn a_waiting_build_that_nobody_needs_any_more_is_dropped() {
+    let slot = || waiting_patch(PatchWait::PullRequest, "Waiting for a free pull request slot");
+    let case = Case::patched();
+    case.settle(Reason::Patching, "Building the patched image");
+    finish_patch(&case, slot());
+    let (status, _) = case.reconcile(&policy(false, |_| {})).await;
+    assert_eq!((status.reason, status.message.as_deref()), (Some(Reason::Starting), Some("The policy no longer builds patched images, checking the options again")));
+    assert!(status.patch.is_none() && !case.cluster.has::<Patch>(&case.name));
+
+    let case = Case::patched();
+    case.settle(Reason::Patching, "Building the patched image");
+    finish_patch(&case, slot());
+    let mut moved = building_allowed();
+    moved.spec.patching = Some(serde_json::from_value(json!({"registryPrefix": "registry.example/patched"})).unwrap());
+    let (status, _) = case.reconcile(&moved).await;
+    assert_eq!((status.reason, status.message.as_deref()), (Some(Reason::Starting), Some("The policy names another registry for patched images, checking the options again")));
+    assert!(!case.cluster.has::<Patch>(&case.name));
+
+    for (waits, status) in [(true, slot()), (false, built())] {
+        let case = Case::patched();
+        case.settle(Reason::Patching, "Building the patched image");
+        finish_patch(&case, status);
+        case.observe(Vec::clear);
+        let (status, _) = case.reconcile(&building_allowed()).await;
+        assert_eq!((status.reason, status.message.as_deref(), status.seed), (Some(Reason::Clean), Some(GONE), None));
+        assert_eq!(case.cluster.has::<Patch>(&case.name), !waits);
+    }
+
+    let case = Case::patched();
+    case.settle(Reason::Patching, "Building the patched image");
+    finish_patch(&case, PatchStatus { phase: PatchPhase::Building, ..PatchStatus::default() });
+    case.observe(Vec::clear);
+    let (status, _) = case.reconcile(&building_allowed()).await;
+    assert_eq!(status.reason, Some(Reason::Patching));
+    assert!(case.cluster.has::<Patch>(&case.name));
+}
+
+#[tokio::test]
+async fn a_build_that_waits_for_its_turn_is_checked_again_when_it_is_due() {
+    for (waiting_for, again) in [(PatchWait::Build, true), (PatchWait::PullRequest, true), (PatchWait::Package, false), (PatchWait::Retry, false), (PatchWait::Settings, false)] {
+        let case = Case::patched();
+        case.settle(Reason::Patching, "Building the patched image");
+        finish_patch(&case, waiting_patch(waiting_for, "the reason"));
+        assert_eq!(case.reconcile(&building_allowed()).await.0.reason, Some(Reason::Patching));
+        case.change_status(|status| status.next_evaluation = Some("2026-12-12T10:00:00Z".into()));
+        let (status, _) = case.reconcile(&building_allowed()).await;
+        assert_eq!(status.reason, Some(if again { Reason::Researching } else { Reason::Patching }), "{waiting_for:?}");
+        assert_eq!(case.cluster.has::<Patch>(&case.name), !again);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_build_rules_out_the_same_build_and_a_failed_trial_the_version() {
+    let outcomes = [
+        (BUILD, PatchPhase::Failed, BUILD),
+        (BUILD, PatchPhase::NothingToPatch, BUILD),
+        (BUILD, PatchPhase::Unsupported, "patch:1.0.0"),
+        ("patch:1.0.0", PatchPhase::Failed, "patch:1.0.0#unknown"),
+    ];
+    for (option, phase, rejected) in outcomes {
+        let case = Case::patched();
+        case.settle(Reason::Patching, "Building the patched image");
+        case.change_status(|status| status.decision.as_mut().unwrap().option = option.into());
+        finish_patch(&case, PatchStatus { phase, message: Some("the outcome".into()), ..PatchStatus::default() });
+        let (status, _) = case.reconcile(&building_allowed()).await;
+        assert_eq!((status.reason, status.message.as_deref()), (Some(Reason::Starting), Some("Patching did not help: the outcome")));
+        assert_eq!(status.rejected, [rejected], "{option} {phase:?}");
+    }
+    for (phase, reason, rejected) in [(ProposalPhase::Blocked, Reason::Starting, BUILD), (ProposalPhase::TrialFailed, Reason::TrialFailed, "patch:1.0.0")] {
+        let case = Case::patched();
+        case.settle(Reason::Testing, "Checking the change before opening a pull request");
+        case.propose(false, 1, ProposalStatus { phase, message: Some("the outcome".into()), ..ProposalStatus::default() });
+        let (status, _) = case.reconcile(&building_allowed()).await;
+        assert_eq!((status.reason, status.rejected.as_slice()), (Some(reason), &[rejected.to_string()][..]));
+    }
+}
+
+#[tokio::test]
+async fn a_finished_image_is_used_again_only_while_it_has_nothing_to_fix() {
+    const SCANNED: &str = r#"printf '{"matches":[]}'"#;
+    const FOUND: &str = r#"printf '{"matches":[{"vulnerability":{"id":"VULN-1","severity":"High","fix":{"state":"fixed","versions":["2"]}},"artifact":{"name":"busybox","type":"apk"}}]}'"#;
+    const BROKEN: &str = r#"[ "$1" = db ] && exit 0
+echo "no such image" >&2
+exit 1"#;
+    for (scanner, used) in [(SCANNED, true), (FOUND, false), (BROKEN, false)] {
+        let mut case = Case::patched();
+        case.scanner = scanner;
+        let mut patch: Patch = case.cluster.get(&case.name);
+        patch.spec.option = EARLIER_BUILD.into();
+        case.cluster.put(&patch);
+        case.settle(Reason::Analyzing, "Weighing 1 options");
+        let (status, _) = case.reconcile(&building_allowed()).await;
+        assert_eq!(status.reason, Some(Reason::Patching), "{:?}", status.message);
+        let patch: Patch = case.cluster.get(&case.name);
+        assert_eq!((patch.spec.option.as_str(), patch.metadata.generation), if used { (EARLIER_BUILD, Some(1)) } else { (BUILD, Some(2)) }, "{scanner}");
     }
 }
 
@@ -1829,7 +1954,7 @@ async fn a_pull_request_merged_while_its_check_finds_nothing_left_is_still_verif
 async fn patching(stored: bool) -> (Case, RemediationPolicy) {
     let image = |tag: &str, digest: Option<&str>| ImageTarget { name: IMAGE.into(), tag: Some(tag.into()), digest: digest.map(String::from) };
     let target = ImageTarget { name: format!("{PATCHED}/{IMAGE}"), ..image("1.0.0-patched", None) };
-    let patch = RemediationOption { id: "patch:1.0.0".into(), action: ActionKind::ImagePatch, base: Some(image("1.0.0", Some(OLD))), target: Some(target), rank: 30, ..RemediationOption::default() };
+    let patch = RemediationOption { id: BUILD.into(), action: ActionKind::ImagePatch, base: Some(image("1.0.0", Some(OLD))), target: Some(target), rank: 30, ..RemediationOption::default() };
     let mut allowed = analysed();
     allowed.spec.actions.image_patch = Mode::Propose;
     allowed.spec.patching = Some(serde_json::from_value(json!({"registryPrefix": PATCHED})).unwrap());
@@ -1887,6 +2012,20 @@ async fn a_pull_request_that_ends_while_a_patch_is_built_keeps_its_own_option() 
 }
 
 #[tokio::test]
+async fn a_pull_request_that_ends_while_its_next_build_waits_is_noticed_at_once() {
+    for state in [PullState::Merged, PullState::Closed] {
+        let (case, allowed) = patching(false).await;
+        finish_patch(&case, waiting_patch(PatchWait::Build, "Waiting for another build to finish"));
+        let forge = Arc::new(Repository { files: case.files.clone(), state: Some(state), unmerged: unmerged(7), ..Repository::default() });
+        assert_eq!(case.reconcile_on(&allowed, forge.clone()).await.reason, Some(Reason::Patching));
+        case.evaluate(&allowed, forge.clone()).await;
+        let kept = case.reconcile_on(&allowed, forge).await;
+        assert_eq!((kept.reason, kept.refreshing, kept.decision.map(|decision| decision.option).as_deref()), (Some(Reason::Open), false, Some(HARDENING)), "{:?}", kept.message);
+        assert!(!case.cluster.has::<Patch>(&case.name));
+    }
+}
+
+#[tokio::test]
 async fn a_check_that_starts_again_keeps_the_option_of_the_open_pull_request() {
     for stored in [false, true] {
         let (case, allowed) = patching(stored).await;
@@ -1913,6 +2052,19 @@ async fn a_dry_run_keeps_a_pull_request_whose_option_is_offered_or_not_known() {
         assert_eq!(kept.decision.map(|decision| decision.option).as_deref(), (!stored).then_some(HARDENING));
         assert!(forge.closed.lock().unwrap().is_empty() && !case.proposal().spec.dry_run);
     }
+}
+
+#[tokio::test]
+async fn a_dry_run_keeps_the_pull_request_with_an_earlier_build_of_the_same_version() {
+    let (case, mut allowed) = patching(false).await;
+    allowed.spec.actions.image_patch = Mode::DryRun;
+    let earlier = DecisionSummary { action: ActionKind::ImagePatch, option: EARLIER_BUILD.into(), ..DecisionSummary::default() };
+    case.change_status(|status| status.proposed_decision = Some(earlier));
+    finish_patch(&case, built());
+    let (kept, forge) = case.reconcile(&allowed).await;
+    assert_eq!((kept.reason, kept.message.as_deref()), (Some(Reason::Open), Some("PR #7 keeps its change: patch:1.0.0 is only checked as a dry run")));
+    assert_eq!(kept.decision.map(|decision| decision.option).as_deref(), Some(EARLIER_BUILD));
+    assert!(forge.closed.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1944,15 +2096,15 @@ async fn a_merged_pull_request_is_expected_to_bring_only_the_image_it_contains()
     let bumped = ImageTarget { name: IMAGE.into(), tag: Some("1.1.0".into()), digest: Some(NEW.into()) };
     let patched = built().patched.unwrap_or_default();
     let plans = [
-        (ActionKind::ImageBump, "bump:1.1.0", bumped.clone(), bumped.clone()),
-        (ActionKind::ValuesImageOverride, "override:1.1.0", bumped.clone(), bumped),
-        (ActionKind::ImagePatch, "patch:1.0.0", ImageTarget { digest: None, ..patched.clone() }, patched),
+        (ActionKind::ImageBump, "bump:1.1.0", "bump:1.1.0", bumped.clone(), bumped.clone()),
+        (ActionKind::ValuesImageOverride, "override:1.1.0", "override:1.1.0", bumped.clone(), bumped),
+        (ActionKind::ImagePatch, EARLIER_BUILD, BUILD, ImageTarget { digest: None, ..patched.clone() }, patched),
     ];
-    for (action, id, offered, newest) in plans {
+    for (action, id, found, offered, newest) in plans {
         for (contained, digest) in [(NEW, Some(NEW)), (OLD, None)] {
             let (case, allowed) = patching(false).await;
             let mut research: Research = case.cluster.get(&case.name);
-            let option = RemediationOption { id: id.into(), action, target: Some(offered.clone()), ..RemediationOption::default() };
+            let option = RemediationOption { id: found.into(), action, target: Some(offered.clone()), ..RemediationOption::default() };
             research.status.get_or_insert_default().options.insert(0, option);
             case.cluster.put(&research);
             case.change_status(|status| status.proposed_decision = Some(DecisionSummary { action, option: id.into(), ..DecisionSummary::default() }));

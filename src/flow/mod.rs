@@ -196,6 +196,7 @@ impl<'a> Orchestrator<'a> {
     }
 
     async fn save(mut self, wait: Option<Duration>) -> Result<Action> {
+        self.cancel_build().await?;
         if !self.status.refreshing {
             self.status.proposed_decision = None;
         }

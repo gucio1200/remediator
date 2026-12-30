@@ -16,6 +16,7 @@ use crate::tools::sanitize::Hosts;
 
 pub const SLOT_WAIT: Duration = Duration::from_secs(1800);
 pub const RECHECK: Duration = Duration::from_secs(15);
+pub const NO_SLOT: &str = "Waiting for a free pull request slot";
 const REPLAN_POLL: Duration = Duration::from_secs(30);
 
 pub struct Opening<'a> {
@@ -76,7 +77,7 @@ pub async fn admit(spec: &ProposalSpec, gate: &Gate, base: &str, limit: u32, for
     }
     let own = forge.open_pull_request(&spec.branch).await?;
     if own.is_none() && forge.open_pull_requests().await? >= limit {
-        settle(status, ProposalPhase::Gated, "Waiting for a free pull request slot".into());
+        settle(status, ProposalPhase::Gated, NO_SLOT.into());
         return Ok(ControlFlow::Break(Some(SLOT_WAIT)));
     }
     if forge.head().await? != base {

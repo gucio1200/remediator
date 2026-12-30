@@ -115,6 +115,9 @@ pub trait Forge: Send + Sync {
     async fn changes(&self, number: u64) -> anyhow::Result<Vec<MergedFile>> {
         Err(Refused(format!("this repository provider cannot read what PR #{number} changes")).into())
     }
+    async fn run_workflow(&self, _repository: &str, workflow: &str, _inputs: &[(&str, &str)]) -> anyhow::Result<()> {
+        Err(Refused(format!("this repository provider cannot run the workflow {workflow}")).into())
+    }
 }
 
 pub async fn build(cluster: &Cluster, policy: &RemediationPolicy) -> anyhow::Result<Arc<dyn Forge>> {

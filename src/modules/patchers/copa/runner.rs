@@ -14,6 +14,7 @@ use tokio::process::Command;
 use tracing::{info, warn};
 
 use crate::tools::image::ImageRef;
+use crate::tools::registry::Registry;
 
 pub const COMMAND: &str = "patch-image";
 pub const SOURCE_LABEL: &str = "org.opencontainers.image.source";
@@ -27,6 +28,8 @@ const TAIL_LINES: usize = 40;
 const TOOL_TIMEOUT: Duration = Duration::from_secs(600);
 
 static PLATFORM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9]+/[a-z0-9_]+(?:/[a-z0-9]+)?$").unwrap());
+static REFUSED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:denied|unauthorized|forbidden)\b").unwrap());
+static UNSUPPORTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\b(unsupported (?:osType|Debian|target architecture)[^"\n]*|external full-status images[^"\n]*|exec: "[^"\n]+": executable file not found)"#).unwrap());
 static SOURCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~%-]+)*/?$").unwrap());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,8 +59,12 @@ pub fn reference(text: &str, pin: Pin) -> Result<()> {
 pub struct Outcome {
     pub patched: bool,
     pub signed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -113,8 +120,16 @@ impl Request {
     }
 
     pub fn check(&self) -> Result<()> {
+        self.images()?;
+        self.settings()
+    }
+
+    pub fn images(&self) -> Result<()> {
         reference(&self.image, Pin::Digest).context("the base image")?;
-        reference(&self.target, Pin::Tag).context("the target")?;
+        reference(&self.target, Pin::Tag).context("the target")
+    }
+
+    pub fn settings(&self) -> Result<()> {
         ensure!(PLATFORM.is_match(&self.platform), "the platform {:?} is not of the form os/arch[/variant]", self.platform);
         if let Some(source) = &self.source {
             ensure!(SOURCE.is_match(source), "the package repository {source:?} is not an https URL");
@@ -158,6 +173,7 @@ pub struct Output {
 #[async_trait]
 pub trait Tools: Send + Sync {
     async fn run(&self, program: &str, args: &[String]) -> Result<Output>;
+    async fn refusal(&self, target: &ImageRef, login: &str) -> Option<anyhow::Error>;
 }
 
 pub struct Processes {
@@ -192,6 +208,10 @@ impl Tools for Processes {
             bail!("{program} {} failed with {status}: {detail}", subcommand(args));
         }
         Ok(Output { stdout, log: stderr })
+    }
+
+    async fn refusal(&self, target: &ImageRef, login: &str) -> Option<anyhow::Error> {
+        Registry::new().refusal(target, login).await
     }
 }
 
@@ -254,6 +274,13 @@ pub async fn patch(request: &Request, tools: &dyn Tools) -> Result<Outcome> {
     let target = ImageRef::parse(&request.target)
         .filter(|image| image.tag.is_some() && image.digest.is_none())
         .with_context(|| format!("the target {} is not an image with a tag", request.target))?;
+    let refusal = match tools.run("crane", &strings(&["auth", "token", "--push", &target.name()])).await {
+        Ok(login) => tools.refusal(&target, &login.stdout).await,
+        Err(error) => Some(error).filter(|error| REFUSED.is_match(&format!("{error:#}"))),
+    };
+    if let Some(error) = refusal {
+        return Ok(Outcome { refused: true, ..Outcome::failed(&error) });
+    }
     info!(image = %request.image, platform = %request.platform, "resolving the platform image");
     let resolved = tools.run("crane", &strings(&["digest", "--platform", &request.platform, &request.image])).await?;
     let manifest = format!("{}@{}", base.name(), digest_of(&resolved.stdout)?);
@@ -262,7 +289,10 @@ pub async fn patch(request: &Request, tools: &dyn Tools) -> Result<Outcome> {
     check_platform(&config, &request.platform).with_context(|| format!("{manifest} cannot be patched"))?;
     let previous = tools.run("crane", &strings(&["digest", &request.target])).await.ok().and_then(|output| digest_of(&output.stdout).ok());
     info!(image = %manifest, target = %request.target, "patching");
-    let copa = tools.run("copa", &copa_args(request, &manifest)).await?;
+    let copa = match tools.run("copa", &copa_args(request, &manifest)).await {
+        Ok(copa) => copa,
+        Err(error) => return stopped(error, &target),
+    };
     if copa.stdout.contains(UP_TO_DATE) || copa.log.contains(UP_TO_DATE) {
         info!(image = %manifest, "Copa found no package updates");
         return Ok(Outcome::default());
@@ -286,7 +316,18 @@ pub async fn patch(request: &Request, tools: &dyn Tools) -> Result<Outcome> {
         None => false,
     };
     info!(target = %request.target, %digest, signed, "patched");
-    Ok(Outcome { patched: true, signed, digest: Some(digest), error: None })
+    Ok(Outcome { patched: true, signed, digest: Some(digest), ..Outcome::default() })
+}
+
+fn stopped(error: anyhow::Error, target: &ImageRef) -> Result<Outcome> {
+    let text = format!("{error:#}");
+    if text.lines().any(|line| line.contains(&target.to_string()) && REFUSED.is_match(line)) {
+        return Ok(Outcome { refused: true, ..Outcome::failed(&error) });
+    }
+    match UNSUPPORTED.captures(&text) {
+        Some(found) => Ok(Outcome { reason: Some(clip(found[1].trim())), ..Outcome::default() }),
+        None => Err(error),
+    }
 }
 
 async fn sign(request: &Request, tools: &dyn Tools, key: &Path, reference: &str) -> Result<()> {
@@ -368,7 +409,8 @@ mod tests {
         architecture: &'static str,
         previous: Option<&'static str>,
         up_to_date: bool,
-        failing: Option<&'static str>,
+        failing: Option<(&'static str, &'static str)>,
+        closed: bool,
         calls: Mutex<Vec<Vec<String>>>,
         labelled: Mutex<bool>,
         patched: Mutex<bool>,
@@ -381,6 +423,7 @@ mod tests {
                 previous: None,
                 up_to_date: false,
                 failing: None,
+                closed: false,
                 calls: Mutex::new(Vec::new()),
                 labelled: Mutex::new(false),
                 patched: Mutex::new(false),
@@ -397,12 +440,14 @@ mod tests {
         async fn run(&self, program: &str, args: &[String]) -> Result<Output> {
             let mut call = vec![program.to_string()];
             call.extend(args.iter().cloned());
+            let call_text = call.join(" ");
             self.calls.lock().unwrap().push(call);
-            if self.failing == Some(program) {
-                bail!("{program} {} failed with exit status: 1: denied", subcommand(args));
+            if let Some((_, reason)) = self.failing.filter(|(failing, _)| call_text.starts_with(failing)) {
+                bail!("{program} {} failed with exit status: 1: {reason}", subcommand(args));
             }
             let output = |stdout: &str| Ok(Output { stdout: stdout.to_string(), log: String::new() });
             match (program, args.first().map(String::as_str)) {
+                ("crane", Some("auth")) => output("a-token"),
                 ("crane", Some("digest")) if args.contains(&"--platform".to_string()) => output(&format!("{AMD64}\n")),
                 ("crane", Some("config")) => output(&format!(r#"{{"architecture":"{}","os":"linux","config":{{}}}}"#, self.architecture)),
                 ("crane", Some("digest")) if *self.labelled.lock().unwrap() => output(LABELLED),
@@ -425,6 +470,11 @@ mod tests {
                 ("cosign", _) => output(""),
                 _ => bail!("unexpected call {program} {args:?}"),
             }
+        }
+
+        async fn refusal(&self, target: &ImageRef, login: &str) -> Option<anyhow::Error> {
+            assert_eq!((target.name().as_str(), login), (REPOSITORY, "a-token"));
+            self.closed.then(|| anyhow!("the registry answered HTTP 403 Forbidden (DENIED)"))
         }
     }
 
@@ -521,15 +571,16 @@ mod tests {
     async fn patches_the_platform_image_and_reports_the_pushed_digest() {
         let tools = FakeTools::new();
         let outcome = patch(&request(), &tools).await.unwrap();
-        assert_eq!(outcome, Outcome { patched: true, signed: false, digest: Some(COPA.into()), error: None });
+        assert_eq!(outcome, Outcome { patched: true, digest: Some(COPA.into()), ..Outcome::default() });
         let calls = tools.calls();
-        assert_eq!(calls[0], format!("crane digest --platform linux/amd64 docker.io/speed/latest@{INDEX}"));
-        assert_eq!(calls[1], format!("crane config docker.io/speed/latest@{AMD64}"));
+        assert_eq!(calls[0], format!("crane auth token --push {REPOSITORY}"));
+        assert_eq!(calls[1], format!("crane digest --platform linux/amd64 docker.io/speed/latest@{INDEX}"));
+        assert_eq!(calls[2], format!("crane config docker.io/speed/latest@{AMD64}"));
         assert_eq!(
-            calls[3],
+            calls[4],
             format!("copa patch --image docker.io/speed/latest@{AMD64} --tag {TARGET} --addr {BUILDKIT_ADDRESS} --push --timeout 1500s --progress plain")
         );
-        assert_eq!(calls.len(), 5);
+        assert_eq!(calls.len(), 6);
     }
 
     #[tokio::test]
@@ -537,7 +588,7 @@ mod tests {
         let tools = FakeTools::new();
         let request = Request { source: Some("https://github.com/example/patched".into()), key: Some(PathBuf::from("/cosign/cosign.key")), ..request() };
         let outcome = patch(&request, &tools).await.unwrap();
-        assert_eq!(outcome, Outcome { patched: true, signed: true, digest: Some(LABELLED.into()), error: None });
+        assert_eq!(outcome, Outcome { patched: true, signed: true, digest: Some(LABELLED.into()), ..Outcome::default() });
         let calls = tools.calls();
         assert!(calls.contains(&format!(
             "crane mutate {REPOSITORY}@{COPA} --label org.opencontainers.image.source=https://github.com/example/patched --tag {TARGET}"
@@ -582,16 +633,56 @@ mod tests {
 
     #[tokio::test]
     async fn tool_failures_become_the_error() {
-        let tools = FakeTools { failing: Some("copa"), ..FakeTools::new() };
+        let tools = FakeTools { failing: Some(("copa", "the builder is gone")), ..FakeTools::new() };
         let error = patch(&request(), &tools).await.unwrap_err();
         let outcome = Outcome::failed(&error);
-        assert!(outcome.error.unwrap().contains("copa patch failed with exit status: 1: denied"));
-        assert!(!outcome.patched);
+        assert!(outcome.error.unwrap().contains("copa patch failed with exit status: 1: the builder is gone"));
+        assert!(!outcome.patched && !outcome.refused);
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_stops_before_the_build_or_at_the_push() {
+        let early = FakeTools { failing: Some(("crane auth", "GET https://registry.example/token: DENIED: denied")), ..FakeTools::new() };
+        let outcome = patch(&request(), &early).await.unwrap();
+        assert!(outcome.refused && outcome.error.unwrap().contains("DENIED: denied"));
+        assert_eq!(early.calls().len(), 1);
+
+        let closed = FakeTools { closed: true, ..FakeTools::new() };
+        let outcome = patch(&request(), &closed).await.unwrap();
+        assert!(outcome.refused && outcome.error.unwrap().contains("HTTP 403 Forbidden (DENIED)"));
+        assert_eq!(closed.calls().len(), 1);
+
+        let push = "#9 0.1 done\n#9 ERROR: failed to push registry.example/patched/docker.io/speed/latest:v2.0.9-patched: failed to authorize: denied: denied";
+        let late = FakeTools { failing: Some(("copa", push)), ..FakeTools::new() };
+        assert!(patch(&request(), &late).await.unwrap().refused);
+
+        for other in ["#2 ERROR: failed to fetch docker.io/speed/latest: 401 Unauthorized", "failed to push registry.example/patched/docker.io/speed/latest:v2.0.9-patched: connection reset"] {
+            let tools = FakeTools { failing: Some(("copa", other)), ..FakeTools::new() };
+            assert!(patch(&request(), &tools).await.is_err(), "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_registry_without_token_logins_is_still_used() {
+        let tools = FakeTools { failing: Some(("crane auth", "challenge scheme \"\" is not bearer")), ..FakeTools::new() };
+        assert!(patch(&request(), &tools).await.unwrap().patched);
+    }
+
+    #[tokio::test]
+    async fn images_that_copa_cannot_patch_name_the_reason() {
+        let known = [
+            ("level=error msg=\"unsupported osType chainguard\"\nError: failed to solve: unsupported operation", "unsupported osType chainguard"),
+            ("#3 0.195 runc run failed: error during container init: exec: \"apk\": executable file not found in $PATH", "exec: \"apk\": executable file not found"),
+        ];
+        for (log, reason) in known {
+            let tools = FakeTools { failing: Some(("copa", log)), ..FakeTools::new() };
+            assert_eq!(patch(&request(), &tools).await.unwrap(), Outcome { reason: Some(reason.into()), ..Outcome::default() });
+        }
     }
 
     #[test]
     fn termination_messages_are_parsed() {
-        let message = serde_json::to_string(&Outcome { patched: true, signed: true, digest: Some(COPA.into()), error: None }).unwrap();
+        let message = serde_json::to_string(&Outcome { patched: true, signed: true, digest: Some(COPA.into()), ..Outcome::default() }).unwrap();
         assert_eq!(message, format!(r#"{{"patched":true,"signed":true,"digest":"{COPA}"}}"#));
         assert_eq!(Outcome::parse(&message).unwrap().digest.as_deref(), Some(COPA));
         assert_eq!(Outcome::parse("  \n"), None);

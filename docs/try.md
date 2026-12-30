@@ -86,18 +86,44 @@ A NetworkPolicy is accepted even when no network plugin enforces it. Trials ther
 
 ## Patched images
 
-For `ImagePatch` a Kubernetes Job builds the same version with newer OS packages. Each build gets one Job in the patch namespace (chart value `patchJobs.namespace`):
+For `ImagePatch` the operator builds the same version again with newer OS packages. A patched image that runs already is built again when its own packages have new fixes.
 
-1. `crane` resolves the image for `patching.platform` and checks its config.
-2. `copa patch --push` updates the packages and pushes `<registryPrefix>/<registry>/<repository>:<tag>-patched`. An image with no updates pushes nothing and ends as `NothingToPatch`.
+### What a build waits for
+
+A build starts only when its result can go on, and `status.waitingFor` of the Patch says what is missing:
+
+| `waitingFor` | Meaning |
+|--------------|---------|
+| `Build` | `patching.maxConcurrent` other builds run, or another build waits for a setting that all of them need. |
+| `PullRequest` | Every place of `limits.maxOpenPullRequests` is taken by open pull requests, by changes on their way to one and by other builds. |
+| `Package` | The workflow `patching.packageWorkflow` creates the package. |
+| `Retry` | The build failed, or the workflow made no public package within an hour. It is tried again after 1 and after 6 more hours, then the Patch is `Failed`. |
+| `Settings` | A person has to act: a Secret or a setting is missing or wrong, the registry refuses the upload, the workflow may not be started, or the Job does not start. The Remediation shows it as its problem, and the operator tries again by itself, a Job after 30 minutes. |
+
+A waiting build is dropped when its target has no findings any more, gets other findings, or when the policy no longer allows it or names another registry. While it waits for `Build` or `PullRequest`, its target is evaluated again like any other one.
+
+### The build
+
+Each build gets one Job in the patch namespace (chart value `patchJobs.namespace`):
+
+1. `crane` logs in to the target registry, and the registry has to accept the start of an upload. Then `crane` resolves the image for `patching.platform` and checks its config.
+2. `copa patch --push` updates the packages and pushes `<registryPrefix>/<registry>/<repository>:<tag>-patched`. An image without updates ends as `NothingToPatch`, one without a package manager or of a system that Copa does not know as `Unsupported`; neither is pushed.
 3. With `packageRepository`, `crane mutate` sets the source label.
 4. With `signing`, `cosign sign --key` signs the final digest, offline unless `transparencyLog` is set.
 
-The operator then scans the image before and after. A failed Job reports the error of the tool; BuildKit restarting three times or an image that cannot be pulled for ten minutes stops it early.
+The operator then scans the new image and the one it replaces. Fewer serious findings make it a candidate for a [trial](#trials) and a pull request, also when a newer package brings a new finding; the message counts both. A finished build is used again as long as its image has every fix.
 
-BuildKit runs rootless as user 1000 in a sidecar with the seccomp and AppArmor profiles `Unconfined`, which the `privileged` Pod Security level allows, so the chart labels only the patch namespace that way. The nodes need unprivileged user namespaces: `user.max_user_namespaces` above 0, which Talos sets to 0 by default.
+A failed Job reports the error of the tool. BuildKit restarting three times stops it early, and so does a pod that has not started after ten minutes, because no node takes it or an image cannot be pulled.
+
+A build that failed or did not help is not repeated until the image has other fixes. An `Unsupported` image or a failed trial rules out the version.
+
+### Nodes
+
+BuildKit runs rootless as user 1000 in a sidecar with the seccomp and AppArmor profiles `Unconfined`, which the `privileged` Pod Security level allows, so the chart labels only the patch namespace that way. The nodes need unprivileged user namespaces: `user.max_user_namespaces` above 0, which Talos sets to 0 by default. `patching.nodeSelector` keeps the builds on the nodes that have them.
 
 Every value reaches the Job as a separate argument, never through a shell, and both the operator and the Job check it first.
+
+### Credentials
 
 Registry credentials are a docker config Secret in the patch namespace. GHCR accepts a personal access token (classic) with `write:packages`.
 
@@ -108,3 +134,35 @@ cosign generate-key-pair k8s://remediator-patch/cosign-key
 cosign verify --key k8s://remediator-patch/cosign-key --insecure-ignore-tlog \
   ghcr.io/example/patched/docker.io/library/python@sha256:<digest>
 ```
+
+### Packages on GHCR
+
+Scans and nodes pull without credentials, so the packages must be public. A package that a token creates is private, and no API changes that. A package that a workflow of a public repository creates is public at once. With `patching.packageWorkflow` the operator starts that workflow of `packageRepository` for every package that cannot be read yet and passes its full name in the input `package`:
+
+```yaml
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        required: true
+        type: string
+permissions: {}
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - env:
+          PACKAGE: ${{ inputs.package }}
+          TOKEN: ${{ github.token }}
+        run: |
+          [[ "$PACKAGE" == "ghcr.io/${GITHUB_REPOSITORY,,}/"* ]] || exit 1
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+          docker build --tag "$PACKAGE:empty" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" - <<< "FROM scratch"
+          docker push "$PACKAGE:empty"
+```
+
+### New versions
+
+A patched image is an image name of its own, so tools like Renovate no longer see the versions of the original. Give them a rule that looks up the original name and writes it back with the new version. The operator then patches that version when it needs it.

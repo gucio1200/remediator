@@ -5,13 +5,15 @@ use kube::ResourceExt;
 use tracing::warn;
 
 use super::job::{BUILDKIT, RUNNER};
-use super::pod::{Finished, blocked, finished, outcome, progress, restarts, started, terminated};
+use super::pod::{Finished, finished, outcome, progress, restarts, started, terminated, unstarted};
 use super::runner::{Outcome, clip};
+use super::start::waiting;
 use super::{Builder, parse_time, stamp};
 use crate::api::{ImageTarget, PatchPhase, PatchStatus};
 use crate::tools::image::ImageRef;
 
 const START_GRACE: TimeDelta = TimeDelta::minutes(10);
+const HELP_PAUSE: TimeDelta = TimeDelta::minutes(30);
 const BUILDKIT_RESTARTS: i32 = 3;
 
 impl Builder<'_> {
@@ -24,12 +26,17 @@ impl Builder<'_> {
             return Ok(self.finish(status, PatchPhase::Failed, format!("the Job {job} is gone")));
         };
         let pod = self.jobs.pod(&name).await?;
+        let idle = unstarted(pod.as_ref()).is_some();
         match finished(&found) {
             Some(Finished::Complete) => return Ok(self.built(status, pod.as_ref().map(outcome), base, target)),
             Some(Finished::Failed(reason)) => {
+                let ended = pod.as_ref().filter(|pod| terminated(pod, RUNNER)).map(outcome);
+                if let Some(Outcome { refused: true, error, .. }) = ended {
+                    return Ok(self.refused(status, target, error.unwrap_or(reason)));
+                }
                 let detail = self.failure(pod.as_ref(), &reason).await;
                 let message = format!("the Job {job} failed: {}", detail.unwrap_or(reason));
-                return Ok(self.finish(status, PatchPhase::Failed, message));
+                return Ok(self.stopped(status, idle && pod.is_some(), message));
             }
             None => {}
         }
@@ -37,9 +44,23 @@ impl Builder<'_> {
             if let Err(error) = self.jobs.delete(&name).await {
                 warn!(job = %job, error = %format!("{error:#}"), "the stuck patch Job was not deleted");
             }
-            return Ok(self.finish(status, PatchPhase::Failed, format!("the Job {job} was stopped: {problem}")));
+            return Ok(self.stopped(status, idle, format!("the Job {job} was stopped: {problem}")));
         }
         Ok(PatchStatus { message: Some(progress(pod.as_ref(), &job, base)), ..status })
+    }
+
+    fn stopped(&self, status: PatchStatus, idle: bool, message: String) -> PatchStatus {
+        if idle { self.paused(status, message) } else { self.finish(status, PatchPhase::Failed, message) }
+    }
+
+    fn paused(&self, status: PatchStatus, message: String) -> PatchStatus {
+        PatchStatus { retry_at: Some(stamp(self.now + HELP_PAUSE)), job: None, ..waiting(status, message) }
+    }
+
+    fn refused(&self, status: PatchStatus, target: &ImageRef, reason: String) -> PatchStatus {
+        let secret = Some(self.patching.registry_auth.secret.as_str()).filter(|secret| !secret.is_empty());
+        let with = secret.map(|secret| format!(" with the credentials of the Secret {}/{secret}", self.settings.namespace)).unwrap_or_default();
+        self.paused(status, format!("{} may not be written{with}: {reason}", target.name()))
     }
 
     async fn failure(&self, pod: Option<&Pod>, reason: &str) -> Option<String> {
@@ -53,20 +74,17 @@ impl Builder<'_> {
 
     async fn stuck(&self, status: &PatchStatus, job: &Job, pod: Option<&Pod>) -> Option<String> {
         let elapsed = status.started_at.as_deref().and_then(parse_time).map_or(TimeDelta::zero(), |started| self.now - started);
+        if let Some(pod) = pod.filter(|pod| restarts(pod, BUILDKIT) >= BUILDKIT_RESTARTS) {
+            let log = self.buildkit_log(pod).await.unwrap_or_else(|| "no log".into());
+            return Some(format!("BuildKit keeps restarting: {log}"));
+        }
+        if elapsed > START_GRACE
+            && let Some(cause) = unstarted(pod)
+        {
+            return Some(format!("{cause} within {} minutes", START_GRACE.num_minutes()));
+        }
         let deadline = TimeDelta::seconds(job.spec.as_ref().and_then(|spec| spec.active_deadline_seconds).unwrap_or_default());
-        let mut problem = None;
-        if let Some(pod) = pod {
-            if restarts(pod, BUILDKIT) >= BUILDKIT_RESTARTS {
-                let log = self.buildkit_log(pod).await.unwrap_or_else(|| "no log".into());
-                problem = Some(format!("BuildKit keeps restarting: {log}"));
-            } else if elapsed > START_GRACE {
-                problem = blocked(pod);
-            }
-        }
-        if problem.is_none() && elapsed > deadline + START_GRACE {
-            problem = Some(format!("it did not finish within {} minutes", deadline.num_minutes()));
-        }
-        problem
+        (elapsed > deadline + START_GRACE).then(|| format!("it did not finish within {} minutes", deadline.num_minutes()))
     }
 
     async fn buildkit_log(&self, pod: &Pod) -> Option<String> {
@@ -81,6 +99,7 @@ impl Builder<'_> {
         match outcome {
             None => self.finish(status, PatchPhase::Failed, format!("the Job {job} finished without a pod")),
             Some(Outcome { error: Some(error), .. }) => self.finish(status, PatchPhase::Failed, format!("the Job {job} failed: {error}")),
+            Some(Outcome { patched: false, reason: Some(reason), .. }) => self.finish(status, PatchPhase::Unsupported, format!("Copa cannot patch {base}: {reason}")),
             Some(Outcome { patched: false, .. }) => self.finish(status, PatchPhase::NothingToPatch, format!("Copa found no package updates for {base}")),
             Some(Outcome { digest: None, .. }) => self.finish(status, PatchPhase::Failed, format!("the Job {job} reported no digest")),
             Some(Outcome { digest: Some(digest), signed, .. }) => {

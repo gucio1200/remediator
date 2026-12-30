@@ -65,9 +65,12 @@ pub fn stamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
+pub fn parsed(at: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(at).ok().map(|at| at.with_timezone(&Utc))
+}
+
 pub fn remaining(retry_at: Option<&str>, now: DateTime<Utc>) -> Option<Duration> {
-    let at = DateTime::parse_from_rfc3339(retry_at?).ok()?.with_timezone(&Utc);
-    (at - now).to_std().ok().filter(|left| !left.is_zero())
+    (parsed(retry_at?)? - now).to_std().ok().filter(|left| !left.is_zero())
 }
 
 #[cfg(test)]

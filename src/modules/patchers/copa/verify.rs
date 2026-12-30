@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 
 use super::{Builder, parse_time};
@@ -7,9 +8,9 @@ use crate::api::{PatchPhase, PatchStatus, RemediationPolicy, ScanSummary};
 use crate::base::Cluster;
 use crate::modules::scanners::Scans;
 use crate::tools::image::ImageRef;
-use crate::tools::scan::Report;
+use crate::tools::scan::{Report, gone};
 use crate::tools::unavailable::unavailable;
-use crate::tools::{engine, plan};
+use crate::tools::engine;
 
 #[async_trait]
 pub trait Images: Send + Sync {
@@ -30,13 +31,24 @@ impl Images for LiveImages<'_> {
 }
 
 impl Builder<'_> {
-    pub async fn verify(&self, status: PatchStatus, base: &ImageRef) -> PatchStatus {
+    async fn scanned(&self, image: &ImageRef) -> anyhow::Result<Arc<Report>> {
+        self.images.scan(&engine::reference(image)).await.with_context(|| format!("scan {image}"))
+    }
+
+    async fn replaced(&self, replaced: &ImageRef, base: &ImageRef) -> anyhow::Result<Arc<Report>> {
+        match self.scanned(replaced).await {
+            Err(error) if replaced != base && gone(&error).is_some() => self.scanned(base).await,
+            scanned => scanned,
+        }
+    }
+
+    pub async fn verify(&self, status: PatchStatus, replaced: &ImageRef, base: &ImageRef) -> PatchStatus {
         let Some(patched) = status.pushed.as_ref().and_then(|pushed| ImageRef::parse(&pushed.to_string())) else {
             return self.finish(status, PatchPhase::Failed, "the patched image is unknown".into());
         };
         let scans = async {
-            let before = self.images.scan(&engine::reference(base)).await?;
-            let after = self.images.scan(&engine::reference(&patched)).await?;
+            let before = self.replaced(replaced, base).await?;
+            let after = self.scanned(&patched).await?;
             anyhow::Ok((before, after))
         };
         let (before, after) = match scans.await {
@@ -47,14 +59,19 @@ impl Builder<'_> {
                 }
                 let built = status.built_at.as_deref().and_then(parse_time).unwrap_or(self.now);
                 if self.now - built > self.timeout {
-                    return self.finish(status, PatchPhase::Failed, format!("{patched} could not be scanned: {error:#}"));
+                    return self.finish(status, PatchPhase::Failed, format!("{patched} could not be checked: {error:#}"));
                 }
-                return PatchStatus { message: Some(format!("Retrying the scan of {patched}: {error:#}")), ..status };
+                return PatchStatus { message: Some(format!("Checking {patched} again: {error:#}")), ..status };
             }
         };
-        let counts = format!("{} serious findings before, {} after", before.serious().len(), after.serious().len());
+        let (found, left) = (before.serious(), after.serious());
+        let new = match left.difference(&found).count() {
+            0 => String::new(),
+            new => format!(" ({new} new)"),
+        };
+        let counts = format!("{} serious findings before, {} after{new}", found.len(), left.len());
         let status = PatchStatus { scan: Some(summary(&after)), ..status };
-        if !plan::acceptable(&before, &after, false) {
+        if left.len() >= found.len() {
             return self.finish(status, PatchPhase::NothingToPatch, format!("Copa did not remove serious findings: {counts}"));
         }
         let signature = if status.signed { ", signed" } else { "" };

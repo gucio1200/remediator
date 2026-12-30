@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use anyhow::Result;
 
-use crate::api::{ActionKind, Mode, RemediationOption};
+use crate::api::{ActionKind, Mode, RemediationOption, rejected};
 use crate::decide::actions::{self, Input};
 use crate::tools::unavailable::unavailable;
 
@@ -22,8 +22,8 @@ pub async fn collect(input: &Input<'_>, notes: &mut Vec<String>) -> Result<Vec<R
     Ok(rank(found, input.rejected))
 }
 
-pub fn rank(found: Vec<(usize, RemediationOption)>, rejected: &[String]) -> Vec<RemediationOption> {
-    let mut kept: Vec<(usize, RemediationOption)> = found.into_iter().filter(|(_, option)| !rejected.contains(&option.id)).collect();
+pub fn rank(found: Vec<(usize, RemediationOption)>, by: &[String]) -> Vec<RemediationOption> {
+    let mut kept: Vec<(usize, RemediationOption)> = found.into_iter().filter(|(_, option)| !rejected(&option.id, by)).collect();
     kept.sort_by_key(|(order, option)| (option.rank, *order));
     let mut seen = HashSet::new();
     kept.into_iter().map(|(_, option)| option).filter(|option| seen.insert(option.id.clone())).collect()
