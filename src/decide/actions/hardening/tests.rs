@@ -353,19 +353,16 @@ fn analyst_controls_get_their_own_option() {
 
 #[test]
 fn read_only_root_filesystem_needs_writes_on_volumes() {
-    let outside = Case::manifest(WEB, runtime(&["/config/web.db", "/app/data/state"], &[], &[])).options(vec![immutable("app", 0)]);
-    assert!(outside[0].requires_analyst);
-    assert!(outside[0].notes.iter().any(|note| note.contains("/app/data/state")));
-    assert!(Case::manifest(WEB, Evidence::default()).options(vec![immutable("app", 0)])[0].requires_analyst);
-    let scratch = Case::manifest(WEB, runtime(&["/tmp/upload"], &[], &[])).options(vec![immutable("app", 0)]);
-    assert!(scratch[0].requires_analyst && scratch[0].changes.is_empty());
-    assert!(scratch[0].notes.iter().any(|note| note.contains("writes to /tmp, which needs an emptyDir volume")), "{:?}", scratch[0].notes);
+    let refused = |evidence: Evidence| Case::manifest(WEB, evidence).options(vec![immutable("app", 0)]).is_empty();
+    assert!(refused(runtime(&["/config/web.db", "/app/data/state"], &[], &[])));
+    assert!(refused(runtime(&["/tmp/upload"], &[], &[])));
+    assert!(refused(Evidence::default()));
     let covered = WEB.replace("mountPath: /cache", "mountPath: /tmp");
     let options = Case::manifest(&covered, runtime(&["/tmp/upload"], &[], &[])).options(vec![immutable("app", 0)]);
     assert_eq!(values(&options[0]), BTreeMap::from([(container_key("app", "readOnlyRootFilesystem"), "true".to_string())]));
     let many: Vec<String> = (0..EVIDENCE_LIMIT).map(|index| format!("/config/{index}")).collect();
     let many: Vec<&str> = many.iter().map(String::as_str).collect();
-    assert!(Case::manifest(WEB, runtime(&many, &[], &[])).options(vec![immutable("app", 0)])[0].requires_analyst);
+    assert!(refused(runtime(&many, &[], &[])));
 }
 
 #[test]
@@ -458,7 +455,7 @@ fn privilege_escalation_stays_where_the_full_record_of_the_container_shows_such_
 
 #[test]
 fn service_account_token_follows_the_recorded_api_use() {
-    let quiet = ContainerEvidence { complete: true, calls_api: Some(false), ..ContainerEvidence::default() };
+    let quiet = ContainerEvidence { complete: true, files: true, calls_api: Some(false), ..ContainerEvidence::default() };
     let observed = |second: &ContainerEvidence| {
         let containers = BTreeMap::from([("app".to_string(), quiet.clone()), ("sidecar".to_string(), second.clone())]);
         audit::RuntimeEvidence::from([("Deployment/web".to_string(), containers)])
@@ -469,6 +466,7 @@ fn service_account_token_follows_the_recorded_api_use() {
         (observed(&ContainerEvidence { calls_api: None, ..quiet.clone() }), "the Kubernetes API addresses could not be read"),
         (observed(&ContainerEvidence { calls_api: Some(true), token: true, ..quiet.clone() }), "the workload talks to the Kubernetes API"),
         (observed(&ContainerEvidence { token: true, ..quiet.clone() }), "the workload reads its service account token"),
+        (observed(&ContainerEvidence { files: false, ..quiet.clone() }), "no recorded files show whether the workload reads its service account token"),
     ];
     for (containers, concern) in cases {
         let case = Case { containers, ..Case::manifest(MANIFEST, Evidence::default()) };
@@ -497,7 +495,7 @@ fn manifests_use_container_names_in_keys() {
     let mounted = Case::manifest(MANIFEST, runtime(&["/data/cache"], &[], &[])).options(vec![immutable("sidecar", 1)]);
     let read_only = "spec.template.spec.containers[name=sidecar].securityContext.readOnlyRootFilesystem".to_string();
     assert_eq!(values(&mounted[0]), BTreeMap::from([(read_only, "true".to_string())]));
-    assert!(Case::manifest(MANIFEST, runtime(&["/tmp/x"], &[], &[])).options(vec![immutable("sidecar", 1)])[0].requires_analyst);
+    assert!(Case::manifest(MANIFEST, runtime(&["/tmp/x"], &[], &[])).options(vec![immutable("sidecar", 1)]).is_empty());
 }
 
 #[test]

@@ -100,7 +100,7 @@ fn picked(values: &Value, root: &str, component: &str) -> Value {
 
 fn profile() -> ContainerEvidence {
     let syscalls = ["read", "write", "openat", "epoll_wait"].into_iter().map(String::from).collect();
-    ContainerEvidence { complete: true, syscalls, calls_api: Some(false), ..ContainerEvidence::default() }
+    ContainerEvidence { complete: true, files: true, syscalls, calls_api: Some(false), ..ContainerEvidence::default() }
 }
 
 fn evidence(entries: Vec<(&str, &str, ContainerEvidence)>) -> RuntimeEvidence {
@@ -416,8 +416,8 @@ async fn container_only_fields_of_sensor_go_to_its_container_security_context() 
             let error = keys::check_change(&pod, &option).expect_err(field);
             assert!(error.to_string().contains("is not a security context setting"), "{field}: {error}");
         }
-        if !field.starts_with("runAs") || field == "runAsNonRoot" {
-            keys::check_change(&container, &option).unwrap_or_else(|error| panic!("{field}: {error:#}"));
+        if !matches!(field, "runAsUser" | "runAsGroup") {
+            assert_eq!(keys::check_change(&container, &option).is_ok(), field != "readOnlyRootFilesystem", "{field}");
         }
     }
     let mut misplaced = json!({"replicas": 1, "securityContext": {}});
@@ -832,11 +832,33 @@ fn the_token_goes_only_without_any_sign_of_api_use() {
         (Some(ContainerEvidence { token: true, ..profile() }), Some((false, "sidecar in Deployment/web reads its service account token"))),
         (Some(ContainerEvidence { calls_api: Some(true), ..profile() }), Some((false, "sidecar in Deployment/web talks to the Kubernetes API"))),
         (Some(ContainerEvidence { calls_api: None, ..profile() }), Some((false, "the Kubernetes API addresses could not be read"))),
+        (Some(ContainerEvidence { files: false, ..profile() }), Some((true, "the runtime profile of sidecar in Deployment/web lists no files"))),
+        (Some(ContainerEvidence { files: false, calls_api: Some(true), ..profile() }), Some((false, "sidecar in Deployment/web talks to the Kubernetes API"))),
     ];
     let app = profile();
     for (sidecar, expected) in cases {
         let refused = token_verdict(&workload, &[("app".to_string(), Some(&app)), ("sidecar".to_string(), sidecar.as_ref())]).err();
         assert_eq!(refused.as_ref().map(|refusal| (refusal.waiting, refusal.reason.as_str())), expected);
+    }
+}
+
+#[test]
+fn a_profile_without_files_proves_nothing_about_writes() {
+    let refused = |found: ContainerEvidence| verdict(Check::ReadOnlyRoot, "app", &Posture::default(), Some(&found)).err().map(|refusal| (refusal.waiting, refusal.reason));
+    assert_eq!(refused(profile()), None);
+    assert_eq!(refused(ContainerEvidence { files: false, ..profile() }), Some((true, "the runtime profile of app lists no files".to_string())));
+    assert_eq!(refused(ContainerEvidence { writes: ["/app/cache/state".to_string()].into(), ..profile() }), Some((false, "app writes to /app/cache/state, which is not on a volume".to_string())));
+}
+
+#[tokio::test]
+async fn an_analyst_is_never_asked_about_a_read_only_root() {
+    let writing = ContainerEvidence { writes: ["/app/cache/state".to_string()].into(), ..profile() };
+    let files = release_file("single", "    replicas: 1\n");
+    for app in [writing, ContainerEvidence { files: false, ..profile() }] {
+        let found = run(&single(json!({})), &files, "single", &evidence(vec![("Deployment/single", "app", app)]), Patching::Refused("patches are off".into())).await;
+        assert!(found.gaps.iter().any(|item| item.gap.check == Check::ReadOnlyRoot) && !found.checks().contains(&Check::ReadOnlyRoot), "{:?}", found.gaps);
+        let options = super::super::release::audit_options("single", &found);
+        assert!(!options.is_empty() && options.iter().all(|option| !option.id.contains("read-only-root")), "{options:?}");
     }
 }
 

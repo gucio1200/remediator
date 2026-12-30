@@ -136,6 +136,9 @@ impl Case<'_> {
             return Err(Refusal::because(format!("{who} sets readOnlyRootFilesystem to false")));
         }
         let found = complete(who, self.evidence)?;
+        if !found.files {
+            return Err(Refusal::wait(format!("the runtime profile of {who} lists no files")));
+        }
         let unmounted: Vec<&String> = found.writes.iter().filter(|path| !on_volume(path, &posture.mounts)).collect();
         if let Some(path) = unmounted.iter().find(|path| !under(path, TMP)) {
             return Err(Refusal::because(format!("{who} writes to {path}, which is not on a volume")));
@@ -155,6 +158,9 @@ pub fn token_verdict(workload: &Workload, containers: &[(String, Option<&Contain
             Some(false) => {}
             Some(true) => return Err(Refusal::because(format!("{name} in {key} talks to the Kubernetes API"))),
             None => return Err(Refusal::because("the Kubernetes API addresses could not be read".into())),
+        }
+        if !found.files {
+            return Err(Refusal::wait(format!("the runtime profile of {name} in {key} lists no files")));
         }
     }
     Ok(())

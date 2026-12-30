@@ -415,7 +415,7 @@ impl Case {
             option: HARDENING.into(),
             action: ActionKind::Hardening,
             risk: Risk::Medium,
-            changes: vec![change("allowPrivilegeEscalation", "false"), change("readOnlyRootFilesystem", "true")],
+            changes: vec![change("allowPrivilegeEscalation", "false"), change("runAsNonRoot", "true")],
             rationale: "The container runs as a fixed user and never escalates".into(),
             summary: "Tighten the security context".into(),
             ..Decision::default()
@@ -869,7 +869,7 @@ async fn a_pull_request_opened_while_the_policy_withdrew_it_is_followed() {
 }
 
 const SHOP: &str = "k8s/apps/store/shop/app/helmrelease.yaml";
-const SHOP_RELEASE: &str = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: shop\nspec:\n  values:\n    controllers:\n      shop:\n        containers:\n          app:\n            securityContext:\n              readOnlyRootFilesystem: true\n";
+const SHOP_RELEASE: &str = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: shop\nspec:\n  values:\n    controllers:\n      shop:\n        containers:\n          app:\n            securityContext:\n              runAsNonRoot: true\n";
 
 fn opened() -> PullRequestRef {
     PullRequestRef { number: 7, url: "https://github.com/example/gitops/pull/7".into(), checks: "pending".into(), ..PullRequestRef::default() }
@@ -904,7 +904,7 @@ async fn an_open_pull_request_gets_the_new_change_of_its_proposal() {
         assert_eq!(drafts.len(), 1);
         assert_eq!((drafts[0].branch.as_str(), drafts[0].title.as_str()), (proposal.spec.branch.as_str(), proposal.spec.title.as_str()));
         let release = drafts[0].files.get(SHOP).cloned().flatten().unwrap_or_default();
-        assert!(release.contains("readOnlyRootFilesystem: true") && release.contains("allowPrivilegeEscalation: false"), "{release}");
+        assert!(release.contains("runAsNonRoot: true") && release.contains("allowPrivilegeEscalation: false"), "{release}");
 
         let (remediation, _) = case.reconcile(&allowed).await;
         assert_eq!(remediation.reason, Some(Reason::Open));
@@ -964,7 +964,7 @@ async fn an_open_pull_request_stays_tracked_when_its_new_change_cannot_go_out() 
 #[tokio::test]
 async fn an_earlier_change_the_repository_already_has_closes_its_pull_request() {
     let allowed = policy(false, |_| {});
-    let bare = SHOP_RELEASE.replace("              readOnlyRootFilesystem: true\n", "              privileged: false\n");
+    let bare = SHOP_RELEASE.replace("              runAsNonRoot: true\n", "              privileged: false\n");
     let changes = vec![MergedFile { path: SHOP.into(), before: Some(bare.clone()), after: Some(SHOP_RELEASE.into()) }];
     let failing: fn(Option<u64>) -> Option<anyhow::Error> = |_| Some(anyhow::anyhow!("the forge answered 502"));
     let cases = [
@@ -1573,7 +1573,7 @@ async fn an_open_pull_request_planned_before_the_nodes_applied_seccomp_drops_its
 
 #[tokio::test]
 async fn a_change_the_repository_already_has_opens_no_pull_request() {
-    let applied = SHOP_RELEASE.replace("readOnlyRootFilesystem: true\n", "readOnlyRootFilesystem: true\n              allowPrivilegeEscalation: false\n");
+    let applied = SHOP_RELEASE.replace("runAsNonRoot: true\n", "runAsNonRoot: true\n              allowPrivilegeEscalation: false\n");
     let allowed = policy(false, |_| {});
     for own in [None, Some(opened())] {
         let mut case = Case::hardening();
@@ -2481,7 +2481,7 @@ async fn a_pull_request_merged_just_before_the_operator_closes_it_is_verified() 
 #[tokio::test]
 async fn a_merge_just_before_closing_is_not_taken_for_a_plan_the_pull_request_never_had() {
     let allowed = policy(false, |_| {});
-    let applied = SHOP_RELEASE.replace("readOnlyRootFilesystem: true\n", "readOnlyRootFilesystem: true\n              allowPrivilegeEscalation: false\n");
+    let applied = SHOP_RELEASE.replace("runAsNonRoot: true\n", "runAsNonRoot: true\n              allowPrivilegeEscalation: false\n");
     let cases = [(3, followed(ProposalPhase::Draft, false), true), (2, followed(ProposalPhase::Pending, true), true), (2, followed(ProposalPhase::Pending, false), false)];
     for (generation, status, earlier) in cases {
         let mut case = Case::hardening();
@@ -2552,7 +2552,7 @@ async fn a_pull_request_that_could_not_be_closed_keeps_the_plan_it_carries() {
 async fn a_pull_request_that_ends_while_its_change_is_rendered_is_closed_only_when_it_is_still_open() {
     use std::os::unix::fs::PermissionsExt;
     let app = SHOP.trim_end_matches("/helmrelease.yaml");
-    let deployment = "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: shop, namespace: store}\nspec:\n  selector: {matchLabels: {app: shop}}\n  template:\n    metadata: {labels: {app: shop}}\n    spec:\n      containers:\n        - name: app\n          image: shop:1\n          securityContext:\n            readOnlyRootFilesystem: true\n";
+    let deployment = "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: shop, namespace: store}\nspec:\n  selector: {matchLabels: {app: shop}}\n  template:\n    metadata: {labels: {app: shop}}\n    spec:\n      containers:\n        - name: app\n          image: shop:1\n          securityContext:\n            runAsNonRoot: true\n";
     let scratch = tempfile::tempdir().unwrap();
     let kustomize = scratch.path().join("kustomize");
     std::fs::write(&kustomize, "#!/bin/sh\ncat \"$3/deployment.yaml\"\n").unwrap();
@@ -2572,7 +2572,7 @@ async fn a_pull_request_that_ends_while_its_change_is_rendered_is_closed_only_wh
         case.settle(Reason::Open, "PR #7 waits for checks");
         case.propose(false, 2, followed(ProposalPhase::Draft, false));
         let mut proposal = case.proposal();
-        let find = "            readOnlyRootFilesystem: true".to_string();
+        let find = "            runAsNonRoot: true".to_string();
         let replace = format!("{find}\n            allowPrivilegeEscalated: false");
         proposal.spec.changes = Vec::new();
         proposal.spec.replacements = vec![Replacement { file: format!("{app}/deployment.yaml"), find, replace, count: 1 }];

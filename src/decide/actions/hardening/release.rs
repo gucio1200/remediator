@@ -142,7 +142,7 @@ pub fn audit_options(name: &str, found: &audit::Audit) -> Vec<RemediationOption>
     let open: Vec<&audit::Found> = found
         .gaps
         .iter()
-        .filter(|item| item.gap.check != Check::Resources && !fixed.contains(&(item.workload.as_str(), item.gap.container.as_deref(), item.gap.check)))
+        .filter(|item| !matches!(item.gap.check, Check::Resources | Check::ReadOnlyRoot) && !fixed.contains(&(item.workload.as_str(), item.gap.container.as_deref(), item.gap.check)))
         .collect();
     let mut options = Vec::new();
     if !found.changes.is_empty() {

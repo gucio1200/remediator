@@ -449,7 +449,7 @@ mod tests {
         let profiles = vec![
             stored("shop", "replicaset-shop-aaa-app-1111", "app", "2026-11-01T10:00:00Z", json!({"capabilities": ["SYS_ADMIN"]})),
             stored("shop", "replicaset-shop-bbb-app-2222", "app", "2026-12-01T10:00:00Z", app),
-            stored("shop", "replicaset-shop-bbb-exporter-3333", "exporter", "2026-12-01T10:00:00Z", json!({"execs": [{"path": "/exporter"}]})),
+            stored("shop", "replicaset-shop-bbb-exporter-3333", "exporter", "2026-12-01T10:00:00Z", json!({"execs": [{"path": "/exporter"}], "opens": [{"path": "/etc/exporter.yaml", "flags": ["O_RDONLY"]}]})),
         ];
         let root = tempfile::tempdir().unwrap();
         let mut ctx = context(root.path(), "exit 0");
