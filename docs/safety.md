@@ -11,6 +11,7 @@
 ## Rights
 
 - **Reads** workloads, network objects, GitOps objects and Kubescape results, and for checking a rollout also events, pod logs, EndpointSlices, webhook configurations and the custom resources that installed operators publish for viewers. It may ask the API server what a service account may do.
+- **Opens** the web pages of a workload before and after the merge of its change: a `GET` to one of its pods, only where a route, an Ingress or an HTTP probe says that a web page is there.
 - **Writes** its own objects and events in its namespace.
 - **Secrets** only by name, and only those the policy or the chart value `secrets` names.
 - **Trial pods** are the only pods it creates, and the only ones it may add a helper container to, see [below](#guards-around-trials). With volume copies it also reads PersistentVolumeClaims, StorageClasses and CSIDrivers by name and lists PersistentVolumes; it never creates or deletes a claim itself. On clusters without Cilium it lists, creates and deletes NetworkPolicies.

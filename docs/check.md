@@ -8,6 +8,7 @@ While the pull request is open, a baseline is recorded every five minutes in `st
 
 - failing Flux or Argo CD owners, unfinished rollouts, and pods that are not ready, crash or restarted in the last hour;
 - the shapes of permission errors in the logs of the current pods, as counts with at most three redacted excerpts;
+- the answers of the [web pages](#web-pages) of one ready pod;
 - the custom resources the workload looks after and the admission webhooks it serves;
 - the fields the change sets, at most 40, to tell new pods from old ones, and a short hash of every field of the pod templates to notice other changes.
 
@@ -21,6 +22,7 @@ When the Remediation does not hand over the merge within five minutes, the Verif
 2. **Live.** Every pod of the changed workloads carries the change and is ready. Until then only `limits.verificationMinutes` decides: slow image pulls, volumes and starts, failed probes and crashes while a database restarts are no failure. Two things fail the change earlier, once `limits.verificationSoakMinutes` have passed: a container that crashes again, and one that still cannot be created three minutes later.
 3. **Soak.** The live pods are watched for `limits.verificationSoakMinutes`. Trouble fails the change only when it is still there three minutes after the soak, or three minutes after it began when that is later. Trouble is:
    - a container that is not ready or crashes;
+   - a web page that answered before the change and now gives a server error or no answer;
    - a custom resource the workload looks after that is no longer ready;
    - a webhook without a caBundle or ready endpoints;
    - calls to the webhook that failed at least three times while it had ready endpoints.
@@ -50,6 +52,16 @@ A workload looks after the custom resources whose status its service account may
 The condition `Ready` counts, or `Available` for a kind without it, for at most 1000 objects that were ready before the merge. A custom resource counts against the change only when it stopped being ready within four minutes after the change went live, the new pods reported no object of its kind ready since, and nothing else explains it.
 
 An account that may write every status tells nothing, so nothing is checked for it. Kinds the operator may not list are named once in `status.evidence`; the chart value `customResources` opens them.
+
+## Web pages
+
+An app can be ready with its port open and still answer every request with an error. The operator therefore opens its pages itself, with a `GET` to the address of one ready pod: every five minutes while the pull request is open, and every minute once the change is live, then on a pod that carries it.
+
+Only pages that are known to speak HTTP are opened, at most 12 of a container: the paths an HTTPRoute, an Ingress or an `httpGet` probe names, and `/` on the ports behind a route or an Ingress. A port that only a Service names gets no request, because a database or a message broker may listen there.
+
+A page counts against the change only when it answered below 500 before and now answers with 500 or more, or not at all. Another answer, such as 404 instead of 200, does not count, and neither does a page the changed workload no longer offers. The message names the path, the port and both answers, never the hostname.
+
+When a NetworkPolicy keeps the operator away from the pods, no page answers before or after the change, and nothing is compared. The operator's own policy lets it through with the chart value `networkPolicy.pages`.
 
 ## What can be followed
 

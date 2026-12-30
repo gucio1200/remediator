@@ -3,6 +3,7 @@ mod crashes;
 mod cronjobs;
 mod dependents;
 mod logs;
+mod pages;
 mod power_cut;
 mod pull_request;
 mod rollouts;

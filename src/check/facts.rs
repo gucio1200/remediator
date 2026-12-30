@@ -43,6 +43,7 @@ pub struct WorkloadFacts {
     pub missing: Vec<String>,
     pub progress: Option<(bool, String)>,
     pub pods: Vec<PodFacts>,
+    pub pages: Option<Vec<String>>,
     pub events: Vec<String>,
     pub job: Option<JobFacts>,
 }

@@ -12,6 +12,7 @@ use super::live::{
     Events, Workload, container_errors, containers, crashed_again, created_job, deployed_as, job_pods, jobs_of, load, missing_images, pod_condition, restarts, resumed,
     rolls_out, waiting,
 };
+use super::pages::Visit;
 use super::signals::events::{Seen, failures, replica_set};
 use super::signals::hooks::Consumer;
 use super::signals::jobs::{Cron, JobState, job_state};
@@ -62,7 +63,8 @@ pub async fn inspect(
         facts.job = Some(job_facts(&job));
     } else {
         facts.progress = Some(state.progress.verdict());
-        facts.pods = pods.iter().map(|pod| pod_facts(pod, change.reached(pod.spec.as_ref(), &pod.name_any()), &own_images)).collect();
+        facts.pods = pods.iter().map(|pod| pod_facts(pod, change.carried_by(pod), &own_images)).collect();
+        facts.pages = if previous.live_since.is_some() { broken_pages(ctx, &change, &pods).await } else { None };
     }
     let objects = own_objects(workload, &facts, &seen);
     facts.events = applied_at.map(|applied| failures(&seen, &objects, applied)).unwrap_or_default();
@@ -110,6 +112,10 @@ impl<'a> Change<'a> {
         template::missing(&state.pod, &self.fields).into_iter().chain(images).collect()
     }
 
+    fn carried_by(&self, pod: &Pod) -> bool {
+        self.reached(pod.spec.as_ref(), &pod.name_any())
+    }
+
     fn reached(&self, pod: Option<&PodSpec>, name: &str) -> bool {
         if self.known() {
             let value = pod.and_then(|pod| serde_json::to_value(pod).ok()).unwrap_or(Value::Null);
@@ -120,6 +126,11 @@ impl<'a> Change<'a> {
             true
         }
     }
+}
+
+async fn broken_pages(ctx: &Context, change: &Change<'_>, pods: &[Pod]) -> Option<Vec<String>> {
+    let before = change.baseline.pages.get(change.label)?;
+    Visit::of(change.workload, pods.iter().filter(|pod| change.carried_by(pod)))?.broken(ctx, before).await
 }
 
 async fn first_job(ctx: &Context, change: &Change<'_>, schedule: &Schedule, applied: Option<DateTime<Utc>>, deadline: DateTime<Utc>) -> Result<Job, JobFacts> {

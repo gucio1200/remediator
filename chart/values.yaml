@@ -72,6 +72,7 @@ networkPolicy:
   enabled: false
   metricsFrom: []
   apiServerPort: 6443
+  pages: true
   extraEgress: []
 
 dashboard:

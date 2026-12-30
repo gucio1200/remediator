@@ -4,7 +4,7 @@ use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::common::{GateCheck, ImageTarget, WorkloadRef};
+use super::common::{GateCheck, ImageTarget, Page, WorkloadRef};
 
 #[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[kube(
@@ -136,6 +136,8 @@ pub struct Baseline {
     pub permission_errors: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excerpts: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pages: BTreeMap<String, Vec<Page>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub survey: Option<Survey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -7,6 +7,7 @@ pub mod live;
 pub mod log;
 mod logs;
 mod observe;
+mod pages;
 mod pull_request;
 mod signals;
 mod verdict;

@@ -35,8 +35,7 @@ pub fn verdict(control: &TrialPod, candidate: &TrialPod, new_errors: usize) -> (
 }
 
 fn worse_page(control: &TrialPod, candidate: &TrialPod) -> Option<String> {
-    let same = |one: &Page, other: &Page| (one.port, &one.host, &one.path) == (other.port, &other.host, &other.path);
-    let after = |container: &str, wanted: &Page| candidate.looks.iter().filter(|look| look.container == container).flat_map(|look| &look.pages).find(|page| same(page, wanted));
+    let after = |container: &str, wanted: &Page| candidate.looks.iter().filter(|look| look.container == container).flat_map(|look| &look.pages).find(|page| page::same(page, wanted));
     control.looks.iter().flat_map(|look| look.pages.iter().map(move |page| (look, page))).find_map(|(look, before)| {
         let after = after(&look.container, before)?;
         page::worse(before.status, after.status).then(|| {

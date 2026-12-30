@@ -26,6 +26,7 @@ impl<'a> Case<'a> {
         for workload in self.checked() {
             troubles.push(self.broken_containers(workload));
             troubles.extend(self.new_restarts(workload));
+            troubles.extend(self.broken_pages(workload));
             self.signals.extend(self.failed_job(workload));
         }
         if self.live().is_some() {
@@ -81,6 +82,11 @@ impl<'a> Case<'a> {
         let problem = climbing.iter().map(|(pod, count)| format!("{} restarted {}", pod.name, plural(usize::try_from(*count).unwrap_or_default(), "time", "times"))).collect::<Vec<_>>().join("; ");
         let last = climbing.iter().filter_map(|(pod, _)| pod.resumed).max().unwrap_or(self.now);
         Some(Trouble { name: format!("{} restarts", workload.label), problem, last, workload: Some(workload), lead: None })
+    }
+
+    fn broken_pages(&self, workload: &'a WorkloadFacts) -> Option<Trouble<'a>> {
+        let problem = named(workload.pages.as_ref()?);
+        Some(Trouble { name: format!("{} pages", workload.label), problem, last: self.now, workload: Some(workload), lead: None })
     }
 
     fn failed_job(&self, workload: &WorkloadFacts) -> Option<Signal> {
