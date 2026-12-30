@@ -113,7 +113,7 @@ Each build gets one Job in the patch namespace (chart value `patchJobs.namespace
 
 The operator then scans the new image and the one it replaces. Fewer serious findings make it a candidate for a [trial](#trials) and a pull request, also when a newer package brings a new finding; the message counts both. A finished build is used again as long as its image has every fix.
 
-A failed Job reports the error of the tool. BuildKit restarting three times stops it early, and so does a pod that has not started after ten minutes, because no node takes it or an image cannot be pulled.
+A failed Job reports the error of the tool; its log, kept for `patching.ttlSecondsAfterFinished`, has the rest. BuildKit restarting three times stops it early, and so does a pod that has not started after ten minutes, because no node takes it or an image cannot be pulled.
 
 A build that failed or did not help is not repeated until the image has other fixes. An `Unsupported` image or a failed trial rules out the version.
 

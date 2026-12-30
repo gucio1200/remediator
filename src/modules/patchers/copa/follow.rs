@@ -6,7 +6,7 @@ use tracing::warn;
 
 use super::job::{BUILDKIT, RUNNER};
 use super::pod::{Finished, finished, outcome, progress, restarts, started, terminated, unstarted};
-use super::runner::{Outcome, clip};
+use super::runner::{Outcome, clip, gist};
 use super::start::waiting;
 use super::{Builder, parse_time, stamp};
 use crate::api::{ImageTarget, PatchPhase, PatchStatus};
@@ -89,7 +89,7 @@ impl Builder<'_> {
 
     async fn buildkit_log(&self, pod: &Pod) -> Option<String> {
         match self.jobs.log(&pod.name_any(), BUILDKIT).await {
-            Ok(log) => Some(clip(log.trim())).filter(|log| !log.is_empty()),
+            Ok(log) => Some(clip(&gist(&log))).filter(|log| !log.is_empty()),
             Err(error) => Some(format!("{error:#}")),
         }
     }
