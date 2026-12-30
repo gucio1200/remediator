@@ -72,10 +72,10 @@ impl Builder<'_> {
             PatchPhase::Pending => self.start(status, patch, &base).await,
             PatchPhase::Building => {
                 let next = self.follow(status, &base, &target).await?;
-                Ok(if next.phase == PatchPhase::Scanning { self.verify(next, &replaced).await } else { next })
+                Ok(if next.phase == PatchPhase::Scanning { self.verify(next, &replaced, &base).await } else { next })
             }
-            PatchPhase::Scanning => Ok(self.verify(status, &replaced).await),
-            PatchPhase::Succeeded | PatchPhase::NothingToPatch | PatchPhase::Failed => Ok(status),
+            PatchPhase::Scanning => Ok(self.verify(status, &replaced, &base).await),
+            _ => Ok(status),
         }
     }
 

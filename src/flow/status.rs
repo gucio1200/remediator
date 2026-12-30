@@ -49,10 +49,13 @@ impl Orchestrator<'_> {
     }
 
     pub fn settle(&mut self, reason: Reason, message: impl Into<String>) {
-        let hours = if reason.retried() { RETRY_HOURS } else { self.policy.spec.limits.evaluation_interval_hours.max(1) };
-        let next = Utc::now() + chrono::Duration::hours(i64::from(hours));
-        self.status.next_evaluation = Some(next.to_rfc3339_opts(SecondsFormat::Secs, true));
+        self.evaluate_in(if reason.retried() { RETRY_HOURS } else { self.policy.spec.limits.evaluation_interval_hours });
         self.transition(reason, message);
+    }
+
+    pub fn evaluate_in(&mut self, hours: u32) {
+        let next = Utc::now() + chrono::Duration::hours(i64::from(hours.max(1)));
+        self.status.next_evaluation = Some(next.to_rfc3339_opts(SecondsFormat::Secs, true));
     }
 
     pub fn conclude(&mut self, reason: Reason, message: String) {
@@ -104,6 +107,12 @@ impl Orchestrator<'_> {
 
     pub fn chosen(&self) -> String {
         self.status.decision.as_ref().map(|decision| decision.option.clone()).unwrap_or_default()
+    }
+
+    pub fn attempt(&self) -> String {
+        let chosen = self.chosen();
+        let unmarked = chosen == whole(&chosen) && self.status.decision.as_ref().is_some_and(|decision| decision.action == ActionKind::ImagePatch);
+        if unmarked { narrowed(&chosen, "unknown") } else { chosen }
     }
 
     pub fn planned(&self) -> Option<DecisionSummary> {

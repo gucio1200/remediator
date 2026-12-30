@@ -1878,6 +1878,7 @@ spec:
                 - Scanning
                 - Succeeded
                 - NothingToPatch
+                - Unsupported
                 - Failed
                 type: string
               pushed:

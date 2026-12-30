@@ -10,13 +10,17 @@ use crate::context::Context;
 use crate::r#try::proposal::{self, opening};
 
 pub async fn wait(ctx: &Context, policy: &RemediationPolicy, patch: &Patch, status: &PatchStatus) -> Result<Option<PatchStatus>> {
+    let allowed = policy.spec.mode(ActionKind::ImagePatch) == Mode::Propose;
+    if !allowed && patch.metadata.owner_references.as_ref().is_some_and(|owners| !owners.is_empty()) {
+        return Ok(Some(held(status, PatchWait::Build, "Waiting for the policy to allow patched images".into(), Utc::now(), POLL)));
+    }
     let name = patch.name_any();
     let mut others = ctx.api::<Patch>().list(&ListParams::default()).await.context("list the patches")?.items;
     others.retain(|other| other.name_any() != name);
     if let Some(reason) = busy(&others, slots(policy)) {
         return Ok(Some(held(status, PatchWait::Build, reason.into(), Utc::now(), POLL)));
     }
-    if policy.spec.mode(ActionKind::ImagePatch) != Mode::Propose {
+    if !allowed {
         return Ok(None);
     }
     let forge = ctx.forge(policy).await?;
@@ -63,8 +67,15 @@ fn builds(status: &PatchStatus) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::StatusCode;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
+    use kube::Resource;
+    use serde_json::json;
+
     use super::*;
-    use crate::api::{PatchSpec, ProposalPhase, ProposalSpec, ProposalStatus, PullRequestRef};
+    use crate::api::{PatchSpec, PatchingSpec, ProposalPhase, ProposalSpec, ProposalStatus, PullRequestRef, RemediationPolicySpec};
+    use crate::context::tests::context;
+    use crate::modules::sources::kubescape::tests::storage;
 
     fn patch(name: &str, phase: PatchPhase, waiting_for: Option<PatchWait>) -> Patch {
         let mut patch = Patch::new(name, PatchSpec { remediation: name.into(), ..PatchSpec::default() });
@@ -91,6 +102,23 @@ mod tests {
         let mut changed = patch("a", PatchPhase::Building, None);
         changed.metadata.generation = Some(2);
         assert_eq!(busy(&[changed], 1), None);
+    }
+
+    #[tokio::test]
+    async fn only_patches_made_by_hand_start_without_the_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = context(root.path(), "exit 0");
+        let none = json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": []});
+        ctx.client = storage(vec![(&Patch::url_path(&(), Some("remediator")), StatusCode::OK, none)]).await.0;
+        let mut policy = RemediationPolicy::new("default", RemediationPolicySpec { patching: Some(PatchingSpec::default()), ..RemediationPolicySpec::default() });
+        policy.spec.actions.image_patch = Mode::DryRun;
+        let by_hand = patch("a", PatchPhase::Pending, None);
+        let mut planned = by_hand.clone();
+        planned.metadata.owner_references = Some(vec![OwnerReference::default()]);
+        let status = PatchStatus::default();
+        assert_eq!(wait(&ctx, &policy, &by_hand, &status).await.unwrap(), None);
+        let held = wait(&ctx, &policy, &planned, &status).await.unwrap().unwrap();
+        assert_eq!((held.waiting_for, held.message.as_deref()), (Some(PatchWait::Build), Some("Waiting for the policy to allow patched images")));
     }
 
     #[test]

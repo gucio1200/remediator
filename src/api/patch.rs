@@ -41,7 +41,14 @@ pub enum PatchPhase {
     Scanning,
     Succeeded,
     NothingToPatch,
+    Unsupported,
     Failed,
+}
+
+impl PatchPhase {
+    pub fn finished(self) -> bool {
+        !matches!(self, PatchPhase::Pending | PatchPhase::Building | PatchPhase::Scanning)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]

@@ -78,7 +78,7 @@ impl Orchestrator<'_> {
         let contained = |image: &ImageTarget| texts.is_empty() || image.digest.as_ref().is_none_or(|digest| texts.iter().any(|text| text.contains(digest)));
         let chosen = self.chosen();
         let research = self.ctx.api::<Research>().get_opt(&self.name).await?.and_then(|research| research.status);
-        let option = research.and_then(|status| status.options.into_iter().find(|option| option.id == chosen));
+        let option = research.and_then(|status| status.options.into_iter().find(|option| whole(&option.id) == whole(&chosen)));
         let planned = option.and_then(|option| option.target).map(|target| if contained(&target) { target } else { ImageTarget { digest: None, ..target } });
         let patch = self.ctx.api::<Patch>().get_opt(&self.name).await?.and_then(|patch| patch.status);
         let patched = patch.filter(|status| status.phase == PatchPhase::Succeeded).and_then(|status| status.patched).filter(contained);

@@ -12,10 +12,11 @@ use kube::runtime::watcher;
 use tracing::info;
 
 use crate::api::{Patch, PatchPhase, PatchStatus, PatchWait, RemediationPolicy};
-use crate::base::{Error, current, now, retry};
+use crate::base::{Error, current, retry};
 use crate::context::Context;
 use crate::modules::patchers::{self, Patcher};
 use crate::r#try::log;
+use crate::tools::unavailable::unavailable;
 
 const POLL: Duration = Duration::from_secs(60);
 const PAUSES: [Duration; 2] = [Duration::from_secs(3600), Duration::from_secs(6 * 3600)];
@@ -37,13 +38,9 @@ async fn reconcile(patch: Arc<Patch>, ctx: Arc<Context>) -> Result<Action, Error
     Ok(result?)
 }
 
-fn finished(phase: PatchPhase) -> bool {
-    matches!(phase, PatchPhase::Succeeded | PatchPhase::NothingToPatch | PatchPhase::Failed)
-}
-
 fn resume(patch: &Patch) -> Option<PatchStatus> {
     match patch.status.clone().filter(|status| current(patch, status.observed_generation)) {
-        Some(status) if finished(status.phase) => None,
+        Some(status) if status.phase.finished() => None,
         Some(status) => Some(status),
         None => Some(PatchStatus::default()),
     }
@@ -51,6 +48,11 @@ fn resume(patch: &Patch) -> Option<PatchStatus> {
 
 fn held(status: &PatchStatus, waiting_for: PatchWait, message: String, now: DateTime<Utc>, wait: Duration) -> PatchStatus {
     PatchStatus { phase: PatchPhase::Pending, waiting_for: Some(waiting_for), message: Some(message), retry_at: retry::after(now, wait), ..status.clone() }
+}
+
+fn postponed(status: &PatchStatus, error: &anyhow::Error, now: DateTime<Utc>) -> PatchStatus {
+    let wait = unavailable(error).and_then(|cause| cause.wait).unwrap_or_default().max(5 * POLL);
+    PatchStatus { message: Some(format!("{error:#}")), retry_at: retry::after(now, wait), ..status.clone() }
 }
 
 fn tried(failed: PatchStatus, now: DateTime<Utc>) -> PatchStatus {
@@ -93,13 +95,17 @@ async fn advance(ctx: &Context, patch: &Patch) -> anyhow::Result<Action> {
     let status = PatchStatus { retry_at: None, ..status };
     let policy = ctx.policy().await?;
     let (next, patcher) = match patchers::select(&policy) {
-        Some(patcher) => (step(ctx, &policy, patcher.as_ref(), patch, status).await?, patcher.name()),
-        None => {
-            let failed = PatchStatus { phase: PatchPhase::Failed, message: Some("patching is not configured".into()), completed_at: Some(now()), ..status };
-            (failed, "none")
-        }
+        Some(patcher) => match step(ctx, &policy, patcher.as_ref(), patch, status.clone()).await {
+            Ok(next) => (next, patcher.name()),
+            Err(error) => {
+                let postponed = PatchStatus { observed_generation: patch.metadata.generation, ..postponed(&status, &error, Utc::now()) };
+                ctx.apply_status::<Patch, _>(&patch.name_any(), &postponed).await?;
+                return Err(error);
+            }
+        },
+        None => (held(&status, PatchWait::Settings, "Waiting for spec.patching in the policy".into(), Utc::now(), POLL), "none"),
     };
-    let retry_at = if finished(next.phase) { None } else { next.retry_at.or_else(|| retry::after(Utc::now(), POLL)) };
+    let retry_at = if next.phase.finished() { None } else { next.retry_at.or_else(|| retry::after(Utc::now(), POLL)) };
     let next = PatchStatus { observed_generation: patch.metadata.generation, retry_at, ..next };
     if changed(patch.status.as_ref(), &next) {
         let name = patch.name_any();
@@ -126,6 +132,7 @@ mod tests {
 
     use super::*;
     use crate::api::{ImageTarget, PatchSpec};
+    use crate::tools::unavailable::Unavailable;
 
     fn patch(generation: i64, status: Option<PatchStatus>) -> Patch {
         let base = ImageTarget { name: "ghcr.io/example/catalog".into(), tag: Some("3.2.0".into()), digest: None };
@@ -153,7 +160,7 @@ mod tests {
 
     #[test]
     fn finished_patches_wait_for_a_spec_change() {
-        for phase in [PatchPhase::Succeeded, PatchPhase::NothingToPatch, PatchPhase::Failed] {
+        for phase in [PatchPhase::Succeeded, PatchPhase::NothingToPatch, PatchPhase::Unsupported, PatchPhase::Failed] {
             assert_eq!(resume(&patch(2, status(phase, 2))), None);
             assert_eq!(resume(&patch(3, status(phase, 2))), Some(PatchStatus::default()));
         }
@@ -191,6 +198,16 @@ mod tests {
         assert_eq!((second.failures, second.retry_at.as_deref()), (2, Some("2026-12-10T16:01:00Z")));
         let last = PatchStatus { failures: 2, ..failed };
         assert_eq!(tried(last.clone(), now()), last);
+    }
+
+    #[test]
+    fn an_error_is_shown_and_tried_again_later() {
+        let waiting = PatchStatus { waiting_for: Some(PatchWait::PullRequest), failures: 1, ..status(PatchPhase::Pending, 2).unwrap() };
+        let next = postponed(&waiting, &anyhow::anyhow!("connection refused").context("list the patches"), now());
+        let expected = PatchStatus { message: Some("list the patches: connection refused".into()), retry_at: Some("2026-12-10T10:06:00Z".into()), ..waiting.clone() };
+        assert_eq!(next, expected);
+        let limited = Unavailable::new("the code host", "too many requests", Some(Duration::from_secs(1800)));
+        assert_eq!(postponed(&waiting, &limited.into(), now()).retry_at.as_deref(), Some("2026-12-10T10:31:00Z"));
     }
 
     #[test]

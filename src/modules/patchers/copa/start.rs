@@ -24,8 +24,11 @@ impl Builder<'_> {
         }
         let name = job_name(patch);
         let plan = self.plan(patch, base, &name);
-        if let Err(error) = plan.request.check() {
+        if let Err(error) = plan.request.images() {
             return Ok(self.finish(status, PatchPhase::Failed, format!("no Job was created: {error:#}")));
+        }
+        if let Err(error) = plan.request.settings() {
+            return Ok(waiting(status, format!("no Job was created: {error:#}")));
         }
         match self.credentials().await {
             Ok(None) => {}
@@ -38,7 +41,7 @@ impl Builder<'_> {
         }
         if let Err(error) = self.jobs.create(&job::build(&plan)).await {
             if let Some(rejected) = error.downcast_ref::<Rejected>() {
-                return Ok(self.finish(status, PatchPhase::Failed, rejected.to_string()));
+                return Ok(waiting(status, rejected.to_string()));
             }
             return Err(error);
         }

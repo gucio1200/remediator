@@ -31,10 +31,10 @@ impl ActionModule for ImagePatch {
         let Some((current, _)) = pinned_current(input.target, input.findings, &input.snapshot.files, Some(prefix))? else {
             return Ok(Vec::new());
         };
-        let found = match (current.patched, again(input, prefix, &current).await?) {
-            (true, None) => newer(input, prefix, &current).await?,
-            (_, found) => found,
-        };
+        let mut found = again(input, prefix, &current).await?.filter(|option| !rejected(&option.id, input.rejected));
+        if found.is_none() && current.patched {
+            found = newer(input, prefix, &current).await?;
+        }
         Ok(found.into_iter().collect())
     }
 

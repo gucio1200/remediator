@@ -164,11 +164,17 @@ impl Registry {
             return Err(if closed(status) { Closed(answer).into() } else { anyhow!(answer) });
         }
         let body = read_limited(response, MAX_TOKEN).await?;
-        let token: Option<Token> = serde_json::from_slice(&body).ok();
-        token
-            .and_then(|token| token.token.or(token.access_token))
-            .filter(|token| !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()))
-            .ok_or_else(|| anyhow!("the token service of {} sent no token", image.registry))
+        token_in(&body).ok_or_else(|| anyhow!("the token service of {} sent no token", image.registry))
+    }
+
+    pub async fn refusal(&self, image: &ImageRef, login: &str) -> Option<anyhow::Error> {
+        let token = token_in(login.as_bytes())?;
+        let upload = self.client(&image.registry).ok()?.post(address(image, "blobs/uploads/").ok()?);
+        let response = upload.bearer_auth(token).body("").send().await.ok()?;
+        if !closed(response.status()) {
+            return None;
+        }
+        Some(failure(response).await)
     }
 
     async fn manifest(&self, image: &ImageRef, reference: &str) -> Result<Manifest> {
@@ -284,6 +290,11 @@ async fn bounded<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(CALL_TIMEOUT, work)
         .await
         .map_err(|elapsed| anyhow::Error::new(elapsed).context(format!("the registry did not answer within {} seconds", CALL_TIMEOUT.as_secs())))?
+}
+
+fn token_in(answer: &[u8]) -> Option<String> {
+    let token: Token = serde_json::from_slice(answer).ok()?;
+    token.token.or(token.access_token).filter(|token| !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()))
 }
 
 fn closed(status: StatusCode) -> bool {
@@ -509,6 +520,19 @@ mod tests {
         assert_eq!(platform(&index.manifests, "amd64").as_deref(), Some(DIGEST));
         assert_eq!(platform(&index.manifests, "riscv64").as_deref(), Some(DIGEST));
         assert_eq!(platform(&index.manifests[..1], "amd64"), None);
+    }
+
+    #[test]
+    fn a_login_answer_holds_one_usable_token() {
+        for (answer, token) in [
+            (r#"{"token":"abc","expires_in":300}"#, Some("abc")),
+            (r#"{"access_token":"def","refresh_token":""}"#, Some("def")),
+            (r#"{"token":""}"#, None),
+            (r#"{"token":"a b"}"#, None),
+            ("abc", None),
+        ] {
+            assert_eq!(token_in(answer.as_bytes()).as_deref(), token, "{answer}");
+        }
     }
 
     #[test]

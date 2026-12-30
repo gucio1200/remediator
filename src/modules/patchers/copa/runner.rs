@@ -14,6 +14,7 @@ use tokio::process::Command;
 use tracing::{info, warn};
 
 use crate::tools::image::ImageRef;
+use crate::tools::registry::Registry;
 
 pub const COMMAND: &str = "patch-image";
 pub const SOURCE_LABEL: &str = "org.opencontainers.image.source";
@@ -119,8 +120,16 @@ impl Request {
     }
 
     pub fn check(&self) -> Result<()> {
+        self.images()?;
+        self.settings()
+    }
+
+    pub fn images(&self) -> Result<()> {
         reference(&self.image, Pin::Digest).context("the base image")?;
-        reference(&self.target, Pin::Tag).context("the target")?;
+        reference(&self.target, Pin::Tag).context("the target")
+    }
+
+    pub fn settings(&self) -> Result<()> {
         ensure!(PLATFORM.is_match(&self.platform), "the platform {:?} is not of the form os/arch[/variant]", self.platform);
         if let Some(source) = &self.source {
             ensure!(SOURCE.is_match(source), "the package repository {source:?} is not an https URL");
@@ -164,6 +173,7 @@ pub struct Output {
 #[async_trait]
 pub trait Tools: Send + Sync {
     async fn run(&self, program: &str, args: &[String]) -> Result<Output>;
+    async fn refusal(&self, target: &ImageRef, login: &str) -> Option<anyhow::Error>;
 }
 
 pub struct Processes {
@@ -198,6 +208,10 @@ impl Tools for Processes {
             bail!("{program} {} failed with {status}: {detail}", subcommand(args));
         }
         Ok(Output { stdout, log: stderr })
+    }
+
+    async fn refusal(&self, target: &ImageRef, login: &str) -> Option<anyhow::Error> {
+        Registry::new().refusal(target, login).await
     }
 }
 
@@ -260,9 +274,11 @@ pub async fn patch(request: &Request, tools: &dyn Tools) -> Result<Outcome> {
     let target = ImageRef::parse(&request.target)
         .filter(|image| image.tag.is_some() && image.digest.is_none())
         .with_context(|| format!("the target {} is not an image with a tag", request.target))?;
-    if let Err(error) = tools.run("crane", &strings(&["auth", "token", "--push", &target.name()])).await
-        && REFUSED.is_match(&format!("{error:#}"))
-    {
+    let refusal = match tools.run("crane", &strings(&["auth", "token", "--push", &target.name()])).await {
+        Ok(login) => tools.refusal(&target, &login.stdout).await,
+        Err(error) => Some(error).filter(|error| REFUSED.is_match(&format!("{error:#}"))),
+    };
+    if let Some(error) = refusal {
         return Ok(Outcome { refused: true, ..Outcome::failed(&error) });
     }
     info!(image = %request.image, platform = %request.platform, "resolving the platform image");
@@ -394,6 +410,7 @@ mod tests {
         previous: Option<&'static str>,
         up_to_date: bool,
         failing: Option<(&'static str, &'static str)>,
+        closed: bool,
         calls: Mutex<Vec<Vec<String>>>,
         labelled: Mutex<bool>,
         patched: Mutex<bool>,
@@ -406,6 +423,7 @@ mod tests {
                 previous: None,
                 up_to_date: false,
                 failing: None,
+                closed: false,
                 calls: Mutex::new(Vec::new()),
                 labelled: Mutex::new(false),
                 patched: Mutex::new(false),
@@ -452,6 +470,11 @@ mod tests {
                 ("cosign", _) => output(""),
                 _ => bail!("unexpected call {program} {args:?}"),
             }
+        }
+
+        async fn refusal(&self, target: &ImageRef, login: &str) -> Option<anyhow::Error> {
+            assert_eq!((target.name().as_str(), login), (REPOSITORY, "a-token"));
+            self.closed.then(|| anyhow!("the registry answered HTTP 403 Forbidden (DENIED)"))
         }
     }
 
@@ -623,6 +646,11 @@ mod tests {
         let outcome = patch(&request(), &early).await.unwrap();
         assert!(outcome.refused && outcome.error.unwrap().contains("DENIED: denied"));
         assert_eq!(early.calls().len(), 1);
+
+        let closed = FakeTools { closed: true, ..FakeTools::new() };
+        let outcome = patch(&request(), &closed).await.unwrap();
+        assert!(outcome.refused && outcome.error.unwrap().contains("HTTP 403 Forbidden (DENIED)"));
+        assert_eq!(closed.calls().len(), 1);
 
         let push = "#9 0.1 done\n#9 ERROR: failed to push registry.example/patched/docker.io/speed/latest:v2.0.9-patched: failed to authorize: denied: denied";
         let late = FakeTools { failing: Some(("copa", push)), ..FakeTools::new() };

@@ -24,7 +24,7 @@ The phase says where a target is, the reason says why. Both are fields of the st
 | `Deciding` | `Starting` | The target is new or starts again after a step was lost or an option was rejected. |
 | | `Researching` | Evidence and options are collected. |
 | | `Analyzing` | The LLM weighs the options. |
-| `Trying` | `Patching` | A patched image is built. |
+| `Trying` | `Patching` | A patched image is built or waits for its turn; the [Patch](try.md#patched-images) says for what. |
 | | `Testing` | The change is checked and tried in the cluster. |
 | `PullRequest` | `Open` | The pull request waits for its checks or for you. |
 | `Checking` | `Verifying` | The rollout after the merge is watched. |

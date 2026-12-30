@@ -14,7 +14,7 @@ use crate::decide::plan::Cause;
 use crate::find::known::Round;
 use crate::tools::engine;
 use crate::tools::image::ImageRef;
-use crate::tools::scan::gone;
+use crate::tools::unavailable::unavailable;
 
 pub fn disabled(action: ActionKind) -> String {
     format!("{action:?} is disabled in the policy")
@@ -322,6 +322,9 @@ impl Orchestrator<'_> {
             self.ctx.apply(&Patch { metadata: child_meta(self.remediation, &self.name), spec, status: None }).await?;
         }
         self.status.patch = Some(self.name.clone());
+        if self.due() {
+            self.evaluate_in(self.policy.spec.limits.evaluation_interval_hours);
+        }
         self.transition(Reason::Patching, format!("Building {target}"));
         Ok(())
     }
@@ -337,8 +340,9 @@ impl Orchestrator<'_> {
         };
         let reference = engine::reference(&image);
         match scan(self.ctx, self.policy, &self.name, &self.remediation.spec.target, "patched", &reference, image.tag.as_deref()).await {
-            Err(error) if gone(&error).is_some() => Ok(false),
-            report => Ok(report?.serious_os_fixable() == 0),
+            Ok(report) => Ok(report.serious_os_fixable() == 0),
+            Err(error) if unavailable(&error).is_some() => Err(error),
+            Err(_) => Ok(false),
         }
     }
 

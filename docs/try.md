@@ -97,23 +97,25 @@ A build starts only when its result can go on, and `status.waitingFor` of the Pa
 | `Build` | `patching.maxConcurrent` other builds run, or another build waits for a setting that all of them need. |
 | `PullRequest` | Every place of `limits.maxOpenPullRequests` is taken by open pull requests, by changes on their way to one and by other builds. |
 | `Package` | The workflow `patching.packageWorkflow` creates the package. |
-| `Retry` | The build failed. It is tried again after 1 and after 6 more hours, then the Patch is `Failed`. |
-| `Settings` | A person has to act: a Secret or a setting of the operator is missing, the registry refuses the login, or the workflow may not be started. The Remediation shows it as its problem. |
+| `Retry` | The build failed, or the workflow made no public package within an hour. It is tried again after 1 and after 6 more hours, then the Patch is `Failed`. |
+| `Settings` | A person has to act: a Secret or a setting is missing or wrong, the registry refuses the upload, the workflow may not be started, or the Job does not start. The Remediation shows it as its problem, and the operator tries again by itself, a Job after 30 minutes. |
 
-A waiting build is dropped when its target has no findings any more, gets other findings, or when the policy no longer allows it.
+A waiting build is dropped when its target has no findings any more, gets other findings, or when the policy no longer allows it or names another registry. While it waits for `Build` or `PullRequest`, its target is evaluated again like any other one.
 
 ### The build
 
 Each build gets one Job in the patch namespace (chart value `patchJobs.namespace`):
 
-1. `crane` logs in to the target registry, resolves the image for `patching.platform` and checks its config.
-2. `copa patch --push` updates the packages and pushes `<registryPrefix>/<registry>/<repository>:<tag>-patched`. An image without updates, without a package manager or of a system that Copa does not know pushes nothing and ends as `NothingToPatch`.
+1. `crane` logs in to the target registry, and the registry has to accept the start of an upload. Then `crane` resolves the image for `patching.platform` and checks its config.
+2. `copa patch --push` updates the packages and pushes `<registryPrefix>/<registry>/<repository>:<tag>-patched`. An image without updates ends as `NothingToPatch`, one without a package manager or of a system that Copa does not know as `Unsupported`; neither is pushed.
 3. With `packageRepository`, `crane mutate` sets the source label.
 4. With `signing`, `cosign sign --key` signs the final digest, offline unless `transparencyLog` is set.
 
 The operator then scans the new image and the one it replaces. Fewer serious findings make it a candidate for a [trial](#trials) and a pull request, also when a newer package brings a new finding; the message counts both. A finished build is used again as long as its image has every fix.
 
-A failed Job reports the error of the tool; BuildKit restarting three times or an image that cannot be pulled for ten minutes stops it early.
+A failed Job reports the error of the tool. BuildKit restarting three times stops it early, and so does a pod that has not started after ten minutes, because no node takes it or an image cannot be pulled.
+
+A build that failed or did not help is not repeated until the image has other fixes. An `Unsupported` image or a failed trial rules out the version.
 
 ### Nodes
 

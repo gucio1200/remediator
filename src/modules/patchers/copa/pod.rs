@@ -69,17 +69,29 @@ pub fn blocked(pod: &Pod) -> Option<String> {
     })
 }
 
+fn unscheduled(pod: &Pod) -> Option<&str> {
+    let conditions = pod.status.as_ref()?.conditions.as_ref()?;
+    let condition = conditions.iter().find(|condition| condition.type_ == "PodScheduled" && condition.status == "False")?;
+    Some(condition.message.as_deref().unwrap_or("unschedulable"))
+}
+
+pub fn unstarted(pod: Option<&Pod>) -> Option<String> {
+    let Some(pod) = pod else {
+        return Some("it got no pod".into());
+    };
+    if started(pod, RUNNER) {
+        return None;
+    }
+    let cause = unscheduled(pod).map(|cause| format!("no node takes its pod: {cause}")).or_else(|| blocked(pod));
+    Some(cause.unwrap_or_else(|| "its pod did not start".into()))
+}
+
 pub fn progress(pod: Option<&Pod>, job: &str, base: &ImageRef) -> String {
     let Some(pod) = pod else {
         return format!("Job {job} is waiting for its pod");
     };
-    let unscheduled = pod
-        .status
-        .as_ref()
-        .and_then(|status| status.conditions.as_ref())
-        .and_then(|conditions| conditions.iter().find(|condition| condition.type_ == "PodScheduled" && condition.status == "False"));
-    if let Some(condition) = unscheduled {
-        return format!("Job {job} is waiting for a node: {}", condition.message.as_deref().unwrap_or("unschedulable"));
+    if let Some(cause) = unscheduled(pod) {
+        return format!("Job {job} is waiting for a node: {cause}");
     }
     if let Some(problem) = blocked(pod) {
         return format!("Job {job} is waiting: {problem}");
