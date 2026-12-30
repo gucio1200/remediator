@@ -142,7 +142,7 @@ fn report(ctx: &Context, remediation: &str, before: &[Finding], wanted: &Wanted)
     };
     for finding in wanted.findings.values() {
         let previous = before.iter().find(|before| before.name == finding.name);
-        if previous != Some(finding) {
+        if previous.is_none_or(|previous| !alike(previous, finding)) {
             log::finding_observed(remediation, &wanted.target, finding, previous);
             counted(finding, if previous.is_some() { "changed" } else { "new" });
         }
@@ -151,6 +151,11 @@ fn report(ctx: &Context, remediation: &str, before: &[Finding], wanted: &Wanted)
         log::finding_resolved(remediation, &wanted.target, finding);
         counted(finding, "resolved");
     }
+}
+
+fn alike(left: &Finding, right: &Finding) -> bool {
+    let bare = |finding: &Finding| Finding { source_refs: Vec::new(), ..finding.clone() };
+    bare(left) == bare(right)
 }
 
 fn record<'a>(ctx: &Context, findings: impl Iterator<Item = &'a Finding>) {
@@ -177,7 +182,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::api::{RemediationPolicySpec, Severities};
+    use crate::api::{ObjectRef, RemediationPolicySpec, Severities};
     use crate::base::Cluster;
     use crate::upgrade::tests::{self as fake, cluster, object};
 
@@ -288,6 +293,20 @@ mod tests {
         let mut changes = scans.changes();
         changes.sort();
         assert_eq!(changes, [change("changed", 1), change("new", 2), change("resolved", 1)]);
+    }
+
+    #[tokio::test]
+    async fn another_scan_object_with_the_same_result_is_stored_but_no_news() {
+        let mut scans = Scans::of(vec![remediation(SHOP, Some(vec![finding("scans", "a", 1)]))]).await;
+        let with = |object: &str, high: u32| {
+            let reference = ObjectRef { api_version: "example.com/v1".into(), kind: "Scan".into(), namespace: Some("store".into()), name: object.into() };
+            vec![finds("scans", vec![(SHOP, Finding { source_refs: vec![reference], ..finding("scans", "a", high) })])]
+        };
+        assert_eq!(scans.run(with("first", 1)).await, written(&[SHOP]));
+        assert_eq!(scans.run(with("second", 1)).await, written(&[SHOP]));
+        assert_eq!(scans.changes(), Vec::<String>::new());
+        assert_eq!(scans.run(with("second", 2)).await, written(&[SHOP]));
+        assert_eq!(scans.changes().len(), 1);
     }
 
     #[tokio::test]
