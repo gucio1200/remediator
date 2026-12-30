@@ -76,7 +76,7 @@ Without analysts the best-ranked option that needs no judgment is used.
 
 | Field | Default | Meaning |
 |-------|---------|---------|
-| `trial.enabled` | `true` | Try every change in the cluster before its pull request opens. With `false` the checks alone decide, and containers that run as root and write to persistent volumes keep `CHOWN`, `DAC_OVERRIDE` and `FOWNER`. |
+| `trial.enabled` | `true` | Try every change in the cluster before its pull request opens. With `false` the checks alone decide, no root is made read-only, and containers that run as root and write to persistent volumes keep `CHOWN`, `DAC_OVERRIDE` and `FOWNER`. |
 | `trial.timeoutSeconds` | `300` | Longest wait for both trial pods to settle, without the time for copies, images and volumes. |
 | `trial.readySeconds` | `30` | How long a pod must stay ready to count as healthy. |
 | `trial.maxConcurrent` | `1` | Trials running at once; the others wait for a free slot. |

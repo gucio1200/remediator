@@ -12,7 +12,7 @@ use crate::api::TrialWrites;
 const MARKS: [&str; 2] = ["dev/fd", "dev/null"];
 const HARMLESS_DIRECTORY: &str = "__pycache__";
 const HARMLESS_SUFFIX: &str = ".pyc";
-const DEPTH: usize = 128;
+pub const DEPTH: usize = 128;
 const LISTED: usize = 20;
 const LIMIT: Duration = Duration::from_secs(40);
 
@@ -65,12 +65,16 @@ struct Seen {
     files: Vec<String>,
 }
 
-fn harmless(name: &str) -> bool {
+pub fn harmless(name: &str) -> bool {
     name == HARMLESS_DIRECTORY || name.ends_with(HARMLESS_SUFFIX)
 }
 
-fn child(parent: &str, name: &str) -> String {
+pub fn child(parent: &str, name: &str) -> String {
     if parent == "/" { format!("/{name}") } else { format!("{parent}/{name}") }
+}
+
+pub fn hollow(metadata: &Metadata) -> bool {
+    metadata.is_file() && metadata.len() == 0
 }
 
 impl Walk<'_> {
@@ -85,8 +89,12 @@ impl Walk<'_> {
             self.found.complete = false;
             return seen;
         }
+        let Ok(entries) = fs::read_dir(self.real(path)) else {
+            let touched = written || changed(metadata) > self.began;
+            return Seen { brought: true, files: touched.then(|| path.to_string()).into_iter().collect(), ..Seen::default() };
+        };
         let mut explained = false;
-        for entry in fs::read_dir(self.real(path)).into_iter().flatten().flatten() {
+        for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let inner = child(path, &name);
             if self.mounts.contains(&inner) {
@@ -106,21 +114,22 @@ impl Walk<'_> {
                 continue;
             }
             if metadata.is_dir() {
-                explained |= fresh;
                 let below = self.visit(&inner, &metadata, depth + 1);
+                explained |= fresh && !below.brought;
                 seen.brought |= below.brought;
                 seen.directories.extend(below.directories);
                 seen.files.extend(below.files);
             } else {
                 let new = changed(&metadata) > self.began;
-                seen.brought |= !new;
+                seen.brought |= !new && !hollow(&metadata);
                 explained |= new;
-                if fresh || (new && written) {
+                if new {
                     seen.files.push(inner);
                 }
             }
         }
-        if written && !seen.brought {
+        let entered = written || (changed(metadata) > self.began && !seen.files.is_empty());
+        if entered && !seen.brought {
             return Seen { directories: vec![path.to_string()], ..Seen::default() };
         }
         if written && !explained {
@@ -130,8 +139,9 @@ impl Walk<'_> {
     }
 }
 
-fn listed(found: Vec<String>) -> Vec<String> {
+fn listed(found: Vec<String>, complete: &mut bool) -> Vec<String> {
     let mut found: Vec<String> = found.into_iter().collect::<BTreeSet<_>>().into_iter().collect();
+    *complete &= found.len() <= LISTED;
     found.truncate(LISTED);
     found
 }
@@ -141,7 +151,9 @@ pub fn walk(root: &Path, mounts: &BTreeSet<String>) -> Result<TrialWrites> {
     let top = fs::symlink_metadata(root.join(".")).context("read the root directory of the container")?;
     let mut walk = Walk { root, mounts, began, until: Instant::now() + LIMIT, found: TrialWrites { complete: true, ..TrialWrites::default() } };
     let seen = walk.visit("/", &top, 0);
-    Ok(TrialWrites { directories: listed(seen.directories), files: listed(seen.files), ..walk.found })
+    let mut complete = walk.found.complete;
+    let (directories, files) = (listed(seen.directories, &mut complete), listed(seen.files, &mut complete));
+    Ok(TrialWrites { directories, files, complete })
 }
 
 pub struct Target {
@@ -244,6 +256,16 @@ mod tests {
     }
 
     #[test]
+    fn a_list_that_does_not_fit_is_not_complete() {
+        for (count, complete) in [(LISTED, true), (LISTED + 1, false)] {
+            let image = Image::new(&["app/server.js"], &[]);
+            (0..count).for_each(|number| image.write(&format!("data-{number}/state")));
+            let found = walk(image.root.path(), &["/dev".to_string()].into()).unwrap();
+            assert_eq!((found.directories.len(), found.complete), (LISTED, complete));
+        }
+    }
+
+    #[test]
     fn a_removed_temporary_file_still_counts() {
         let image = Image::new(&["app/server.js"], &["tmp"]);
         for path in ["tmp/x", "app/y"] {
@@ -253,15 +275,38 @@ mod tests {
         assert_eq!(image.found(&[]), (names(&["/tmp"]), names(&["/app"])));
     }
 
+    fn date_back(path: &Path) {
+        let past = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        File::open(path).unwrap().set_times(FileTimes::new().set_modified(past)).unwrap();
+    }
+
     #[test]
-    fn a_file_with_an_old_date_is_still_new() {
-        let image = Image::new(&["app/server.js"], &["data"]);
-        for path in ["data/old", "app/old"] {
-            image.write(path);
-            let past = std::time::SystemTime::now() - Duration::from_secs(86_400);
-            File::options().write(true).open(image.root.path().join(path)).unwrap().set_times(FileTimes::new().set_modified(past)).unwrap();
+    fn a_file_with_an_old_date_is_still_written() {
+        let image = Image::new(&["app/server.js", "app/share/index.html", "app/share/defaults.json"], &["data"]);
+        image.write("data/copied");
+        image.write("app/old");
+        for path in ["data/copied", "data", "app/old", "app/share/defaults.json"] {
+            date_back(&image.root.path().join(path));
         }
-        assert_eq!(image.found(&[]), (names(&["/data"]), names(&["/app/old"])));
+        assert_eq!(image.found(&[]), (names(&["/data"]), names(&["/app/old", "/app/share/defaults.json"])));
+    }
+
+    #[test]
+    fn an_empty_file_of_the_image_is_no_loss() {
+        let image = Image::new(&["app/server.js"], &["app/cache"]);
+        File::create(image.root.path().join("app/cache/.keep")).unwrap();
+        date_back(&image.root.path().join("app/cache/.keep"));
+        image.write("app/cache/thumb");
+        assert_eq!(image.found(&[]), (names(&["/app/cache"]), names(&[])));
+    }
+
+    #[test]
+    fn a_write_below_does_not_hide_one_beside() {
+        let image = Image::new(&["app/server.js", "app/lib/index.js"], &[]);
+        image.write("app/lib/cache/x");
+        image.write("app/y");
+        fs::remove_file(image.root.path().join("app/y")).unwrap();
+        assert_eq!(image.found(&[]), (names(&["/app/lib/cache"]), names(&["/app"])));
     }
 
     #[test]

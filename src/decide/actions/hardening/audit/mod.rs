@@ -65,7 +65,7 @@ pub struct Subject<'a> {
     pub files: &'a Files,
     pub deployed: &'a Deployed,
     pub evidence: &'a RuntimeEvidence,
-    pub provable: &'a BTreeSet<Slot>,
+    pub provable: Option<&'a BTreeSet<Slot>>,
     pub scope: Option<&'a str>,
     pub seccomp_default: bool,
     pub trial: bool,

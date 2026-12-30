@@ -56,8 +56,15 @@ pub async fn empty_volumes(chart: &dyn Chart, files: &Files, deployed: &Deployed
     Ok(Volumes { renderer: &renderer, files, deployed, before: &before }.changes(workload, directories, reserved, reason).await)
 }
 
-pub fn mounts(spec: &PodSpec, directories: &BTreeSet<WritableDirectory>, reserved: &BTreeSet<String>) -> Vec<Mount> {
+pub fn mounts(spec: &PodSpec, directories: &BTreeSet<WritableDirectory>, reserved: &BTreeSet<String>) -> Result<Vec<Mount>, String> {
     let containers = || spec.init_containers.iter().flatten().chain(&spec.containers);
+    let own = |directory: &WritableDirectory| {
+        let mut mounts = containers().filter(|container| container.name == directory.container).flat_map(|container| container.volume_mounts.iter().flatten());
+        mounts.find(|mount| mount.mount_path.trim_end_matches('/') == directory.path).map(|mount| format!("{} mounts {} on {} already", directory.container, mount.name, directory.path))
+    };
+    if let Some(used) = directories.iter().find_map(own) {
+        return Err(used);
+    }
     let mounted = containers().flat_map(|container| container.volume_mounts.iter().flatten()).map(|mount| mount.name.clone());
     let mut taken: BTreeSet<String> = spec.volumes.iter().flatten().map(|volume| volume.name.clone()).chain(mounted).chain(reserved.iter().cloned()).collect();
     let mut found = Vec::new();
@@ -69,7 +76,7 @@ pub fn mounts(spec: &PodSpec, directories: &BTreeSet<WritableDirectory>, reserve
         taken.insert(volume.clone());
         found.push(Mount { list: if starts { INIT_CONTAINERS } else { CONTAINERS }, container: container.clone(), path: path.clone(), volume });
     }
-    found
+    Ok(found)
 }
 
 impl Volumes<'_> {
@@ -79,7 +86,7 @@ impl Volumes<'_> {
         let mut values = self.renderer.chart.defaults().clone();
         merge(&mut values, &self.deployed.release.merged());
         reserved.extend(values.get(PERSISTENCE).and_then(Value::as_object).into_iter().flat_map(|entries| entries.keys().cloned()));
-        let mounts = mounts(&spec, directories, reserved);
+        let mounts = mounts(&spec, directories, reserved)?;
         reserved.extend(mounts.iter().map(|mount| mount.volume.clone()));
         match self.through_values(workload, &values, &mounts, reason).await {
             Some(changes) => Ok(changes),

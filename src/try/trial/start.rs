@@ -15,6 +15,7 @@ use crate::decide::evidence::exposure;
 use crate::r#try::log;
 use crate::tools::process;
 use crate::tools::trial::copies::Subject;
+use crate::tools::trial::look::image;
 use crate::tools::trial::network::Isolation;
 use crate::tools::trial::{self, Role, volumes};
 
@@ -110,6 +111,9 @@ async fn create_pods(ctx: &Context, trial: &Trial, status: &TrialStatus, mut con
     let control_pod = watched(Role::Control, trial::ports::add(&mut control, &services));
     let candidate_pod = watched(Role::Candidate, trial::ports::add(&mut candidate, &services));
     let data = data::prepare(ctx, spec, [&control, &candidate], denied, &status.volumes).await?;
+    if let Some(image) = ctx.settings.trial_looks.as_deref().filter(|_| spec.prove_root) {
+        image::add(&mut candidate, &control, image);
+    }
     let lifetime = trial::lifetime(spec.timeout_seconds, data.copies() || seal.is_some());
     for (role, mut pod_spec, real) in [(Role::Control, control, &data.control), (Role::Candidate, candidate, &data.candidate)] {
         if let Some(seal) = seal {

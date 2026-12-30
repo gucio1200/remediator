@@ -1,7 +1,7 @@
 use k8s_openapi::api::core::v1::{ContainerStateTerminated, ContainerStatus, Pod, PodCondition, PodStatus};
 
 use super::status::{Clock, PULLING, STUCK, seconds};
-use super::{ports, seal};
+use super::{helps, ports};
 use crate::api::{PodOutcome, TrialPod, TrialPort};
 use crate::tools::text::clip;
 
@@ -39,7 +39,7 @@ struct Facts<'a> {
 
 impl<'a> Facts<'a> {
     fn of(pod: &'a Pod, status: &'a PodStatus) -> Facts<'a> {
-        let init = status.init_container_statuses.iter().flatten().filter(|container| container.name != seal::NAME);
+        let init = status.init_container_statuses.iter().flatten().filter(|container| !helps(&container.name));
         let main: Vec<_> = status.container_statuses.iter().flatten().collect();
         let containers = init.chain(main.iter().copied()).collect();
         Facts { pod, status, main, containers }

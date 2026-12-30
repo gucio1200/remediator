@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -56,7 +57,7 @@ impl Auditor {
         };
         let chart = deployed.release.chart.as_ref().map(|chart| format!("{} {}", chart.name, chart.version)).unwrap_or_default();
         println!("release   {wanted} chart {chart}");
-        let known = release::Known { evidence: self.evidence(&deployed).await, ..release::Known::default() };
+        let known = release::Known { evidence: self.evidence(&deployed).await, provable: Some(BTreeSet::new()) };
         let merged = self.merged(&deployed).await;
         for owned in provenance::owned(&deployed.release, &merged) {
             println!("owned     PR #{} {} {} = {}", owned.pull, owned.file, dotted(&owned.path), owned.value);

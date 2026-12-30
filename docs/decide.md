@@ -32,7 +32,7 @@ Options carry a rank. Without an analyst, or when the analyst gives no answer, t
   - no syscall that RuntimeDefault blocks, and no setuid helper;
   - only default capabilities; the ones it uses are added back;
   - no API server traffic and no token reads before the token goes.
-- A read-only root needs no profile when a route, an Ingress or an HTTP probe names a page of the container. The [trial](try.md#pages-and-written-files) opens it, sees where the app writes and adds empty volumes there. Without such a page, or with trials off, a complete profile has to show writes only to volumes or `/tmp`.
+- A read-only root needs no profile when a route, an Ingress or an HTTP probe names a page of the container. The [trial](try.md#pages-and-written-files) opens it, sees where the app writes and adds empty volumes there. Without such a page a complete profile also has to show writes only to volumes or `/tmp`. With trials or their looks into the pods off, a root is never made read-only.
 - A profile that lists no file at all proves nothing about writes and token reads.
 - A container that runs as a non-zero user without privilege escalation can never use a capability, so it loses all of them, whatever the profile shows. Other workloads wait for their profile or go to an analyst with the reason.
 - It prefers pod-level keys for `seccompProfile` and `runAsNonRoot`, keys outside YAML anchors, and keys the release already sets. Every change is written to a copy of the repository, rendered again and kept only when exactly the intended settings change on the intended containers.

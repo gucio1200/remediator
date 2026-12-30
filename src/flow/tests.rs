@@ -1490,7 +1490,7 @@ fn seccomp_only() -> Case {
 
 #[tokio::test]
 async fn a_change_that_only_sets_a_seccomp_profile_opens_no_pull_request_once_the_nodes_apply_one() {
-    let queued = TrialResult { candidate: "change".into(), workload: "Deployment store/shop".into(), trial: "store-shop-0123456789".into(), phase: TrialPhase::Pending, reason: None, untested: None, start_only: None, directories: Vec::new() };
+    let queued = TrialResult { candidate: "change".into(), workload: "Deployment store/shop".into(), trial: "store-shop-0123456789".into(), phase: TrialPhase::Pending, ..TrialResult::default() };
     let trialing = ProposalStatus { phase: ProposalPhase::Trialing, trials: vec![queued.clone()], ..ProposalStatus::default() };
     for (before, seccomp_default) in [(ProposalStatus::default(), true), (trialing, true), (ProposalStatus::default(), false)] {
         let case = seccomp_only();
@@ -2521,7 +2521,7 @@ async fn a_pull_request_the_operator_closed_is_not_a_rejection() {
 #[tokio::test]
 async fn a_change_closed_in_one_remediation_is_not_proposed_by_another() {
     let allowed = policy(false, |_| {});
-    let passed = TrialResult { candidate: "change".into(), workload: "Deployment store/shop".into(), trial: "store-shop-0123456789".into(), phase: TrialPhase::Passed, reason: None, untested: None, start_only: None, directories: Vec::new() };
+    let passed = TrialResult { candidate: "change".into(), workload: "Deployment store/shop".into(), trial: "store-shop-0123456789".into(), phase: TrialPhase::Passed, ..TrialResult::default() };
     for tried in [false, true] {
         let case = hardening(vec![change("capabilities.drop", "ALL"), change("allowPrivilegeEscalation", "false"), change("seccompProfile.type", "RuntimeDefault")]);
         if tried {
@@ -2777,6 +2777,99 @@ fn mounted(pod: &Value) -> Vec<&str> {
 
 const READ_ONLY: (&str, &str) = ("readOnlyRootFilesystem", "true");
 const NO_ESCALATION: (&str, &str) = ("allowPrivilegeEscalation", "false");
+
+const DROP_ALL: (&str, &str) = ("capabilities.drop", "[ALL]");
+
+#[tokio::test]
+async fn a_hardened_pod_that_no_render_shows_opens_no_pull_request() {
+    let app = SHOP.trim_end_matches("/helmrelease.yaml");
+    for (left_out, dry_run) in [(false, false), (true, false), (false, true)] {
+        let mut trying = Trying::new(&[("strict", &[READ_ONLY, NO_ESCALATION]), ("keep-writable-root", &[NO_ESCALATION])]);
+        trying.case.files.remove(&format!("{app}/kustomization.yaml"));
+        if left_out {
+            let parent = app.trim_end_matches("/app");
+            trying.case.files.insert(format!("{parent}/kustomization.yaml"), "resources:\n  - deployment.yaml\n".into());
+            trying.case.files.insert(format!("{parent}/deployment.yaml"), "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: other}\n".into());
+        }
+        let mut proposal = trying.case.proposal();
+        proposal.spec.dry_run = dry_run;
+        trying.case.cluster.put(&proposal);
+        trying.forge = Arc::new(Repository { files: trying.case.files.clone(), ..Repository::default() });
+        let status = trying.step().await;
+        assert_eq!((status.phase, status.trials.len()), (ProposalPhase::Inconclusive, 0), "{:?}", status.message);
+        assert!(status.message.unwrap().contains("no render of the repository shows this change in a pod") && trying.forge.proposed.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn without_trials_a_root_stays_writable() {
+    let mut trying = Trying::new(&[("strict", &[READ_ONLY, NO_ESCALATION]), ("keep-writable-root", &[NO_ESCALATION])]);
+    trying.allowed.spec.trial.enabled = false;
+    let status = trying.step().await;
+    assert_eq!((status.phase, status.candidate.as_deref()), (ProposalPhase::Draft, Some("keep-writable-root")), "{:?}", status.message);
+}
+
+#[tokio::test]
+async fn an_update_that_brings_a_read_only_root_gets_no_volumes() {
+    for enabled in [true, false] {
+        let mut trying = Trying::new(&[("strict", &[READ_ONLY])]);
+        trying.allowed.spec.actions.chart_bump = Mode::Propose;
+        trying.allowed.spec.trial.enabled = enabled;
+        let mut proposal = trying.case.proposal();
+        let (file, find) = (proposal.spec.changes[0].file.clone(), "            runAsNonRoot: true".to_string());
+        (proposal.spec.action, proposal.spec.candidate, proposal.spec.changes) = (ActionKind::ChartBump, String::new(), Vec::new());
+        proposal.spec.replacements = vec![Replacement { file, replace: format!("{find}\n            readOnlyRootFilesystem: true"), find, count: 1 }];
+        trying.case.cluster.put(&proposal);
+        let mut status = trying.step().await;
+        if enabled {
+            let (_, name, pod) = trying.running(&status);
+            let trial: Trial = trying.case.cluster.get(&name);
+            assert!(mounted(&pod).is_empty() && !trial.spec.prove_root);
+            status = trying.end(&name, TrialStatus { phase: TrialPhase::Passed, ..TrialStatus::default() }).await;
+        }
+        assert_eq!(status.phase, ProposalPhase::Draft, "{:?}", status.message);
+        assert!(!trying.forge.proposed.lock().unwrap()[0].files.values().flatten().any(|text| text.contains("emptyDir")));
+    }
+}
+
+#[tokio::test]
+async fn a_closed_read_only_root_leaves_only_the_rungs_that_share_nothing_with_it() {
+    let trying = || Trying::new(&[("strict", &[READ_ONLY, NO_ESCALATION, DROP_ALL]), ("keep-writable-root", &[NO_ESCALATION, DROP_ALL])]);
+    let file = trying().case.proposal().spec.changes[0].file.clone();
+    let made = |key: &str, value: &str| RejectedChange { file: file.clone(), document: Some("Deployment/shop".into()), key: format!("spec.template.spec.{key}"), values: vec![value.into()], removed: Vec::new() };
+    let root = vec![made("containers[name=app].securityContext.readOnlyRootFilesystem", "true"), made("volumes[name=tmp].name", "tmp"), made("volumes[name=tmp].emptyDir", "{}")];
+    let both = [root.clone(), vec![made("containers[name=app].securityContext.allowPrivilegeEscalation", "false")]].concat();
+    for (changes, phase, message) in [(root, ProposalPhase::Trialing, "Trying candidate keep-writable-root in the cluster next to the current version"), (both, ProposalPhase::Repeated, REPEATED)] {
+        let trying = trying();
+        closed_elsewhere(&trying.case, vec![Rejection { pull_request: 5, changes }]);
+        let status = trying.step().await;
+        assert_eq!((status.phase, status.message.as_deref()), (phase, Some(message)));
+        assert!(!status.gate.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_open_read_only_root_that_was_never_looked_at_is_tried_again_and_withdrawn_when_it_breaks() {
+    let mut trying = Trying::new(&[("strict", &[READ_ONLY])]);
+    trying.case.settle(Reason::Open, "PR #7 waits for checks");
+    let earlier = TrialResult { candidate: "strict".into(), workload: "Deployment store/shop".into(), trial: "store-shop-0123456789".into(), phase: TrialPhase::Passed, untested: Some(Vec::new()), start_only: Some(Vec::new()), ..TrialResult::default() };
+    let mut proposal = trying.case.proposal();
+    proposal.status = Some(ProposalStatus { candidate: Some("strict".into()), trials: vec![earlier], ..followed(ProposalPhase::Draft, false) });
+    trying.case.cluster.put(&proposal);
+    trying.forge = Arc::new(Repository { files: trying.case.files.clone(), own: Some(opened()), state: Some(PullState::Open), unmerged: unmerged(7), ..Repository::default() });
+    let status = trying.step().await;
+    let running: Vec<&TrialResult> = status.trials.iter().filter(|record| !record.phase.settled()).collect();
+    let [running] = &running[..] else { panic!("{:?}", status.trials) };
+    let name = running.trial.clone();
+    let mut status = trying.end(&name, wrote(&["/tmp"])).await;
+    for _ in 0..2 {
+        if status.pull_request.is_some() {
+            status = trying.step().await;
+        }
+    }
+    assert_eq!((status.phase, status.pull_request), (ProposalPhase::Inconclusive, None), "{:?}", status.message);
+    assert_eq!(trying.forge.closed.lock().unwrap().len(), 1);
+}
 
 #[tokio::test]
 async fn a_trial_that_names_missing_directories_is_repeated_with_empty_volumes_there() {

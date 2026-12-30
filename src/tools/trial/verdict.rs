@@ -40,7 +40,7 @@ fn worse_page(control: &TrialPod, candidate: &TrialPod) -> Option<String> {
     control.looks.iter().flat_map(|look| look.pages.iter().map(move |page| (look, page))).find_map(|(look, before)| {
         let after = after(&look.container, before)?;
         page::worse(before.status, after.status).then(|| {
-            format!("the candidate answers {} on port {} with {} while the current version answers with {}", before.path, before.port, page::answer(after.status), page::answer(before.status))
+            format!("the candidate answers {} on port {} with {} while the current version answers with {}", page::shown(&before.path), before.port, page::answer(after.status), page::answer(before.status))
         })
     })
 }

@@ -22,9 +22,25 @@ pub struct WorkloadRef {
     pub container: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PageKind {
+    #[default]
+    Port,
+    Probe,
+    Web,
+}
+
+impl PageKind {
+    fn unknown(&self) -> bool {
+        *self == PageKind::Port
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
 pub struct Page {
+    #[serde(default, skip_serializing_if = "PageKind::unknown")]
+    pub kind: PageKind,
     pub port: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,

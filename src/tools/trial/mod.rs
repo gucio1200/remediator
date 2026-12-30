@@ -21,6 +21,10 @@ pub use status::{Clock, PULLING, identity};
 pub use verdict::{start_only, verdict};
 pub use wait::{Wait, changed_images, launched, lifetime, waited_out, waiting};
 
+fn helps(name: &str) -> bool {
+    name == seal::NAME || look::image::own(name)
+}
+
 pub const STARTUP_CAPABILITIES: [&str; 5] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"];
 
 #[cfg(test)]

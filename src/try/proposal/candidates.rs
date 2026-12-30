@@ -9,7 +9,7 @@ use super::kustomize::Render;
 use super::opening::Opening;
 use super::trials::{self, MAX_WORKLOADS, Outcome, Pair, Templates};
 use super::{TRIAL_POLL, settle};
-use crate::api::{GateCheck, Proposal, ProposalPhase, ProposalSpec, ProposalStatus, TrialPhase, TrialResult, TrialSettings, ValueChange};
+use crate::api::{ActionKind, GateCheck, Proposal, ProposalPhase, ProposalSpec, ProposalStatus, TrialPhase, TrialResult, TrialSettings, ValueChange};
 use crate::base::metrics::CheckLabels;
 use crate::context::Context;
 use crate::tools::repo::{Files, Snapshot};
@@ -37,9 +37,13 @@ struct Draft {
 impl Candidates<'_> {
     pub async fn rehearse(&self, spec: &ProposalSpec, held_back: bool, status: &mut ProposalStatus) -> Result<Option<Duration>> {
         let plain = self.drafted(spec.clone()).await?;
-        let Draft { content, gate, added, .. } = self.furnished(&plain, &furnish::temporary(&plain.pairs)).await?;
-        if let Some(reason) = self.opening.repeated(&self.base.files, &gate).await? {
+        let Draft { content, gate, added, refused, .. } = self.furnished(&plain, &temporary(&plain)).await?;
+        if let Some(reason) = self.opening.repeated(&self.base.files, &gate, false).await? {
             stop(status, &gate, ProposalPhase::Repeated, reason);
+            return Ok(None);
+        }
+        if let Some(reason) = refused.filter(|_| gate.passed()) {
+            stop(status, &gate, ProposalPhase::Inconclusive, reason);
             return Ok(None);
         }
         status.added_changes = added;
@@ -59,11 +63,11 @@ impl Candidates<'_> {
             }
             let name = candidate.name;
             let plain = self.drafted(content).await?;
-            let mut wanted = furnish::temporary(&plain.pairs);
+            let mut wanted = temporary(&plain);
             let mut round = 1;
             let (draft, outcome) = loop {
                 let draft = self.furnished(&plain, &wanted).await?;
-                let outcome = match self.tried(&name, &draft, ended.is_empty(), status).await? {
+                let outcome = match self.tried(&name, &draft, repeats(&ended), status).await? {
                     ControlFlow::Continue(outcome) => outcome,
                     ControlFlow::Break(wait) => return Ok(wait),
                 };
@@ -88,7 +92,13 @@ impl Candidates<'_> {
                     stop(status, &gate, ProposalPhase::Inconclusive, format!("Candidate {name} could not be tried in the cluster: {reason}"));
                     return Ok(None);
                 }
-                outcome => ended.push((name, outcome)),
+                outcome => {
+                    if ended.is_empty() && matches!(outcome, Outcome::Repeated(_)) {
+                        status.gate = gate.checks;
+                        status.diff = gate.diff;
+                    }
+                    ended.push((name, outcome));
+                }
             }
         }
         let (phase, message) = exhausted(&ended);
@@ -98,7 +108,8 @@ impl Candidates<'_> {
 
     async fn drafted(&self, content: ProposalSpec) -> Result<Draft> {
         let (gate, pairs) = self.gate(&content).await?;
-        Ok(Draft { content, gate, pairs, added: Vec::new(), refused: None })
+        let refused = furnish::unseen(&content.changes, &pairs).filter(|_| content.action == ActionKind::Hardening);
+        Ok(Draft { content, gate, pairs, added: Vec::new(), refused })
     }
 
     async fn furnished(&self, plain: &Draft, wanted: &Wanted) -> Result<Draft> {
@@ -111,7 +122,7 @@ impl Candidates<'_> {
         })
     }
 
-    async fn tried(&self, name: &str, draft: &Draft, first: bool, status: &mut ProposalStatus) -> Result<ControlFlow<Option<Duration>, Outcome>> {
+    async fn tried(&self, name: &str, draft: &Draft, partly: bool, status: &mut ProposalStatus) -> Result<ControlFlow<Option<Duration>, Outcome>> {
         let Draft { content, gate, pairs, added, refused } = draft;
         if !gate.passed() && added.is_empty() {
             return self.opening.submit(content, gate, &self.base.sha, status).await.map(ControlFlow::Break);
@@ -122,14 +133,10 @@ impl Candidates<'_> {
             return Ok(ControlFlow::Continue(Outcome::Failed(gate.problems())));
         }
         if let Some(reason) = refused {
-            return Ok(ControlFlow::Continue(Outcome::Failed(reason.clone())));
+            return Ok(ControlFlow::Continue(Outcome::Untested(reason.clone())));
         }
-        if let Some(reason) = self.opening.repeated(&self.base.files, gate).await? {
-            if !first {
-                return Ok(ControlFlow::Continue(Outcome::Failed(reason)));
-            }
-            stop(status, gate, ProposalPhase::Repeated, reason);
-            return Ok(ControlFlow::Break(None));
+        if let Some(reason) = self.opening.repeated(&self.base.files, gate, partly).await? {
+            return Ok(ControlFlow::Continue(Outcome::Repeated(reason)));
         }
         self.attempt(name).run(self.templates, &self.base.files, &gate.changed, pairs.clone(), &mut status.trials).await.map(ControlFlow::Continue)
     }
@@ -149,19 +156,30 @@ impl Candidates<'_> {
     }
 }
 
+fn temporary(plain: &Draft) -> Wanted {
+    if plain.content.action == ActionKind::Hardening { furnish::temporary(&plain.pairs) } else { Wanted::new() }
+}
+
 fn stop(status: &mut ProposalStatus, gate: &Gate, phase: ProposalPhase, message: String) {
     status.gate = gate.checks.clone();
     status.diff = gate.diff.clone();
     settle(status, phase, message);
 }
 
+fn repeats(ended: &[(String, Outcome)]) -> bool {
+    matches!(ended.first(), Some((_, Outcome::Repeated(_))))
+}
+
 pub fn exhausted(ended: &[(String, Outcome)]) -> (ProposalPhase, String) {
+    if let Some((_, Outcome::Repeated(reason))) = ended.first().filter(|_| ended.iter().all(|(_, outcome)| matches!(outcome, Outcome::Repeated(_)))) {
+        return (ProposalPhase::Repeated, reason.clone());
+    }
     let (mut phase, mut reasons) = (ProposalPhase::TrialFailed, Vec::new());
     for (candidate, outcome) in ended {
         if let Outcome::Untested(_) = outcome {
             phase = ProposalPhase::Inconclusive;
         }
-        if let Outcome::Failed(reason) | Outcome::Untested(reason) = outcome {
+        if let Outcome::Failed(reason) | Outcome::Repeated(reason) | Outcome::Untested(reason) = outcome {
             reasons.push(format!("{candidate}: {reason}"));
         }
     }
@@ -206,7 +224,8 @@ pub struct Attempt<'a> {
 impl Attempt<'_> {
     pub async fn run(&self, templates: &dyn Templates, base: &Files, changed: &Files, pairs: Vec<Pair>, records: &mut Vec<TrialResult>) -> Result<Outcome> {
         if !self.settings.enabled {
-            return Ok(trials::unproven(&pairs).map_or(Outcome::NotNeeded, Outcome::Untested));
+            let hardening = self.proposal.spec.action == ActionKind::Hardening;
+            return Ok(trials::unproven(&pairs, hardening).map_or(Outcome::NotNeeded, Outcome::Untested));
         }
         let unread = templates.unrendered(base, changed).await?;
         let results = match pairs.len() {

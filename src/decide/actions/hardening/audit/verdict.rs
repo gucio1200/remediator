@@ -25,8 +25,15 @@ impl Refusal {
     }
 }
 
-pub fn verdict(check: Check, who: &str, posture: &Posture, evidence: Option<&ContainerEvidence>, provable: bool) -> Result<Extra, Refusal> {
-    let case = Case { who, posture, evidence, provable };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Off,
+    Writes,
+    Page,
+}
+
+pub fn verdict(check: Check, who: &str, posture: &Posture, evidence: Option<&ContainerEvidence>, look: Look) -> Result<Extra, Refusal> {
+    let case = Case { who, posture, evidence, look };
     match check {
         Check::Seccomp => case.seccomp(),
         Check::RunAsNonRoot => case.run_as_non_root(),
@@ -42,7 +49,7 @@ struct Case<'a> {
     who: &'a str,
     posture: &'a Posture,
     evidence: Option<&'a ContainerEvidence>,
-    provable: bool,
+    look: Look,
 }
 
 impl Case<'_> {
@@ -133,8 +140,10 @@ impl Case<'_> {
         if posture.read_only_root == Some(false) {
             return Err(Refusal::because(format!("{who} sets readOnlyRootFilesystem to false")));
         }
-        if self.provable {
-            return Ok(Extra::Nothing);
+        match self.look {
+            Look::Page => return Ok(Extra::Nothing),
+            Look::Off => return Err(Refusal::because(format!("only a trial that looks into {who} shows what a read-only root breaks"))),
+            Look::Writes => {}
         }
         let found = complete(who, self.evidence)?;
         if !found.files {

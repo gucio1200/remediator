@@ -39,6 +39,14 @@ pub fn failing(status: Option<u16>) -> bool {
     grade(status) < 2
 }
 
+pub fn opened(status: Option<u16>) -> bool {
+    matches!(status, Some(200..=299))
+}
+
+pub fn shown(path: &str) -> &str {
+    path.split(['?', '#']).next().unwrap_or_default()
+}
+
 pub fn answer(status: Option<u16>) -> String {
     match status {
         Some(status) => format!("HTTP {status}"),
@@ -138,7 +146,7 @@ mod tests {
     }
 
     async fn status(port: i32, host: Option<&str>, path: &str) -> Option<u16> {
-        let page = Page { port, host: host.map(String::from), path: path.into(), status: None };
+        let page = Page { port, host: host.map(String::from), path: path.into(), ..Page::default() };
         let opened = open(&client().unwrap(), "127.0.0.1", &page).await;
         assert_eq!(Page { status: None, ..opened.clone() }, page);
         opened.status
@@ -191,5 +199,10 @@ mod tests {
         let page = Page { port: 80, path: "/ui/?a=b".into(), ..Page::default() };
         assert_eq!(address("fd00::1", &page).unwrap().as_str(), "http://[fd00::1]/ui/?a=b");
         assert_eq!(address("10.0.0.1", &Page { port: 3000, ..page }).unwrap().as_str(), "http://10.0.0.1:3000/ui/?a=b");
+    }
+
+    #[test]
+    fn a_query_is_not_shown() {
+        assert_eq!(["/health?key=a", "/#/login", "/api/v1", ""].map(shown), ["/health", "/", "/api/v1", ""]);
     }
 }

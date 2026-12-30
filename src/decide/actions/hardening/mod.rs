@@ -65,7 +65,7 @@ impl ActionModule for Hardening {
         if needs_containers(&controls) {
             containers = collect_evidence(&input.ctx.client, std::iter::once(workload)).await;
         }
-        let provable = provable(input, std::iter::once(workload)).await.into_iter().filter_map(|(_, container)| container).collect();
+        let provable = provable(input, std::iter::once(workload)).await?.map(|slots| slots.into_iter().filter_map(|(_, container)| container).collect());
         let facts = Facts {
             workload,
             locations: input.locations,

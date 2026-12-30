@@ -4,6 +4,7 @@ use anyhow::Result;
 
 use super::attempt::evaluate;
 use super::candidates::{Attempt, validated};
+use super::furnish::missing;
 use super::gate::gate;
 use super::kustomize::Kustomize;
 use super::pull::{track, withdrawn};
@@ -70,10 +71,11 @@ async fn review(ctx: &Context, proposal: &Proposal, pull: &PullRequestRef, statu
         return Ok(None);
     };
     let outcome = match recorded(status, &name) {
-        Outcome::Passed | Outcome::Inconclusive(_) => return Ok(None),
+        Outcome::Passed | Outcome::Repeated(_) | Outcome::Inconclusive(_) => return Ok(None),
         Outcome::Failed(reason) => {
+            let phase = if missing(&status.trials, &name).is_empty() { ProposalPhase::TrialFailed } else { ProposalPhase::Inconclusive };
             if withdrawn(ctx, proposal, pull, status, WITHDRAWN).await? {
-                drop_pull(status, ProposalPhase::TrialFailed, format!("Candidate {name} failed its trial in the cluster ({reason}); PR #{number} was closed"));
+                drop_pull(status, phase, format!("Candidate {name} failed its trial in the cluster ({reason}); PR #{number} was closed"));
             }
             return Ok(None);
         }

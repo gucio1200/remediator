@@ -4,7 +4,7 @@ use k8s_openapi::api::core::v1::{Container, PodSpec};
 
 use super::pod::containers;
 use super::volumes::listed;
-use crate::api::{PodOutcome, TrialLook, TrialPod, WritableDirectory};
+use crate::api::{PageKind, PodOutcome, TrialLook, TrialPod, WritableDirectory};
 use crate::tools::page;
 use crate::tools::paths::{TMP, on_volume};
 use crate::tools::posture::ContainerEvidence;
@@ -17,6 +17,14 @@ pub struct Judgement {
     pub directories: Vec<WritableDirectory>,
     pub blocked: Option<String>,
     pub unproven: Option<String>,
+}
+
+impl Judgement {
+    pub fn and(self, other: Judgement) -> Judgement {
+        let blocked = self.blocked.or(other.blocked);
+        let directories = if blocked.is_some() { Vec::new() } else { self.directories.into_iter().chain(other.directories).collect() };
+        Judgement { directories, blocked, unproven: self.unproven.or(other.unproven) }
+    }
 }
 
 fn read_only(container: &Container) -> bool {
@@ -45,19 +53,15 @@ fn look<'a>(pod: &'a TrialPod, container: &str) -> Option<&'a TrialLook> {
     pod.looks.iter().find(|look| look.container == container)
 }
 
-fn answered(look: Option<&TrialLook>) -> bool {
-    look.is_some_and(|look| look.pages.iter().any(|page| !page::failing(page.status)))
+fn answered(pod: &TrialPod, container: &str) -> bool {
+    let pages = look(pod, container).map(|look| look.pages.as_slice()).unwrap_or_default();
+    let served = pages.iter().any(|page| page.kind != PageKind::Probe && page::opened(page.status));
+    let broken = pages.iter().any(|page| page::failing(page.status) && (page.kind != PageKind::Port || page.status.is_some()));
+    pod.outcome == PodOutcome::Healthy && served && !broken
 }
 
 fn cause(look: Option<&TrialLook>) -> String {
     look.and_then(|look| look.problem.as_deref()).map(|problem| format!(" ({problem})")).unwrap_or_default()
-}
-
-fn unprovable(look: &TrialLook, container: &str) -> Option<String> {
-    if look.writes.as_ref().is_some_and(|writes| !writes.complete) {
-        return Some(format!("the trial did not get through all files of {container}"));
-    }
-    (!answered(Some(look))).then(|| format!("no page of {container} answered in the trial, so it only shows where {container} writes at its start"))
 }
 
 pub fn without_tmp(before: &PodSpec, after: &PodSpec) -> Vec<WritableDirectory> {
@@ -65,9 +69,9 @@ pub fn without_tmp(before: &PodSpec, after: &PodSpec) -> Vec<WritableDirectory> 
     open.map(|container| WritableDirectory { container: container.name.clone(), path: TMP.to_string() }).collect()
 }
 
-pub fn judge(before: &PodSpec, after: &PodSpec, control: &TrialPod, candidate: &TrialPod, recorded: &BTreeMap<String, ContainerEvidence>) -> Judgement {
+pub fn judge(before: &PodSpec, after: &PodSpec, control: &TrialPod, candidate: &TrialPod, recorded: &BTreeMap<String, ContainerEvidence>, ends: bool) -> Judgement {
     let mut found = Judgement::default();
-    let finished = control.outcome == PodOutcome::Completed && candidate.outcome == PodOutcome::Completed;
+    let finished = ends && control.outcome == PodOutcome::Completed && candidate.outcome == PodOutcome::Completed;
     let started = matches!(candidate.outcome, PodOutcome::Healthy | PodOutcome::Running | PodOutcome::Completed);
     for container in turned(before, after) {
         let name = container.name.as_str();
@@ -81,15 +85,18 @@ pub fn judge(before: &PodSpec, after: &PodSpec, control: &TrialPod, candidate: &
         let replaced = writes.iter().flat_map(|writes| &writes.files).find(|path| !on_volume(path, &covered)).map(|path| format!("{name} changes {path}, which its image brings"));
         let noted = || record.and_then(|record| record.writes.iter().find(|path| !harmless(path) && !on_volume(path, &covered))).map(|path| format!("{name} was recorded writing to {path}"));
         let once = after.init_containers.iter().flatten().any(|init| init.name == name && init.restart_policy.as_deref() != Some(ALWAYS));
-        let proven = record.is_some_and(|record| record.complete && record.files) || finished || (once && started);
-        let unprovable = current.filter(|look| look.writes.is_some() && !proven).and_then(|look| unprovable(look, name));
-        let unseen = match writes {
-            _ if proven => None,
-            None => Some(format!("nothing shows where {name} writes{}", cause(current))),
-            Some(_) if !answered(changed) => Some(format!("no page of {name} answered with the change{}", cause(changed))),
-            Some(_) => None,
+        let ran = finished || (once && started);
+        let watched = record.is_some_and(|record| record.complete && record.files);
+        let (blind, unseen) = match writes {
+            _ if ran => (None, None),
+            None => (None, Some(format!("nothing shows where {name} writes{}", cause(current)))),
+            Some(writes) if !writes.complete => (None, Some(format!("the trial did not get through all files of {name}"))),
+            Some(_) if watched => (None, None),
+            Some(_) if !answered(control, name) => (Some(format!("no page of {name} answered well in the trial, so it only shows where {name} writes at its start")), None),
+            Some(_) if !answered(candidate, name) => (None, Some(format!("no page of {name} answered well with the change{}", cause(changed)))),
+            Some(_) => (None, None),
         };
-        found.blocked = found.blocked.or(replaced).or_else(noted).or(unprovable);
+        found.blocked = found.blocked.or(replaced).or_else(noted).or(blind);
         found.unproven = found.unproven.or(unseen);
         found.directories.extend(missing.into_iter().map(|path| WritableDirectory { container: name.to_string(), path: path.to_string() }));
     }
@@ -126,7 +133,7 @@ mod tests {
         let own = |paths: &[&str]| paths.iter().map(|path| path.to_string()).collect();
         let writes = TrialWrites { directories: own(directories), files: own(files), complete: true };
         let pages = vec![Page { port: 3000, path: "/".into(), status, ..Page::default() }];
-        TrialPod { outcome: PodOutcome::Healthy, looks: vec![TrialLook { container: "app".into(), pages, writes: Some(writes), problem: None }], ..TrialPod::default() }
+        TrialPod { outcome: PodOutcome::Healthy, looks: vec![TrialLook { container: "app".into(), pages, writes: Some(writes), ..TrialLook::default() }], ..TrialPod::default() }
     }
 
     fn recorded(writes: &[&str], files: bool) -> BTreeMap<String, ContainerEvidence> {
@@ -135,7 +142,7 @@ mod tests {
     }
 
     fn verdict(volumes: &[(&str, &str)], control: &TrialPod, records: &BTreeMap<String, ContainerEvidence>) -> (Vec<String>, Option<String>, Option<String>) {
-        let found = judge(&pod(mounts(volumes), false), &pod(mounts(volumes), true), control, control, records);
+        let found = judge(&pod(mounts(volumes), false), &pod(mounts(volumes), true), control, control, records, false);
         (found.directories.into_iter().map(|directory| directory.path).collect(), found.blocked, found.unproven)
     }
 
@@ -165,38 +172,61 @@ mod tests {
     }
 
     #[test]
-    fn only_an_opened_page_or_a_recording_with_files_proves_a_read_only_root() {
+    fn an_opened_page_or_a_recording_with_files_completes_the_own_look() {
         let blocked = |control: &TrialPod, records: &BTreeMap<String, ContainerEvidence>| verdict(&TMP_ONLY, control, records).1.unwrap_or_default();
         let nothing = BTreeMap::new();
-        for status in [None, Some(500)] {
-            assert!(blocked(&seen(&[], &[], status), &nothing).starts_with("no page of app answered in the trial"));
+        for status in [None, Some(301), Some(308), Some(400), Some(401), Some(403), Some(404), Some(421), Some(500)] {
+            assert!(blocked(&seen(&[], &[], status), &nothing).starts_with("no page of app answered well in the trial"), "{status:?}");
             assert_eq!(blocked(&seen(&[], &[], status), &recorded(&[], true)), "");
             assert!(!blocked(&seen(&[], &[], status), &recorded(&[], false)).is_empty());
         }
         let mut partly = seen(&[], &[], Some(200));
         partly.looks[0].writes.as_mut().unwrap().complete = false;
-        assert_eq!(blocked(&partly, &nothing), "the trial did not get through all files of app");
+        for records in [&nothing, &recorded(&[], true)] {
+            assert_eq!(verdict(&TMP_ONLY, &partly, records), (vec![], None, Some("the trial did not get through all files of app".into())));
+        }
+        let unseen = TrialPod { looks: Vec::new(), ..seen(&[], &[], None) };
+        assert_eq!(verdict(&TMP_ONLY, &unseen, &recorded(&[], true)).2.as_deref(), Some("nothing shows where app writes"));
+    }
+
+    #[test]
+    fn only_a_page_of_a_healthy_app_that_opens_well_is_a_proof() {
+        let with = |outcome: PodOutcome, pages: &[(PageKind, i32, Option<u16>)]| {
+            let mut pod = seen(&["/tmp"], &[], None);
+            pod.outcome = outcome;
+            pod.looks[0].pages = pages.iter().map(|(kind, port, status)| Page { kind: *kind, port: *port, path: "/".into(), status: *status, ..Page::default() }).collect();
+            verdict(&TMP_ONLY, &pod, &BTreeMap::new()) == (vec![], None, None)
+        };
+        use PageKind::{Port, Probe, Web};
+        assert!(with(PodOutcome::Healthy, &[(Web, 80, Some(200)), (Probe, 80, Some(204)), (Port, 1883, None)]));
+        assert!(with(PodOutcome::Healthy, &[(Port, 80, Some(200)), (Web, 81, Some(404))]));
+        assert!(!with(PodOutcome::Running, &[(Web, 80, Some(200))]));
+        assert!(!with(PodOutcome::Healthy, &[(Probe, 80, Some(200))]));
+        for other in [(Web, 80, Some(500)), (Web, 80, None), (Probe, 80, None), (Port, 81, Some(503))] {
+            assert!(!with(PodOutcome::Healthy, &[(Web, 82, Some(200)), other]), "{other:?}");
+        }
     }
 
     #[test]
     fn a_look_that_did_not_work_is_no_reason_against_a_read_only_root() {
         let nothing = BTreeMap::new();
         let (before, after) = (pod(mounts(&TMP_ONLY), false), pod(mounts(&TMP_ONLY), true));
-        let judged = |control: &TrialPod, candidate: &TrialPod| judge(&before, &after, control, candidate, &nothing);
+        let judged = |control: &TrialPod, candidate: &TrialPod| judge(&before, &after, control, candidate, &nothing, false);
         let open = |unproven: &str| Judgement { unproven: Some(unproven.into()), ..Judgement::default() };
         let failed = TrialPod { looks: vec![TrialLook { container: "app".into(), problem: Some("refused".into()), ..TrialLook::default() }], ..seen(&[], &[], None) };
         let fine = seen(&[], &[], Some(200));
         assert_eq!(judged(&failed, &fine), open("nothing shows where app writes (refused)"));
-        assert_eq!(judged(&fine, &failed), open("no page of app answered with the change (refused)"));
+        assert_eq!(judged(&fine, &failed), open("no page of app answered well with the change (refused)"));
         assert_eq!(judged(&fine, &fine), Judgement::default());
         let done = TrialPod { outcome: PodOutcome::Completed, ..TrialPod::default() };
-        assert_eq!(judged(&done, &done), Judgement::default());
+        assert_eq!(judge(&before, &after, &done, &done, &nothing, true), Judgement::default());
+        assert_eq!(judged(&done, &done), open("nothing shows where app writes"));
     }
 
     #[test]
     fn a_page_that_fails_for_want_of_a_directory_still_names_the_directory() {
         let (before, after) = (pod(mounts(&TMP_ONLY), false), pod(mounts(&TMP_ONLY), true));
-        let found = judge(&before, &after, &seen(&["/app/config"], &[], Some(200)), &seen(&[], &[], Some(500)), &BTreeMap::new());
+        let found = judge(&before, &after, &seen(&["/app/config"], &[], Some(200)), &seen(&[], &[], Some(500)), &BTreeMap::new(), false);
         assert_eq!((found.directories.len(), found.blocked), (1, None));
     }
 
@@ -213,11 +243,19 @@ mod tests {
         let nothing = BTreeMap::new();
         let silent = TrialPod { outcome: PodOutcome::Healthy, ..TrialPod::default() };
         for (before, after) in [(true, true), (true, false), (false, false)] {
-            assert_eq!(judge(&pod(json!([]), before), &pod(json!([]), after), &silent, &silent, &nothing), Judgement::default(), "{before} {after}");
+            assert_eq!(judge(&pod(json!([]), before), &pod(json!([]), after), &silent, &silent, &nothing, false), Judgement::default(), "{before} {after}");
         }
         let setup = |read_only: bool| pod_spec(&json!({"volumes": [{"name": "tmp", "emptyDir": {}}], "initContainers": [{"name": "setup", "volumeMounts": mounts(&TMP_ONLY), "securityContext": {"readOnlyRootFilesystem": read_only}}], "containers": [{"name": "app"}]})).unwrap();
-        assert_eq!(judge(&setup(false), &setup(true), &silent, &silent, &nothing), Judgement::default());
-        assert!(judge(&setup(false), &setup(true), &silent, &TrialPod::default(), &nothing).unproven.is_some());
+        assert_eq!(judge(&setup(false), &setup(true), &silent, &silent, &nothing, false), Judgement::default());
+        assert!(judge(&setup(false), &setup(true), &silent, &TrialPod::default(), &nothing, false).unproven.is_some());
+    }
+
+    #[test]
+    fn a_reason_against_the_root_leaves_no_volume_to_add() {
+        let wanted = Judgement { directories: vec![WritableDirectory { container: "app".into(), path: "/run".into() }], blocked: None, unproven: Some("unseen".into()) };
+        let blocked = Judgement { blocked: Some("hidden".into()), ..Judgement::default() };
+        assert_eq!(Judgement::default().and(wanted.clone()), wanted);
+        assert_eq!(blocked.and(wanted), Judgement { directories: Vec::new(), blocked: Some("hidden".into()), unproven: Some("unseen".into()) });
     }
 
     #[test]

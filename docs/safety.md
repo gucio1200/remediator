@@ -26,9 +26,10 @@ Two prices to know:
 
 - A ValidatingAdmissionPolicy that applies only to the operator's service account refuses every pod that is not shaped like a trial: other labels or restart policy, no deadline of at most two hours, a service account token, host namespaces, a node name, privileged containers, extra capabilities, host ports, devices, or volumes other than the allowed kinds.
 - A second one holds its NetworkPolicies to those that deny all traffic of a trial.
-- A third one lets it add helper containers only to pods with the trial label, only with its own image and command, and without volumes, variables, privileges or a capability that a container does not have by default. `trials.looks.enabled: false` takes this right away; then no page is opened in a trial, and a root becomes read-only only when a profile lists the files of its container.
+- A third one lets it add helper containers only to pods with the trial label, only with its own image and command, and without volumes, variables, privileges or a capability that a container does not have by default. `trials.looks.enabled: false` takes this right away; then no page is opened in a trial, and no root is made read-only.
 - Trial pods reach no network, see [try.md](try.md#trials).
-- The status keeps counts and at most three redacted excerpts of permission errors. Log text never reaches a pull request.
+- The program of the operator also runs once in the image of the app, as an init container of a candidate with a new empty volume. It has the user and the rights of the app, no privilege escalation, a read-only root and no volume but the one that brings the program.
+- The status keeps counts, at most three redacted excerpts of permission errors, the host names and paths of the pages that were opened, and the names of files the app wrote. Log text never reaches a pull request.
 
 ## Analysts only tighten
 

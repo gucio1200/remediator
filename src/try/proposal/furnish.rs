@@ -12,6 +12,7 @@ use crate::tools::workload::split_pod_key;
 use crate::tools::yamledit;
 
 const READ_ONLY_ROOT: &str = ".securityContext.readOnlyRootFilesystem";
+const PATCHED_ROOT: &str = r#""readOnlyRootFilesystem":true"#;
 const NOTED_PATHS: usize = 5;
 
 pub type Wanted = BTreeMap<String, BTreeSet<WritableDirectory>>;
@@ -30,10 +31,18 @@ pub fn temporary(pairs: &[Pair]) -> Wanted {
 
 pub fn missing(results: &[TrialResult], candidate: &str) -> Wanted {
     let failed: Vec<&TrialResult> = results.iter().filter(|result| result.candidate == candidate && result.phase == TrialPhase::Failed).collect();
-    if failed.iter().any(|result| result.directories.is_empty()) {
+    if failed.iter().any(|result| result.directories.as_ref().is_none_or(Vec::is_empty)) {
         return Wanted::new();
     }
-    failed.into_iter().map(|result| (result.workload.clone(), result.directories.iter().cloned().collect())).collect()
+    failed.into_iter().map(|result| (result.workload.clone(), result.directories.iter().flatten().cloned().collect())).collect()
+}
+
+pub fn unseen(changes: &[ValueChange], pairs: &[Pair]) -> Option<String> {
+    let templated = |change: &ValueChange| split_pod_key(&change.key).is_some_and(|(pod, _)| pod.contains('.'));
+    let locks = |change: &ValueChange| (change.key.ends_with(READ_ONLY_ROOT) && change.value.trim() == "true") || change.value.contains(PATCHED_ROOT);
+    let turned = |pair: &Pair| Some(!root::turned(&trial::pod_spec(&pair.control).ok()?, &trial::pod_spec(&pair.candidate).ok()?).is_empty());
+    let hidden = pairs.is_empty() && changes.iter().any(templated) || changes.iter().any(locks) && !pairs.iter().any(|pair| turned(pair) == Some(true));
+    hidden.then(|| "no render of the repository shows this change in a pod, so the cluster cannot try it".into())
 }
 
 pub fn extend(wanted: &mut Wanted, more: Wanted) -> bool {
@@ -91,7 +100,7 @@ fn edited(pair: &Pair, directories: &BTreeSet<WritableDirectory>, changes: &[Val
         .filter_map(|change| Some((change, change.key.strip_suffix(READ_ONLY_ROOT)?)))
         .collect();
     let mut found = Vec::new();
-    for mount in mounts(&spec, directories, &BTreeSet::new()) {
+    for mount in mounts(&spec, directories, &BTreeSet::new())? {
         let name = format!("[name={}]", mount.container);
         let place = own.iter().find(|(_, container)| container.ends_with(&name)).and_then(|(change, container)| Some((change, container, split_pod_key(container)?.0)));
         let (change, container, pod) = place.ok_or_else(|| format!("the place for a volume of {} in {object} is not known", mount.container))?;
@@ -183,7 +192,7 @@ mod tests {
             candidate: candidate.into(),
             workload: "Deployment store/web".into(),
             phase,
-            directories: paths.iter().map(|path| WritableDirectory { container: "app".into(), path: path.to_string() }).collect(),
+            directories: Some(paths.iter().map(|path| WritableDirectory { container: "app".into(), path: path.to_string() }).collect()),
             ..TrialResult::default()
         };
         let failed = result("strict", TrialPhase::Failed, &["/app/config"]);
@@ -236,6 +245,48 @@ mod tests {
         assert_eq!(refused(pair(workload("apps/v1", "Deployment"), Some("web"), json!({}))).await, format!("{asked}, and Argo CD runs no post-renderers"));
         let place = "the place for a volume of app in Deployment/web is not known";
         assert_eq!(refused(pair(workload("apps/v1", "Deployment"), None, json!({}))).await, format!("{asked}, and {place}"));
+    }
+
+    #[tokio::test]
+    async fn a_mount_on_the_wanted_path_is_not_replaced() {
+        let mut found = pair(workload("apps/v1", "Deployment"), None, json!({"volumes": [{"name": "settings", "configMap": {"name": "settings"}}]}));
+        for pod in [&mut found.control, &mut found.candidate] {
+            pod["containers"][0]["volumeMounts"] = json!([{"name": "settings", "mountPath": "/tmp/"}]);
+        }
+        let asked = temporary(std::slice::from_ref(&found));
+        assert_eq!(asked, wanted(&[("app", "/tmp")]));
+        let refused = furnish(&Volumes(None), &Files::new(), &[], &[found], &asked).await.unwrap();
+        assert_eq!(refused, Furnished::Refused("with a read-only root the app needs an empty volume on /tmp, and app mounts settings on /tmp already".into()));
+    }
+
+    #[tokio::test]
+    async fn a_volume_named_like_a_number_stays_a_text() {
+        let key = "spec.template.spec.containers[name=app].securityContext.readOnlyRootFilesystem";
+        let change = ValueChange { file: "web.yaml".into(), document: Some("Deployment/web".into()), key: key.into(), value: "true".into(), reason: "a finding".into() };
+        for path in ["/2024", "/on", "/null", "/1e3"] {
+            let found = added(pair(workload("apps/v1", "Deployment"), None, json!({})), std::slice::from_ref(&change), &wanted(&[("app", path)])).await;
+            let written = found.iter().fold(MANIFEST.to_string(), |text, change| yamledit::set(&text, None, &change.key, &change.value).unwrap());
+            let document: Value = serde_saphyr::from_str(&written).unwrap();
+            assert_eq!(document["spec"]["template"]["spec"]["volumes"][0]["name"], path.trim_start_matches('/'), "{written}");
+        }
+    }
+
+    #[test]
+    fn a_change_of_a_pod_that_no_render_shows_is_named() {
+        let change = |key: &str, value: &str| ValueChange { key: key.into(), value: value.into(), ..ValueChange::default() };
+        let pod = "spec.template.spec.containers[name=app].securityContext";
+        let (locks, tightens) = (change(&format!("{pod}.readOnlyRootFilesystem"), "true"), change(&format!("{pod}.allowPrivilegeEscalation"), "false"));
+        let shown = pair(workload("apps/v1", "Deployment"), None, json!({}));
+        let other = Pair { candidate: shown.control.clone(), ..shown.clone() };
+        let values = change("spec.values.securityContext.readOnlyRootFilesystem", "true");
+        let patch = change("spec.postRenderers[+]", r#"{"spec":{"template":{"spec":{"containers":[{"name":"app","securityContext":{"readOnlyRootFilesystem":true}}]}}}}"#);
+        for hidden in [&locks, &values, &patch] {
+            assert!(unseen(std::slice::from_ref(hidden), &[]).is_some() && unseen(std::slice::from_ref(hidden), std::slice::from_ref(&other)).is_some(), "{hidden:?}");
+            assert_eq!(unseen(std::slice::from_ref(hidden), &[other.clone(), shown.clone()]), None);
+        }
+        assert!(unseen(std::slice::from_ref(&tightens), &[]).is_some());
+        assert_eq!(unseen(&[tightens], &[other]), None);
+        assert_eq!(unseen(&[change("spec.values.serviceAccount.automount", "false"), change("automountServiceAccountToken", "false")], &[]), None);
     }
 
     #[test]

@@ -154,7 +154,7 @@ struct Case {
     evidence: Evidence,
     live: Option<Value>,
     containers: audit::RuntimeEvidence,
-    provable: BTreeSet<String>,
+    provable: Option<BTreeSet<String>>,
 }
 
 impl Case {
@@ -165,7 +165,7 @@ impl Case {
             evidence,
             live: None,
             containers: audit::RuntimeEvidence::new(),
-            provable: BTreeSet::new(),
+            provable: Some(BTreeSet::new()),
         }
     }
 
@@ -373,10 +373,16 @@ fn read_only_root_filesystem_needs_writes_on_volumes() {
 }
 
 #[test]
+fn a_manifest_keeps_its_writable_root_when_no_trial_looks_into_the_app() {
+    let blind = Case { provable: None, ..Case::manifest(WEB, runtime(&["/tmp/upload"], &[], &[])) };
+    assert!(blind.options(vec![immutable("app", 0)]).is_empty());
+}
+
+#[test]
 fn a_page_a_trial_can_open_replaces_the_recorded_writes_of_a_manifest() {
     for (container, offered) in [("app", true), ("other", false)] {
         for evidence in [Evidence::default(), runtime(&["/app/data/state"], &[], &[])] {
-            let case = Case { provable: [container.to_string()].into(), ..Case::manifest(WEB, evidence) };
+            let case = Case { provable: Some([container.to_string()].into()), ..Case::manifest(WEB, evidence) };
             let options = case.options(vec![immutable("app", 0)]);
             assert_eq!(options.iter().map(values).collect::<Vec<_>>(), if offered { vec![BTreeMap::from([(container_key("app", "readOnlyRootFilesystem"), "true".to_string())])] } else { Vec::new() });
         }
@@ -530,7 +536,7 @@ fn manifests_are_edited_where_the_pod_of_their_kind_is() {
             evidence: &Evidence::default(),
             live: None,
             containers: &audit::RuntimeEvidence::new(),
-            provable: BTreeSet::new(),
+            provable: Some(BTreeSet::new()),
         };
         let options = plan(&relevant_controls(&findings), &facts);
         let changes: Vec<_> = options.iter().map(values).collect();

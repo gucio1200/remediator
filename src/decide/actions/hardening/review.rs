@@ -57,7 +57,7 @@ pub struct Reviewer<'a> {
     pub privileged: bool,
     pub live: Option<&'a Value>,
     pub containers: &'a audit::RuntimeEvidence,
-    pub provable: &'a BTreeSet<String>,
+    pub provable: Option<&'a BTreeSet<String>>,
 }
 
 impl Reviewer<'_> {
@@ -144,7 +144,8 @@ impl Reviewer<'_> {
         let mounts = self.site.mounts(&container.key);
         let writes = self.runtime.map(|runtime| &runtime.writes).filter(|writes| writes.len() < EVIDENCE_LIMIT);
         let recorded = writes.is_some_and(|writes| writes.iter().all(|path| on_volume(path, &mounts) || under(path, TMP)));
-        if flag(self.site.get(&key)).is_none() && (recorded || self.provable.contains(&container.name)) {
+        let proven = self.provable.is_some_and(|provable| recorded || provable.contains(&container.name));
+        if proven && flag(self.site.get(&key)).is_none() {
             Outcome::Changes(vec![self.site.change(key, "true", reason)])
         } else {
             Outcome::Done

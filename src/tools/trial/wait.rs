@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use k8s_openapi::api::core::v1::{ContainerState, ContainerStatus, Pod, PodSpec};
 
+use super::look::image;
 use super::pod::containers;
 use super::status::{PULLING, STUCK, seconds, statuses};
-use super::{copies, seal};
+use super::{copies, helps, seal};
 
 const DEADLINE_MARGIN: u32 = 420;
 const WAIT_SECONDS: u32 = 900;
@@ -53,7 +54,7 @@ pub fn waiting(pod: &Pod, changed: &BTreeSet<String>, timeout_seconds: u32) -> O
     let states: BTreeMap<&str, &ContainerState> = statuses(pod).filter_map(|status| Some((status.name.as_str(), status.state.as_ref()?))).collect();
     for (name, state) in &states {
         let reason = state.waiting.as_ref().and_then(|waiting| waiting.reason.as_deref()).unwrap_or_default();
-        let own = *name == seal::NAME || changed.contains(*name);
+        let own = [seal::NAME, image::COPIER].contains(name) || changed.contains(*name);
         if state.terminated.as_ref().is_some_and(|ended| ended.exit_code != 0) || STUCK.contains(&reason) || (own && PULLING.contains(&reason)) {
             return None;
         }
@@ -78,7 +79,7 @@ pub fn changed_images(control: &PodSpec, candidate: &PodSpec) -> BTreeSet<String
 
 pub fn launched(pod: &Pod) -> Option<i64> {
     let first = |container: &ContainerStatus| {
-        let state = container.state.as_ref().filter(|_| container.restart_count == 0 && container.name != seal::NAME)?;
+        let state = container.state.as_ref().filter(|_| container.restart_count == 0 && !helps(&container.name))?;
         state.running.as_ref().and_then(|running| running.started_at.as_ref()).or_else(|| state.terminated.as_ref()?.started_at.as_ref()).map(seconds)
     };
     statuses(pod).filter_map(first).max()

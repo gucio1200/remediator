@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::kustomize::{app_directories, write_copy};
 use crate::api::{
-    ChartRef, ObjectRef, Proposal, Remediation, RepositorySpec, Research, Trial, TrialPhase, TrialResult, TrialSettings, TrialSpec, UntestedChange, ValueChange, WorkloadRef, WritableDirectory,
+    ActionKind, ChartRef, ObjectRef, Proposal, Remediation, RepositorySpec, Research, Trial, TrialPhase, TrialResult, TrialSettings, TrialSpec, UntestedChange, ValueChange, WorkloadRef, WritableDirectory,
 };
 use crate::base::child_meta;
 use crate::context::Context;
@@ -20,7 +20,7 @@ use crate::modules::platforms::{self, release::{Release, charted, unreadable}};
 use crate::tools::posture::{self, Workload};
 use crate::tools::repo::Files;
 use crate::tools::sanitize::{self, Hosts};
-use crate::tools::trial::{self, HASH_LENGTH, volumes};
+use crate::tools::trial::{self, HASH_LENGTH, root, volumes};
 use crate::tools::workload::View;
 use crate::tools::{render, schema, work};
 
@@ -30,6 +30,7 @@ pub const ANNOTATIONS: &str = "annotations";
 const NAME_LIMIT: usize = 63;
 const CHECKS: &str = "pages";
 const NOTED_CHANGES: usize = 3;
+const UNTRIED_ROOT: &str = "only a trial shows what a read-only root breaks, and trials are off";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pair {
@@ -125,6 +126,7 @@ pub enum Outcome {
     Running,
     Passed,
     Failed(String),
+    Repeated(String),
     Untested(String),
     Inconclusive(String),
 }
@@ -152,13 +154,14 @@ pub fn combine(results: &[TrialResult]) -> Outcome {
 }
 
 pub fn unmeasured(result: &TrialResult) -> bool {
-    result.phase == TrialPhase::Passed && (result.untested.is_none() || result.start_only.is_none())
+    result.phase == TrialPhase::Passed && (result.untested.is_none() || result.start_only.is_none() || result.directories.is_none())
 }
 
-pub fn unproven(pairs: &[Pair]) -> Option<String> {
+pub fn unproven(pairs: &[Pair], prove_root: bool) -> Option<String> {
     pairs.iter().find_map(|pair| {
         let (control, candidate) = (trial::pod_spec(&pair.control).ok()?, trial::pod_spec(&pair.candidate).ok()?);
-        let problem = volumes::exposure(&control, &candidate, &pair.workload, &[], &BTreeMap::new()).problem?;
+        let rooted = (prove_root && !root::turned(&control, &candidate).is_empty()).then(|| UNTRIED_ROOT.to_string());
+        let problem = rooted.or_else(|| volumes::exposure(&control, &candidate, &pair.workload, &[], &BTreeMap::new()).problem)?;
         Some(format!("{}: {problem}", describe(&pair.workload)))
     })
 }
@@ -238,6 +241,7 @@ pub fn trial_object(proposal: &Proposal, settings: &TrialSettings, copies: bool,
         copy_volumes: copies,
         copy_limit_gi: settings.copy_limit_gi,
         storage_class_copy_limits_gi: settings.storage_class_copy_limits_gi.clone(),
+        prove_root: proposal.spec.action == ActionKind::Hardening,
     };
     let mut metadata = child_meta(proposal, &trial_name(proposal, &spec));
     metadata.finalizers = Some(vec![FINALIZER.to_string()]);
@@ -254,7 +258,7 @@ pub fn result_of(trial: &Trial) -> TrialResult {
         reason: status.reason,
         untested: status.untested,
         start_only: status.start_only,
-        directories: status.directories,
+        directories: status.phase.settled().then_some(status.directories),
     }
 }
 
@@ -424,7 +428,7 @@ mod tests {
     }
 
     fn result(workload: &str, phase: TrialPhase, reason: &str) -> TrialResult {
-        TrialResult { candidate: "strict".into(), workload: workload.into(), trial: "t".into(), phase, reason: Some(reason.into()), untested: Some(Vec::new()), start_only: Some(Vec::new()), directories: Vec::new() }
+        TrialResult { candidate: "strict".into(), workload: workload.into(), trial: "t".into(), phase, reason: Some(reason.into()), untested: Some(Vec::new()), start_only: Some(Vec::new()), directories: Some(Vec::new()) }
     }
 
     fn rendered(control: &str, candidate: &str, namespace: Option<&str>) -> Rendering {
@@ -539,6 +543,7 @@ mod tests {
         let older = TrialResult { untested: None, ..result("a", TrialPhase::Passed, "") };
         assert!(unmeasured(&older) && !unmeasured(&result("a", TrialPhase::Passed, "")) && !unmeasured(&TrialResult { phase: TrialPhase::Failed, ..older }));
         assert!(unmeasured(&TrialResult { start_only: None, ..result("a", TrialPhase::Passed, "") }));
+        assert!(unmeasured(&TrialResult { directories: None, ..result("a", TrialPhase::Passed, "") }));
     }
 
     fn untested(container: &str, settings: &[&str], volumes: &[&str]) -> TrialResult {
@@ -597,10 +602,15 @@ mod tests {
         use crate::tools::trial::volumes::tests::{library_server, without_capabilities};
         let workload = WorkloadRef { kind: "Deployment".into(), namespace: "store".into(), name: "library".into(), ..WorkloadRef::default() };
         let pair = |candidate: Value| Pair { workload: workload.clone(), release: None, control: library_server(), candidate };
-        let reason = unproven(&[pair(without_capabilities(library_server(), &["NET_BIND_SERVICE"]))]).unwrap();
+        let reason = unproven(&[pair(without_capabilities(library_server(), &["NET_BIND_SERVICE"]))], true).unwrap();
         assert!(reason.starts_with("Deployment store/library: app runs as root, writes to data and store and would lose CHOWN, DAC_OVERRIDE and FOWNER"), "{reason}");
-        assert_eq!(unproven(&[pair(without_capabilities(library_server(), &trial::STARTUP_CAPABILITIES))]), None);
-        assert_eq!(unproven(&[]), None);
+        assert_eq!(unproven(&[pair(without_capabilities(library_server(), &trial::STARTUP_CAPABILITIES))], true), None);
+        assert_eq!(unproven(&[], true), None);
+        let mut locked = library_server();
+        locked["containers"][0]["securityContext"] = json!({"readOnlyRootFilesystem": true});
+        let locked = pair(locked);
+        assert_eq!(unproven(std::slice::from_ref(&locked), true).unwrap(), "Deployment store/library: only a trial shows what a read-only root breaks, and trials are off");
+        assert_eq!(unproven(&[locked], false), None);
     }
 
     #[test]

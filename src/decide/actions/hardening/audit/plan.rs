@@ -5,7 +5,7 @@ use serde_json::Value;
 use super::candidates::{Origin, Shape};
 use super::probe::Probed;
 use super::render::Rendered;
-use super::verdict::{Extra, Refusal, token_verdict, verdict};
+use super::verdict::{Extra, Look, Refusal, token_verdict, verdict};
 use super::{CONTAINER_CHECKS, RuntimeEvidence, Slot};
 use crate::modules::platforms::release::{dotted, pointer};
 use crate::tools::posture::{self, Check};
@@ -41,7 +41,7 @@ impl Plan {
     }
 }
 
-pub fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, provable: &BTreeSet<Slot>, seccomp_default: bool, tried: bool) -> Plan {
+pub fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, provable: Option<&BTreeSet<Slot>>, seccomp_default: bool, tried: bool) -> Plan {
     let mut plan = Plan::default();
     for workload in &rendered.workloads {
         let key = workload.key();
@@ -56,8 +56,9 @@ pub fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, provable: &BTreeS
             let slot = (key.clone(), Some(container.name.clone()));
             let found = profiles.and_then(|profiles| profiles.get(&container.name));
             seen.push((container.name.clone(), found));
+            let look = provable.map_or(Look::Off, |provable| if provable.contains(&slot) { Look::Page } else { Look::Writes });
             for check in CONTAINER_CHECKS.into_iter().filter(|check| !posture.compliant(*check) && !(seccomp_default && *check == Check::Seccomp)) {
-                match verdict(check, &format!("{} in {key}", container.name), &posture, found, provable.contains(&slot)) {
+                match verdict(check, &format!("{} in {key}", container.name), &posture, found, look) {
                     Ok(extra) => plan.accept(check, slot.clone(), extra),
                     Err(refusal) => plan.refuse(slot.clone(), refusal),
                 }

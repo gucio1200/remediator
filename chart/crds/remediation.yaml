@@ -2263,6 +2263,7 @@ spec:
                         - container
                         - path
                         type: object
+                      nullable: true
                       type: array
                     phase:
                       enum:
@@ -2381,6 +2382,8 @@ spec:
                 type: boolean
               proposal:
                 type: string
+              proveRoot:
+                type: boolean
               readySeconds:
                 minimum: 0.0
                 type: integer
@@ -2447,6 +2450,12 @@ spec:
                             properties:
                               host:
                                 nullable: true
+                                type: string
+                              kind:
+                                enum:
+                                - Port
+                                - Probe
+                                - Web
                                 type: string
                               path:
                                 type: string
@@ -2564,6 +2573,12 @@ spec:
                             properties:
                               host:
                                 nullable: true
+                                type: string
+                              kind:
+                                enum:
+                                - Port
+                                - Probe
+                                - Web
                                 type: string
                               path:
                                 type: string

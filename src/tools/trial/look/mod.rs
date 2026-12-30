@@ -1,3 +1,4 @@
+pub mod image;
 mod writes;
 
 use std::os::unix::process::CommandExt;
@@ -40,6 +41,8 @@ pub struct Report {
     pub pages: Vec<Page>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writes: Option<TrialWrites>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filled: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
 }
@@ -68,12 +71,17 @@ pub fn helper(index: usize, container: &Container, identity: Option<Identity>, i
 
 pub async fn run(args: &[String]) -> Result<()> {
     let report = match args {
+        [mode] if mode == image::COPY => return work::heavy(image::copy).await?,
+        [mode, paths @ ..] if mode == image::ASK => {
+            let paths = paths.to_vec();
+            work::heavy(move || image::ask(&paths)).await??
+        }
         [mode] if mode == WRITES => {
             let found = work::heavy(|| own_writes(Path::new(PROCESS))).await??;
             Report { look: VERSION, writes: Some(found), ..Report::default() }
         }
         [plan] => look(&serde_json::from_str(plan).context("the plan of the look is not valid")?).await,
-        _ => bail!("usage: remediator {COMMAND} <PLAN | {WRITES}>"),
+        _ => bail!("usage: remediator {COMMAND} <PLAN | {WRITES} | {} | {} PATH...>", image::COPY, image::ASK),
     };
     println!("{}", serde_json::to_string(&report).context("write the report")?);
     Ok(())

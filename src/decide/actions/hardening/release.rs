@@ -4,7 +4,7 @@ use anyhow::{Context as _, ensure};
 use tracing::info;
 
 use super::{audit, provenance};
-use crate::api::{ActionKind, ObjectRef, RemediationOption, WorkloadRef};
+use crate::api::{ActionKind, ObjectRef, PageKind, RemediationOption, WorkloadRef};
 use crate::context::Context;
 use crate::decide::actions::Input;
 use crate::decide::evidence::{pages, runtime};
@@ -37,7 +37,7 @@ async fn audited(input: &Input<'_>, owner: &ObjectRef, workload: Option<&Workloa
         Some(workload) => BTreeSet::from([workload.clone()]),
         None => input.findings.iter().flat_map(|finding| finding.workloads.iter().cloned()).collect(),
     };
-    let known = Known { evidence: collect_evidence(client, workloads.iter()).await, provable: provable(input, workloads.iter()).await };
+    let known = Known { evidence: collect_evidence(client, workloads.iter()).await, provable: provable(input, workloads.iter()).await? };
     let scope = workload.map(|workload| format!("{}/{}", workload.kind, workload.name));
     let (merged, unread) = merged_pulls(input, &deployed.release).await;
     let mut found = audit_release(&deployed, files, &known, scope.as_deref(), mode(input), &merged).await?;
@@ -81,31 +81,31 @@ pub async fn collect_evidence<'w>(client: &kube::Client, workloads: impl Iterato
     evidence
 }
 
-pub async fn provable<'w>(input: &Input<'_>, workloads: impl Iterator<Item = &'w WorkloadRef>) -> BTreeSet<audit::Slot> {
-    let mut found = BTreeSet::new();
+pub async fn provable<'w>(input: &Input<'_>, workloads: impl Iterator<Item = &'w WorkloadRef>) -> anyhow::Result<Option<BTreeSet<audit::Slot>>> {
     if !input.policy.spec.trial.enabled || input.ctx.settings.trial_looks.is_none() {
-        return found;
+        return Ok(None);
     }
+    let mut found = BTreeSet::new();
     for workload in workloads {
         let reference = WorkloadRef { container: None, ..workload.clone() };
-        found.extend(opened(input.ctx, &reference).await.into_iter().map(|container| (format!("{}/{}", reference.kind, reference.name), Some(container))));
+        found.extend(opened(input.ctx, &reference).await?.into_iter().map(|container| (format!("{}/{}", reference.kind, reference.name), Some(container))));
     }
-    found
+    Ok(Some(found))
 }
 
-async fn opened(ctx: &Context, reference: &WorkloadRef) -> BTreeSet<String> {
+async fn opened(ctx: &Context, reference: &WorkloadRef) -> anyhow::Result<BTreeSet<String>> {
     let live = workload::readable(&ctx.client, reference).await;
     let Some(spec) = live.as_ref().and_then(|live| trial::pod_spec(View::of(live)?.pod).ok()) else {
-        return BTreeSet::new();
+        return Ok(BTreeSet::new());
     };
-    let found = pages::pages(ctx, reference, &spec).await.unwrap_or_default();
-    found.into_iter().filter(|opening| opening.web).map(|opening| opening.container).collect()
+    let found = pages::pages(ctx, reference, &spec).await.with_context(|| format!("read which pages {} {} serves", reference.kind, reference.name))?;
+    Ok(found.into_iter().filter(|opening| opening.page.kind == PageKind::Web).map(|opening| opening.container).collect())
 }
 
 #[derive(Debug, Default)]
 pub struct Known {
     pub evidence: audit::RuntimeEvidence,
-    pub provable: BTreeSet<audit::Slot>,
+    pub provable: Option<BTreeSet<audit::Slot>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -131,7 +131,7 @@ pub async fn audit_release(
         files,
         deployed,
         evidence: &known.evidence,
-        provable: &known.provable,
+        provable: known.provable.as_ref(),
         scope,
         seccomp_default: mode.seccomp_default,
         trial: mode.trial,

@@ -184,8 +184,8 @@ pub struct TrialResult {
     pub untested: Option<Vec<UntestedChange>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_only: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub directories: Vec<WritableDirectory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directories: Option<Vec<WritableDirectory>>,
 }
 
 #[cfg(test)]

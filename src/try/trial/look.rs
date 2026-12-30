@@ -12,12 +12,14 @@ use crate::context::Context;
 use crate::decide::evidence::pages::{Opening, pages};
 use crate::tools::process;
 use crate::tools::text::clip;
-use crate::tools::trial::look::{self, PREFIX, Plan};
-use crate::tools::trial::{identity, root};
+use crate::tools::trial::look::{self, PREFIX, Plan, image};
+use crate::tools::trial::root::{self, Judgement};
+use crate::tools::trial::{identity, volumes};
 
 pub const POLL: Duration = Duration::from_secs(5);
 const LIMIT_SECONDS: i64 = 300;
 const PROBLEM_LIMIT: usize = 200;
+const PASSING: [u16; 2] = [409, 429];
 
 pub enum Looking {
     Started,
@@ -72,7 +74,7 @@ async fn start(ctx: &Context, trial: &Trial, pods: &Api<Pod>, pod: &Pod, spec: &
     let patch = Patch::Strategic(json!({"spec": {"ephemeralContainers": helpers}}));
     match pods.patch_ephemeral_containers(&name, &PatchParams::default(), &patch).await {
         Ok(_) => Ok(Looking::Started),
-        Err(kube::Error::Api(response)) if (400..500).contains(&response.code) => {
+        Err(kube::Error::Api(response)) if (400..500).contains(&response.code) && !PASSING.contains(&response.code) => {
             let problem = clip(&format!("the helper container was refused: {}", process::redact(&response.message)), PROBLEM_LIMIT);
             let refused = |helper: &EphemeralContainer| TrialLook { container: helper.target_container_name.clone().unwrap_or_default(), problem: Some(problem.clone()), ..TrialLook::default() };
             Ok(Looking::Done(helpers.iter().map(refused).collect()))
@@ -81,10 +83,34 @@ async fn start(ctx: &Context, trial: &Trial, pods: &Api<Pod>, pod: &Pod, spec: &
     }
 }
 
+async fn logged(pods: &Api<Pod>, pod: &Pod, container: &str) -> kube::Result<String> {
+    pods.logs(&pod.name_any(), &LogParams { container: Some(container.to_string()), ..LogParams::default() }).await
+}
+
+pub async fn hidden(pods: &Api<Pod>, pod: Option<&Pod>, (before, after): &(PodSpec, PodSpec), patient: bool) -> Result<Judgement> {
+    let mut found = Judgement::default();
+    let Some(pod) = pod else {
+        return Ok(found);
+    };
+    for (index, (container, paths)) in image::covered(before, after).iter().enumerate() {
+        let log = match logged(pods, pod, &image::step(index)).await {
+            Err(error) if patient => return Err(error).with_context(|| format!("read what the image of {container} keeps")),
+            log => log.ok(),
+        };
+        found = found.and(match log.and_then(|log| look::read(&log)) {
+            None => Judgement { unproven: Some(format!("nothing shows whether the image of {container} keeps files in {}", volumes::listed(paths))), ..Judgement::default() },
+            Some(report) if report.filled.is_empty() => Judgement::default(),
+            Some(report) => Judgement { blocked: Some(format!("an empty volume on {} would hide files that the image of {container} keeps there", volumes::listed(&report.filled))), ..Judgement::default() },
+        });
+    }
+    Ok(found)
+}
+
 async fn read(pods: &Api<Pod>, pod: &Pod, helpers: &[&EphemeralContainer], waited: Option<i64>) -> Result<Looking> {
     let statuses = pod.status.as_ref().and_then(|status| status.ephemeral_container_statuses.as_ref());
     let ended = |name: &str| statuses.into_iter().flatten().any(|status| status.name == name && status.state.as_ref().is_some_and(|state| state.terminated.is_some()));
-    if waited.is_none_or(|waited| waited < LIMIT_SECONDS) && !helpers.iter().all(|helper| ended(&helper.name)) {
+    let early = waited.is_none_or(|waited| waited < LIMIT_SECONDS);
+    if early && !helpers.iter().all(|helper| ended(&helper.name)) {
         return Ok(Looking::Busy);
     }
     let mut looks = Vec::new();
@@ -95,9 +121,11 @@ async fn read(pods: &Api<Pod>, pod: &Pod, helpers: &[&EphemeralContainer], waite
             looks.push(missing("the look did not finish in time"));
             continue;
         }
-        let params = LogParams { container: Some(helper.name.clone()), ..LogParams::default() };
-        let report = pods.logs(&pod.name_any(), &params).await.ok().and_then(|log| look::read(&log));
-        looks.push(match report {
+        let log = logged(pods, pod, &helper.name).await;
+        if early && log.is_err() {
+            return Ok(Looking::Busy);
+        }
+        looks.push(match log.ok().and_then(|log| look::read(&log)) {
             Some(report) => TrialLook { container: container.clone(), pages: report.pages, writes: report.writes, problem: report.problem.map(|problem| clip(&problem, PROBLEM_LIMIT)) },
             None => missing("the look left no report"),
         });

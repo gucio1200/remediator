@@ -6,7 +6,7 @@ use kube::ResourceExt;
 use kube::api::DynamicObject;
 
 use super::exposure::{Neighbourhood, around, backends};
-use crate::api::{Page, WorkloadRef};
+use crate::api::{Page, PageKind, WorkloadRef};
 use crate::context::Context;
 use crate::tools::trial::ports;
 
@@ -18,7 +18,6 @@ const LISTED: usize = 12;
 pub struct Opening {
     pub container: String,
     pub page: Page,
-    pub web: bool,
 }
 
 pub async fn pages(ctx: &Context, reference: &WorkloadRef, spec: &PodSpec) -> Result<Vec<Opening>> {
@@ -27,12 +26,13 @@ pub async fn pages(ctx: &Context, reference: &WorkloadRef, spec: &PodSpec) -> Re
 
 pub fn openings(found: &Neighbourhood, namespace: &str, spec: &PodSpec) -> Vec<Opening> {
     let mut pages: Vec<Opening> = Vec::new();
-    let mut add = |container: &str, port: i32, host: Option<&str>, path: &str, web: bool| {
-        let page = Page { port, host: host.map(String::from), path: path.to_string(), status: None };
-        if let Some(known) = pages.iter_mut().find(|known| known.container == container && known.page == page) {
-            known.web |= web;
-        } else if pages.iter().filter(|known| known.container == container).count() < LISTED {
-            pages.push(Opening { container: container.to_string(), page, web });
+    let add = |pages: &mut Vec<Opening>, container: &str, kind: PageKind, port: i32, host: Option<&str>, path: &str| {
+        let own = |known: &Opening| known.container == container;
+        let same = |known: &Opening| own(known) && (known.page.port, known.page.host.as_deref(), known.page.path.as_str()) == (port, host, path);
+        if let Some(known) = pages.iter_mut().find(|known| same(known)) {
+            known.page.kind = known.page.kind.max(kind);
+        } else if pages.iter().filter(|known| own(known)).count() < LISTED {
+            pages.push(Opening { container: container.to_string(), page: Page { kind, port, host: host.map(String::from), path: path.to_string(), status: None } });
         }
     };
     for service in &found.services {
@@ -42,16 +42,17 @@ pub fn openings(found: &Neighbourhood, namespace: &str, spec: &PodSpec) -> Vec<O
             };
             let public: Vec<(Option<String>, String)> = routed(&found.routes, namespace, service, port).into_iter().chain(entered(&found.ingresses, service, port)).collect();
             let host = public.iter().find_map(|(host, _)| host.as_deref());
-            add(&container, number, host, ROOT, !public.is_empty());
+            add(&mut pages, &container, if public.is_empty() { PageKind::Port } else { PageKind::Web }, number, host, ROOT);
             for (host, path) in &public {
-                add(&container, number, host.as_deref(), path, true);
+                add(&mut pages, &container, PageKind::Web, number, host.as_deref(), path);
             }
         }
     }
     for container in &spec.containers {
         for probe in [&container.readiness_probe, &container.liveness_probe, &container.startup_probe].into_iter().flatten() {
             if let Some((port, host, path)) = probed(probe, container.ports.iter().flatten().map(|port| (port.name.as_deref(), port.container_port))) {
-                add(&container.name, port, host.as_deref(), &path, true);
+                pages.iter_mut().filter(|known| known.container == container.name && known.page.port == port && known.page.kind == PageKind::Port).for_each(|known| known.page.kind = PageKind::Web);
+                add(&mut pages, &container.name, PageKind::Probe, port, host.as_deref(), &path);
             }
         }
     }
@@ -111,6 +112,7 @@ fn entered(ingresses: &[Ingress], service: &Service, port: &ServicePort) -> Vec<
 mod tests {
     use serde_json::{Value, json};
 
+    use super::PageKind::{Port, Probe, Web};
     use super::*;
     use crate::tools::trial::pod_spec;
     use crate::tools::trial::ports::tests::service;
@@ -120,13 +122,12 @@ mod tests {
         serde_json::from_value(json!({"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute", "metadata": {"name": "library"}, "spec": spec})).unwrap()
     }
 
-    fn listed(found: &Neighbourhood, spec: Value) -> Vec<(String, i32, Option<String>, String)> {
-        let spec = pod_spec(&spec).unwrap();
-        openings(found, "store", &spec).into_iter().map(|opening| (opening.container, opening.page.port, opening.page.host, opening.page.path)).collect()
+    fn listed(found: &Neighbourhood, spec: Value) -> Vec<Opening> {
+        openings(found, "store", &pod_spec(&spec).unwrap())
     }
 
-    fn page(container: &str, port: i32, host: Option<&str>, path: &str) -> (String, i32, Option<String>, String) {
-        (container.into(), port, host.map(String::from), path.into())
+    fn page(kind: PageKind, container: &str, port: i32, host: Option<&str>, path: &str) -> Opening {
+        Opening { container: container.into(), page: Page { kind, port, host: host.map(String::from), path: path.into(), status: None } }
     }
 
     #[test]
@@ -146,10 +147,10 @@ mod tests {
         ]});
         let library = Some("library.example.com");
         let expected = [
-            page("app", 3000, library, "/"),
-            page("app", 3000, library, "/ui"),
-            page("exporter", 9090, Some("metrics.example.com"), "/"),
-            page("app", 3000, Some("localhost"), "/health"),
+            page(Web, "app", 3000, library, "/"),
+            page(Web, "app", 3000, library, "/ui"),
+            page(Web, "exporter", 9090, Some("metrics.example.com"), "/"),
+            page(Probe, "app", 3000, Some("localhost"), "/health"),
         ];
         assert_eq!(listed(&found, spec), expected);
     }
@@ -165,9 +166,21 @@ mod tests {
         let library = Some("library.example.com");
         for (backend, own) in [(json!({"name": "library", "port": {"number": 80}}), true), (json!({"name": "library", "port": {"name": "http"}}), true), (json!({"name": "library", "port": {"number": 81}}), false), (json!({"name": "other", "port": {"number": 80}}), false)] {
             let found = Neighbourhood { services: services.clone(), ingresses: vec![ingress(backend)], ..Neighbourhood::default() };
-            let expected = if own { vec![page("app", 8080, library, "/"), page("app", 8080, library, "/shelf")] } else { vec![page("app", 8080, None, "/")] };
+            let expected = if own { vec![page(Web, "app", 8080, library, "/"), page(Web, "app", 8080, library, "/shelf")] } else { vec![page(Port, "app", 8080, None, "/")] };
             assert_eq!(listed(&found, spec.clone()), expected);
         }
         assert!(listed(&Neighbourhood::default(), spec).is_empty());
+    }
+
+    #[test]
+    fn a_port_that_only_a_service_names_is_not_known_to_serve_pages() {
+        let services = vec![service("library", json!([{"name": "http", "port": 80, "targetPort": 8080}, {"name": "broker", "port": 1883}]))];
+        let found = Neighbourhood { services, ..Neighbourhood::default() };
+        let probed = |path: &str| json!({"containers": [{"name": "app", "readinessProbe": {"httpGet": {"path": path, "port": 8080}}, "livenessProbe": {"tcpSocket": {"port": 1883}}}]});
+        let broker = page(Port, "app", 1883, None, "/");
+        assert_eq!(listed(&found, json!({"containers": [{"name": "app"}]})), [page(Port, "app", 8080, None, "/"), broker.clone()]);
+        assert_eq!(listed(&found, probed("/")), [page(Web, "app", 8080, None, "/"), broker.clone()]);
+        assert_eq!(listed(&found, probed("/health")), [page(Web, "app", 8080, None, "/"), broker, page(Probe, "app", 8080, None, "/health")]);
+        assert_eq!(listed(&Neighbourhood::default(), probed("/health")), [page(Probe, "app", 8080, None, "/health")]);
     }
 }
