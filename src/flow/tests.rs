@@ -861,18 +861,20 @@ async fn a_waiting_build_that_nobody_needs_any_more_is_dropped() {
         assert_eq!(case.cluster.has::<Patch>(&case.name), !waits);
     }
 
-    let case = Case::patched();
-    case.settle(Reason::Patching, "Building the patched image");
-    finish_patch(&case, PatchStatus { phase: PatchPhase::Building, ..PatchStatus::default() });
-    case.observe(Vec::clear);
-    let (status, _) = case.reconcile(&building_allowed()).await;
-    assert_eq!(status.reason, Some(Reason::Patching));
-    assert!(case.cluster.has::<Patch>(&case.name));
+    for phase in [PatchPhase::Building, PatchPhase::Publishing, PatchPhase::Scanning] {
+        let case = Case::patched();
+        case.settle(Reason::Patching, "Building the patched image");
+        finish_patch(&case, PatchStatus { phase, ..PatchStatus::default() });
+        case.observe(Vec::clear);
+        let (status, _) = case.reconcile(&building_allowed()).await;
+        assert_eq!(status.reason, Some(Reason::Patching));
+        assert!(case.cluster.has::<Patch>(&case.name));
+    }
 }
 
 #[tokio::test]
 async fn a_build_that_waits_for_its_turn_is_checked_again_when_it_is_due() {
-    for (waiting_for, again) in [(PatchWait::Build, true), (PatchWait::PullRequest, true), (PatchWait::Package, false), (PatchWait::Retry, false), (PatchWait::Settings, false)] {
+    for (waiting_for, again) in [(PatchWait::Build, true), (PatchWait::PullRequest, true), (PatchWait::Retry, false), (PatchWait::Settings, false)] {
         let case = Case::patched();
         case.settle(Reason::Patching, "Building the patched image");
         finish_patch(&case, waiting_patch(waiting_for, "the reason"));

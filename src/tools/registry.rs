@@ -208,7 +208,11 @@ impl Registry {
     }
 
     pub async fn readable(&self, image: &ImageRef) -> Result<bool> {
-        let answer = bounded(async { self.send(image, Method::GET, address(image, "tags/list")?, None).await }).await;
+        let answer = bounded(async {
+            let url = address(image, &manifest_path(Registry::pinned(image)?)?)?;
+            self.send(image, Method::HEAD, url, Some(MANIFEST_TYPES)).await
+        })
+        .await;
         let readable = match answer {
             Ok(response) if response.status().is_success() => Ok(true),
             Ok(response) if closed(response.status()) => Ok(false),
@@ -216,7 +220,7 @@ impl Registry {
             Err(error) if error.is::<Closed>() => Ok(false),
             Err(error) => Err(error),
         };
-        readable.with_context(|| format!("look for the package {}", image.name()))
+        readable.with_context(|| format!("look for {image}"))
     }
 
     pub async fn tags(&self, image: &ImageRef) -> Result<Vec<String>> {

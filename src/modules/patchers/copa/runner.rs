@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tracing::{info, warn};
 
+use super::handover::{self, STORE};
 use crate::tools::image::ImageRef;
 use crate::tools::registry::Registry;
 
@@ -66,6 +67,8 @@ pub struct Outcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed_over: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -97,6 +100,7 @@ pub struct Request {
     pub source: Option<String>,
     pub key: Option<PathBuf>,
     pub transparency_log: bool,
+    pub ticket: Option<PathBuf>,
     pub scratch: PathBuf,
 }
 
@@ -117,6 +121,7 @@ impl Request {
             source: option("--source").filter(|source| !source.is_empty()),
             key: option("--key").map(PathBuf::from),
             transparency_log: args.iter().any(|arg| arg == "--transparency-log"),
+            ticket: option("--ticket").map(PathBuf::from),
             scratch: option("--scratch").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp")),
         };
         request.check()?;
@@ -165,6 +170,9 @@ impl Request {
         if self.transparency_log {
             args.push("--transparency-log".into());
         }
+        if let Some(ticket) = &self.ticket {
+            args.extend(strings(&["--ticket", &ticket.display().to_string()]));
+        }
         args
     }
 }
@@ -178,6 +186,8 @@ pub struct Output {
 pub trait Tools: Send + Sync {
     async fn run(&self, program: &str, args: &[String]) -> Result<Output>;
     async fn refusal(&self, target: &ImageRef, login: &str) -> Option<anyhow::Error>;
+    async fn store(&self, scratch: &Path) -> Result<Box<dyn Send>>;
+    async fn hand_over(&self, ticket: &Path, image: &ImageRef, base: &str, scratch: &Path) -> Result<()>;
 }
 
 pub struct Processes {
@@ -216,6 +226,16 @@ impl Tools for Processes {
 
     async fn refusal(&self, target: &ImageRef, login: &str) -> Option<anyhow::Error> {
         Registry::new().refusal(target, login).await
+    }
+
+    async fn store(&self, scratch: &Path) -> Result<Box<dyn Send>> {
+        Ok(Box::new(handover::serve(scratch).await?))
+    }
+
+    async fn hand_over(&self, ticket: &Path, image: &ImageRef, base: &str, scratch: &Path) -> Result<()> {
+        let layers = handover::pack(image, base, scratch).await?;
+        info!(image = %image, "handing the new layers over");
+        handover::upload(&handover::ticket(ticket).await?, &layers).await
     }
 }
 
@@ -282,30 +302,33 @@ pub async fn patch(request: &Request, tools: &dyn Tools) -> Result<Outcome> {
     let target = ImageRef::parse(&request.target)
         .filter(|image| image.tag.is_some() && image.digest.is_none())
         .with_context(|| format!("the target {} is not an image with a tag", request.target))?;
-    let refusal = match tools.run("crane", &strings(&["auth", "token", "--push", &target.name()])).await {
-        Ok(login) => tools.refusal(&target, &login.stdout).await,
-        Err(error) => Some(error).filter(|error| REFUSED.is_match(&format!("{error:#}"))),
+    let (place, _store) = match &request.ticket {
+        Some(_) => (ImageRef { registry: STORE.into(), ..target }, Some(tools.store(&request.scratch).await?)),
+        None => {
+            if let Some(error) = refusal(tools, &target).await {
+                return Ok(Outcome { refused: true, ..Outcome::failed(&error) });
+            }
+            (target, None)
+        }
     };
-    if let Some(error) = refusal {
-        return Ok(Outcome { refused: true, ..Outcome::failed(&error) });
-    }
+    let tag = place.to_string();
     info!(image = %request.image, platform = %request.platform, "resolving the platform image");
     let resolved = tools.run("crane", &strings(&["digest", "--platform", &request.platform, &request.image])).await?;
     let manifest = format!("{}@{}", base.name(), digest_of(&resolved.stdout)?);
     let config = tools.run("crane", &strings(&["config", &manifest])).await?;
     let config: Value = serde_json::from_str(&config.stdout).with_context(|| format!("the config of {manifest} is not JSON"))?;
     check_platform(&config, &request.platform).with_context(|| format!("{manifest} cannot be patched"))?;
-    let previous = tools.run("crane", &strings(&["digest", &request.target])).await.ok().and_then(|output| digest_of(&output.stdout).ok());
+    let previous = tools.run("crane", &strings(&["digest", &tag])).await.ok().and_then(|output| digest_of(&output.stdout).ok());
     info!(image = %manifest, target = %request.target, "patching");
-    let copa = match tools.run("copa", &copa_args(request, &manifest)).await {
+    let copa = match tools.run("copa", &copa_args(request, &manifest, &tag)).await {
         Ok(copa) => copa,
-        Err(error) => return stopped(error, &target),
+        Err(error) => return stopped(error, &tag),
     };
     if copa.stdout.contains(UP_TO_DATE) || copa.log.contains(UP_TO_DATE) {
         info!(image = %manifest, "Copa found no package updates");
         return Ok(Outcome::default());
     }
-    let pushed = tools.run("crane", &strings(&["digest", &request.target])).await.context("Copa finished but the patched image cannot be read")?;
+    let pushed = tools.run("crane", &strings(&["digest", &tag])).await.context("Copa finished but the patched image cannot be read")?;
     let mut digest = digest_of(&pushed.stdout)?;
     if previous.as_deref() == Some(digest.as_str()) {
         info!(target = %request.target, "Copa pushed no new image");
@@ -313,12 +336,19 @@ pub async fn patch(request: &Request, tools: &dyn Tools) -> Result<Outcome> {
     }
     if let Some(source) = &request.source {
         let label = format!("{SOURCE_LABEL}={source}");
-        tools.run("crane", &strings(&["mutate", &format!("{}@{digest}", target.name()), "--label", &label, "--tag", &request.target])).await?;
-        digest = digest_of(&tools.run("crane", &strings(&["digest", &request.target])).await?.stdout)?;
+        tools.run("crane", &strings(&["mutate", &format!("{}@{digest}", place.name()), "--label", &label, "--tag", &tag])).await?;
+        digest = digest_of(&tools.run("crane", &strings(&["digest", &tag])).await?.stdout)?;
+    }
+    if let Some(ticket) = &request.ticket {
+        let layers = tools.run("crane", &strings(&["manifest", &manifest])).await?.stdout;
+        let image = ImageRef { digest: Some(digest.clone()), ..place };
+        tools.hand_over(ticket, &image, &layers, &request.scratch).await.context("the new layers could not be handed over")?;
+        info!(target = %request.target, %digest, "patched and handed over");
+        return Ok(Outcome { patched: true, digest: Some(digest), handed_over: Some(manifest), ..Outcome::default() });
     }
     let signed = match &request.key {
         Some(key) => {
-            sign(request, tools, key, &format!("{}@{digest}", target.name())).await?;
+            sign(request, tools, key, &format!("{}@{digest}", place.name())).await?;
             true
         }
         None => false,
@@ -327,9 +357,16 @@ pub async fn patch(request: &Request, tools: &dyn Tools) -> Result<Outcome> {
     Ok(Outcome { patched: true, signed, digest: Some(digest), ..Outcome::default() })
 }
 
-fn stopped(error: anyhow::Error, target: &ImageRef) -> Result<Outcome> {
+async fn refusal(tools: &dyn Tools, target: &ImageRef) -> Option<anyhow::Error> {
+    match tools.run("crane", &strings(&["auth", "token", "--push", &target.name()])).await {
+        Ok(login) => tools.refusal(target, &login.stdout).await,
+        Err(error) => Some(error).filter(|error| REFUSED.is_match(&format!("{error:#}"))),
+    }
+}
+
+fn stopped(error: anyhow::Error, target: &str) -> Result<Outcome> {
     let text = format!("{error:#}");
-    if text.lines().any(|line| line.contains(&target.to_string()) && REFUSED.is_match(line)) {
+    if text.lines().any(|line| line.contains(target) && REFUSED.is_match(line)) {
         return Ok(Outcome { refused: true, ..Outcome::failed(&error) });
     }
     match UNSUPPORTED.captures(&text) {
@@ -350,13 +387,13 @@ async fn sign(request: &Request, tools: &dyn Tools, key: &Path, reference: &str)
     Ok(())
 }
 
-pub fn copa_args(request: &Request, manifest: &str) -> Vec<String> {
+pub fn copa_args(request: &Request, manifest: &str, tag: &str) -> Vec<String> {
     strings(&[
         "patch",
         "--image",
         manifest,
         "--tag",
-        &request.target,
+        tag,
         "--addr",
         &request.buildkit,
         "--push",
@@ -429,6 +466,7 @@ mod tests {
         up_to_date: bool,
         failing: Option<(&'static str, &'static str)>,
         closed: bool,
+        lost: bool,
         calls: Mutex<Vec<Vec<String>>>,
         labelled: Mutex<bool>,
         patched: Mutex<bool>,
@@ -442,6 +480,7 @@ mod tests {
                 up_to_date: false,
                 failing: None,
                 closed: false,
+                lost: false,
                 calls: Mutex::new(Vec::new()),
                 labelled: Mutex::new(false),
                 patched: Mutex::new(false),
@@ -466,6 +505,7 @@ mod tests {
             let output = |stdout: &str| Ok(Output { stdout: stdout.to_string(), log: String::new() });
             match (program, args.first().map(String::as_str)) {
                 ("crane", Some("auth")) => output("a-token"),
+                ("crane", Some("manifest")) => output(r#"{"layers":[]}"#),
                 ("crane", Some("digest")) if args.contains(&"--platform".to_string()) => output(&format!("{AMD64}\n")),
                 ("crane", Some("config")) => output(&format!(r#"{{"architecture":"{}","os":"linux","config":{{}}}}"#, self.architecture)),
                 ("crane", Some("digest")) if *self.labelled.lock().unwrap() => output(LABELLED),
@@ -494,6 +534,17 @@ mod tests {
             assert_eq!((target.name().as_str(), login), (REPOSITORY, "a-token"));
             self.closed.then(|| anyhow!("the registry answered HTTP 403 Forbidden (DENIED)"))
         }
+
+        async fn store(&self, scratch: &Path) -> Result<Box<dyn Send>> {
+            self.calls.lock().unwrap().push(strings(&["store", &scratch.display().to_string()]));
+            Ok(Box::new(()))
+        }
+
+        async fn hand_over(&self, ticket: &Path, image: &ImageRef, base: &str, _scratch: &Path) -> Result<()> {
+            self.calls.lock().unwrap().push(strings(&["hand-over", &ticket.display().to_string(), &image.to_string(), base]));
+            ensure!(!self.lost, "the upload was cut off");
+            Ok(())
+        }
     }
 
     fn request() -> Request {
@@ -506,6 +557,7 @@ mod tests {
             source: None,
             key: None,
             transparency_log: false,
+            ticket: None,
             scratch: PathBuf::from("/tmp"),
         }
     }
@@ -518,6 +570,7 @@ mod tests {
             source: Some("https://github.com/example/patched".into()),
             key: Some(PathBuf::from("/cosign/cosign.key")),
             transparency_log: true,
+            ticket: Some(PathBuf::from("/handover/ticket")),
             ..request()
         };
         assert_eq!(Request::parse(&full.args()).unwrap(), full);
@@ -613,6 +666,35 @@ mod tests {
         )));
         assert!(calls.contains(&"cosign signing-config create --out /tmp/signing-config.json".to_string()));
         assert_eq!(calls.last().unwrap(), &format!("cosign sign --yes --key /cosign/cosign.key --signing-config /tmp/signing-config.json {REPOSITORY}@{LABELLED}"));
+    }
+
+    #[tokio::test]
+    async fn an_image_that_a_workflow_publishes_never_leaves_the_pod() {
+        let request = Request { ticket: Some(PathBuf::from("/handover/ticket")), source: Some("https://github.com/example/patched".into()), ..request() };
+        let tools = FakeTools::new();
+        let outcome = patch(&request, &tools).await.unwrap();
+        let base = format!("docker.io/speed/latest@{AMD64}");
+        assert_eq!(outcome, Outcome { patched: true, digest: Some(LABELLED.into()), handed_over: Some(base.clone()), ..Outcome::default() });
+        let place = "127.0.0.1:5000/patched/docker.io/speed/latest";
+        let expected = [
+            "store /tmp".to_string(),
+            format!("crane digest --platform linux/amd64 docker.io/speed/latest@{INDEX}"),
+            format!("crane config {base}"),
+            format!("crane digest {place}:v2.0.9-patched"),
+            format!("copa patch --image {base} --tag {place}:v2.0.9-patched --addr {BUILDKIT_ADDRESS} --push --timeout 1500s --progress plain"),
+            format!("crane digest {place}:v2.0.9-patched"),
+            format!("crane mutate {place}@{COPA} --label org.opencontainers.image.source=https://github.com/example/patched --tag {place}:v2.0.9-patched"),
+            format!("crane digest {place}:v2.0.9-patched"),
+            format!("crane manifest {base}"),
+            format!(r#"hand-over /handover/ticket {place}:v2.0.9-patched@{LABELLED} {{"layers":[]}}"#),
+        ];
+        assert_eq!(tools.calls(), expected);
+
+        let current = FakeTools { up_to_date: true, ..FakeTools::new() };
+        assert_eq!(patch(&request, &current).await.unwrap(), Outcome::default());
+        assert!(!current.calls().iter().any(|call| call.starts_with("hand-over")));
+        let error = patch(&request, &FakeTools { lost: true, ..FakeTools::new() }).await.unwrap_err();
+        assert_eq!(format!("{error:#}"), "the new layers could not be handed over: the upload was cut off");
     }
 
     #[tokio::test]

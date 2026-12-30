@@ -3,19 +3,25 @@ use std::collections::BTreeMap;
 use k8s_openapi::api::batch::v1::{Job, JobSpec};
 use k8s_openapi::api::core::v1::{
     AppArmorProfile, Capabilities, ConfigMapVolumeSource, Container, EmptyDirVolumeSource, EnvVar, ExecAction, KeyToPath, PodSecurityContext, PodSpec,
-    PodTemplateSpec, Probe, ResourceRequirements, SeccompProfile, SecretVolumeSource, SecurityContext, Volume, VolumeMount,
+    PodTemplateSpec, Probe, ResourceRequirements, SeccompProfile, Secret, SecretVolumeSource, SecurityContext, Volume, VolumeMount,
 };
+use k8s_openapi::ByteString;
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::api::ObjectMeta;
+use kube::{Resource, ResourceExt};
 
 use super::runner::{BUILDKIT_ADDRESS, COMMAND, Request};
 use crate::api::{PatchingSpec, RegistryAuthType};
+use crate::modules::forges::Ticket;
 
 pub const RUNNER: &str = "patch";
 pub const BUILDKIT: &str = "buildkitd";
 pub const KEY_FILE: &str = "/cosign/cosign.key";
+pub const TICKET_FILE: &str = "/handover/ticket";
 pub const SCRATCH: &str = "/tmp";
 const KEY_DIR: &str = "/cosign";
+const TICKET_DIR: &str = "/handover";
+const TICKET: &str = "ticket";
 const DOCKER_DIR: &str = "/docker";
 const CONFIG_DIR: &str = "/etc/buildkit";
 const BUILDKIT_STATE: &str = "/home/user/.local/share/buildkit";
@@ -58,6 +64,21 @@ pub fn build(plan: &JobPlan) -> Job {
     }
 }
 
+pub fn handover(job: &Job, ticket: &Ticket) -> anyhow::Result<Secret> {
+    Ok(Secret {
+        metadata: ObjectMeta {
+            name: Some(job.name_any()),
+            namespace: job.namespace(),
+            labels: job.metadata.labels.clone(),
+            owner_references: job.owner_ref(&()).map(|owner| vec![owner]),
+            ..ObjectMeta::default()
+        },
+        immutable: Some(true),
+        data: Some(BTreeMap::from([(TICKET.to_string(), ByteString(serde_json::to_vec(ticket)?))])),
+        ..Secret::default()
+    })
+}
+
 fn pod(plan: &JobPlan) -> PodSpec {
     PodSpec {
         restart_policy: Some("Never".into()),
@@ -73,7 +94,7 @@ fn pod(plan: &JobPlan) -> PodSpec {
         node_selector: Some(plan.patching.node_selector.clone()).filter(|wanted| !wanted.is_empty()),
         init_containers: Some(vec![buildkit(plan)]),
         containers: vec![runner(plan)],
-        volumes: Some(volumes(plan.patching)),
+        volumes: Some(volumes(plan)),
         ..PodSpec::default()
     }
 }
@@ -124,6 +145,9 @@ fn runner(plan: &JobPlan) -> Container {
     if patching.signing.is_some() {
         mounts.push(mount("cosign", KEY_DIR, true));
     }
+    if plan.request.ticket.is_some() {
+        mounts.push(mount("handover", TICKET_DIR, true));
+    }
     let mut args = vec![COMMAND.to_string()];
     args.extend(plan.request.args());
     Container {
@@ -132,7 +156,7 @@ fn runner(plan: &JobPlan) -> Container {
         image_pull_policy: Some("IfNotPresent".into()),
         args: Some(args),
         env: Some(env),
-        resources: Some(resources(("100m", "128Mi"), ("1", "1Gi", "2Gi"))),
+        resources: Some(resources(("100m", "128Mi"), ("1", "1Gi", scratch(plan)))),
         security_context: Some(SecurityContext {
             allow_privilege_escalation: Some(false),
             read_only_root_filesystem: Some(true),
@@ -149,14 +173,22 @@ fn runner(plan: &JobPlan) -> Container {
     }
 }
 
-fn volumes(patching: &PatchingSpec) -> Vec<Volume> {
-    let mut volumes = vec![empty_dir("buildkit", &patching.resources.storage), empty_dir("tmp", "1Gi")];
+fn scratch<'a>(plan: &'a JobPlan) -> &'a str {
+    if plan.request.ticket.is_some() { &plan.patching.resources.storage } else { "1Gi" }
+}
+
+fn volumes(plan: &JobPlan) -> Vec<Volume> {
+    let patching = plan.patching;
+    let mut volumes = vec![empty_dir("buildkit", &patching.resources.storage), empty_dir("tmp", scratch(plan))];
     if patching.registry_auth.kind == RegistryAuthType::DockerConfigSecret {
         let items = vec![KeyToPath { key: ".dockerconfigjson".into(), path: "config.json".into(), ..KeyToPath::default() }];
         volumes.push(secret("docker", &patching.registry_auth.secret, Some(items)));
     }
     if let Some(signing) = &patching.signing {
         volumes.push(secret("cosign", &signing.secret, None));
+    }
+    if plan.request.ticket.is_some() {
+        volumes.push(secret("handover", &plan.name, None));
     }
     if !patching.buildkit_config.is_empty() {
         volumes.push(Volume {
@@ -222,6 +254,7 @@ mod tests {
             source: None,
             key: None,
             transparency_log: false,
+            ticket: None,
             scratch: PathBuf::from(SCRATCH),
         }
     }
@@ -350,6 +383,33 @@ mod tests {
         let buildkit = &pod.init_containers.unwrap()[0];
         assert!(buildkit.volume_mounts.clone().unwrap().iter().all(|mount| mount.name != "docker" && mount.name != "cosign"));
         assert!(buildkit.env.is_none());
+    }
+
+    #[test]
+    fn the_ticket_belongs_to_the_job_and_only_the_runner_sees_it() {
+        let request = Request { ticket: Some(PathBuf::from(TICKET_FILE)), ..request() };
+        let job = job(&PatchingSpec::default(), request);
+        let pod = pod(&job);
+        let volumes = pod.volumes.clone().unwrap();
+        let volume = |name: &str| volumes.iter().find(|volume| volume.name == name).unwrap().clone();
+        let handover_volume = volume("handover").secret.unwrap();
+        assert_eq!((handover_volume.secret_name.as_deref(), handover_volume.default_mode), (Some("latest-0a1b2c3d"), Some(0o440)));
+        assert_eq!(volume("tmp").empty_dir.unwrap().size_limit, Some(Quantity("20Gi".into())));
+        let runner = &pod.containers[0];
+        assert_eq!(runner.resources.clone().unwrap().limits.unwrap()["ephemeral-storage"], Quantity("20Gi".into()));
+        assert!(runner.volume_mounts.clone().unwrap().contains(&mount("handover", TICKET_DIR, true)));
+        assert!(runner.args.clone().unwrap().join(" ").ends_with("--ticket /handover/ticket"));
+        assert!(pod.init_containers.unwrap()[0].volume_mounts.clone().unwrap().iter().all(|mount| mount.name != "handover"));
+
+        let mut created = job;
+        created.metadata.uid = Some("0d5b8f0e".into());
+        let ticket = Ticket { method: "POST".into(), url: "https://files.example/1".into(), authorization: "Bearer limited".into() };
+        let secret = handover(&created, &ticket).unwrap();
+        assert_eq!((secret.name_any(), secret.namespace(), secret.immutable), ("latest-0a1b2c3d".into(), Some("remediator-patch".into()), Some(true)));
+        let owner = &secret.owner_references()[0];
+        assert_eq!((owner.kind.as_str(), owner.name.as_str(), owner.uid.as_str()), ("Job", "latest-0a1b2c3d", "0d5b8f0e"));
+        let stored: Ticket = serde_json::from_slice(&secret.data.unwrap()[TICKET].0).unwrap();
+        assert_eq!((stored.url, stored.authorization), (ticket.url, ticket.authorization));
     }
 
     #[test]

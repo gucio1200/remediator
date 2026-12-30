@@ -1,4 +1,3 @@
-mod package;
 mod queue;
 
 use std::sync::Arc;
@@ -71,16 +70,15 @@ fn changed(previous: Option<&PatchStatus>, next: &PatchStatus) -> bool {
 }
 
 async fn step(ctx: &Context, policy: &RemediationPolicy, patcher: &dyn Patcher, patch: &Patch, status: PatchStatus) -> anyhow::Result<PatchStatus> {
-    if status.phase == PatchPhase::Pending {
-        if let Some(waiting) = queue::wait(ctx, policy, patch, &status).await? {
-            return Ok(waiting);
-        }
-        if let Some(waiting) = package::create(ctx, policy, patch, &status).await? {
-            return Ok(waiting);
-        }
+    if status.phase == PatchPhase::Pending
+        && let Some(waiting) = queue::wait(ctx, policy, patch, &status).await?
+    {
+        return Ok(waiting);
     }
+    let publishes = policy.spec.patching.as_ref().is_some_and(|patching| !patching.package_workflow.is_empty());
+    let forge = if publishes { Some(ctx.forge(policy).await?) } else { None };
     let resumed = Patch { status: Some(PatchStatus { waiting_for: None, ..status }), ..patch.clone() };
-    let next = patcher.advance(ctx, &ctx.scans, policy, &resumed).await?;
+    let next = patcher.advance(ctx, &ctx.scans, forge.as_deref(), policy, &resumed).await?;
     let built = next.phase == PatchPhase::Failed && next.job.is_some();
     Ok(if built { tried(next, Utc::now()) } else { next })
 }

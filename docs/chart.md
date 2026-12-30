@@ -20,7 +20,7 @@
 | `trials.networkPolicy.enabled` | `true` | Cut trial pods off the network: with one CiliumClusterwideNetworkPolicy when the cluster serves the Cilium API, otherwise with a NetworkPolicy per trial, which the operator may then list, create and delete. |
 | `trials.networkPolicy.enforced` | `false` | States that the network plugin enforces NetworkPolicies; every trial pod then checks it before its app starts. Without it trials copy no data on clusters that do not serve the Cilium API. |
 | `trials.volumeCopies.enabled` | `true` | Run trial pods on clones of the claims they write to and on read-only NFS, and grant reading PersistentVolumeClaims, PersistentVolumes, StorageClasses and CSIDrivers; only where trial pods are cut off the network, see `trials.networkPolicy`. |
-| `patchJobs.enabled` | `false` | Render the patch namespace RBAC even when `policy.patching` is not in the values. |
+| `patchJobs.enabled` | `false` | Render the patch namespace RBAC even when `policy.patching` is not in the values, with the right to create Secrets there that `patching.packageWorkflow` needs. |
 | `patchJobs.namespace` | `remediator-patch` | Namespace of the patch Jobs and their Secrets. |
 | `patchJobs.createNamespace` | `true` | Create that namespace with the `privileged` Pod Security level. |
 | `patchJobs.secrets` | `[]` | Extra Secret names in the patch namespace the operator may read, for a policy kept outside the chart. |

@@ -1,7 +1,9 @@
 mod cluster;
 mod follow;
+mod handover;
 mod job;
 mod pod;
+mod publish;
 mod runner;
 mod settings;
 mod start;
@@ -14,6 +16,7 @@ use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use super::Patcher;
 use crate::api::{ImageTarget, Patch, PatchPhase, PatchStatus, PatchingSpec, RemediationPolicy};
 use crate::base::Cluster;
+use crate::modules::forges::Forge;
 use crate::modules::scanners::Scans;
 use crate::tools::image::ImageRef;
 
@@ -31,7 +34,7 @@ impl Patcher for CopaJob {
         "copa-job"
     }
 
-    async fn advance(&self, cluster: &Cluster, scans: &Scans, policy: &RemediationPolicy, patch: &Patch) -> anyhow::Result<PatchStatus> {
+    async fn advance(&self, cluster: &Cluster, scans: &Scans, forge: Option<&dyn Forge>, policy: &RemediationPolicy, patch: &Patch) -> anyhow::Result<PatchStatus> {
         let patching = policy.spec.patching.as_ref().context("patching is not configured")?;
         let settings = JobSettings::from_env();
         let jobs = LiveJobs::new(cluster.client.clone(), &settings.namespace);
@@ -39,6 +42,7 @@ impl Patcher for CopaJob {
         let builder = Builder {
             jobs: &jobs,
             images: &images,
+            forge,
             patching,
             settings: &settings,
             timeout: TimeDelta::minutes(i64::from(policy.spec.limits.patch_timeout_minutes)),
@@ -51,6 +55,7 @@ impl Patcher for CopaJob {
 struct Builder<'a> {
     jobs: &'a dyn Jobs,
     images: &'a dyn Images,
+    forge: Option<&'a dyn Forge>,
     patching: &'a PatchingSpec,
     settings: &'a JobSettings,
     timeout: TimeDelta,
@@ -68,15 +73,13 @@ impl Builder<'_> {
         let Some(target) = ImageRef::parse(&patch.spec.target).filter(|image| image.tag.is_some() && image.digest.is_none()) else {
             return Ok(self.finish(status, PatchPhase::Failed, format!("the patch target {} is not a valid image reference with a tag", patch.spec.target)));
         };
-        match status.phase {
-            PatchPhase::Pending => self.start(status, patch, &base).await,
-            PatchPhase::Building => {
-                let next = self.follow(status, &base, &target).await?;
-                Ok(if next.phase == PatchPhase::Scanning { self.verify(next, &replaced, &base).await } else { next })
-            }
-            PatchPhase::Scanning => Ok(self.verify(status, &replaced, &base).await),
-            _ => Ok(status),
-        }
+        let next = match status.phase {
+            PatchPhase::Pending => self.start(status, patch, &base).await?,
+            PatchPhase::Building => self.follow(status, &base, &target).await?,
+            PatchPhase::Publishing => self.published(status).await?,
+            _ => status,
+        };
+        Ok(if next.phase == PatchPhase::Scanning { self.verify(next, &replaced, &base).await } else { next })
     }
 
     fn finish(&self, status: PatchStatus, phase: PatchPhase, message: String) -> PatchStatus {

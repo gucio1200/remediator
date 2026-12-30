@@ -49,7 +49,7 @@ fn busy(others: &[Patch], slots: usize) -> Option<&'static str> {
 }
 
 fn coming(others: &[Patch], proposals: &[Proposal], own: &str) -> usize {
-    let built = others.iter().filter_map(running).filter(|status| builds(status) || status.waiting_for == Some(PatchWait::Package)).count();
+    let built = others.iter().filter_map(running).filter(|status| builds(status)).count();
     let tried = proposals.iter().filter(|proposal| {
         let open = proposal.status.as_ref().is_none_or(|status| status.pull_request.is_none() && !proposal::settled(status));
         proposal.spec.remediation != own && !proposal.spec.dry_run && open
@@ -62,7 +62,7 @@ fn running(patch: &Patch) -> Option<&PatchStatus> {
 }
 
 fn builds(status: &PatchStatus) -> bool {
-    matches!(status.phase, PatchPhase::Building | PatchPhase::Scanning)
+    matches!(status.phase, PatchPhase::Building | PatchPhase::Publishing | PatchPhase::Scanning)
 }
 
 #[cfg(test)]
@@ -94,7 +94,7 @@ mod tests {
     fn builds_run_one_after_another_unless_the_policy_allows_more() {
         let waiting = [patch("a", PatchPhase::Pending, Some(PatchWait::PullRequest)), patch("b", PatchPhase::Succeeded, None)];
         assert_eq!(busy(&waiting, 1), None);
-        for phase in [PatchPhase::Building, PatchPhase::Scanning] {
+        for phase in [PatchPhase::Building, PatchPhase::Publishing, PatchPhase::Scanning] {
             let others = [patch("a", phase, None)];
             assert_eq!(busy(&others, 1), Some("Waiting for another build to finish"));
             assert_eq!(busy(&others, 2), None);
@@ -131,7 +131,7 @@ mod tests {
     fn builds_and_untested_changes_take_a_pull_request_slot() {
         let others = [
             patch("a", PatchPhase::Building, None),
-            patch("b", PatchPhase::Pending, Some(PatchWait::Package)),
+            patch("b", PatchPhase::Publishing, None),
             patch("c", PatchPhase::Pending, Some(PatchWait::PullRequest)),
             patch("d", PatchPhase::Pending, Some(PatchWait::Retry)),
             patch("e", PatchPhase::Failed, None),

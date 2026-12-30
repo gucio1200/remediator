@@ -28,7 +28,7 @@ impl Builder<'_> {
         let pod = self.jobs.pod(&name).await?;
         let idle = unstarted(pod.as_ref()).is_some();
         match finished(&found) {
-            Some(Finished::Complete) => return Ok(self.built(status, pod.as_ref().map(outcome), base, target)),
+            Some(Finished::Complete) => return self.built(status, pod.as_ref().map(outcome), base, target).await,
             Some(Finished::Failed(reason)) => {
                 let ended = pod.as_ref().filter(|pod| terminated(pod, RUNNER)).map(outcome);
                 if let Some(Outcome { refused: true, error, .. }) = ended {
@@ -53,7 +53,7 @@ impl Builder<'_> {
         if idle { self.paused(status, message) } else { self.finish(status, PatchPhase::Failed, message) }
     }
 
-    fn paused(&self, status: PatchStatus, message: String) -> PatchStatus {
+    pub fn paused(&self, status: PatchStatus, message: String) -> PatchStatus {
         PatchStatus { retry_at: Some(stamp(self.now + HELP_PAUSE)), job: None, ..waiting(status, message) }
     }
 
@@ -94,16 +94,19 @@ impl Builder<'_> {
         }
     }
 
-    fn built(&self, status: PatchStatus, outcome: Option<Outcome>, base: &ImageRef, target: &ImageRef) -> PatchStatus {
+    async fn built(&self, status: PatchStatus, outcome: Option<Outcome>, base: &ImageRef, target: &ImageRef) -> anyhow::Result<PatchStatus> {
         let job = status.job.clone().unwrap_or_default();
-        match outcome {
+        Ok(match outcome {
             None => self.finish(status, PatchPhase::Failed, format!("the Job {job} finished without a pod")),
             Some(Outcome { error: Some(error), .. }) => self.finish(status, PatchPhase::Failed, format!("the Job {job} failed: {error}")),
             Some(Outcome { patched: false, reason: Some(reason), .. }) => self.finish(status, PatchPhase::Unsupported, format!("Copa cannot patch {base}: {reason}")),
             Some(Outcome { patched: false, .. }) => self.finish(status, PatchPhase::NothingToPatch, format!("Copa found no package updates for {base}")),
             Some(Outcome { digest: None, .. }) => self.finish(status, PatchPhase::Failed, format!("the Job {job} reported no digest")),
-            Some(Outcome { digest: Some(digest), signed, .. }) => {
+            Some(Outcome { digest: Some(digest), signed, handed_over, .. }) => {
                 let pushed = ImageTarget { name: target.name(), tag: target.tag.clone(), digest: Some(digest) };
+                if let Some(base) = handed_over {
+                    return self.publish(status, pushed, target, &base).await;
+                }
                 PatchStatus {
                     phase: PatchPhase::Scanning,
                     message: Some(format!("Scanning {pushed}")),
@@ -113,6 +116,6 @@ impl Builder<'_> {
                     ..status
                 }
             }
-        }
+        })
     }
 }

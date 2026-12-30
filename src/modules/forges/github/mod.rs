@@ -6,8 +6,8 @@ mod files;
 mod graphql;
 mod pulls;
 mod push;
+mod workflows;
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -18,14 +18,14 @@ use octocrab::models::repos::Object;
 use octocrab::params::repos::Reference;
 use serde_json::{Value, json};
 
-use super::{Checks, Closed, Draft, Forge, Merged, MergedFile, PullRequestState, PullState, Refused, Withdrawal};
+use super::{Checks, Closed, Draft, Forge, Merged, MergedFile, PullRequestState, PullState, Refused, Ticket, Withdrawal};
 use crate::api::{PullRequestRef, RepositorySpec};
 use crate::base::Cluster;
 use crate::modules::release_notes::{self, ReleaseNotes};
 use crate::tools::repo::{self, Files};
 use crate::tools::work;
 
-use client::{Credentials, explain, retried};
+use client::{App, Credentials, explain, retried};
 use graphql::{READY, REVERT};
 use pulls::{operator_branch, own_branch, pull_state, reference, reverts};
 
@@ -35,6 +35,7 @@ const MAX_ARCHIVE: usize = 256 * 1024 * 1024;
 
 pub struct GitHub {
     client: Octocrab,
+    app: Option<App>,
     owner: String,
     name: String,
     base: String,
@@ -56,8 +57,10 @@ impl GitHub {
     }
 
     fn with(credentials: Credentials, repository: &RepositorySpec) -> Result<GitHub> {
+        let (client, app) = client::connect(credentials, None)?;
         Ok(GitHub {
-            client: client::build(credentials)?,
+            client,
+            app,
             owner: repository.owner.clone(),
             name: repository.name.clone(),
             base: repository.base_branch.clone(),
@@ -69,14 +72,6 @@ impl GitHub {
     fn route(&self, path: &str) -> String {
         format!("/repos/{}/{}/{path}", self.owner, self.name)
     }
-}
-
-fn repository_of(address: &str) -> Option<(&str, &str)> {
-    address.strip_prefix("https://github.com/")?.trim_end_matches('/').split_once('/').filter(|(owner, name)| plain(owner) && plain(name))
-}
-
-fn plain(text: &str) -> bool {
-    !text.is_empty() && !text.starts_with('.') && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
 #[async_trait]
@@ -265,15 +260,16 @@ impl Forge for GitHub {
         self.files_of(&pull).await
     }
 
-    async fn run_workflow(&self, repository: &str, workflow: &str, inputs: &[(&str, &str)]) -> Result<()> {
-        let action = format!("run the workflow {workflow} of {repository}");
-        let (owner, name) = repository_of(repository)
-            .filter(|_| plain(workflow))
-            .ok_or_else(|| Refused(format!("cannot {action}: it is not a workflow file of a GitHub repository")))?;
-        let found = retried!(&action, self.client.repos(owner, name).get())?;
-        let branch = found.default_branch.with_context(|| format!("{action}: GitHub named no default branch"))?;
-        let inputs = json!(inputs.iter().copied().collect::<BTreeMap<_, _>>());
-        self.client.actions().create_workflow_dispatch(owner, name, workflow, branch).inputs(inputs).send().await.map_err(explain(action))
+    async fn ticket(&self, repository: &str, workflow: &str, file: &str) -> Result<Ticket> {
+        self.hand_over(repository, workflow, file).await
+    }
+
+    async fn run_workflow(&self, repository: &str, workflow: &str, inputs: &[(&str, &str)]) -> Result<String> {
+        self.start(repository, workflow, inputs).await
+    }
+
+    async fn workflow_run(&self, run: &str) -> Result<Checks> {
+        self.run(run).await
     }
 }
 

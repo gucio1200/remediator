@@ -4,6 +4,7 @@ use async_trait::async_trait;
 
 use crate::api::{Patch, PatchStatus, PatcherType, RemediationPolicy};
 use crate::base::Cluster;
+use crate::modules::forges::Forge;
 use crate::modules::scanners::Scans;
 
 pub use copa::{COMMAND, run};
@@ -11,7 +12,7 @@ pub use copa::{COMMAND, run};
 #[async_trait]
 pub trait Patcher: Send + Sync {
     fn name(&self) -> &'static str;
-    async fn advance(&self, cluster: &Cluster, scans: &Scans, policy: &RemediationPolicy, patch: &Patch) -> anyhow::Result<PatchStatus>;
+    async fn advance(&self, cluster: &Cluster, scans: &Scans, forge: Option<&dyn Forge>, policy: &RemediationPolicy, patch: &Patch) -> anyhow::Result<PatchStatus>;
 }
 
 pub fn select(policy: &RemediationPolicy) -> Option<Box<dyn Patcher>> {

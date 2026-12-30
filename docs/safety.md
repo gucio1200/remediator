@@ -14,7 +14,7 @@
 - **Writes** its own objects and events in its namespace.
 - **Secrets** only by name, and only those the policy or the chart value `secrets` names.
 - **Trial pods** are the only pods it creates. With volume copies it also reads PersistentVolumeClaims, StorageClasses and CSIDrivers by name and lists PersistentVolumes; it never creates or deletes a claim itself. On clusters without Cilium it lists, creates and deletes NetworkPolicies.
-- **Patch namespace:** it creates and deletes Jobs and reads their pods and logs. Push credentials and the signing key are mounted only into the patch container.
+- **Patch namespace:** it creates and deletes Jobs and reads their pods and logs. With `patching.packageWorkflow` it also creates a Secret per Job, with a token that lasts an hour and can only write the contents of `packageRepository`. That token, push credentials and the signing key are mounted only into the patch container, not into BuildKit, which runs the package manager of the image.
 - **Exceptions** only with `exceptions.enabled=true` in the chart.
 
 Two prices to know:
@@ -59,6 +59,7 @@ The exception action applies a Kubescape `ClusterSecurityException` in the clust
 
 - Analysts, Helm repositories and registries need https; plain http works only to a cluster Service, for analysts and Helm repositories.
 - Token services and redirects of a registry must be https, name no user, and lead to its own host or to public addresses.
+- A build uploads its layers only to the address that the code host named, and follows no redirect.
 - Registry, analyst and Helm answers and tool output have size limits.
 - Images are pulled and scanned without credentials, so patched images must be public.
 - `kustomize build` reads files only inside its own directory.

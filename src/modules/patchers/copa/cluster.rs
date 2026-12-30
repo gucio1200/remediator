@@ -24,7 +24,8 @@ impl std::error::Error for Rejected {}
 #[async_trait]
 pub trait Jobs: Send + Sync {
     async fn secret(&self, name: &str) -> anyhow::Result<Option<Secret>>;
-    async fn create(&self, job: &Job) -> anyhow::Result<()>;
+    async fn create(&self, job: &Job) -> anyhow::Result<Job>;
+    async fn store(&self, secret: &Secret) -> anyhow::Result<()>;
     async fn job(&self, name: &str) -> anyhow::Result<Option<Job>>;
     async fn jobs(&self, patch_uid: &str) -> anyhow::Result<Vec<String>>;
     async fn delete(&self, name: &str) -> anyhow::Result<()>;
@@ -50,6 +51,10 @@ impl LiveJobs {
     }
 }
 
+fn params() -> PostParams {
+    PostParams { field_manager: Some(MANAGER.into()), ..PostParams::default() }
+}
+
 #[async_trait]
 impl Jobs for LiveJobs {
     async fn secret(&self, name: &str) -> anyhow::Result<Option<Secret>> {
@@ -62,13 +67,21 @@ impl Jobs for LiveJobs {
         }
     }
 
-    async fn create(&self, job: &Job) -> anyhow::Result<()> {
-        let params = PostParams { field_manager: Some(MANAGER.into()), ..PostParams::default() };
-        match self.jobs.create(&params, job).await {
-            Ok(_) => Ok(()),
-            Err(kube::Error::Api(status)) if status.is_already_exists() => Ok(()),
+    async fn create(&self, job: &Job) -> anyhow::Result<Job> {
+        match self.jobs.create(&params(), job).await {
+            Ok(created) => Ok(created),
+            Err(kube::Error::Api(status)) if status.is_already_exists() => self.jobs.get(&job.name_any()).await.context("read the patch Job"),
             Err(kube::Error::Api(status)) if matches!(status.code, 400 | 403 | 422) => Err(Rejected(format!("the Job was refused: {}", status.message)).into()),
             Err(error) => Err(error).context("create the patch Job"),
+        }
+    }
+
+    async fn store(&self, secret: &Secret) -> anyhow::Result<()> {
+        match self.secrets.create(&params(), secret).await {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(status)) if status.is_already_exists() => Ok(()),
+            Err(kube::Error::Api(status)) if matches!(status.code, 400 | 403 | 422) => Err(Rejected(format!("the Secret with the ticket was refused: {}", status.message)).into()),
+            Err(error) => Err(error).context("create the Secret with the ticket"),
         }
     }
 
