@@ -143,14 +143,14 @@ GHCR refuses every push of a GitHub App. It takes a personal access token (class
 1. The Job gets a ticket: the address of one file in the release `handover` of `packageRepository`, and a token that lasts an hour and can only write the contents of that repository. It is a Secret that disappears with the Job.
 2. Copa pushes into a registry inside the pod, and the Job uploads the manifest, the config and the layers that the original image does not have.
 3. The operator starts the workflow, which puts these layers on the original image, checks the digest and pushes.
-4. The phase stays `Publishing` until the image can be read without a login, for an hour at most.
+4. The phase stays `Publishing` until the image can be read without a login. After an hour the build counts as failed.
 
 The next build removes the files that are older than a day. The Job needs no login, and `signing` does not work this way.
 
 What it needs:
 
 - `registryPrefix` is `ghcr.io/<owner>/<repository>` of `packageRepository`, in lower case.
-- The GitHub App of `repository.credentialsSecret` is installed on that repository too and may write Actions and Contents. A plain token cannot be limited to one repository and is refused.
+- The GitHub App of `repository.credentialsSecret` may write Actions and Contents there. One installation has to cover both repositories, so they belong to the same account. A plain token cannot be limited to one repository and is refused.
 - `packageRepository` is public and only for the images, because the token of a build can write everything in it.
 - Its releases may change after they are published, which is the default.
 - The original images can be pulled from the internet, because the runner of the workflow pulls them again. The new layers of one image have to stay under 2 GiB.

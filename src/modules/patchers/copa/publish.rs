@@ -42,13 +42,13 @@ impl Builder<'_> {
         let Some(image) = status.pushed.as_ref().and_then(|pushed| ImageRef::parse(&pushed.to_string())) else {
             return Ok(self.finish(status, PatchPhase::Failed, "the published image is unknown".into()));
         };
-        let readable = self.images.readable(&image).await;
+        let run = status.workflow_run.clone().unwrap_or_default();
+        let (result, readable) = (self.result(&run).await, self.images.readable(&image).await);
         if matches!(readable, Ok(true)) {
             return Ok(PatchStatus { phase: PatchPhase::Scanning, message: Some(format!("Scanning {image}")), built_at: Some(stamp(self.now)), ..status });
         }
-        let run = status.workflow_run.clone().unwrap_or_default();
         let waited = status.built_at.as_deref().and_then(parse_time).map_or(PATIENCE, |started| self.now - started);
-        Ok(match (self.result(&run).await, readable) {
+        Ok(match (result, readable) {
             (Ok(Checks::Failure), _) => self.finish(status, PatchPhase::Failed, format!("the workflow did not publish {image}: {run}")),
             (Ok(Checks::Success), Ok(_)) if waited >= VISIBLE => self.paused(status, format!("the workflow published {image}, but nobody can read it without a login: {run}")),
             (Err(error), _) | (_, Err(error)) if waited < PATIENCE => return Err(error),

@@ -60,9 +60,9 @@ The operator converts what the version before stored when it starts, before any 
 
 ### `policy.patching.packageWorkflow`
 
-The workflow used to create an empty package, and the Job pushed the image with `registryAuth`. Now the workflow [publishes the image](try.md#a-workflow-that-publishes), and the Job needs no login. The builds wait with the reason until the parts fit together:
+The workflow used to create an empty package, and the Job pushed the image with `registryAuth`. Now the workflow [publishes the image](try.md#a-workflow-that-publishes), and the Job needs no login:
 
-- To publish through the workflow, replace the one in `packageRepository`, let the GitHub App write the Contents there, and remove `registryAuth` and `signing`.
+- To publish through the workflow, add the new one to `packageRepository` under another file name and let the GitHub App write the Contents there. Then name that file in `packageWorkflow` and remove `registryAuth` and `signing`.
 - To keep the push of the Job, remove `packageWorkflow`. The package then has to exist and to be public before the first pull request.
 
 ### `policy.actions.networkPolicy`
