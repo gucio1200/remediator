@@ -26,7 +26,7 @@ Every outside tool sits behind a trait in `src/modules/<directory>/mod.rs`. The 
 
 | Directory | It answers | Tools today | Trait | Registered in | Chosen by |
 |-----------|------------|-------------|-------|---------------|-----------|
-| `sources` | What is wrong, and where? | Kubescape, values audit | `Source` | `all()` | `sources.*.enabled` |
+| `sources` | What is wrong, and where? | Kubescape, values audit, own changes | `Source` | `all()` | `sources.*.enabled` |
 | `scanners` | Which vulnerabilities does an image have? | Grype | `Scanner` | `build()` | `scanner.type` |
 | `profilers` | What does a running container use? | Kubescape | `Profiler` | `all()` | the first that knows the workload |
 | `platforms` | Which files deploy a workload, and did a merge arrive? | Flux, Argo CD | `Platform` | `all()` | `platform` |
@@ -76,7 +76,7 @@ docker run --rm -v "<gitops checkout>:/repo:ro" remediator audit --repo /repo --
 | `--policy FILE` | Works like the operator with that `RemediationPolicy`: its scanner, repository, code host, registry for patched images and `sources.seccompDefault`. The other options win over it. |
 | `--cluster` | `audit` reads the live release and the container profiles with the current kubeconfig. Without it there is no runtime evidence. |
 | `--seccomp-default` | Does what `sources.seccompDefault` does. |
-| `--repository OWNER/NAME` | Names the repository of the checkout and reads the pull requests merged from each release's branch, to show corrections of user and group ids. The token comes from the environment (`GITHUB_TOKEN`) when it is set. |
+| `--repository OWNER/NAME` | Names the repository of the checkout and reads the pull requests merged from each release's branch, to show corrections of user and group ids and of read-only root filesystems without a writable `/tmp`. The token comes from the environment (`GITHUB_TOKEN`) when it is set. |
 | `--branch-prefix` | Prefix of those branches, `remediation/` by default. |
 | `--base-branch` | Branch the checkout stands for, `main` by default. A release that follows another branch, a tag or a commit is refused with that reason. |
 

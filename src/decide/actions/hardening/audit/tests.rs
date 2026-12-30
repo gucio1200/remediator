@@ -682,7 +682,7 @@ async fn own_run_as_groups_are_corrected_to_the_id_of_the_image_user() {
     let found = corrected(&issuer(), &files, "issuer", &issuer_users("65532"), &owned).await;
     let expected: Vec<Correction> = ISSUER_KEYS
         .iter()
-        .map(|key| Correction { pull: 5077, file: RELEASE_FILE.into(), key: format!("spec.values.{key}"), from: "1000".into(), to: 65532 })
+        .map(|key| Correction::Id { pull: 5077, file: RELEASE_FILE.into(), key: format!("spec.values.{key}"), from: "1000".into(), to: 65532 })
         .collect();
     assert_eq!(found.corrections.len(), 4, "{:?} {:?} {:?}", found.corrections, found.notes, found.concerns);
     for correction in &expected {
@@ -735,7 +735,7 @@ async fn a_rendered_run_as_user_corrects_the_own_group_of_tools_operator() {
     assert_eq!(owned.len(), 4, "{owned:?}");
     let users = Users::of(&[("ghcr.io/example/tools/operator:v0.80.0", "65532")]);
     let found = corrected(&chart, &files, "tools-operator", &users, &owned).await;
-    assert_eq!(found.corrections, vec![Correction { pull: 5076, file: RELEASE_FILE.into(), key: "spec.values.operator.containerSecurityContext.runAsGroup".into(), from: "65532".into(), to: 1000 }]);
+    assert_eq!(found.corrections, vec![Correction::Id { pull: 5076, file: RELEASE_FILE.into(), key: "spec.values.operator.containerSecurityContext.runAsGroup".into(), from: "65532".into(), to: 1000 }]);
     assert_eq!(changes(&found), [("spec.values.operator.containerSecurityContext.runAsGroup".to_string(), "1000".to_string())].into());
     assert!(users.asked().is_empty(), "{:?}", users.asked());
 }
@@ -759,6 +759,58 @@ async fn ids_the_owner_set_or_changed_stay() {
     let found = corrected(&issuer(), &files, "issuer", &users, &right).await;
     assert!(found.corrections.is_empty() && found.changes.is_empty(), "{:?}", found.changes);
     assert!(found.notes.is_empty(), "{:?}", found.notes);
+}
+
+fn flows() -> Fake {
+    let hardened = |read_only: bool| json!({"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": read_only, "runAsNonRoot": true, "seccompProfile": {"type": RUNTIME_DEFAULT}});
+    let defaults = json!({"app": {"securityContext": hardened(false)}, "proxy": {"securityContext": hardened(true)}, "init": {"securityContext": hardened(false)}, "tmp": {"enabled": false}});
+    let template = |values: &Value| -> Result<Vec<Value>> {
+        let container = |name: &str, mounts: Value| json!({"name": name, "image": "example:1", "securityContext": values[name]["securityContext"], "resources": resources(), "volumeMounts": mounts});
+        let open = values["tmp"]["enabled"] == true;
+        let mounts = if open { json!([{"name": "data", "mountPath": "/data"}, {"name": "scratch", "mountPath": "/tmp"}]) } else { json!([{"name": "data", "mountPath": "/data"}]) };
+        let volumes = if open { json!([{"name": "data", "emptyDir": {}}, {"name": "scratch", "emptyDir": {}}]) } else { json!([{"name": "data", "emptyDir": {}}, {"name": "tmp", "configMap": {"name": "templates"}}]) };
+        let pod = json!({"automountServiceAccountToken": false, "volumes": volumes, "initContainers": [container("init", mounts.clone())], "containers": [container("app", mounts), container("proxy", json!([]))]});
+        Ok(vec![workload("Deployment", "flows", pod)])
+    };
+    Fake { defaults, template: Box::new(template) }
+}
+
+const FLOWS_VALUES: &str = "    app:\n      securityContext:\n        readOnlyRootFilesystem: true\n    init:\n      securityContext:\n        readOnlyRootFilesystem: true\n";
+const FLOWS_KEYS: [&str; 2] = ["app.securityContext.readOnlyRootFilesystem", "init.securityContext.readOnlyRootFilesystem"];
+
+async fn furnished(files: &Files, patching: Patching, owned: &[Owned]) -> Audit {
+    set_up(&flows(), files, "flows", Setup { evidence: &RuntimeEvidence::new(), provable: Some(BTreeSet::new()), patching, seccomp_default: false, images: &Users::default(), owned }).await
+}
+
+#[tokio::test]
+async fn a_root_an_own_pull_request_made_read_only_gets_a_place_for_temporary_files() {
+    let files = release_file("flows", FLOWS_VALUES);
+    let patches = || Patching::Allowed(Place { file: RELEASE_FILE.into(), object: Some("HelmRelease/flows".into()), root: "spec.postRenderers[+]".into() });
+    let found = furnished(&files, patches(), &owned_by(5101, &FLOWS_KEYS, json!(true))).await;
+    assert_eq!(found.corrections, [Correction::Temporary { pull: 5101, workload: "Deployment/flows".into(), containers: vec!["init".into(), "app".into()] }], "{:?} {:?}", found.notes, found.concerns);
+    assert!(found.fixed.is_empty() && found.concerns.is_empty(), "{:?} {:?}", found.fixed, found.concerns);
+    let [change] = found.changes.as_slice() else { panic!("{:?}", found.changes) };
+    assert_eq!((change.key.as_str(), change.reason.as_str()), ("spec.postRenderers[+]", "writable temporary directory after PR #5101"));
+    let written = yamledit::set(&files[RELEASE_FILE], change.document.as_deref(), &change.key, &change.value).expect("the correction is written");
+    let pod = patched_pod(&written, "/spec/template/spec");
+    let mount = |name: &str| json!([{"name": name, "mountPath": "/tmp"}]);
+    assert_eq!(pod["volumes"], json!([{"name": "app-tmp", "emptyDir": {}}, {"name": "init-tmp", "emptyDir": {}}]));
+    assert_eq!((&pod["initContainers"], &pod["containers"]), (&json!([{"name": "init", "volumeMounts": mount("init-tmp")}]), &json!([{"name": "app", "volumeMounts": mount("app-tmp")}])));
+    let option = super::super::release::audit_options("flows", &found).into_iter().find(|option| !option.requires_analyst).expect("a deterministic option");
+    assert_eq!(option.id, "harden:writable-tmp");
+    assert_eq!(option.notes, ["Mounts an empty volume on /tmp for init, app in Deployment/flows, because PR #5101 made the root filesystem read-only"]);
+    let (title, body) = super::super::text::preview("flows", &option, &Default::default()).expect("the correction renders");
+    assert_eq!(title, "Mount a writable temporary directory in flows");
+    assert_eq!(body, "Issue:\n- PR #5101 made the root filesystem of flows read-only and left no place for temporary files\n\nSolution:\n- Mount an empty volume on `/tmp` as a correction of PR #5101");
+    assert_eq!(crate::tools::sanitize::public_text(&format!("{title} {body}"), &Default::default()), Vec::<String>::new());
+
+    let found = furnished(&files, patches(), &[owned_by(5101, &FLOWS_KEYS[..1], json!(true)), owned_by(5140, &FLOWS_KEYS[1..], json!(true))].concat()).await;
+    let one = |pull: u64, container: &str| Correction::Temporary { pull, workload: "Deployment/flows".into(), containers: vec![container.into()] };
+    assert_eq!(found.corrections, [one(5101, "app"), one(5140, "init")]);
+    assert_eq!(found.changes.len(), 2, "{:?}", found.changes);
+    let option = super::super::release::audit_options("flows", &found).into_iter().find(|option| !option.requires_analyst).expect("a deterministic option");
+    let (_, body) = super::super::text::preview("flows", &option, &Default::default()).expect("the correction renders");
+    assert!(body.ends_with("- Mount an empty volume on `/tmp` as a correction of PR #5101 and PR #5140"), "{body}");
 }
 
 fn patched_pod(text: &str, at: &str) -> Value {
@@ -878,6 +930,23 @@ fn volumes_get_names_that_are_free_and_reach_containers_that_start_first() {
     let found = mounts(&trial::pod_spec(&pod).unwrap(), &directories, &["var-lib-x".to_string()].into()).unwrap();
     let named: Vec<(&str, &str, &str, &str)> = found.iter().map(|mount| (mount.list, mount.container.as_str(), mount.path.as_str(), mount.volume.as_str())).collect();
     assert_eq!(named, [("containers", "app", "/tmp", "app-tmp-2"), ("initContainers", "setup", "/tmp", "setup-tmp"), ("initContainers", "setup", "/var/Lib_x", "setup-var-lib-x")]);
+}
+
+#[tokio::test]
+async fn a_read_only_root_of_the_owner_or_with_a_writable_tmp_stays_as_it_is() {
+    let patches = || Patching::Allowed(Place { file: RELEASE_FILE.into(), object: Some("HelmRelease/flows".into()), root: "spec.postRenderers[+]".into() });
+    let files = release_file("flows", FLOWS_VALUES);
+    let open = release_file("flows", &format!("{FLOWS_VALUES}    tmp:\n      enabled: true\n"));
+    let released = release_file("flows", &FLOWS_VALUES.replace("true", "false"));
+    let own = owned_by(5101, &FLOWS_KEYS, json!(true));
+    for (files, owned) in [(&files, &[][..]), (&files, &owned_by(5101, &["proxy.securityContext.readOnlyRootFilesystem", "app.securityContext.runAsNonRoot"], json!(true))), (&open, &own), (&released, &own)] {
+        let found = furnished(files, patches(), owned).await;
+        assert!(found.corrections.is_empty() && found.notes.iter().all(|note| !note.contains("/tmp")), "{:?} {:?}", found.corrections, found.notes);
+        assert!(found.changes.iter().all(|change| !change.value.contains("emptyDir")), "{:?}", found.changes);
+    }
+    let found = furnished(&files, Patching::Refused("patches are off".into()), &own).await;
+    assert!(found.corrections.is_empty() && found.changes.is_empty(), "{:?}", found.changes);
+    assert!(found.notes.contains(&"Deployment/flows keeps the read-only root filesystem without a writable /tmp, which PR #5101 set, because patches are off".to_string()), "{:?}", found.notes);
 }
 
 #[tokio::test]

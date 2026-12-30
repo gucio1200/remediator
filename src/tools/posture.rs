@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
+use crate::tools::paths::{TMP, on_volume};
 use crate::tools::workload::{Builtin, PodPath, View};
 use crate::tools::yamledit;
 
@@ -360,6 +361,10 @@ pub fn normalize_capability(value: &str) -> String {
 }
 
 impl Posture {
+    pub fn lacks_temporary(&self) -> bool {
+        self.read_only_root == Some(true) && !on_volume(TMP, &self.mounts)
+    }
+
     pub fn compliant(&self, check: Check) -> bool {
         match check {
             Check::Seccomp => matches!(self.seccomp.as_deref(), Some(RUNTIME_DEFAULT | "Localhost")),

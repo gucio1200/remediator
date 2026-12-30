@@ -45,6 +45,8 @@ Ids come from evidence, never from the analyst: the rendered `runAsUser`, or the
 
 The operator corrects ids it set itself. It reads the pull requests merged from the branch of the Remediation and takes only the keys of the commit it wrote. When such a key still holds that value and the evidence now gives another id, the option sets the new one and names the pull request it corrects. Keys you set or changed later stay.
 
+It also corrects a read-only root filesystem it set itself without a place for temporary files. When the release still holds that value and the container has no writable `/tmp`, the option mounts an empty volume there, through the values of the chart or else with a post-renderer patch, and names the pull request it corrects. A read-only root you set yourself stays as it is.
+
 ## Analysts
 
 An analyst gets the options with their evidence and returns one of them with a reason. It can only tighten: an offered change comes back with its offered value, and other hardening must match an allow-list per setting, see [safety.md](safety.md#analysts-only-tighten).

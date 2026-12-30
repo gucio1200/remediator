@@ -8,6 +8,7 @@ mod pulls;
 mod push;
 mod workflows;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -241,6 +242,10 @@ impl Forge for GitHub {
             merged.push(Merged { number: pull.number, merged_at: pull.merged_at.map(|at| at.to_string()).unwrap_or_default(), files });
         }
         Ok(merged)
+    }
+
+    async fn merged_branches(&self, prefix: &str, mention: &str) -> Result<BTreeSet<String>> {
+        self.merged_heads(prefix, mention).await
     }
 
     async fn closed(&self, branch: &str, number: u64, withdrawals: &[&str]) -> Result<Option<Closed>> {

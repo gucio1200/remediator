@@ -501,6 +501,28 @@ fn only_commits_the_operator_wrote_count_as_its_own() {
 }
 
 #[tokio::test]
+async fn merged_pull_requests_of_the_operator_are_found_by_what_they_name() {
+    use crate::tools::endpoint::tests::reply;
+    let json = [("content-type", "application/json")];
+    let page = |heads: &[(&str, bool)], next: Option<&str>| {
+        let nodes: Vec<Value> = heads.iter().map(|(head, foreign)| json!({"headRefName": head, "isCrossRepository": foreign})).collect();
+        json!({"data": {"search": {"pageInfo": {"hasNextPage": next.is_some(), "endCursor": next}, "nodes": nodes}}}).to_string()
+    };
+    let (github, requests) = recording(vec![
+        reply("200 OK", &json, &page(&[("remediation/a", false), ("remediation/b", true), ("other/remediation/c", false)], Some("next"))),
+        reply("200 OK", &json, &page(&[("remediation/d", false), ("remediation/a", false)], None)),
+    ])
+    .await;
+    let found = github.merged_branches("remediation/", "readOnlyRootFilesystem").await.unwrap();
+    assert_eq!(found, ["remediation/a".to_string(), "remediation/d".to_string()].into());
+    assert_eq!(requests.lock().unwrap().len(), 2);
+
+    let refused = json!({"errors": [{"type": "FORBIDDEN", "message": "Resource not accessible"}]}).to_string();
+    let error = forge(vec![reply("200 OK", &json, &refused)]).await.merged_branches("remediation/", "readOnlyRootFilesystem").await.unwrap_err();
+    assert!(error.downcast_ref::<Refused>().is_some(), "{error:#}");
+}
+
+#[tokio::test]
 async fn merged_pull_requests_bring_the_files_of_the_commit_the_operator_pushed() {
     use crate::tools::endpoint::tests::reply;
     let json = [("content-type", "application/json")];

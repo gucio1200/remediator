@@ -37,6 +37,10 @@ The release is the target, so all workloads of a release share one Remediation. 
 
 An Argo CD Application takes part when it renders one chart from a chart repository with values from `valueFiles` in this repository or from the `valuesObject` of its own manifest. `parameters`, `fileParameters`, values kept as text and files elsewhere would win over a change or hide from it, so such an Application is refused with that reason. So is a chart kept in Git, which has no package to render.
 
+### Own changes
+
+Looks back at the pull requests of the operator that were merged. A Helm release is reported when one of them made a root filesystem read-only and a container of the release still has a read-only root without a writable `/tmp`. The [correction](decide.md) then concerns only the containers that pull request changed, so your own settings stay. This source runs with the values audit while the action `hardening` is not `Disabled`.
+
 ## Workloads
 
 Workloads are read by their structure, not by their kind. The pod template is `spec.jobTemplate.spec.template`, else `spec.template`, else the object itself when it is a `v1` Pod, and it must list containers. A change to the pod template of a custom resource is therefore tried and checked like one to a Deployment.
