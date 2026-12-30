@@ -1039,7 +1039,8 @@ fn report(status: u16, writes: Option<&[&str]>) -> Value {
 
 #[tokio::test]
 async fn a_trial_opens_the_app_and_learns_which_directories_it_writes() {
-    let cases: [(&[&str], u16, &[&str], TrialPhase, &str, &[&str]); 5] = [
+    type Case<'a> = (&'a [&'a str], u16, &'a [&'a str], TrialPhase, &'a str, &'a [&'a str]);
+    let cases: [Case; 5] = [
         (&["/tmp"], 200, &["/tmp"], TrialPhase::Passed, "the candidate became ready after 20 s like the current version", &[]),
         (&[], 200, &[], TrialPhase::Failed, "with a read-only root the app needs an empty volume on /tmp", &["/tmp"]),
         (&["/tmp"], 200, &["/app/cache", "/tmp"], TrialPhase::Failed, "with a read-only root the app needs an empty volume on /app/cache", &["/app/cache"]),
