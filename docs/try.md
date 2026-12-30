@@ -138,6 +138,8 @@ A build that failed or did not help is not repeated until the image has other fi
 
 BuildKit runs rootless as user 1000 in a sidecar with the seccomp and AppArmor profiles `Unconfined`, which the `privileged` Pod Security level allows, so the chart labels only the patch namespace that way. The nodes need unprivileged user namespaces: `user.max_user_namespaces` above 0, which Talos sets to 0 by default. `patching.nodeSelector` keeps the builds on the nodes that have them.
 
+The log of BuildKit names the way it stores layers. `overlayfs` is the normal one. With `native` every layer is a full copy of the image, so a build takes much longer and can run out of `patching.resources.storage`.
+
 Every value reaches the Job as a separate argument, never through a shell, and both the operator and the Job check it first.
 
 ### Credentials

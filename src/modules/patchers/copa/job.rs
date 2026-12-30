@@ -27,7 +27,7 @@ const CONFIG_DIR: &str = "/etc/buildkit";
 const BUILDKIT_STATE: &str = "/home/user/.local/share/buildkit";
 const BUILDKIT_USER: i64 = 1000;
 const RUNNER_USER: i64 = 65532;
-const SECRET_MODE: i32 = 0o440;
+const SECRET_MODE: i32 = 0o444;
 
 pub struct JobPlan<'a> {
     pub name: String,
@@ -87,7 +87,6 @@ fn pod(plan: &JobPlan) -> PodSpec {
         termination_grace_period_seconds: Some(30),
         security_context: Some(PodSecurityContext {
             run_as_non_root: Some(true),
-            fs_group: Some(RUNNER_USER),
             seccomp_profile: Some(SeccompProfile { type_: "RuntimeDefault".into(), localhost_profile: None }),
             ..PodSecurityContext::default()
         }),
@@ -322,6 +321,13 @@ mod tests {
     }
 
     #[test]
+    fn no_group_owns_the_volumes_because_buildkit_copies_whole_images_in_a_folder_of_a_foreign_group() {
+        let pod = pod(&job(&signed(), request()));
+        assert_eq!(pod.security_context.unwrap().fs_group, None);
+        assert!(pod.volumes.unwrap().iter().filter_map(|volume| volume.secret.as_ref()).all(|secret| secret.default_mode == Some(0o444)));
+    }
+
+    #[test]
     fn the_runner_is_locked_down_and_gets_the_request() {
         let request = request();
         let pod = pod(&job(&PatchingSpec::default(), request.clone()));
@@ -365,7 +371,7 @@ mod tests {
         let docker = volumes.iter().find(|volume| volume.name == "docker").unwrap().secret.clone().unwrap();
         assert_eq!(docker.secret_name.as_deref(), Some("ghcr-push"));
         assert_eq!(docker.items.unwrap()[0], KeyToPath { key: ".dockerconfigjson".into(), path: "config.json".into(), ..KeyToPath::default() });
-        assert_eq!(docker.default_mode, Some(0o440));
+        assert_eq!(docker.default_mode, Some(0o444));
         let cosign = volumes.iter().find(|volume| volume.name == "cosign").unwrap().secret.clone().unwrap();
         assert_eq!(cosign.secret_name.as_deref(), Some("cosign-key"));
         let runner = &pod.containers[0];
@@ -387,7 +393,7 @@ mod tests {
         let volumes = pod.volumes.clone().unwrap();
         let volume = |name: &str| volumes.iter().find(|volume| volume.name == name).unwrap().clone();
         let handover_volume = volume("handover").secret.unwrap();
-        assert_eq!((handover_volume.secret_name.as_deref(), handover_volume.default_mode), (Some("latest-0a1b2c3d"), Some(0o440)));
+        assert_eq!((handover_volume.secret_name.as_deref(), handover_volume.default_mode), (Some("latest-0a1b2c3d"), Some(0o444)));
         assert_eq!(volume("tmp").empty_dir.unwrap().size_limit, Some(Quantity("20Gi".into())));
         let runner = &pod.containers[0];
         let resources = runner.resources.clone().unwrap();
