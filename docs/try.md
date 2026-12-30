@@ -174,11 +174,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           [[ "$IMAGE" == "ghcr.io/${GITHUB_REPOSITORY,,}/"* && "$BASE" == *@sha256:* ]] || exit 1
-          skopeo copy "docker://$BASE" dir:image
+          skopeo copy --retry-times 3 "docker://$BASE" dir:image
           gh release download handover --repo "$GITHUB_REPOSITORY" --pattern "$FILE" --output - | tar --extract --directory image
           sha256sum --check <<< "${DIGEST#sha256:}  image/manifest.json"
           skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
-          skopeo copy --preserve-digests dir:image "docker://$IMAGE"
+          skopeo copy --retry-times 3 --preserve-digests dir:image "docker://$IMAGE"
 ```
 
 `repository.credentialsSecret` has to hold the key of a GitHub App that may write Actions and Contents there; a plain token cannot be limited to one repository and is refused.

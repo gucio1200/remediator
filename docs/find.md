@@ -12,7 +12,7 @@ A target is one of three things:
 
 `spec.findings` of the Remediation lists what was found: the source, the kind, the image, the workloads, the vulnerabilities by severity and the failed controls. A finding that three scans in a row no longer report leaves the list. When a source gives no answer, its findings stay as they are.
 
-`sources.excludeNamespaces` of the policy leaves workloads out. The pods the operator starts for its own trials never count, although a scanner reports them like any other pod.
+`sources.excludeNamespaces` of the policy leaves workloads out. The pods of its own trials and the Jobs that build its patched images never count, although a scanner reports them like any other workload.
 
 A target without findings keeps its state for a day, in case it comes back. Then it is `Done`, `Clean`, and after seven days its Remediation is removed.
 

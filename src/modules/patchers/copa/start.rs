@@ -165,3 +165,7 @@ pub fn job_name(patch: &Patch) -> String {
     let stem = stem.trim_matches('-');
     if stem.is_empty() { format!("patch-{hash}") } else { format!("{stem}-{hash}") }
 }
+
+pub fn is_job_name(name: &str) -> bool {
+    name.rsplit_once('-').is_some_and(|(stem, hash)| !stem.is_empty() && hash.len() == 8 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}

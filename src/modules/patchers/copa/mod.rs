@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 
 use super::Patcher;
-use crate::api::{ImageTarget, Patch, PatchPhase, PatchStatus, PatchingSpec, RemediationPolicy};
+use crate::api::{ImageTarget, Patch, PatchPhase, PatchStatus, PatchingSpec, RemediationPolicy, WorkloadRef};
 use crate::base::Cluster;
 use crate::modules::forges::Forge;
 use crate::modules::scanners::Scans;
@@ -32,6 +32,10 @@ pub struct CopaJob;
 impl Patcher for CopaJob {
     fn name(&self) -> &'static str {
         "copa-job"
+    }
+
+    fn runs(&self, workload: &WorkloadRef) -> bool {
+        workload.kind == "Job" && start::is_job_name(&workload.name) && workload.namespace == JobSettings::from_env().namespace
     }
 
     async fn advance(&self, cluster: &Cluster, scans: &Scans, forge: Option<&dyn Forge>, policy: &RemediationPolicy, patch: &Patch) -> anyhow::Result<PatchStatus> {

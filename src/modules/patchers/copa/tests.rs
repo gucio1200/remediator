@@ -12,7 +12,7 @@ use super::cluster::{Jobs, LABEL_PATCH_UID, Rejected};
 use super::job::{BUILDKIT, RUNNER};
 use super::runner::Request;
 use super::settings::{DEFAULT_NAMESPACE, JobSettings};
-use super::start::{ANNOTATION_PATCH, DOCKER_CONFIG_TYPE, LABEL_GENERATION, job_name};
+use super::start::{ANNOTATION_PATCH, DOCKER_CONFIG_TYPE, LABEL_GENERATION, is_job_name, job_name};
 use super::verify::Images;
 use crate::api::{PatchSpec, PatchWait, PullRequestRef, RegistryAuthSpec, RegistryAuthType, SigningSpec};
 use crate::modules::forges::{Checks, Draft, PullRequestState, Refused, Ticket, Withdrawal};
@@ -373,6 +373,7 @@ async fn pending_patches_start_one_job_for_the_pinned_base() {
 fn job_names_are_short_stable_and_change_with_the_generation() {
     let first = job_name(&patch(None));
     assert_eq!(first, job_name(&patch(None)));
+    assert!(is_job_name(&first) && !is_job_name("shop-backup1") && !is_job_name("-1a2b3c4d"));
     assert!(first.starts_with("catalog-0a1b2c3d4e-") && first.len() == "catalog-0a1b2c3d4e-".len() + 8, "{first}");
     let mut next = patch(None);
     next.metadata.generation = Some(3);
