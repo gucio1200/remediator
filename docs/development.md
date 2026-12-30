@@ -30,7 +30,7 @@ Every outside tool sits behind a trait in `src/modules/<directory>/mod.rs`. The 
 | `scanners` | Which vulnerabilities does an image have? | Grype | `Scanner` | `build()` | `scanner.type` |
 | `profilers` | What does a running container use? | Kubescape | `Profiler` | `all()` | the first that knows the workload |
 | `platforms` | Which files deploy a workload, and did a merge arrive? | Flux, Argo CD | `Platform` | `all()` | `platform` |
-| `forges` | How is the repository read, and how does a pull request open? | GitHub | `Forge` | `build()`, `reading()`, `protected()` | `repository.provider` |
+| `forges` | How is the repository read, how does a pull request open, and who publishes a patched image? | GitHub | `Forge` | `build()`, `reading()`, `protected()` | `repository.provider` |
 | `release_notes` | What is new in a version? | GitHub | `ReleaseNotes` | `all()` | the host in the source label of the image |
 | `analysts` | Which option fits best? | OpenAI-compatible | `Analyst` | `build()` | `analysts[].type` |
 | `patchers` | How does an image get OS updates without a new version? | Copa Job | `Patcher` | `select()` | `patching.type` |
@@ -57,7 +57,7 @@ What the types do not say:
 Two examples:
 
 - **Trivy** as a scanner: `scanners/trivy.rs` runs `trivy image --format json` and turns the answer into the neutral report. Outside that file it takes the name `Trivy` in `ScannerType`, one arm in `build()`, the program in the `Dockerfile` and a cache directory.
-- **GitLab** as a code host: `forges/gitlab.rs` opens merge requests for `propose()`. Outside that file it takes the name in `RepositoryProvider`, one arm in each of the three functions, the shape of its tokens, and an optional field for the server address in `repository`, which `same_repository()` then compares too; `owner` already takes a nested group. The release notes of projects on GitLab are a second module, `release_notes/gitlab.rs`.
+- **GitLab** as a code host: `forges/gitlab.rs` opens merge requests for `propose()`. Outside that file it takes the name in `RepositoryProvider`, one arm in each of the three functions, the shape of its tokens, and an optional field for the server address in `repository`, which `same_repository()` then compares too; `owner` already takes a nested group. Publishing patched images with a pipeline (`ticket()`, `run_workflow()`, `workflow_run()`) can wait: until then these methods refuse and the policy pushes with `registryAuth`. The release notes of projects on GitLab are a second module, `release_notes/gitlab.rs`.
 
 ## Trying it without a cluster
 

@@ -20,7 +20,7 @@
 | `trials.networkPolicy.enabled` | `true` | Cut trial pods off the network: with one CiliumClusterwideNetworkPolicy when the cluster serves the Cilium API, otherwise with a NetworkPolicy per trial, which the operator may then list, create and delete. |
 | `trials.networkPolicy.enforced` | `false` | States that the network plugin enforces NetworkPolicies; every trial pod then checks it before its app starts. Without it trials copy no data on clusters that do not serve the Cilium API. |
 | `trials.volumeCopies.enabled` | `true` | Run trial pods on clones of the claims they write to and on read-only NFS, and grant reading PersistentVolumeClaims, PersistentVolumes, StorageClasses and CSIDrivers; only where trial pods are cut off the network, see `trials.networkPolicy`. |
-| `patchJobs.enabled` | `false` | Render the patch namespace RBAC even when `policy.patching` is not in the values. |
+| `patchJobs.enabled` | `false` | Render the patch namespace RBAC even when `policy.patching` is not in the values, with the right to create Secrets there that `patching.packageWorkflow` needs. |
 | `patchJobs.namespace` | `remediator-patch` | Namespace of the patch Jobs and their Secrets. |
 | `patchJobs.createNamespace` | `true` | Create that namespace with the `privileged` Pod Security level. |
 | `patchJobs.secrets` | `[]` | Extra Secret names in the patch namespace the operator may read, for a policy kept outside the chart. |
@@ -57,6 +57,13 @@ The operator converts what the version before stored when it starts, before any 
   ```
 
 - You can go back to the version before, together with its CRDs. It keeps pull requests and rejections, checks every target again whose state it cannot read, and starts the history anew.
+
+### `policy.patching.packageWorkflow`
+
+The workflow used to create an empty package, and the Job pushed the image with `registryAuth`. Now the workflow [publishes the image](try.md#a-workflow-that-publishes), and the Job needs no login:
+
+- To publish through the workflow, add the new one to `packageRepository` under another file name and let the GitHub App write the Contents there. Then name that file in `packageWorkflow` and remove `registryAuth` and `signing`.
+- To keep the push of the Job, remove `packageWorkflow`. The package then has to exist and to be public before the first pull request.
 
 ### `policy.actions.networkPolicy`
 

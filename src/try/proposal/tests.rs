@@ -37,8 +37,6 @@ const KUSTOMIZATION: &str = "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: 
 
 #[derive(Default)]
 pub struct FakeForge {
-    pub ran: Mutex<Vec<String>>,
-    unwilling: bool,
     open: u32,
     head: String,
     pull: Option<PullRequestState>,
@@ -47,12 +45,6 @@ pub struct FakeForge {
     proposed: Mutex<Vec<Draft>>,
     readied: Mutex<Vec<u64>>,
     reverted: Mutex<Vec<(u64, String, String)>>,
-}
-
-impl FakeForge {
-    pub fn unwilling() -> FakeForge {
-        FakeForge { unwilling: true, ..FakeForge::default() }
-    }
 }
 
 #[async_trait::async_trait]
@@ -102,14 +94,6 @@ impl Forge for FakeForge {
 
     async fn close(&self, _number: u64, _comment: &str) -> Result<Withdrawal> {
         anyhow::bail!("not used")
-    }
-
-    async fn run_workflow(&self, repository: &str, workflow: &str, inputs: &[(&str, &str)]) -> Result<()> {
-        if self.unwilling {
-            return Err(Refused(format!("the workflow {workflow} may not be started")).into());
-        }
-        self.ran.lock().unwrap().push(format!("{repository} {workflow} {inputs:?}"));
-        Ok(())
     }
 }
 

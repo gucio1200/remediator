@@ -74,6 +74,11 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- if or .Values.patchJobs.enabled $patching }}true{{ end }}
 {{- end }}
 
+{{- define "remediator.patchTickets" -}}
+{{- $patching := dig "patching" (dict) (.Values.policy | default (dict)) | default (dict) }}
+{{- if or .Values.patchJobs.enabled $patching.packageWorkflow }}true{{ end }}
+{{- end }}
+
 {{- define "remediator.patchSecretNames" -}}
 {{- $names := list }}
 {{- range .Values.patchJobs.secrets }}

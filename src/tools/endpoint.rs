@@ -66,7 +66,7 @@ pub mod tests {
     use std::sync::{Arc, Mutex};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
 
@@ -75,6 +75,16 @@ pub mod tests {
     }
 
     pub async fn recorded(responses: Vec<String>) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+        exchanged(responses, |request| {
+            let mut words = request.split_whitespace();
+            let method = words.next().unwrap_or_default();
+            let path = words.next().unwrap_or_default().split('?').next().unwrap_or_default();
+            format!("{method} {path}")
+        })
+        .await
+    }
+
+    pub async fn exchanged(responses: Vec<String>, keep: fn(&str) -> String) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -84,18 +94,32 @@ pub mod tests {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
-                let mut request = [0u8; 8192];
-                let read = stream.read(&mut request).await.unwrap_or_default();
-                let text = String::from_utf8_lossy(&request[..read]);
-                let mut words = text.lines().next().unwrap_or_default().split_whitespace();
-                let method = words.next().unwrap_or_default();
-                let path = words.next().unwrap_or_default().split('?').next().unwrap_or_default();
-                seen.lock().unwrap().push(format!("{method} {path}"));
+                let request = received(&mut stream).await;
+                seen.lock().unwrap().push(keep(&request));
                 let _ = stream.write_all(response.as_bytes()).await;
                 let _ = stream.shutdown().await;
             }
         });
         (address, requests)
+    }
+
+    async fn received(stream: &mut TcpStream) -> String {
+        let mut request = Vec::new();
+        loop {
+            let read = stream.read_buf(&mut request).await.unwrap_or_default();
+            let whole = request.windows(4).position(|part| part == b"\r\n\r\n").is_some_and(|end| {
+                let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                let size = head.lines().find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok());
+                request.len() - end - 4 >= size.unwrap_or(0)
+            });
+            if read == 0 || whole || !request[0].is_ascii_uppercase() {
+                return String::from_utf8_lossy(&request).into_owned();
+            }
+        }
+    }
+
+    pub fn body(request: &str) -> String {
+        request.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default()
     }
 
     pub fn reply(status: &str, headers: &[(&str, &str)], body: &str) -> String {

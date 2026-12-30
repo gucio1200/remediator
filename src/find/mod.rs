@@ -13,6 +13,7 @@ use tracing::warn;
 use crate::api::{Finding, MANAGER, Remediation, RemediationPolicy, RemediationSpec, Target, WorkloadRef};
 use crate::base::metrics::{ChangeLabels, FindingLabels};
 use crate::context::Context;
+use crate::modules::patchers::{self, Patcher};
 use crate::modules::sources::{self, Observed, Source};
 use crate::tools::trial::is_trial_pod;
 
@@ -50,27 +51,28 @@ pub async fn run(ctx: Arc<Context>) {
     }
 }
 
-fn scope(observed: Vec<Observed>, excluded: &[String]) -> Vec<Observed> {
+fn scope(observed: Vec<Observed>, excluded: &[String], patcher: Option<&dyn Patcher>) -> Vec<Observed> {
     observed
         .into_iter()
         .filter_map(|mut item| {
-            item.finding.workloads.retain(|workload| !excluded.contains(&workload.namespace) && !own(workload));
+            item.finding.workloads.retain(|workload| !excluded.contains(&workload.namespace) && !own(workload, patcher));
             (!item.finding.workloads.is_empty()).then_some(item)
         })
         .collect()
 }
 
-fn own(workload: &WorkloadRef) -> bool {
-    workload.kind == "Pod" && is_trial_pod(&workload.name)
+fn own(workload: &WorkloadRef, patcher: Option<&dyn Patcher>) -> bool {
+    workload.kind == "Pod" && is_trial_pod(&workload.name) || patcher.is_some_and(|patcher| patcher.runs(workload))
 }
 
 async fn scan(ctx: &Context, policy: &RemediationPolicy, sources: &[Box<dyn Source>]) -> Scan {
+    let patcher = patchers::select(policy);
     let mut scan = Scan::default();
     for source in sources.iter().filter(|source| source.enabled(policy)) {
         let found = source.collect(ctx, policy).await;
         ctx.metrics.reconciled(&format!("source-{}", source.name()), found.is_ok());
         match found {
-            Ok(found) => scan.observed.extend(scope(found, &policy.spec.sources.exclude_namespaces)),
+            Ok(found) => scan.observed.extend(scope(found, &policy.spec.sources.exclude_namespaces, patcher.as_deref())),
             Err(error) => {
                 warn!(source = source.name(), error = %format!("{error:#}"), "the source gave no answer, its findings stay as they are");
                 scan.silent.insert(source.name());
@@ -340,7 +342,19 @@ mod tests {
         let trial = ["control", "candidate"].map(|role| named("Pod", &format!("shop-0a1b2c3d4e-9f8e7d6c5b-{role}")));
         let kept = [named("Pod", "shop-0a1b2c3d4e-9f8e7d6c5b"), named("Pod", "shop-candidate"), named("Pod", "shop-9f8e7d6c5x-control"), named("Pod", "shop-9f8e7d6c5-control"), named("Job", "shop-9f8e7d6c5b-control"), workload("store")];
         let among = |workloads: Vec<WorkloadRef>| Finding { workloads, ..Finding::default() };
-        let found = scope(vec![observed(SHOP, among([&trial[..], &kept].concat())), observed(CATALOG, among(trial.to_vec()))], &[]);
+        let found = scope(vec![observed(SHOP, among([&trial[..], &kept].concat())), observed(CATALOG, among(trial.to_vec()))], &[], None);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].finding.workloads, kept);
+    }
+
+    #[test]
+    fn the_builds_of_the_patcher_are_no_finding() {
+        let policy = RemediationPolicy::new("default", serde_json::from_value(json!({"repository": {"owner": "example", "name": "infra"}, "patching": {"registryPrefix": "registry.example.com/patched"}})).unwrap());
+        let named = |kind: &str, namespace: &str, name: &str| WorkloadRef { kind: kind.into(), name: name.into(), ..workload(namespace) };
+        let build = named("Job", "remediator-patch", "shop-1a2b3c4d");
+        let kept = [named("Job", "remediator-patch", "shop-backup1"), named("Job", "store", "shop-1a2b3c4d"), named("Deployment", "remediator-patch", "shop-1a2b3c4d")];
+        let among = |workloads: Vec<WorkloadRef>| Finding { workloads, ..Finding::default() };
+        let found = scope(vec![observed(SHOP, among([&[build.clone()][..], &kept].concat())), observed(CATALOG, among(vec![build]))], &[], patchers::select(&policy).as_deref());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].finding.workloads, kept);
     }
@@ -348,7 +362,7 @@ mod tests {
     #[test]
     fn excluded_namespaces_drop_workloads_and_empty_findings() {
         let among = |namespaces: &[&str]| Finding { workloads: namespaces.iter().map(|namespace| workload(namespace)).collect(), ..Finding::default() };
-        let kept = scope(vec![observed(SHOP, among(&["kube-system", "store"])), observed(CATALOG, among(&["kube-system"]))], &["kube-system".to_string()]);
+        let kept = scope(vec![observed(SHOP, among(&["kube-system", "store"])), observed(CATALOG, among(&["kube-system"]))], &["kube-system".to_string()], None);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].finding.workloads, vec![workload("store")]);
     }

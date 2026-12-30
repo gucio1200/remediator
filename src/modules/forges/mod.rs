@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use crate::api::{PullRequestRef, RemediationPolicy, RepositoryProvider, RepositorySpec};
 use crate::base::Cluster;
@@ -76,6 +77,13 @@ pub struct Closed {
     pub files: Vec<MergedFile>,
 }
 
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct Ticket {
+    pub method: String,
+    pub url: String,
+    pub authorization: String,
+}
+
 #[derive(Debug)]
 pub struct Refused(pub String);
 
@@ -115,8 +123,14 @@ pub trait Forge: Send + Sync {
     async fn changes(&self, number: u64) -> anyhow::Result<Vec<MergedFile>> {
         Err(Refused(format!("this repository provider cannot read what PR #{number} changes")).into())
     }
-    async fn run_workflow(&self, _repository: &str, workflow: &str, _inputs: &[(&str, &str)]) -> anyhow::Result<()> {
+    async fn ticket(&self, _repository: &str, workflow: &str, _file: &str) -> anyhow::Result<Ticket> {
+        Err(Refused(format!("this repository provider cannot hand a file over to the workflow {workflow}")).into())
+    }
+    async fn run_workflow(&self, _repository: &str, workflow: &str, _inputs: &[(&str, &str)]) -> anyhow::Result<String> {
         Err(Refused(format!("this repository provider cannot run the workflow {workflow}")).into())
+    }
+    async fn workflow_run(&self, run: &str) -> anyhow::Result<Checks> {
+        Err(Refused(format!("this repository provider cannot read the workflow run {run}")).into())
     }
 }
 

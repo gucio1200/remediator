@@ -8,6 +8,7 @@ use crate::api::{PatchPhase, PatchStatus, RemediationPolicy, ScanSummary};
 use crate::base::Cluster;
 use crate::modules::scanners::Scans;
 use crate::tools::image::ImageRef;
+use crate::tools::registry::Registry;
 use crate::tools::scan::{Report, gone};
 use crate::tools::unavailable::unavailable;
 use crate::tools::engine;
@@ -15,6 +16,7 @@ use crate::tools::engine;
 #[async_trait]
 pub trait Images: Send + Sync {
     async fn scan(&self, reference: &str) -> anyhow::Result<Arc<Report>>;
+    async fn readable(&self, image: &ImageRef) -> anyhow::Result<bool>;
 }
 
 pub struct LiveImages<'a> {
@@ -27,6 +29,10 @@ pub struct LiveImages<'a> {
 impl Images for LiveImages<'_> {
     async fn scan(&self, reference: &str) -> anyhow::Result<Arc<Report>> {
         self.scans.lookup(self.cluster, self.policy, reference).await.map(|(report, _)| report)
+    }
+
+    async fn readable(&self, image: &ImageRef) -> anyhow::Result<bool> {
+        Registry::new().readable(image).await
     }
 }
 

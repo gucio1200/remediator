@@ -68,17 +68,22 @@ async fn forge(responses: Vec<String>) -> GitHub {
 }
 
 pub async fn recording(responses: Vec<String>) -> (GitHub, Arc<std::sync::Mutex<Vec<String>>>) {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (address, requests) = crate::tools::endpoint::tests::recorded(responses).await;
-    let github = GitHub {
-        client: client::build_at(Credentials::Anonymous, Some(&format!("http://{address}"))).unwrap(),
+    (reached(address), requests)
+}
+
+fn reached(address: std::net::SocketAddr) -> GitHub {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let client = client::build_at(Credentials::Anonymous, Some(&format!("http://{address}"))).unwrap();
+    GitHub {
+        app: Some(App { client: client.clone(), installation: 5.into() }),
+        client,
         owner: "o".into(),
         name: "n".into(),
         base: "main".into(),
         prefix: String::new(),
         branch_prefix: "remediation/".into(),
-    };
-    (github, requests)
+    }
 }
 
 fn draft() -> Draft {
@@ -89,11 +94,16 @@ fn draft() -> Draft {
 async fn a_workflow_runs_on_the_default_branch_of_its_repository() {
     use crate::tools::endpoint::tests::reply;
     let json = [("content-type", "application/json")];
-    let found = json!({"id": 1, "name": "builds", "url": "https://api.github.com/repos/o/builds", "default_branch": "trunk"}).to_string();
-    let inputs = [("package", "ghcr.io/o/builds/app")];
-    let (github, requests) = recording(vec![reply("200 OK", &json, &found), reply("204 No Content", &json, "")]).await;
-    github.run_workflow("https://github.com/o/builds/", "create.yaml", &inputs).await.unwrap();
-    assert_eq!(*requests.lock().unwrap(), ["GET /repos/o/builds", "POST /repos/o/builds/actions/workflows/create.yaml/dispatches"]);
+    let found = json!({"default_branch": "trunk"}).to_string();
+    let inputs = [("image", "ghcr.io/o/builds/app:1.0")];
+    let run = "https://github.com/o/builds/actions/runs/42";
+    let started = json!({"workflow_run_id": 42, "html_url": run}).to_string();
+    let answers = [(reply("200 OK", &json, &started), run), (reply("204 No Content", &json, ""), "https://github.com/o/builds/actions/workflows/create.yaml")];
+    for (answer, link) in answers {
+        let (github, requests) = recording(vec![reply("200 OK", &json, &found), answer]).await;
+        assert_eq!(github.run_workflow("https://github.com/o/builds/", "create.yaml", &inputs).await.unwrap(), link);
+        assert_eq!(*requests.lock().unwrap(), ["GET /repos/o/builds", "POST /repos/o/builds/actions/workflows/create.yaml/dispatches"]);
+    }
 
     let missing = reply("404 Not Found", &json, r#"{"message":"Not Found"}"#);
     let (github, _) = recording(vec![reply("200 OK", &json, &found), missing]).await;
@@ -106,6 +116,80 @@ async fn a_workflow_runs_on_the_default_branch_of_its_repository() {
         let error = github.run_workflow(repository, workflow, &inputs).await.unwrap_err();
         assert!(error.is::<Refused>() && requests.lock().unwrap().is_empty(), "{error:#}");
     }
+}
+
+#[tokio::test]
+async fn a_workflow_answers_with_its_run_and_a_ticket_opens_nothing_else() {
+    use crate::tools::endpoint::tests::{body, exchanged, reply};
+    let json = [("content-type", "application/json")];
+    let ok = |answer: Value| reply("200 OK", &json, &answer.to_string());
+    let shelf = json!({"id": 3, "upload_url": "https://uploads.github.com/repos/o/builds/releases/3/assets{?name,label}", "assets": []});
+    let answers = vec![ok(json!({"default_branch": "trunk"})), ok(json!({})), ok(json!({"id": 9})), ok(shelf), ok(json!({"token": "limited", "permissions": {"contents": "write"}}))];
+    let (address, bodies) = exchanged(answers, body).await;
+    let github = reached(address);
+    github.run_workflow("https://github.com/o/builds", "publish.yaml", &[("image", "ghcr.io/o/builds/app:1.0")]).await.unwrap();
+    github.ticket("https://github.com/o/builds", "publish.yaml", "0a1b2c3d.tar").await.unwrap();
+    let sent = |place: usize| serde_json::from_str::<Value>(&bodies.lock().unwrap()[place]).unwrap();
+    assert_eq!(sent(1), json!({"ref": "trunk", "inputs": {"image": "ghcr.io/o/builds/app:1.0"}, "return_run_details": true}));
+    assert_eq!(sent(4), json!({"repositories": ["builds"], "permissions": {"contents": "write"}}));
+}
+
+#[tokio::test]
+async fn a_workflow_run_reports_its_result() {
+    use crate::tools::endpoint::tests::reply;
+    let json = [("content-type", "application/json")];
+    let run = "https://github.com/o/builds/actions/runs/42";
+    let cases = [
+        (json!({"status": "queued", "conclusion": null}), Checks::Pending),
+        (json!({"status": "completed", "conclusion": "success"}), Checks::Success),
+        (json!({"status": "completed", "conclusion": "failure"}), Checks::Failure),
+    ];
+    for (answer, result) in cases {
+        let (github, requests) = recording(vec![reply("200 OK", &json, &answer.to_string())]).await;
+        assert_eq!(github.workflow_run(run).await.unwrap(), result);
+        assert_eq!(*requests.lock().unwrap(), ["GET /repos/o/builds/actions/runs/42"]);
+    }
+    for unknown in ["", "https://github.com/o/builds/actions/workflows/create.yaml", "https://github.com/o/builds/actions/runs/../42", "https://example.com/o/builds/actions/runs/42"] {
+        let (github, requests) = recording(Vec::new()).await;
+        assert_eq!(github.workflow_run(unknown).await.unwrap(), Checks::None);
+        assert!(requests.lock().unwrap().is_empty(), "{unknown}");
+    }
+}
+
+#[tokio::test]
+async fn a_ticket_writes_one_file_to_one_repository() {
+    use crate::tools::endpoint::tests::reply;
+    let json = [("content-type", "application/json")];
+    let asset = |id: u64, hours: i64| json!({"id": id, "name": format!("{id}.tar"), "created_at": (chrono::Utc::now() - chrono::TimeDelta::hours(hours)).to_rfc3339()});
+    let shelf = |assets: Vec<Value>| json!({"id": 3, "upload_url": "https://uploads.github.com/repos/o/builds/releases/3/assets{?name,label}", "assets": assets}).to_string();
+    let workflow = || reply("200 OK", &json, r#"{"id": 9}"#);
+    let token = || reply("201 Created", &json, r#"{"token": "limited", "permissions": {"contents": "write"}}"#);
+    let missing = || reply("404 Not Found", &json, r#"{"message":"Not Found"}"#);
+    let repository = "https://github.com/o/builds";
+
+    let first = vec![workflow(), missing(), reply("201 Created", &json, &shelf(Vec::new())), token()];
+    let (github, requests) = recording(first).await;
+    let ticket = github.ticket(repository, "publish.yaml", "0a1b2c3d.tar").await.unwrap();
+    assert_eq!((ticket.method.as_str(), ticket.url.as_str()), ("POST", "https://uploads.github.com/repos/o/builds/releases/3/assets?name=0a1b2c3d.tar"));
+    assert_eq!(ticket.authorization, "Bearer limited");
+    let asked = ["GET /repos/o/builds/actions/workflows/publish.yaml", "GET /repos/o/builds/releases/tags/handover", "POST /repos/o/builds/releases", "POST /app/installations/5/access_tokens"];
+    assert_eq!(*requests.lock().unwrap(), asked);
+
+    let later = vec![workflow(), reply("200 OK", &json, &shelf(vec![asset(7, 25), asset(8, 23)])), reply("204 No Content", &json, ""), token()];
+    let (github, requests) = recording(later).await;
+    github.ticket(repository, "publish.yaml", "0a1b2c3d.tar").await.unwrap();
+    assert_eq!(requests.lock().unwrap()[1..], ["GET /repos/o/builds/releases/tags/handover", "DELETE /repos/o/builds/releases/assets/7", "POST /app/installations/5/access_tokens"]);
+
+    let (github, requests) = recording(vec![missing()]).await;
+    let error = github.ticket(repository, "publish.yaml", "0a1b2c3d.tar").await.err().unwrap();
+    assert!(error.is::<Refused>(), "{error:#}");
+    assert_eq!(error.to_string(), "GitHub refused to hand a file over to the workflow publish.yaml of https://github.com/o/builds: 404 Not Found");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+
+    let (github, requests) = recording(Vec::new()).await;
+    let error = GitHub { app: None, ..github }.ticket(repository, "publish.yaml", "0a1b2c3d.tar").await.err().unwrap();
+    assert!(error.is::<Refused>() && error.to_string().ends_with("only the key of a GitHub App can be limited to that repository"), "{error:#}");
+    assert!(requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -1853,9 +1853,6 @@ spec:
                 format: int64
                 nullable: true
                 type: integer
-              packageRequestedAt:
-                nullable: true
-                type: string
               patched:
                 nullable: true
                 properties:
@@ -1875,6 +1872,7 @@ spec:
                 enum:
                 - Pending
                 - Building
+                - Publishing
                 - Scanning
                 - Succeeded
                 - NothingToPatch
@@ -1935,10 +1933,12 @@ spec:
                 enum:
                 - Build
                 - PullRequest
-                - Package
                 - Retry
                 - Settings
                 - null
+                nullable: true
+                type: string
+              workflowRun:
                 nullable: true
                 type: string
             type: object

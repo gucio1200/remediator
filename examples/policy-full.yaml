@@ -38,13 +38,8 @@ spec:
     type: CopaJob
     registryPrefix: ghcr.io/example/patched
     platform: linux/amd64
-    registryAuth:
-      type: DockerConfigSecret
-      secret: ghcr-push
-    signing:
-      secret: cosign-key
-      transparencyLog: false
     packageRepository: https://github.com/example/patched
+    packageWorkflow: publish-image.yaml
     resources:
       cpu: "2"
       memory: 4Gi

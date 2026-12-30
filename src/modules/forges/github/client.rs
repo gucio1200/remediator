@@ -47,6 +47,11 @@ pub enum Credentials {
     App { app_id: u64, installation_id: u64, key: EncodingKey },
 }
 
+pub struct App {
+    pub client: Octocrab,
+    pub installation: InstallationId,
+}
+
 pub fn secret_name(repository: &RepositorySpec) -> Option<&str> {
     Some(repository.credentials_secret.as_str()).filter(|name| !name.is_empty())
 }
@@ -76,6 +81,10 @@ pub fn build(credentials: Credentials) -> Result<Octocrab> {
 }
 
 pub fn build_at(credentials: Credentials, address: Option<&str>) -> Result<Octocrab> {
+    Ok(connect(credentials, address)?.0)
+}
+
+pub fn connect(credentials: Credentials, address: Option<&str>) -> Result<(Octocrab, Option<App>)> {
     let mut builder = Octocrab::builder()
         .add_retry_config(RetryConfig::None)
         .set_connect_timeout(Some(Duration::from_secs(10)))
@@ -84,14 +93,14 @@ pub fn build_at(credentials: Credentials, address: Option<&str>) -> Result<Octoc
         builder = builder.base_uri(address).map_err(explain("use the GitHub address"))?;
     }
     match credentials {
-        Credentials::Anonymous => builder.build().map_err(explain("build the anonymous GitHub client")),
-        Credentials::Token(token) => builder.personal_token(token).build().map_err(explain("build the GitHub client")),
-        Credentials::App { app_id, installation_id, key } => builder
-            .app(AppId(app_id), key)
-            .build()
-            .map_err(explain("build the GitHub App client"))?
-            .installation(InstallationId(installation_id))
-            .map_err(explain("use the GitHub App installation")),
+        Credentials::Anonymous => Ok((builder.build().map_err(explain("build the anonymous GitHub client"))?, None)),
+        Credentials::Token(token) => Ok((builder.personal_token(token).build().map_err(explain("build the GitHub client"))?, None)),
+        Credentials::App { app_id, installation_id, key } => {
+            let installation = InstallationId(installation_id);
+            let app = builder.app(AppId(app_id), key).build().map_err(explain("build the GitHub App client"))?;
+            let client = app.installation(installation).map_err(explain("use the GitHub App installation"))?;
+            Ok((client, Some(App { client: app, installation })))
+        }
     }
 }
 

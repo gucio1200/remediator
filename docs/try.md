@@ -96,9 +96,8 @@ A build starts only when its result can go on, and `status.waitingFor` of the Pa
 |--------------|---------|
 | `Build` | `patching.maxConcurrent` other builds run, or another build waits for a setting that all of them need. |
 | `PullRequest` | Every place of `limits.maxOpenPullRequests` is taken by open pull requests, by changes on their way to one and by other builds. |
-| `Package` | The workflow `patching.packageWorkflow` creates the package. |
-| `Retry` | The build failed, or the workflow made no public package within an hour. It is tried again after 1 and after 6 more hours, then the Patch is `Failed`. |
-| `Settings` | A person has to act: a Secret or a setting is missing or wrong, the registry refuses the upload, the workflow may not be started, or the Job does not start. The Remediation shows it as its problem, and the operator tries again by itself, a Job after 30 minutes. |
+| `Retry` | The build or its publication failed, or the workflow published nothing within an hour. It is tried again after 1 and after 6 more hours, then the Patch is `Failed`. |
+| `Settings` | A person has to act: a Secret or a setting is missing or wrong, the registry refuses the upload, the workflow may not be started, nobody can read what it published, or the Job does not start. The Remediation shows it as its problem, and the operator tries again by itself within 30 minutes. |
 
 A waiting build is dropped when its target has no findings any more, gets other findings, or when the policy no longer allows it or names another registry. While it waits for `Build` or `PullRequest`, its target is evaluated again like any other one.
 
@@ -106,10 +105,10 @@ A waiting build is dropped when its target has no findings any more, gets other 
 
 Each build gets one Job in the patch namespace (chart value `patchJobs.namespace`):
 
-1. `crane` logs in to the target registry, and the registry has to accept the start of an upload. Then `crane` resolves the image for `patching.platform` and checks its config.
-2. `copa patch --push` updates the packages and pushes `<registryPrefix>/<registry>/<repository>:<tag>-patched`. An image without updates ends as `NothingToPatch`, one without a package manager or of a system that Copa does not know as `Unsupported`; neither is pushed.
+1. `crane` resolves the image for `patching.platform` and checks its config.
+2. `copa patch --push` updates the packages. An image without updates ends as `NothingToPatch`, one without a package manager or of a system that Copa does not know as `Unsupported`; neither is published.
 3. With `packageRepository`, `crane mutate` sets the source label.
-4. With `signing`, `cosign sign --key` signs the final digest, offline unless `transparencyLog` is set.
+4. The result is published as `<registryPrefix>/<registry>/<repository>:<tag>-patched`, either by the Job with [credentials](#credentials) or by a [workflow](#a-workflow-that-publishes).
 
 The operator then scans the new image and the one it replaces. Fewer serious findings make it a candidate for a [trial](#trials) and a pull request, also when a newer package brings a new finding; the message counts both. A finished build is used again as long as its image has every fix.
 
@@ -125,42 +124,72 @@ Every value reaches the Job as a separate argument, never through a shell, and b
 
 ### Credentials
 
-Registry credentials are a docker config Secret in the patch namespace. GHCR accepts a personal access token (classic) with `write:packages`.
+Without `patching.packageWorkflow` the Job pushes the image itself. `registryAuth` names a docker config Secret in the patch namespace, and the registry has to accept the start of an upload before the build begins. With `signing`, `cosign sign --key` signs the final digest, offline unless `transparencyLog` is set.
 
 ```sh
-kubectl -n remediator-patch create secret docker-registry ghcr-push \
-  --docker-server=ghcr.io --docker-username=<user> --docker-password=<classic token>
+kubectl -n remediator-patch create secret docker-registry patched-push \
+  --docker-server=registry.example.com --docker-username=<user> --docker-password=<token>
 cosign generate-key-pair k8s://remediator-patch/cosign-key
 cosign verify --key k8s://remediator-patch/cosign-key --insecure-ignore-tlog \
-  ghcr.io/example/patched/docker.io/library/python@sha256:<digest>
+  registry.example.com/patched/docker.io/library/python@sha256:<digest>
 ```
 
-### Packages on GHCR
+Scans and nodes pull without credentials, so the packages must be public.
 
-Scans and nodes pull without credentials, so the packages must be public. A package that a token creates is private, and no API changes that. A package that a workflow of a public repository creates is public at once. With `patching.packageWorkflow` the operator starts that workflow of `packageRepository` for every package that cannot be read yet and passes its full name in the input `package`:
+### A workflow that publishes
+
+GHCR refuses every push of a GitHub App. It takes a personal access token (classic) with `write:packages`, and what such a token creates is private until someone changes that by hand. It also takes the workflows of a repository, and what a workflow of a public repository creates is public at once. So with `patching.packageWorkflow` the build stays in the cluster and that workflow of `packageRepository` publishes the result, without any registry token:
+
+1. The Job gets a ticket: the address of one file in the release `handover` of `packageRepository`, and a token that lasts an hour and can only write the contents of that repository. It is a Secret that disappears with the Job.
+2. Copa pushes into a registry inside the pod, and the Job uploads the manifest, the config and the layers that the original image does not have.
+3. The operator starts the workflow, which puts these layers on the original image, checks the digest and pushes.
+4. The phase stays `Publishing` until the image can be read without a login. After an hour the build counts as failed.
+
+The next build removes the files that are older than a day. The Job needs no login, and `signing` does not work this way.
+
+What it needs:
+
+- `registryPrefix` is `ghcr.io/<owner>/<repository>` of `packageRepository`, in lower case.
+- The GitHub App of `repository.credentialsSecret` may write Actions and Contents there. One installation has to cover both repositories, so they belong to the same account. A plain token cannot be limited to one repository and is refused.
+- `packageRepository` is public and only for the images, because the token of a build can write everything in it.
+- Its releases may change after they are published, which is the default.
+- The original images can be pulled from the internet, because the runner of the workflow pulls them again. The new layers of one image have to stay under 2 GiB.
+- A workflow like this one is on its default branch:
 
 ```yaml
 on:
   workflow_dispatch:
     inputs:
-      package:
-        required: true
-        type: string
+      image: {required: true, type: string}
+      digest: {required: true, type: string}
+      base: {required: true, type: string}
+      file: {required: true, type: string}
 permissions: {}
 jobs:
-  create:
+  publish:
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       packages: write
     steps:
-      - env:
-          PACKAGE: ${{ inputs.package }}
-          TOKEN: ${{ github.token }}
+      - shell: bash
+        env:
+          IMAGE: ${{ inputs.image }}
+          DIGEST: ${{ inputs.digest }}
+          BASE: ${{ inputs.base }}
+          FILE: ${{ inputs.file }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          [[ "$PACKAGE" == "ghcr.io/${GITHUB_REPOSITORY,,}/"* ]] || exit 1
-          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
-          docker build --tag "$PACKAGE:empty" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" - <<< "FROM scratch"
-          docker push "$PACKAGE:empty"
+          prefix="ghcr.io/${GITHUB_REPOSITORY,,}/"
+          if [[ "$IMAGE" != "$prefix"* || "$BASE" != *@sha256:* ]]; then
+            echo "::error::The image has to start with $prefix and the base needs a digest"
+            exit 1
+          fi
+          skopeo copy --retry-times 3 "docker://$BASE" dir:image
+          gh release download handover --repo "$GITHUB_REPOSITORY" --pattern "$FILE" --output - | tar --extract --directory image
+          sha256sum --check <<< "${DIGEST#sha256:}  image/manifest.json"
+          skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          skopeo copy --retry-times 3 --preserve-digests dir:image "docker://$IMAGE"
 ```
 
 ### New versions

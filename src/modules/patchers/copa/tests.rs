@@ -5,15 +5,18 @@ use std::sync::{Arc, Mutex};
 use k8s_openapi::ByteString;
 use k8s_openapi::api::batch::v1::{Job, JobCondition, JobStatus};
 use k8s_openapi::api::core::v1::{ContainerState, ContainerStateRunning, ContainerStateTerminated, ContainerStateWaiting, ContainerStatus, Pod, PodCondition, PodStatus, Secret};
+use kube::ResourceExt;
 
 use super::*;
 use super::cluster::{Jobs, LABEL_PATCH_UID, Rejected};
 use super::job::{BUILDKIT, RUNNER};
 use super::runner::Request;
 use super::settings::{DEFAULT_NAMESPACE, JobSettings};
-use super::start::{ANNOTATION_PATCH, DOCKER_CONFIG_TYPE, LABEL_GENERATION, job_name};
+use super::start::{ANNOTATION_PATCH, DOCKER_CONFIG_TYPE, LABEL_GENERATION, is_job_name, job_name};
 use super::verify::Images;
-use crate::api::{PatchSpec, PatchWait, RegistryAuthSpec, RegistryAuthType, SigningSpec};
+use crate::api::{PatchSpec, PatchWait, PullRequestRef, RegistryAuthSpec, RegistryAuthType, SigningSpec};
+use crate::modules::forges::{Checks, Draft, PullRequestState, Refused, Ticket, Withdrawal};
+use crate::tools::repo::Files;
 use crate::tools::scan::{Finding, Gone, Report};
 use crate::tools::unavailable::Unavailable;
 
@@ -21,6 +24,7 @@ const BASE: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c
 const PATCHED: &str = "sha256:7d3ac4c5b2a1e0f9d8c7b6a5948372615f4e3d2c1b0a99887766554433221100";
 const TARGET: &str = "ghcr.io/gucio1200/patched/ghcr.io/example/catalog:3.2.0-patched";
 const JOB: &str = "remediator-patch/catalog-0a1b2c3d4e-00000000";
+const RUN: &str = "https://github.com/example/patched/actions/runs/42";
 
 #[derive(Default)]
 struct FakeJobs {
@@ -31,7 +35,9 @@ struct FakeJobs {
     pod: Option<Pod>,
     log: String,
     refuse: bool,
+    locked: bool,
     created: Mutex<Vec<Job>>,
+    stored: Mutex<Vec<Secret>>,
     deleted: Mutex<Vec<String>>,
 }
 
@@ -44,11 +50,21 @@ impl Jobs for FakeJobs {
         Ok(self.secrets.get(name).cloned())
     }
 
-    async fn create(&self, job: &Job) -> anyhow::Result<()> {
+    async fn create(&self, job: &Job) -> anyhow::Result<Job> {
         if self.refuse {
             return Err(Rejected("the Job was refused: spec.template.spec.containers[0].resources.limits: Invalid value".into()).into());
         }
         self.created.lock().unwrap().push(job.clone());
+        let mut created = job.clone();
+        created.metadata.uid = Some("the-uid-of-the-job".into());
+        Ok(created)
+    }
+
+    async fn store(&self, secret: &Secret) -> anyhow::Result<()> {
+        if self.locked {
+            return Err(Rejected("the Secret with the ticket was refused: secrets is forbidden".into()).into());
+        }
+        self.stored.lock().unwrap().push(secret.clone());
         Ok(())
     }
 
@@ -80,6 +96,8 @@ struct FakeImages {
     reports: BTreeMap<String, Report>,
     gone: String,
     unavailable: bool,
+    public: bool,
+    unreachable: bool,
 }
 
 #[async_trait]
@@ -92,6 +110,94 @@ impl Images for FakeImages {
             return Err(Gone("manifest unknown".into()).into());
         }
         self.reports.get(reference).cloned().map(Arc::new).ok_or_else(|| anyhow::anyhow!("{reference} was not scanned"))
+    }
+
+    async fn readable(&self, image: &ImageRef) -> anyhow::Result<bool> {
+        assert_eq!(image.digest.as_deref(), Some(PATCHED));
+        anyhow::ensure!(!self.unreachable, "the registry is unreachable");
+        Ok(self.public)
+    }
+}
+
+struct FakeForge {
+    refused: Option<&'static str>,
+    silent: bool,
+    result: Checks,
+    ran: Mutex<Vec<String>>,
+}
+
+impl FakeForge {
+    fn new() -> FakeForge {
+        FakeForge { refused: None, silent: false, result: Checks::Pending, ran: Mutex::new(Vec::new()) }
+    }
+
+    fn answer<T>(&self, call: String, answer: T) -> anyhow::Result<T> {
+        anyhow::ensure!(!self.silent, "GitHub did not answer");
+        if let Some(reason) = self.refused.filter(|reason| call.starts_with(reason)) {
+            return Err(Refused(format!("GitHub refused to {reason}: 404 Not Found")).into());
+        }
+        self.ran.lock().unwrap().push(call);
+        Ok(answer)
+    }
+}
+
+#[async_trait]
+impl Forge for FakeForge {
+    async fn head(&self) -> anyhow::Result<String> {
+        anyhow::bail!("not used")
+    }
+
+    async fn snapshot(&self, _sha: &str) -> anyhow::Result<Files> {
+        anyhow::bail!("not used")
+    }
+
+    async fn open_pull_requests(&self) -> anyhow::Result<u32> {
+        anyhow::bail!("not used")
+    }
+
+    async fn open_pull_request(&self, _branch: &str) -> anyhow::Result<Option<PullRequestRef>> {
+        anyhow::bail!("not used")
+    }
+
+    async fn propose(&self, _draft: &Draft) -> anyhow::Result<PullRequestRef> {
+        anyhow::bail!("not used")
+    }
+
+    async fn pull_request(&self, _number: u64) -> anyhow::Result<PullRequestState> {
+        anyhow::bail!("not used")
+    }
+
+    async fn ready(&self, _number: u64) -> anyhow::Result<()> {
+        anyhow::bail!("not used")
+    }
+
+    async fn contains(&self, _sha: &str, _ancestor: &str) -> anyhow::Result<bool> {
+        anyhow::bail!("not used")
+    }
+
+    async fn close(&self, _number: u64, _comment: &str) -> anyhow::Result<Withdrawal> {
+        anyhow::bail!("not used")
+    }
+
+    async fn revert(&self, _number: u64, _title: &str, _body: &str) -> anyhow::Result<PullRequestRef> {
+        anyhow::bail!("not used")
+    }
+
+    async fn open_revert(&self, _number: u64) -> anyhow::Result<Option<PullRequestRef>> {
+        anyhow::bail!("not used")
+    }
+
+    async fn ticket(&self, repository: &str, workflow: &str, file: &str) -> anyhow::Result<Ticket> {
+        let ticket = Ticket { method: "POST".into(), url: format!("https://files.example/{file}"), authorization: "Bearer limited".into() };
+        self.answer(format!("hand over {file} to {workflow} of {repository}"), ticket)
+    }
+
+    async fn run_workflow(&self, repository: &str, workflow: &str, inputs: &[(&str, &str)]) -> anyhow::Result<String> {
+        self.answer(format!("run {workflow} of {repository} {inputs:?}"), RUN.to_string())
+    }
+
+    async fn workflow_run(&self, run: &str) -> anyhow::Result<Checks> {
+        self.answer(format!("read {run}"), self.result)
     }
 }
 
@@ -163,8 +269,22 @@ fn credentials() -> BTreeMap<String, Secret> {
 }
 
 async fn advance_with(cluster: &FakeJobs, images: &FakeImages, patching: &PatchingSpec, settings: &JobSettings, patch: &Patch, minute: i64) -> PatchStatus {
-    let builder = Builder { jobs: cluster, images, patching, settings, timeout: TimeDelta::minutes(60), now: at(minute) };
+    let builder = Builder { jobs: cluster, images, forge: None, patching, settings, timeout: TimeDelta::minutes(60), now: at(minute) };
     builder.advance(patch).await.unwrap()
+}
+
+fn workflow() -> PatchingSpec {
+    PatchingSpec { package_repository: "https://github.com/example/patched".into(), package_workflow: "publish.yaml".into(), ..patching() }
+}
+
+async fn try_on(forge: Option<&FakeForge>, cluster: &FakeJobs, images: &FakeImages, status: Option<PatchStatus>, minute: i64) -> anyhow::Result<PatchStatus> {
+    let forge = forge.map(|forge| forge as &dyn Forge);
+    let builder = Builder { jobs: cluster, images, forge, patching: &workflow(), settings: &settings(), timeout: TimeDelta::minutes(60), now: at(minute) };
+    builder.advance(&patch(status)).await
+}
+
+async fn advance_on(forge: Option<&FakeForge>, cluster: &FakeJobs, images: &FakeImages, status: Option<PatchStatus>, minute: i64) -> PatchStatus {
+    try_on(forge, cluster, images, status, minute).await.unwrap()
 }
 
 async fn advance(cluster: &FakeJobs, images: &FakeImages, patch: &Patch, minute: i64) -> PatchStatus {
@@ -261,6 +381,7 @@ async fn pending_patches_start_one_job_for_the_pinned_base() {
 fn job_names_are_short_stable_and_change_with_the_generation() {
     let first = job_name(&patch(None));
     assert_eq!(first, job_name(&patch(None)));
+    assert!(is_job_name(&first) && !is_job_name("shop-backup1") && !is_job_name("-1a2b3c4d"));
     assert!(first.starts_with("catalog-0a1b2c3d4e-") && first.len() == "catalog-0a1b2c3d4e-".len() + 8, "{first}");
     let mut next = patch(None);
     next.metadata.generation = Some(3);
@@ -331,6 +452,7 @@ async fn refused_jobs_and_wrong_settings_need_a_person() {
     for (status, reason) in answers {
         assert_eq!((status.phase, status.waiting_for, status.failures, status.job.as_deref()), (PatchPhase::Pending, Some(PatchWait::Settings), 0, None));
         assert!(message(&status).starts_with(reason), "{}", message(&status));
+        assert_eq!(status.retry_at.is_some(), reason.starts_with("the Job was refused"), "{reason}");
     }
 }
 
@@ -600,4 +722,124 @@ async fn finished_patches_are_left_alone() {
     let status = advance(&cluster, &images(&[]), &patch(done.clone()), 0).await;
     assert_eq!(Some(status), done);
     assert!(cluster.created.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_build_that_a_workflow_publishes_starts_with_a_ticket() {
+    let (forge, cluster) = (FakeForge::new(), FakeJobs { forbidden: true, ..FakeJobs::default() });
+    let status = advance_on(Some(&forge), &cluster, &images(&[]), None, 0).await;
+    assert_eq!(status.phase, PatchPhase::Building, "{}", message(&status));
+    let name = job_name(&patch(None));
+    let file = format!("{}.tar", name.rsplit('-').next().unwrap());
+    assert_eq!(*forge.ran.lock().unwrap(), [format!("hand over {file} to publish.yaml of https://github.com/example/patched")]);
+    let created = cluster.created.lock().unwrap();
+    let args = created[0].spec.clone().unwrap().template.spec.unwrap().containers[0].args.clone().unwrap();
+    let request = Request::parse(&args[1..]).unwrap();
+    assert_eq!((request.target.as_str(), request.ticket), (TARGET, Some(PathBuf::from(job::TICKET_FILE))));
+    let stored = cluster.stored.lock().unwrap();
+    assert_eq!((stored[0].name_any(), stored[0].owner_references()[0].uid.as_str()), (name, "the-uid-of-the-job"));
+    let ticket: Ticket = serde_json::from_slice(&stored[0].data.clone().unwrap()["ticket"].0).unwrap();
+    assert_eq!(ticket.url, format!("https://files.example/{file}"));
+}
+
+#[tokio::test]
+async fn a_build_without_a_usable_ticket_needs_a_person() {
+    let closed = FakeForge { refused: Some("hand over"), ..FakeForge::new() };
+    let cluster = FakeJobs::default();
+    let status = advance_on(Some(&closed), &cluster, &images(&[]), None, 0).await;
+    assert_eq!((status.phase, status.waiting_for, status.retry_at.as_deref()), (PatchPhase::Pending, Some(PatchWait::Settings), Some("2026-12-10T10:05:00Z")));
+    assert_eq!(message(&status), "GitHub refused to hand over: 404 Not Found");
+    assert!(cluster.created.lock().unwrap().is_empty());
+
+    let locked = FakeJobs { locked: true, ..FakeJobs::default() };
+    let status = advance_on(Some(&FakeForge::new()), &locked, &images(&[]), None, 0).await;
+    assert_eq!((status.phase, status.waiting_for, status.job.as_deref()), (PatchPhase::Pending, Some(PatchWait::Settings), None));
+    assert_eq!((message(&status).as_str(), status.retry_at.as_deref()), ("the Secret with the ticket was refused: secrets is forbidden", Some("2026-12-10T10:05:00Z")));
+    assert_eq!(*locked.deleted.lock().unwrap(), [job_name(&patch(None))]);
+
+    let cluster = FakeJobs { secrets: credentials(), ..FakeJobs::default() };
+    let forge = FakeForge::new();
+    let signed = PatchingSpec { signing: secured().signing, ..workflow() };
+    let builder = Builder { jobs: &cluster, images: &images(&[]), forge: Some(&forge), patching: &signed, settings: &settings(), timeout: TimeDelta::minutes(60), now: at(0) };
+    let status = builder.advance(&patch(None)).await.unwrap();
+    assert_eq!(status.waiting_for, Some(PatchWait::Settings));
+    assert!(message(&status).ends_with("an image that a workflow publishes cannot be signed by the build"), "{}", message(&status));
+    assert!(cluster.created.lock().unwrap().is_empty() && forge.ran.lock().unwrap().is_empty());
+}
+
+fn handed_over() -> FakeJobs {
+    let outcome = format!(r#"{{"patched":true,"signed":false,"digest":"{PATCHED}","handedOver":"ghcr.io/example/catalog@{BASE}"}}"#);
+    FakeJobs { job: Some(job_with(Some(("Complete", "CompletionsReached")))), pod: Some(finished_pod(&outcome)), ..FakeJobs::default() }
+}
+
+fn publishing() -> Option<PatchStatus> {
+    Some(PatchStatus { phase: PatchPhase::Publishing, workflow_run: Some(RUN.into()), ..scanning().unwrap() })
+}
+
+#[tokio::test]
+async fn a_finished_build_is_published_by_the_workflow_and_then_scanned() {
+    let (forge, cluster) = (FakeForge::new(), handed_over());
+    let status = advance_on(Some(&forge), &cluster, &images(&["A"]), building(), 10).await;
+    assert_eq!((status.phase, status.workflow_run.as_deref(), status.job.as_deref()), (PatchPhase::Publishing, Some(RUN), Some(JOB)));
+    assert_eq!(message(&status), format!("Waiting for the workflow to publish {TARGET}@{PATCHED}: {RUN}"));
+    let inputs = format!(r#"[("image", "{TARGET}"), ("digest", "{PATCHED}"), ("base", "ghcr.io/example/catalog@{BASE}"), ("file", "00000000.tar")]"#);
+    assert_eq!(*forge.ran.lock().unwrap(), [format!("run publish.yaml of https://github.com/example/patched {inputs}")]);
+
+    let doubted = PatchStatus { message: Some("the registry is unreachable".into()), ..status.clone() };
+    for earlier in [status.clone(), doubted] {
+        assert_eq!(advance_on(Some(&forge), &cluster, &images(&["A"]), Some(earlier), 11).await, status);
+    }
+    let public = FakeImages { public: true, ..images(&["A"]) };
+    let ready = advance_on(Some(&forge), &cluster, &public, Some(status), 12).await;
+    assert_eq!((ready.phase, ready.built_at.as_deref()), (PatchPhase::Succeeded, Some("2026-12-10T10:12:00Z")));
+    assert_eq!(ready.patched.unwrap().digest.as_deref(), Some(PATCHED));
+}
+
+#[tokio::test]
+async fn an_image_that_nobody_publishes_is_noticed() {
+    let cluster = FakeJobs::default();
+    let step = async |forge: &FakeForge, minute: i64| advance_on(Some(forge), &cluster, &images(&["A"]), publishing(), minute).await;
+    let failed = step(&FakeForge { result: Checks::Failure, ..FakeForge::new() }, 11).await;
+    assert_eq!((failed.phase, message(&failed)), (PatchPhase::Failed, format!("the workflow did not publish {TARGET}@{PATCHED}: {RUN}")));
+    assert_eq!(failed.job.as_deref(), Some(JOB));
+
+    let done = FakeForge { result: Checks::Success, ..FakeForge::new() };
+    assert_eq!(step(&done, 19).await.phase, PatchPhase::Publishing);
+    let hidden = step(&done, 20).await;
+    assert_eq!((hidden.phase, hidden.waiting_for, hidden.job.as_deref()), (PatchPhase::Pending, Some(PatchWait::Settings), None));
+    assert_eq!(message(&hidden), format!("the workflow published {TARGET}@{PATCHED}, but nobody can read it without a login: {RUN}"));
+
+    for quiet in [FakeForge::new(), FakeForge { refused: Some("read"), ..FakeForge::new() }] {
+        assert_eq!(step(&quiet, 69).await.phase, PatchPhase::Publishing);
+        let late = step(&quiet, 70).await;
+        assert_eq!((late.phase, message(&late)), (PatchPhase::Failed, format!("the workflow published no {TARGET}@{PATCHED} within an hour: {RUN}")));
+    }
+}
+
+#[tokio::test]
+async fn a_registry_or_code_host_that_never_answers_ends_the_wait() {
+    let cluster = FakeJobs::default();
+    let unreachable = FakeImages { unreachable: true, ..images(&["A"]) };
+    let broken = FakeForge { result: Checks::Failure, ..FakeForge::new() };
+    let failed = advance_on(Some(&broken), &cluster, &unreachable, publishing(), 11).await;
+    assert_eq!((failed.phase, message(&failed)), (PatchPhase::Failed, format!("the workflow did not publish {TARGET}@{PATCHED}: {RUN}")));
+
+    let done = FakeForge { result: Checks::Success, ..FakeForge::new() };
+    let silent = FakeForge { silent: true, ..FakeForge::new() };
+    for (forge, images, cause) in [(&done, unreachable, "the registry is unreachable"), (&silent, images(&["A"]), "GitHub did not answer")] {
+        let early = try_on(Some(forge), &cluster, &images, publishing(), 69).await.unwrap_err();
+        assert_eq!(early.to_string(), cause);
+        let late = advance_on(Some(forge), &cluster, &images, publishing(), 70).await;
+        assert_eq!((late.phase, late.job.as_deref()), (PatchPhase::Failed, Some(JOB)));
+        assert_eq!(message(&late), format!("{TARGET}@{PATCHED} was not seen within an hour: {cause}"));
+    }
+}
+
+#[tokio::test]
+async fn a_workflow_that_may_not_run_or_is_gone_from_the_policy_stops_the_patch() {
+    let unwilling = FakeForge { refused: Some("run"), ..FakeForge::new() };
+    let status = advance_on(Some(&unwilling), &handed_over(), &images(&["A"]), building(), 10).await;
+    assert_eq!((status.phase, status.waiting_for, status.retry_at.as_deref()), (PatchPhase::Pending, Some(PatchWait::Settings), Some("2026-12-10T10:40:00Z")));
+    let status = advance_on(None, &handed_over(), &images(&["A"]), building(), 10).await;
+    assert_eq!((status.phase, message(&status)), (PatchPhase::Failed, format!("the policy names no workflow that publishes {TARGET}@{PATCHED}")));
 }

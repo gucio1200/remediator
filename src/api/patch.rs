@@ -38,6 +38,7 @@ pub enum PatchPhase {
     #[default]
     Pending,
     Building,
+    Publishing,
     Scanning,
     Succeeded,
     NothingToPatch,
@@ -47,7 +48,7 @@ pub enum PatchPhase {
 
 impl PatchPhase {
     pub fn finished(self) -> bool {
-        !matches!(self, PatchPhase::Pending | PatchPhase::Building | PatchPhase::Scanning)
+        !matches!(self, PatchPhase::Pending | PatchPhase::Building | PatchPhase::Publishing | PatchPhase::Scanning)
     }
 }
 
@@ -55,7 +56,6 @@ impl PatchPhase {
 pub enum PatchWait {
     Build,
     PullRequest,
-    Package,
     Retry,
     Settings,
 }
@@ -80,8 +80,6 @@ pub struct PatchStatus {
     #[serde(default)]
     pub failures: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub package_requested_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
@@ -91,6 +89,8 @@ pub struct PatchStatus {
     pub pushed: Option<ImageTarget>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub signed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patched: Option<ImageTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

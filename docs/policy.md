@@ -70,7 +70,7 @@ Without analysts the best-ranked option that needs no judgment is used.
 | `limits.verificationMinutes` | `30` | Longest wait after a merge for the change to be applied, and from that moment again for its pods to become ready. |
 | `limits.verificationSoakMinutes` | `10` | How long the live pods with the change are watched before a verdict. |
 | `limits.exceptionMaxDays` | `30` | Longest exception expiry. |
-| `limits.patchTimeoutMinutes` | `60` | One patch build. |
+| `limits.patchTimeoutMinutes` | `60` | One patch build. More than 60 does not help with `patching.packageWorkflow`, because the token of a build lasts an hour. |
 
 ## Trials
 
@@ -90,15 +90,15 @@ Without analysts the best-ranked option that needs no judgment is used.
 | `patching.type` | `CopaJob` | Patcher module. |
 | `patching.registryPrefix` | required | Registry path the patched images are pushed to; the packages must be public, because scans pull without credentials. |
 | `patching.platform` | `linux/amd64` | Platform patched from a multi-platform base. |
-| `patching.registryAuth.type` | `None` | `DockerConfigSecret` pushes with the `kubernetes.io/dockerconfigjson` Secret `registryAuth.secret` in the patch namespace; `None` pushes anonymously. |
+| `patching.registryAuth.type` | `None` | `DockerConfigSecret` logs in with the `kubernetes.io/dockerconfigjson` Secret `registryAuth.secret` in the patch namespace; `None` pulls and pushes anonymously. |
 | `patching.signing.secret` | none | Secret in the patch namespace with `cosign.key` and, if the key has one, `cosign.password`; the Job signs the final digest. |
 | `patching.signing.transparencyLog` | `false` | Also upload the signature to the public Rekor log. |
 | `patching.packageRepository` | `""` | Sets the `org.opencontainers.image.source` label, for example `https://github.com/<owner>/patched`, so GHCR links each package to that repository. |
-| `patching.packageWorkflow` | `""` | Workflow file of `packageRepository` that creates a package before its first push, for example `create.yaml`; see [packages on GHCR](try.md#packages-on-ghcr). The credentials of `repository.credentialsSecret` need write access to Actions there. |
+| `patching.packageWorkflow` | `""` | Workflow file of `packageRepository` that publishes the patched images, for example `publish-image.yaml`, so that no registry token is needed; see [a workflow that publishes](try.md#a-workflow-that-publishes). Empty means that the build pushes them itself. The GitHub App of `repository.credentialsSecret` needs write access to Actions and Contents there. |
 | `patching.nodeSelector` | `{}` | Labels of the nodes that may run the builds. |
 | `patching.maxConcurrent` | `1` | Builds running at once; the others wait. |
 | `patching.buildkitConfig` | `""` | ConfigMap in the patch namespace whose `buildkitd.toml` configures BuildKit, for example registry mirrors or plain-HTTP registries. |
-| `patching.resources.cpu`, `memory`, `storage` | `2`, `4Gi`, `20Gi` | Limits of the BuildKit container and the size of its state volume. |
+| `patching.resources.cpu`, `memory`, `storage` | `2`, `4Gi`, `20Gi` | Limits of the BuildKit container and the size of its state volume. With `packageWorkflow`, `storage` also limits the volume that holds the image until it is handed over. |
 | `patching.ttlSecondsAfterFinished` | `86400` | How long finished Jobs stay for inspection. |
 
 ## Notifications
