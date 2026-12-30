@@ -6,7 +6,8 @@ use super::changes::{Bundle, Context};
 use super::difference::{benign, check_value, expected, stray};
 use super::patch::is_patch;
 use super::render::{Rendered, Renderer};
-use super::{CONTAINER_CHECKS, Fixed, Subject};
+use super::{CONTAINER_CHECKS, Fixed};
+use crate::modules::platforms::Deployed;
 use crate::tools::posture::{self, Check, Container, Posture, Workload};
 use crate::tools::repo::Files;
 use crate::tools::yamledit;
@@ -14,14 +15,14 @@ use crate::tools::yamledit;
 const STRAY_LIMIT: usize = 3;
 
 pub async fn verify(renderer: &Renderer<'_>, context: &Context<'_>, bundle: &Bundle) -> Result<Rendered, Vec<String>> {
-    let after = applied(renderer, context.subject, bundle).await.map_err(|error| vec![error])?;
+    let after = applied(renderer, context.subject.files, context.subject.deployed, bundle).await.map_err(|error| vec![error])?;
     let violations = violations(context, bundle, &after);
     if violations.is_empty() { Ok(after) } else { Err(violations) }
 }
 
-async fn applied(renderer: &Renderer<'_>, subject: &Subject<'_>, bundle: &Bundle) -> Result<Rendered, String> {
-    let files = written(subject.files, bundle)?;
-    let changed = subject.deployed.read(&files).ok_or("the changed values could not be read")?;
+pub async fn applied(renderer: &Renderer<'_>, files: &Files, deployed: &Deployed, bundle: &Bundle) -> Result<Rendered, String> {
+    let files = written(files, bundle)?;
+    let changed = deployed.read(&files).ok_or("the changed values could not be read")?;
     let added: Vec<Value> = bundle.changes.iter().filter(|change| is_patch(change)).filter_map(|change| serde_saphyr::from_str::<Value>(&change.value).ok()).collect();
     renderer.rendered(&changed.merged(), &added).await.map_err(|error| format!("the chart could not be rendered with the proposed values: {error:#}"))
 }

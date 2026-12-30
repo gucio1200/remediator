@@ -6,7 +6,7 @@ use super::ids::{Ids, common_id, image_ids, spec_ids};
 use super::patch::PATCH_LIMIT;
 use super::values::set_at;
 use super::verdict::{token_verdict, verdict};
-use crate::api::{KeyScope, ObjectRef, RemediationOption};
+use crate::api::{KeyScope, ObjectRef, RemediationOption, WritableDirectory};
 use crate::decide::keys::tests as keys;
 use crate::modules::forges::{Merged, MergedFile};
 use crate::modules::platforms::{Patching, Place, flux};
@@ -759,6 +759,125 @@ async fn ids_the_owner_set_or_changed_stay() {
     let found = corrected(&issuer(), &files, "issuer", &users, &right).await;
     assert!(found.corrections.is_empty() && found.changes.is_empty(), "{:?}", found.changes);
     assert!(found.notes.is_empty(), "{:?}", found.notes);
+}
+
+fn patched_pod(text: &str, at: &str) -> Value {
+    let renderer: Value = serde_saphyr::from_str(&yamledit::get(text, None, "spec.postRenderers[0]").expect("the renderer is there")).unwrap();
+    let patch: Value = serde_json::from_str(renderer.pointer("/kustomize/patches/0/patch").and_then(Value::as_str).unwrap()).unwrap();
+    patch.pointer(at).cloned().expect("the patch reaches the pod")
+}
+
+fn library(api_version: &'static str) -> Fake {
+    let template = move |values: &Value| -> Result<Vec<Value>> {
+        let mut documents = Vec::new();
+        for (controller, body) in values["controllers"].as_object().into_iter().flatten() {
+            let lists = ["initContainers", "containers"].map(|list| (list, body[list].as_object().into_iter().flatten().map(|(name, _)| name.clone()).collect::<Vec<_>>()));
+            let mut mounts: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            let mut volumes = Vec::new();
+            for (volume, item) in values["persistence"].as_object().into_iter().flatten() {
+                let before = mounts.values().map(Vec::len).sum::<usize>();
+                for name in lists.iter().flat_map(|(_, names)| names) {
+                    let own = [&item["globalMounts"], &item["advancedMounts"][controller][name]].into_iter().filter_map(Value::as_array).flatten();
+                    mounts.entry(name.clone()).or_default().extend(own.map(|mount| json!({"name": volume, "mountPath": mount["path"]})));
+                }
+                if mounts.values().map(Vec::len).sum::<usize>() > before {
+                    volumes.push(if item["type"] == "emptyDir" { json!({"name": volume, "emptyDir": {}}) } else { json!({"name": volume, "persistentVolumeClaim": {"claimName": volume}}) });
+                }
+            }
+            let mut pod = json!({"volumes": volumes});
+            for (list, names) in &lists {
+                pod[*list] = names.iter().map(|name| json!({"name": name, "image": "example:1", "volumeMounts": mounts.get(name)})).collect();
+            }
+            let mut document = workload("Deployment", controller, pod);
+            document["apiVersion"] = json!(api_version);
+            documents.push(document);
+        }
+        Ok(documents)
+    };
+    Fake { defaults: json!({}), template: Box::new(template) }
+}
+
+fn listing(volumes: Value) -> Fake {
+    let defaults = json!({"server": {"extraVolumeMounts": [], "volumeMounts": null}, "extraVolumes": volumes, "volumes": {"size": "1Gi"}});
+    let template = |values: &Value| -> Result<Vec<Value>> {
+        let volumes: Vec<&Value> = values["extraVolumes"].as_array().into_iter().flatten().collect();
+        Ok(vec![workload("StatefulSet", "store", json!({"volumes": volumes, "containers": [{"name": "server", "image": "example:1", "volumeMounts": values["server"]["extraVolumeMounts"]}]}))])
+    };
+    Fake { defaults, template: Box::new(template) }
+}
+
+async fn emptied(chart: &Fake, files: &Files, patching: Patching, workload: &str, directories: &[(&str, &str)]) -> Result<(String, Vec<ValueChange>), String> {
+    let mut deployed = flux::deployed(files, None, live("shop")).expect("the release resolves");
+    deployed.patching = patching;
+    let directories = directories.iter().map(|(container, path)| WritableDirectory { container: container.to_string(), path: path.to_string() }).collect();
+    let changes = empty_volumes(chart, files, &deployed, workload, &directories, &mut BTreeSet::new(), "a reason").await.unwrap()?;
+    let written = changes.iter().fold(files[RELEASE_FILE].clone(), |text, change| yamledit::set(&text, change.document.as_deref(), &change.key, &change.value).expect("the change is written"));
+    Ok((written.split_once("  values:\n").expect("the values stay").1.to_string(), changes))
+}
+
+fn shop_patches() -> Patching {
+    Patching::Allowed(Place { file: RELEASE_FILE.into(), object: Some("HelmRelease/shop".into()), root: "spec.postRenderers[+]".into() })
+}
+
+#[tokio::test]
+async fn an_empty_volume_goes_through_the_values_of_the_chart() {
+    let one = "    controllers:\n      web:\n        containers:\n          app:\n            image: example\n";
+    let more = format!("{one}          sidecar:\n            image: example\n        initContainers:\n          setup:\n            image: example\n");
+    let two = format!("{one}      jobs:\n        containers:\n          app:\n            image: example\n    persistence:\n      tmp:\n        type: emptyDir\n        advancedMounts:\n          jobs:\n            app:\n              - path: /tmp\n");
+    let empty = |name: &str, mounts: &str| format!("      {name}:\n        type: emptyDir\n{mounts}");
+    let global = |path: &str| format!("        globalMounts:\n          - path: {path}\n");
+    let precise = |controller: &str, container: &str, path: &str| format!("        advancedMounts:\n          {controller}:\n            {container}:\n              - path: {path}\n");
+    let cases = [
+        (one.to_string(), vec![("app", "/tmp")], format!("{one}    persistence:\n{}", empty("tmp", &global("/tmp")))),
+        (one.to_string(), vec![("app", "/tmp"), ("app", "/app/config")], format!("{one}    persistence:\n{}{}", empty("app-config", &global("/app/config")), empty("tmp", &global("/tmp")))),
+        (more.clone(), vec![("sidecar", "/tmp"), ("setup", "/tmp")], format!("{more}    persistence:\n{}{}", empty("tmp", &precise("web", "setup", "/tmp")), empty("sidecar-tmp", &precise("web", "sidecar", "/tmp")))),
+        (two.clone(), vec![("app", "/tmp")], format!("{two}{}", empty("app-tmp", &precise("web", "app", "/tmp")))),
+    ];
+    for (values, directories, expected) in cases {
+        for patching in [shop_patches(), Patching::Refused("patches are off".into())] {
+            let (written, changes) = emptied(&library("apps/v1"), &release_file("shop", &values), patching, "Deployment/web", &directories).await.unwrap();
+            assert_eq!(written, expected);
+            assert!(changes.iter().all(|change| change.key.starts_with("spec.values.persistence.") && change.reason == "a reason"), "{changes:?}");
+        }
+    }
+    let named = "    server:\n      image: example\n";
+    let (written, _) = emptied(&listing(json!([])), &release_file("shop", named), shop_patches(), "StatefulSet/store", &[("server", "/tmp")]).await.unwrap();
+    let merged: Value = serde_saphyr::from_str(&written).unwrap();
+    assert_eq!(merged, json!({"server": {"image": "example", "extraVolumeMounts": [{"name": "tmp", "mountPath": "/tmp"}]}, "extraVolumes": [{"name": "tmp", "emptyDir": {}}]}), "{written}");
+}
+
+#[tokio::test]
+async fn an_empty_volume_the_values_cannot_give_becomes_a_patch() {
+    let values = "    server:\n      image: example\n";
+    let files = release_file("shop", values);
+    let chart = listing(json!([{"name": "data", "configMap": {"name": "data"}}]));
+    let directories = [("server", "/tmp"), ("server", "/var/Lib_x")];
+    let (written, changes) = emptied(&chart, &files, shop_patches(), "StatefulSet/store", &directories).await.unwrap();
+    assert_eq!(changes.iter().map(|change| change.key.as_str()).collect::<Vec<_>>(), ["spec.postRenderers[+]"]);
+    assert!(written.starts_with(values), "{written}");
+    let whole = yamledit::set(&files[RELEASE_FILE], None, &changes[0].key, &changes[0].value).unwrap();
+    let mounts = json!([{"name": "tmp", "mountPath": "/tmp"}, {"name": "var-lib-x", "mountPath": "/var/Lib_x"}]);
+    assert_eq!(patched_pod(&whole, "/spec/template/spec"), json!({"containers": [{"name": "server", "volumeMounts": mounts}], "volumes": [{"name": "tmp", "emptyDir": {}}, {"name": "var-lib-x", "emptyDir": {}}]}));
+
+    let refused = |reason: &str| Err::<(String, Vec<ValueChange>), String>(reason.into());
+    assert_eq!(emptied(&chart, &files, Patching::Refused("patches are off".into()), "StatefulSet/store", &directories).await, refused("patches are off"));
+    assert_eq!(emptied(&chart, &files, shop_patches(), "Deployment/other", &directories).await, refused("the chart renders no Deployment/other"));
+    let plain = release_file("shop", "    controllers:\n      web:\n        containers:\n          app: {}\n");
+    let custom = |chart: Fake, container: &'static str| async move { emptied(&chart, &plain, shop_patches(), "Deployment/web", &[(container, "/tmp")]).await };
+    assert_eq!(custom(library("example.com/v1"), "unknown").await, refused("a patch would replace all containers of the custom resource Deployment/web"));
+}
+
+#[test]
+fn volumes_get_names_that_are_free_and_reach_containers_that_start_first() {
+    let pod = json!({
+        "volumes": [{"name": "tmp", "emptyDir": {}}, {"name": "app-tmp", "emptyDir": {}}],
+        "containers": [{"name": "app", "image": "example/app:1"}],
+        "initContainers": [{"name": "setup", "image": "example/app:1"}]
+    });
+    let directories = [("app", "/tmp"), ("setup", "/tmp"), ("setup", "/var/Lib_x")].map(|(container, path)| WritableDirectory { container: container.into(), path: path.into() }).into();
+    let found = mounts(&trial::pod_spec(&pod).unwrap(), &directories, &["var-lib-x".to_string()].into());
+    let named: Vec<(&str, &str, &str, &str)> = found.iter().map(|mount| (mount.list, mount.container.as_str(), mount.path.as_str(), mount.volume.as_str())).collect();
+    assert_eq!(named, [("containers", "app", "/tmp", "app-tmp-2"), ("initContainers", "setup", "/tmp", "setup-tmp"), ("initContainers", "setup", "/var/Lib_x", "setup-var-lib-x")]);
 }
 
 #[tokio::test]

@@ -55,7 +55,7 @@ A pod that is ready may still fail on its first request. So the operator adds a 
 
 What the app writes decides about the read-only root:
 
-- **A directory of its own** gets an empty volume. Every container whose root becomes read-only starts with one on `/tmp`. When a trial shows more directories, the same candidate runs again with volumes there, at most three times. A Helm release gets them from one post-renderer patch, a plain manifest beside the setting. The pull request body names the paths.
+- **A directory of its own** gets an empty volume. Every container whose root becomes read-only starts with one on `/tmp`. When a trial shows more directories, the same candidate runs again with volumes there, at most three times. A Helm release gets them through the values of its chart: as `persistence` entries, or in its lists of volumes and volume mounts. Each way is rendered and kept only when it adds exactly these volumes; when none fits, one post-renderer patch adds them. A plain manifest gets them beside the setting. The pull request body names the paths.
 - **A file its image brings** rules the read-only root out, because an empty volume would hide the other files beside it.
 - **A path in its runtime profile** that no volume covers rules it out too. A profile can only object: it never replaces the look into the pod, unless it is complete and lists files.
 - **No page that answers** proves nothing about later writes. Such a container only gets a read-only root with a complete profile that lists files. Jobs and init containers that finish need neither.

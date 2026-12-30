@@ -9,12 +9,14 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::kustomize::{app_directories, write_copy};
-use crate::api::{ChartRef, ObjectRef, Proposal, Remediation, RepositorySpec, Research, Trial, TrialPhase, TrialResult, TrialSettings, TrialSpec, UntestedChange, WorkloadRef};
+use crate::api::{
+    ChartRef, ObjectRef, Proposal, Remediation, RepositorySpec, Research, Trial, TrialPhase, TrialResult, TrialSettings, TrialSpec, UntestedChange, ValueChange, WorkloadRef, WritableDirectory,
+};
 use crate::base::child_meta;
 use crate::context::Context;
 use crate::r#try::trial::FINALIZER;
-use crate::decide::actions::hardening::audit::{Chart, HelmChart};
-use crate::modules::platforms::{self, Patching, release::{Release, charted, unreadable}};
+use crate::decide::actions::hardening::audit::{self, Chart, HelmChart};
+use crate::modules::platforms::{self, release::{Release, charted, unreadable}};
 use crate::tools::posture::{self, Workload};
 use crate::tools::repo::Files;
 use crate::tools::sanitize::{self, Hosts};
@@ -52,8 +54,8 @@ pub trait Templates: Send + Sync {
     async fn unrendered(&self, _base: &Files, _changed: &Files) -> Result<Vec<String>> {
         Ok(Vec::new())
     }
-    async fn patching(&self, _base: &Files, release: &ObjectRef) -> Result<Patching> {
-        Ok(Patching::Refused(format!("{} {} takes no patches", release.kind, release.name)))
+    async fn volumes(&self, _base: &Files, release: &ObjectRef, _workload: &str, _directories: &BTreeSet<WritableDirectory>, _reserved: &mut BTreeSet<String>) -> Result<Result<Vec<ValueChange>, String>> {
+        Ok(Err(format!("{} {} takes no volumes", release.kind, release.name)))
     }
 }
 
@@ -399,9 +401,14 @@ impl Templates for Cluster {
         Ok(reasons)
     }
 
-    async fn patching(&self, base: &Files, release: &ObjectRef) -> Result<Patching> {
-        let deployed = platforms::release(Some(&self.client), &self.repository, base, release).await?;
-        Ok(deployed.map_or_else(|| Patching::Refused(format!("{} {} is not in the repository", release.kind, release.name)), |deployed| deployed.patching))
+    async fn volumes(&self, base: &Files, release: &ObjectRef, workload: &str, directories: &BTreeSet<WritableDirectory>, reserved: &mut BTreeSet<String>) -> Result<Result<Vec<ValueChange>, String>> {
+        let Some(deployed) = platforms::release(Some(&self.client), &self.repository, base, release).await? else {
+            return Ok(Err(format!("{} {} is not in the repository", release.kind, release.name)));
+        };
+        let Release { name, namespace, chart, skip_schema, .. } = &deployed.release;
+        let chart = chart.as_ref().with_context(|| format!("the chart of {} {} is not known", release.kind, release.name))?;
+        let pulled = HelmChart::pull(chart, name, namespace).await?.skipping_schema(*skip_schema);
+        audit::empty_volumes(&pulled, base, &deployed, workload, directories, reserved, &format!("{workload} writes there")).await
     }
 }
 

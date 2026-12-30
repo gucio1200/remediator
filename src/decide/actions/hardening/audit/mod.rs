@@ -17,6 +17,7 @@ mod syscalls;
 mod values;
 mod verdict;
 mod verify;
+mod volumes;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,7 +42,8 @@ use values::merge;
 pub use chart::{Chart, HelmChart};
 pub use corrections::corrected_pull;
 pub use ids::{Images, RegistryImages};
-pub use patch::{describe_patch, is_patch, pod_patch, rewrite_patch};
+pub use patch::{describe_patch, is_patch, rewrite_patch};
+pub use volumes::{empty_volumes, mounts};
 
 const ERROR_LIMIT: usize = 200;
 const CONTAINER_CHECKS: [Check; 6] = [Check::Seccomp, Check::RunAsNonRoot, Check::PrivilegeEscalation, Check::Capabilities, Check::AddedCapabilities, Check::ReadOnlyRoot];
