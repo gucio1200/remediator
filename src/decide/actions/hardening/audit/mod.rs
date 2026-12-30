@@ -30,7 +30,7 @@ use crate::tools::posture::{Check, ContainerEvidence, Gap};
 use crate::tools::repo::Files;
 
 use allowed::allowed_keys;
-use changes::Context;
+use changes::{Bundle, Context};
 use corrections::{corrections, writable_tmp};
 use ids::{derive_ids, id_notes};
 use plan::{Plan, decide, intended};
@@ -98,6 +98,14 @@ pub enum Correction {
     Temporary { pull: u64, workload: String, containers: Vec<String> },
 }
 
+impl Correction {
+    pub fn pull(&self) -> u64 {
+        match self {
+            Correction::Id { pull, .. } | Correction::Temporary { pull, .. } => *pull,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Audit {
     pub workloads: Vec<String>,
@@ -105,6 +113,7 @@ pub struct Audit {
     pub fixed: Vec<Fixed>,
     pub changes: Vec<ValueChange>,
     pub corrections: Vec<Correction>,
+    pub repairs: Vec<ValueChange>,
     pub concerns: Vec<String>,
     pub notes: Vec<String>,
     pub allowed: Vec<AllowedKey>,
@@ -161,12 +170,15 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
     audit.explain(subject, &plan);
     audit.allowed = allowed_keys(subject, &probes, &baseline, &ids);
     let context = Context { subject, plan: &plan, probes: &probes, baseline: &baseline, merged: &merged, corrected: &corrected.leaves };
+    let mut repair = Proof::new(&renderer, &context, &mut audit);
+    repair.corrections(&corrected).await;
+    repair.corrections(&furnished).await;
+    audit.repairs = repair.finish().changes;
     let mut proof = Proof::new(&renderer, &context, &mut audit);
     let leftovers = proof.values().await;
     proof.patches(leftovers).await;
-    proof.corrections(&corrected).await;
-    proof.corrections(&furnished).await;
-    proof.finish();
+    let Bundle { changes, fixed } = proof.finish();
+    (audit.changes, audit.fixed) = (changes, fixed);
     Ok(audit)
 }
 

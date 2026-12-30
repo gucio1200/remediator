@@ -145,15 +145,15 @@ fn check_ids(checks: impl IntoIterator<Item = Check>) -> String {
     ids.into_iter().collect::<Vec<_>>().join("+")
 }
 
-pub fn option_ids(checks: impl IntoIterator<Item = Check>, corrections: &[audit::Correction]) -> String {
-    let labels: BTreeSet<&str> = corrections
+pub fn correction_ids(corrections: &[audit::Correction]) -> String {
+    let ids: BTreeSet<&str> = corrections
         .iter()
         .map(|correction| match correction {
             audit::Correction::Id { .. } => "corrected-ids",
             audit::Correction::Temporary { .. } => "writable-tmp",
         })
         .collect();
-    std::iter::once(check_ids(checks)).filter(|checks| !checks.is_empty()).chain(labels.into_iter().map(String::from)).collect::<Vec<_>>().join("+")
+    ids.into_iter().collect::<Vec<_>>().join("+")
 }
 
 fn describe_correction(correction: &audit::Correction) -> String {
@@ -179,17 +179,25 @@ pub fn audit_options(name: &str, found: &audit::Audit) -> Vec<RemediationOption>
         .filter(|item| !matches!(item.gap.check, Check::Resources | Check::ReadOnlyRoot) && !fixed.contains(&(item.workload.as_str(), item.gap.container.as_deref(), item.gap.check)))
         .collect();
     let mut options = Vec::new();
+    if !found.repairs.is_empty() {
+        let pulls: BTreeSet<u64> = found.corrections.iter().map(audit::Correction::pull).collect();
+        options.push(RemediationOption {
+            id: format!("harden:{}", correction_ids(&found.corrections)),
+            action: ActionKind::Hardening,
+            changes: found.repairs.clone(),
+            notes: found.corrections.iter().take(NOTE_LIMIT).map(describe_correction).collect(),
+            rank: 5,
+            corrects: pulls.into_iter().collect(),
+            ..RemediationOption::default()
+        });
+    }
     if !found.changes.is_empty() {
         let checks = found.checks();
         let fields: Vec<&str> = checks.iter().filter_map(|check| check.field()).collect();
-        let mut notes = Vec::new();
-        if !fields.is_empty() {
-            notes.push(format!("Sets {} for {name} without an analyst; a render of the chart with the new values confirmed every setting", fields.join(", ")));
-        }
-        notes.extend(found.corrections.iter().take(NOTE_LIMIT).map(describe_correction));
+        let mut notes = vec![format!("Sets {} for {name} without an analyst; a render of the chart with the new values confirmed every setting", fields.join(", "))];
         notes.extend(found.fixed.iter().take(NOTE_LIMIT).map(describe_fixed));
         options.push(RemediationOption {
-            id: format!("harden:{}", option_ids(checks, &found.corrections)),
+            id: format!("harden:{}", check_ids(checks)),
             action: ActionKind::Hardening,
             changes: found.changes.clone(),
             notes,
@@ -207,7 +215,7 @@ pub fn audit_options(name: &str, found: &audit::Audit) -> Vec<RemediationOption>
         notes.extend(found.notes.iter().cloned());
         let checks: BTreeSet<Check> = open.iter().map(|item| item.gap.check).chain(found.checks()).collect();
         options.push(RemediationOption {
-            id: format!("harden-review:{}", option_ids(checks, &found.corrections)),
+            id: format!("harden-review:{}", check_ids(checks)),
             action: ActionKind::Hardening,
             requires_analyst: true,
             changes: found.changes.clone(),

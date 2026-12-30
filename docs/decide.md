@@ -47,6 +47,8 @@ The operator corrects ids it set itself. It reads the pull requests merged from 
 
 It also corrects a read-only root filesystem it set itself without a place for temporary files. When the release still holds that value and the container has no writable `/tmp`, the option mounts an empty volume there, through the values of the chart or else with a post-renderer patch, and names the pull request it corrects. A read-only root you set yourself stays as it is.
 
+A correction is an option of its own, apart from every other setting, and the operator takes it without asking an analyst. Only when the trial of a correction gave no result does an analyst weigh all options in the next round.
+
 ## Analysts
 
 An analyst gets the options with their evidence and returns one of them with a reason. It can only tighten: an offered change comes back with its offered value, and other hardening must match an allow-list per setting, see [safety.md](safety.md#analysts-only-tighten).

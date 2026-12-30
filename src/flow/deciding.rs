@@ -14,6 +14,7 @@ use crate::decide::plan::Cause;
 use crate::find::known::Round;
 use crate::tools::engine;
 use crate::tools::image::ImageRef;
+use crate::tools::text::list;
 use crate::tools::unavailable::unavailable;
 
 const PATCHED: &str = "the patched build stays until the upstream image has the same fixes";
@@ -182,6 +183,10 @@ impl Orchestrator<'_> {
             let option = options.into_iter().next().unwrap_or_default();
             return self.decide(research, option, Choice::Fallback(None)).await;
         }
+        if let Some(option) = options.iter().find(|option| !option.corrects.is_empty()).filter(|_| !self.untested()).cloned() {
+            let why = format!("It corrects {}", list(option.corrects.iter().map(|pull| format!("PR #{pull}"))));
+            return self.decide(research, option, Choice::Fallback(Some(why))).await;
+        }
         if !self.policy.spec.analysts.is_empty() {
             let api = self.ctx.api::<Analysis>();
             let evidence_hash = status.evidence_hash.unwrap_or_default();
@@ -220,6 +225,11 @@ impl Orchestrator<'_> {
                 Ok(())
             }
         }
+    }
+
+    fn untested(&self) -> bool {
+        let last = self.status.history.last();
+        self.status.build == self.ctx.settings.build && last.is_some_and(|last| last.reason == format!("{:?}", Reason::Inconclusive))
     }
 
     async fn analyzing(&mut self) -> Result<Option<Duration>> {

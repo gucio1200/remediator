@@ -125,6 +125,8 @@ pub struct RemediationOption {
     pub rank: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_keys: Vec<AllowedKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corrects: Vec<u64>,
 }
 
 pub fn narrowed(option: &str, findings: &str) -> String {
