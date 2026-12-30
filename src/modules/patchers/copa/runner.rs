@@ -25,9 +25,11 @@ const UP_TO_DATE: &str = "No patch was applied";
 const MESSAGE_HEAD: usize = 600;
 const MESSAGE_TAIL: usize = 2400;
 const TAIL_LINES: usize = 40;
+const STEP_RULE: &str = "------";
 const TOOL_TIMEOUT: Duration = Duration::from_secs(600);
 
 static PLATFORM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9]+/[a-z0-9_]+(?:/[a-z0-9]+)?$").unwrap());
+static ERROR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:error|fatal|panic)\b").unwrap());
 static REFUSED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:denied|unauthorized|forbidden)\b").unwrap());
 static UNSUPPORTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\b(unsupported (?:osType|Debian|target architecture)[^"\n]*|external full-status images[^"\n]*|exec: "[^"\n]+": executable file not found)"#).unwrap());
 static SOURCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~%-]+)*/?$").unwrap());
@@ -79,7 +81,9 @@ impl Outcome {
     }
 
     fn failed(error: &anyhow::Error) -> Outcome {
-        Outcome { error: Some(clip(&format!("{error:#}"))), ..Outcome::default() }
+        let text = format!("{error:#}");
+        let (cause, log) = text.split_once('\n').unwrap_or((&text, ""));
+        Outcome { error: Some(clip(format!("{cause} {}", gist(log)).trim())), ..Outcome::default() }
     }
 }
 
@@ -205,7 +209,7 @@ impl Tools for Processes {
         let status = status.with_context(|| format!("{program} did not exit"))?;
         if !status.success() {
             let detail = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
-            bail!("{program} {} failed with {status}: {detail}", subcommand(args));
+            return Err(failure(program, args, &status.to_string(), detail));
         }
         Ok(Output { stdout, log: stderr })
     }
@@ -236,6 +240,10 @@ async fn follow(stream: impl AsyncRead + Unpin, keep: Option<usize>, echo: bool)
         }
     }
     lines.into_iter().collect::<Vec<_>>().join("\n")
+}
+
+fn failure(program: &str, args: &[String], status: &str, log: &str) -> anyhow::Error {
+    anyhow!("{program} {} failed with {status}:\n{log}", subcommand(args))
 }
 
 fn subcommand(args: &[String]) -> &str {
@@ -377,6 +385,16 @@ pub fn digest_of(text: &str) -> Result<String> {
     if valid { Ok(digest.to_string()) } else { Err(anyhow!("{} is not an image digest", clip(text.trim()))) }
 }
 
+pub fn gist(log: &str) -> String {
+    let lines: Vec<&str> = log.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let error = lines.iter().rfind(|line| ERROR.is_match(line)).or(lines.last()).copied().unwrap_or_default();
+    let step = lines.split(|line| *line == STEP_RULE).rfind(|block| block.first().is_some_and(|title| title.starts_with("> ")));
+    match step.and_then(|block| block[1..].last()) {
+        Some(line) => format!("{error} ({line})"),
+        None => error.to_string(),
+    }
+}
+
 pub fn clip(text: &str) -> String {
     let count = text.chars().count();
     if count <= MESSAGE_HEAD + MESSAGE_TAIL {
@@ -443,7 +461,7 @@ mod tests {
             let call_text = call.join(" ");
             self.calls.lock().unwrap().push(call);
             if let Some((_, reason)) = self.failing.filter(|(failing, _)| call_text.starts_with(failing)) {
-                bail!("{program} {} failed with exit status: 1: {reason}", subcommand(args));
+                return Err(failure(program, args, "exit status: 1", reason));
             }
             let output = |stdout: &str| Ok(Output { stdout: stdout.to_string(), log: String::new() });
             match (program, args.first().map(String::as_str)) {
@@ -678,6 +696,23 @@ mod tests {
             let tools = FakeTools { failing: Some(("copa", log)), ..FakeTools::new() };
             assert_eq!(patch(&request(), &tools).await.unwrap(), Outcome { reason: Some(reason.into()), ..Outcome::default() });
         }
+    }
+
+    #[test]
+    fn a_failed_tool_reports_its_error_and_the_step_behind_it() {
+        let args = strings(&["patch"]);
+        let step = "#2 DONE 0.7s\n#3 0.4 the mirror is gone\n------\n > Updating package database:\n0.2 reading the index\n0.4 the mirror is gone\n------\nError: Patch Failed\n  failed to solve: exit code: 1\n\nError: failed to solve: exit code: 1";
+        let push = "#9 pushing layers 0.0s done\n------\n > exporting to image:\n------\nError: failed to solve: denied: denied\n";
+        let cases = [
+            (step, "copa patch failed with exit status: 1: Error: failed to solve: exit code: 1 (0.4 the mirror is gone)"),
+            (push, "copa patch failed with exit status: 1: Error: failed to solve: denied: denied"),
+            ("starting\nkilled", "copa patch failed with exit status: 1: killed"),
+            ("", "copa patch failed with exit status: 1:"),
+        ];
+        for (log, expected) in cases {
+            assert_eq!(Outcome::failed(&failure("copa", &args, "exit status: 1", log)).error.as_deref(), Some(expected));
+        }
+        assert_eq!(Outcome::failed(&anyhow!("cause").context("step")).error.as_deref(), Some("step: cause"));
     }
 
     #[test]
