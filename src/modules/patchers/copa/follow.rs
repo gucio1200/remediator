@@ -81,7 +81,7 @@ impl Builder<'_> {
         if elapsed > START_GRACE
             && let Some(cause) = unstarted(pod)
         {
-            return Some(format!("{cause} within {} minutes", START_GRACE.num_minutes()));
+            return Some(format!("after {} minutes {cause}", START_GRACE.num_minutes()));
         }
         let deadline = TimeDelta::seconds(job.spec.as_ref().and_then(|spec| spec.active_deadline_seconds).unwrap_or_default());
         (elapsed > deadline + START_GRACE).then(|| format!("it did not finish within {} minutes", deadline.num_minutes()))

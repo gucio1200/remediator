@@ -77,13 +77,13 @@ fn unscheduled(pod: &Pod) -> Option<&str> {
 
 pub fn unstarted(pod: Option<&Pod>) -> Option<String> {
     let Some(pod) = pod else {
-        return Some("it got no pod".into());
+        return Some("it has no pod".into());
     };
     if started(pod, RUNNER) {
         return None;
     }
     let cause = unscheduled(pod).map(|cause| format!("no node takes its pod: {cause}")).or_else(|| blocked(pod));
-    Some(cause.unwrap_or_else(|| "its pod did not start".into()))
+    Some(cause.unwrap_or_else(|| "its pod has not started".into()))
 }
 
 pub fn progress(pod: Option<&Pod>, job: &str, base: &ImageRef) -> String {

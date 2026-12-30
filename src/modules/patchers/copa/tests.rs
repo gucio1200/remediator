@@ -541,7 +541,7 @@ async fn jobs_that_never_start_need_a_person_and_are_created_again() {
     let cases = [
         (Some(pod_with(state(false, None, Some("ImagePullBackOff")), 0, None)), format!("is waiting: {pulling}"), pulling.to_string()),
         (Some(homeless), format!("is waiting for a node: {full}"), format!("no node takes its pod: {full}")),
-        (None, "is waiting for its pod".into(), "it got no pod".into()),
+        (None, "is waiting for its pod".into(), "it has no pod".into()),
     ];
     for (pod, progress, cause) in cases {
         let cluster = FakeJobs { job: Some(job_with(None)), pod, ..FakeJobs::default() };
@@ -550,7 +550,7 @@ async fn jobs_that_never_start_need_a_person_and_are_created_again() {
         let late = advance(&cluster, &images(&[]), &patch(building()), 11).await;
         assert_eq!((late.phase, late.waiting_for, late.failures), (PatchPhase::Pending, Some(PatchWait::Settings), 0));
         assert_eq!((late.job.as_deref(), late.retry_at.as_deref()), (None, Some("2026-12-10T10:41:00Z")));
-        assert_eq!(message(&late), format!("the Job {JOB} was stopped: {cause} within 10 minutes"));
+        assert_eq!(message(&late), format!("the Job {JOB} was stopped: after 10 minutes {cause}"));
         assert_eq!(*cluster.deleted.lock().unwrap(), ["catalog-0a1b2c3d4e-00000000"]);
         let again = advance(&cluster, &images(&[]), &patch(Some(late)), 42).await;
         assert_eq!(again.phase, PatchPhase::Building);
