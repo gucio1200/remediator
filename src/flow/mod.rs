@@ -134,6 +134,9 @@ impl<'a> Orchestrator<'a> {
     }
 
     async fn step(mut self) -> Result<Action> {
+        if self.failed_late().await? {
+            return self.save(None).await;
+        }
         if self.findings.is_empty() && !self.phase().active() {
             if !self.status.refreshing {
                 return self.unobserved().await;
@@ -184,6 +187,9 @@ impl<'a> Orchestrator<'a> {
             && !left.is_zero()
         {
             return self.save(Some(left.clamp(Duration::from_secs(60), Duration::from_secs(6 * 3600)))).await;
+        }
+        if self.watched().await? {
+            return self.save(Some(Duration::from_secs(6 * 3600))).await;
         }
         info!(remediation = %self.name, "target is no longer observed");
         if self.policy.spec.mode(ActionKind::Exception) != Mode::Disabled

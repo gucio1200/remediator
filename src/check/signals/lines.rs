@@ -6,6 +6,8 @@ use super::{SETTLED, parse_time};
 use crate::tools::text::fingerprint;
 use crate::tools::trial;
 
+pub const READ_ONLY_CODE: &str = "erofs";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
     pub source: usize,
@@ -20,10 +22,18 @@ fn dated(line: &str) -> (Option<DateTime<Utc>>, &str) {
     }
 }
 
+pub fn phrases() -> Vec<String> {
+    let known = trial::phrases();
+    let added = Some(READ_ONLY_CODE.to_string()).filter(|code| !known.contains(code));
+    known.into_iter().chain(added).collect()
+}
+
 pub fn permission_lines(log: &str, pod: &str, source: usize, phrases: &[String]) -> Vec<Line> {
+    let codes = phrases.iter().any(|phrase| phrase == READ_ONLY_CODE);
+    let coded = |line: &str| codes && line.split(|character: char| !character.is_ascii_alphanumeric()).any(|word| word == "EROFS");
     let wanted = |line: &&str| {
         let lower = line.to_ascii_lowercase();
-        trial::denied(line) && (phrases.is_empty() || phrases.iter().any(|phrase| lower.contains(phrase)))
+        coded(line) || trial::denied(line) && (phrases.is_empty() || phrases.iter().any(|phrase| lower.contains(phrase)))
     };
     let line = |(at, text): (Option<DateTime<Utc>>, &str)| Line { source, at, text: trial::anonymous(text, pod) };
     log.lines().filter(wanted).map(dated).map(line).collect()

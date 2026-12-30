@@ -2,6 +2,7 @@ mod change;
 mod crashes;
 mod cronjobs;
 mod dependents;
+mod late;
 mod logs;
 mod pages;
 mod power_cut;

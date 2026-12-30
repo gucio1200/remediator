@@ -18,7 +18,7 @@ use super::*;
 use super::deciding::{analysis_reason, trigger};
 use super::pull_request::NO_PULL;
 use super::trying::UNOBSERVED;
-use crate::api::{AllowedKey, Candidate, Trial, TrialPhase, TrialStatus, WritableDirectory};
+use crate::api::{AllowedKey, Candidate, LateWatch, Trial, TrialPhase, TrialStatus, WritableDirectory};
 use crate::base::hosts::HOSTS_UNKNOWN;
 use crate::base::log::tests::{captured, named};
 use crate::base::metrics::DecisionLabels;
@@ -3392,4 +3392,127 @@ async fn a_settled_target_keeps_its_state_for_a_day_after_its_last_finding() {
     for reason in [Reason::Verified, Reason::Excepted, Reason::RevertFailed] {
         assert_eq!(gone(reason, 25).await.0.reason, Some(reason));
     }
+}
+
+const LATE: &str = "20 hours after the change: permission errors: 1 new permission error line: No usable temporary directory found";
+
+fn watched(case: &Case, phase: VerificationPhase) -> Verification {
+    let mut verification = verified(case, phase, LATE);
+    verification.spec.decision = Some(DecisionSummary { action: ActionKind::Hardening, option: HARDENING.into(), ..DecisionSummary::default() });
+    let watch = LateWatch { until: "2026-12-20T22:50:00Z".into(), looked_at: now(), phrases: vec!["no usable temporary directory".into()] };
+    verification.status.get_or_insert_default().watch = Some(watch);
+    verification
+}
+
+fn reverts(case: &Case) -> usize {
+    case.cluster.writes().iter().filter(|write| write.starts_with("PATCH ") && write.ends_with("-revert")).count()
+}
+
+#[tokio::test]
+async fn a_change_that_fails_days_after_its_check_passed_is_reverted_once() {
+    let allowed = policy(false, |_| {});
+    for (ending, settled, rejected) in [(ProposalPhase::Merged, Reason::Reverted, vec![HARDENING]), (ProposalPhase::Closed, Reason::Unverified, Vec::new())] {
+        let case = Case::hardening();
+        case.open_pull(None);
+        case.report(ProposalStatus { observed_generation: Some(1), ..followed(ProposalPhase::Merged, false) });
+        assert_eq!(case.reconcile(&allowed).await.0.reason, Some(Reason::Verifying));
+        let merged: Verification = case.cluster.get(&case.name);
+        assert_eq!(merged.spec.decision.map(|decision| decision.option).as_deref(), Some(HARDENING));
+        case.cluster.put(&watched(&case, VerificationPhase::Passed));
+        case.observe(Vec::clear);
+        assert_eq!(case.reconcile(&allowed).await.0.reason, Some(Reason::Verified));
+        let (resting, _) = case.reconcile(&allowed).await;
+        assert_eq!((resting.reason, resting.unobserved_since.is_some(), reverts(&case)), (Some(Reason::Verified), true, 0));
+
+        case.cluster.put(&watched(&case, VerificationPhase::Failed));
+        let (status, _) = case.reconcile(&allowed).await;
+        assert_eq!((status.reason, status.message), (Some(Reason::Reverting), Some(format!("Rollout failed ({LATE}), opening a revert"))));
+        assert_eq!((status.rejected, status.pull_request, status.unobserved_since), (vec![HARDENING.to_string()], Some(7), None));
+        let mut revert: Proposal = case.cluster.get(&format!("{}-revert", case.name));
+        assert_eq!((revert.spec.revert_of, revert.spec.title.as_str()), (Some(7), "Revert \"Set the security context of shop\""));
+
+        revert.status = Some(ProposalStatus { observed_generation: revert.metadata.generation, phase: ending, pull_request: Some(opened()), ..ProposalStatus::default() });
+        case.cluster.put(&revert);
+        for _ in 0..3 {
+            let (after, _) = case.reconcile(&allowed).await;
+            assert_eq!((after.reason, reverts(&case)), (Some(settled), 1), "{:?}", after.message);
+            assert_eq!(after.rejected, rejected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_late_failure_reverts_its_own_pull_request_whatever_the_target_does_by_now() {
+    let allowed = policy(false, |_| {});
+    for reason in [Reason::Clean, Reason::DryRun, Reason::TrialFailed, Reason::Researching, Reason::Patching, Reason::Testing] {
+        let case = Case::hardening();
+        case.settle(reason, "Looking for the next change");
+        case.change_status(|status| {
+            status.verification = Some(case.name.clone());
+            status.decision = Some(DecisionSummary { action: ActionKind::ImagePatch, option: BUILD.into(), ..DecisionSummary::default() });
+        });
+        case.propose(false, 3, ProposalStatus { phase: ProposalPhase::Trialing, ..ProposalStatus::default() });
+        case.cluster.put(&watched(&case, VerificationPhase::Failed));
+        let (status, _) = case.reconcile(&allowed).await;
+        assert_eq!((status.reason, status.pull_request, &status.rejected), (Some(Reason::Reverting), Some(7), &vec![HARDENING.to_string()]), "{reason:?}: {:?}", status.message);
+        let revert: Proposal = case.cluster.get(&format!("{}-revert", case.name));
+        assert_eq!((revert.spec.revert_of, revert.spec.title.as_str(), revert.spec.action), (Some(7), "Revert PR #7", ActionKind::Hardening), "{reason:?}");
+        assert_eq!(case.cluster.has::<Proposal>(&case.name), reason.phase() != Phase::Trying, "{reason:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_new_pull_request_of_the_target_ends_the_watch_of_the_last_change() {
+    let case = Case::hardening();
+    case.settle(Reason::Testing, "Checking the change before opening a pull request");
+    case.change_status(|status| status.verification = Some(case.name.clone()));
+    case.propose(false, 3, ProposalStatus { phase: ProposalPhase::Draft, pull_request: Some(PullRequestRef { number: 8, ..opened() }), ..ProposalStatus::default() });
+    case.cluster.put(&watched(&case, VerificationPhase::Failed));
+    let (status, _) = case.reconcile(&policy(false, |_| {})).await;
+    assert_eq!((status.reason, status.pull_request, reverts(&case)), (Some(Reason::Open), Some(8), 0), "{:?}", status.message);
+    let next: Verification = case.cluster.get(&case.name);
+    assert_eq!((next.spec.pull_request, next.spec.merged_sha.as_str()), (Some(8), ""));
+    case.cluster.put(&watched(&case, VerificationPhase::Failed));
+    let (after, _) = case.reconcile(&policy(false, |_| {})).await;
+    assert_eq!((after.reason, after.pull_request, reverts(&case)), (Some(Reason::Open), Some(8), 0), "{:?}", after.message);
+}
+
+#[tokio::test]
+async fn only_a_change_that_failed_after_its_check_passed_is_reverted_from_rest() {
+    let allowed = policy(false, |_| {});
+    let passing = |case: &Case| watched(case, VerificationPhase::Passed);
+    let handled = |case: &Case| verified(case, VerificationPhase::Failed, "after the change: permission errors");
+    let replaced = |case: &Case| Verification { metadata: meta(&case.name, 2), ..watched(case, VerificationPhase::Failed) };
+    let unknown = |case: &Case| {
+        let mut verification = watched(case, VerificationPhase::Failed);
+        verification.spec.pull_request = None;
+        verification
+    };
+    let cases: [&dyn Fn(&Case) -> Verification; 4] = [&passing, &handled, &replaced, &unknown];
+    for (index, verification) in cases.into_iter().enumerate() {
+        for reason in [Reason::Verified, Reason::Reverted] {
+            let case = Case::hardening();
+            case.know_the_findings();
+            case.settle(reason, "At rest");
+            case.change_status(|status| status.verification = Some(case.name.clone()));
+            case.cluster.put(&verification(&case));
+            let (status, _) = case.reconcile(&allowed).await;
+            assert_eq!((status.reason, reverts(&case)), (Some(reason), 0), "{index}: {:?}", status.message);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_target_nobody_reports_is_forgotten_only_after_its_change_was_watched() {
+    let case = Case::hardening();
+    case.settle(Reason::Verified, "Verified: the change is live");
+    case.change_status(|status| status.unobserved_since = Some((Utc::now() - chrono::Duration::days(8)).to_rfc3339()));
+    case.observe(Vec::clear);
+    let (ctx, _root) = case.connect(&policy(false, |_| {}), Arc::new(Repository::default())).await;
+    case.cluster.put(&watched(&case, VerificationPhase::Passed));
+    case.step(&ctx).await;
+    assert!(case.cluster.has::<Remediation>(&case.name));
+    case.cluster.put(&verified(&case, VerificationPhase::Passed, "the change is live"));
+    case.step(&ctx).await;
+    assert!(!case.cluster.has::<Remediation>(&case.name));
 }

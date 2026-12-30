@@ -33,6 +33,7 @@ impl Orchestrator<'_> {
             remediation: self.name.clone(),
             proposal: self.name.clone(),
             pull_request,
+            decision: self.status.decision.clone(),
             workloads,
             deadline_minutes: self.policy.spec.limits.verification_minutes,
             soak_minutes: self.policy.spec.limits.verification_soak_minutes,
@@ -118,10 +119,50 @@ impl Orchestrator<'_> {
         self.conclude(Reason::Unverified, format!("Not verified, no revert: {reason}"));
     }
 
+    pub async fn watched(&self) -> Result<bool> {
+        let status = self.ctx.api::<Verification>().get_opt(&self.name).await?.and_then(|verification| verification.status);
+        Ok(status.is_some_and(|status| status.phase == VerificationPhase::Passed && status.watch.is_some()))
+    }
+
+    pub async fn failed_late(&mut self) -> Result<bool> {
+        if self.status.verification.is_none() || self.status.refreshing || matches!(self.phase(), Phase::PullRequest | Phase::Checking) {
+            return Ok(false);
+        }
+        let Some(verification) = self.ctx.api::<Verification>().get_opt(&self.name).await? else {
+            return Ok(false);
+        };
+        let failed = |status: &VerificationStatus| current(&verification, status.observed_generation) && status.phase == VerificationPhase::Failed && status.watch.is_some();
+        let (Some(status), Some(number)) = (verification.status.clone().filter(failed), verification.spec.pull_request) else {
+            return Ok(false);
+        };
+        if self.phase() == Phase::Trying && !self.give_up_the_next_change(number).await? {
+            return Ok(false);
+        }
+        if self.status.pull_request != Some(number) {
+            self.status.pull_request = Some(number);
+            self.status.pull_request_url = None;
+            self.status.decision = verification.spec.decision;
+        }
+        self.status.unobserved_since = None;
+        self.roll_back(status).await?;
+        Ok(true)
+    }
+
+    async fn give_up_the_next_change(&self, merged: u64) -> Result<bool> {
+        let next = self.ctx.api::<Proposal>().get_opt(&self.name).await?.filter(|proposal| pull_of(proposal) != Some(merged));
+        if next.as_ref().is_some_and(|next| pull_of(next).is_some()) {
+            return Ok(false);
+        }
+        if next.is_some() {
+            self.forget_proposal().await?;
+        }
+        Ok(true)
+    }
+
     async fn roll_back(&mut self, status: VerificationStatus) -> Result<()> {
         let reason = status.message.unwrap_or_else(|| "rollout check failed".into());
         let proposal = self.ctx.api::<Proposal>().get_opt(&self.name).await?;
-        let merged = proposal.filter(|proposal| !proposal.status.as_ref().is_some_and(|status| status.earlier_change));
+        let merged = proposal.filter(|proposal| pull_of(proposal) == self.status.pull_request && !proposal.status.as_ref().is_some_and(|status| status.earlier_change));
         let change = match (merged, self.status.pull_request) {
             (None, Some(number)) => format!("PR #{number}"),
             (merged, _) => format!("\"{}\"", merged.map(|proposal| proposal.spec.title).unwrap_or_default()),
@@ -130,6 +171,7 @@ impl Orchestrator<'_> {
         self.clear_stale_proposal(&format!("{}-revert", self.name)).await?;
         self.ctx.apply(&revert).await?;
         self.reject(whole(&self.chosen()));
+        self.status.verification = None;
         self.status.revert_pull_request = None;
         let mut lines = vec![reason.clone(), "A revert pull request is being opened".into()];
         lines.extend(status.evidence.into_iter().take(4));
@@ -191,4 +233,8 @@ impl Orchestrator<'_> {
         }
         Ok(None)
     }
+}
+
+fn pull_of(proposal: &Proposal) -> Option<u64> {
+    proposal.status.as_ref()?.pull_request.as_ref().map(|pull| pull.number)
 }

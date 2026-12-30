@@ -1,11 +1,10 @@
 use chrono::{DateTime, Utc};
 
-use super::{CALLS_CHECK, Case, LOGS_CHECK, Signal, WEBHOOKS_CHECK, check, explained, failing, named, stamped};
+use super::{CALLS_CHECK, Case, LOGS_CHECK, Signal, WEBHOOKS_CHECK, check, explained, failing, named, new_errors, stamped};
 use crate::check::facts::{Fresh, JobFacts, PodFacts, WorkloadFacts};
 use crate::check::signals::jobs::JobState;
 use crate::check::signals::{SETTLED, parse_time};
 use crate::check::{POLL, blame, plural, stamp};
-use crate::tools::trial;
 
 const REPEATED_CALLS: i32 = 3;
 const CONTAINERS: &str = " containers";
@@ -177,7 +176,7 @@ impl<'a> Case<'a> {
         let message = match (logs.read, found.len()) {
             (0, _) => "no container logs could be read".to_string(),
             (_, 0) => format!("no new permission errors in {}", plural(logs.read, "log read", "log reads")),
-            (_, fresh) => format!("{}: {}", plural(fresh, "new permission error line", "new permission error lines"), trial::excerpts(found.iter().map(|found| &found.line)).join(" | ")),
+            _ => new_errors(&found),
         };
         self.status.checks.push(check(LOGS_CHECK, found.is_empty(), &message));
         if let Some(first) = found.first() {

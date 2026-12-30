@@ -11,7 +11,7 @@
 | `kubectl get anl <name> -o yaml` | The option the LLM chose and why. |
 | `kubectl get prop <name> -o yaml` | The checks (`status.gate`), the diff (`status.diff`), the candidate in use (`status.candidate`), its trials (`status.trials`) and the pull request. |
 | `kubectl get rtrial` | Trials: candidate, workload, verdict and reason. `status.control` and `status.candidate` hold readiness, seconds to ready, restarts, exit codes and permission errors of each pod, `status.volumes` the data they ran on, `status.untested` what the trial could not cover and `status.startOnly` the containers of which it only saw the start. |
-| `kubectl get rver <name> -o yaml` | The state before the merge (`status.baseline`), the checks, when the change was applied and went live, and the evidence of the verdict. |
+| `kubectl get rver <name> -o yaml` | The state before the merge (`status.baseline`), the checks, when the change was applied and went live, the evidence of the verdict, and `status.watch` while the logs are read for [later errors](check.md#later-errors). |
 | `kubectl get rpatch` | Image patches. |
 | `kubectl get remediator -A` | Every object of the operator. |
 

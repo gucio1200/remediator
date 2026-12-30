@@ -161,14 +161,14 @@ impl<'a> Recorder<'a> {
 
     async fn record_logs(&mut self) {
         let (baseline, earlier) = (&mut self.baseline, self.earlier);
-        baseline.phrases = trial::phrases();
+        baseline.phrases = lines::phrases();
         baseline.excerpts = earlier.map(|earlier| earlier.excerpts.clone()).unwrap_or_default();
         let mut shapes: BTreeSet<String> = earlier.into_iter().flat_map(|earlier| earlier.permission_errors.iter().cloned()).collect();
         let same = earlier.filter(|earlier| earlier.pods == baseline.pods && earlier.jobs == baseline.jobs && earlier.phrases == baseline.phrases);
         for LogSource { label, namespace, pods } in std::mem::take(&mut self.logs) {
             let known = same.and_then(|earlier| Some((*earlier.whole_logs.get(&label)?, parse_time(&earlier.at)?)));
             let since = known.map(|(_, at)| (self.now - at + LAG).num_seconds());
-            let log = read_logs(self.ctx, &namespace, &pods, since, &baseline.phrases).await;
+            let log = read_logs(self.ctx, &namespace, &pods, &[], since, &baseline.phrases).await;
             let whole = match known {
                 Some((whole, _)) => (!log.missed).then_some(whole && log.whole),
                 None => (log.read > 0).then_some(log.whole),

@@ -102,7 +102,7 @@ async fn new_errors(ctx: &Context, workloads: &[WorkloadRef], found: &[WorkloadF
     let mut logs = Logs::default();
     for (workload, facts) in workloads.iter().zip(found).filter(|(_, facts)| facts.touches || !touched) {
         let pods: Vec<String> = facts.pods.iter().filter(|pod| pod.carries).map(|pod| pod.name.clone()).collect();
-        let log = read_logs(ctx, &workload.namespace, &pods, (!facts.touches).then_some(since), &baseline.phrases).await;
+        let log = read_logs(ctx, &workload.namespace, &pods, &[], (!facts.touches).then_some(since), &baseline.phrases).await;
         logs.read += log.read;
         logs.fresh.extend(compare(baseline, &facts.label, log.lines).await);
     }

@@ -54,7 +54,7 @@ async fn a_permission_error_an_older_build_did_not_look_for_is_not_new() {
     let verdict = async |baseline: Baseline| replay(baseline, 20, |_| logging(1000, NEW_POD, 30)).await.phase;
     let (ctx, policy, _root) = stage(logging(977, OLD_POD, -86400), Some(PullState::Open)).await;
     let refreshed = record(&ctx, &policy, &pending(), Some(&stored(&[])), at(0)).await;
-    assert_eq!((refreshed.permission_errors.len(), refreshed.whole_logs.get(SEARCH), refreshed.phrases.clone()), (2, Some(&true), trial::phrases()));
+    assert_eq!((refreshed.permission_errors.len(), refreshed.whole_logs.get(SEARCH), refreshed.phrases.clone()), (2, Some(&true), lines::phrases()));
     assert_eq!(verdict(refreshed).await, VerificationPhase::Passed);
     assert_eq!(verdict(stored(&["permission denied", "operation not permitted"])).await, VerificationPhase::Passed);
     assert_eq!(verdict(stored(&[])).await, VerificationPhase::Inconclusive);
