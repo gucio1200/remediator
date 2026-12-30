@@ -43,7 +43,6 @@ pub use corrections::corrected_pull;
 pub use ids::{Images, RegistryImages};
 pub use patch::{describe_patch, is_patch, rewrite_patch};
 
-const TMP: &str = "/tmp";
 const ERROR_LIMIT: usize = 200;
 const CONTAINER_CHECKS: [Check; 6] = [Check::Seccomp, Check::RunAsNonRoot, Check::PrivilegeEscalation, Check::Capabilities, Check::AddedCapabilities, Check::ReadOnlyRoot];
 

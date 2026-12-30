@@ -1,6 +1,7 @@
 {{- $trial := "remediation.gucio1200.github.io/trial" }}
 {{- $role := "remediation.gucio1200.github.io/trial-role" }}
 {{- $copies := include "remediator.trialCopies" . }}
+{{- $added := "['AUDIT_WRITE', 'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'MKNOD', 'NET_BIND_SERVICE', 'NET_RAW', 'SETFCAP', 'SETGID', 'SETPCAP', 'SETUID', 'SYS_CHROOT', 'CAP_AUDIT_WRITE', 'CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_FOWNER', 'CAP_FSETID', 'CAP_KILL', 'CAP_MKNOD', 'CAP_NET_BIND_SERVICE', 'CAP_NET_RAW', 'CAP_SETFCAP', 'CAP_SETGID', 'CAP_SETPCAP', 'CAP_SETUID', 'CAP_SYS_CHROOT']" }}
 {{- if and (include "remediator.trials" .) .Values.trials.admissionPolicy.enabled }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -34,7 +35,7 @@ spec:
     - name: native
       expression: "['cpu', 'memory', 'ephemeral-storage']"
     - name: added
-      expression: "['AUDIT_WRITE', 'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'MKNOD', 'NET_BIND_SERVICE', 'NET_RAW', 'SETFCAP', 'SETGID', 'SETPCAP', 'SETUID', 'SYS_CHROOT', 'CAP_AUDIT_WRITE', 'CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_FOWNER', 'CAP_FSETID', 'CAP_KILL', 'CAP_MKNOD', 'CAP_NET_BIND_SERVICE', 'CAP_NET_RAW', 'CAP_SETFCAP', 'CAP_SETGID', 'CAP_SETPCAP', 'CAP_SETUID', 'CAP_SYS_CHROOT']"
+      expression: {{ $added | quote }}
   validations:
     - expression: "'{{ $trial }}' in variables.labels && '{{ $role }}' in variables.labels && variables.labels['{{ $role }}'] in ['control', 'candidate']"
       message: The remediator only creates trial pods with the trial and role labels
@@ -69,6 +70,60 @@ metadata:
     {{- include "remediator.labels" . | nindent 4 }}
 spec:
   policyName: {{ include "remediator.fullname" . }}-trial-pods
+  validationActions:
+    - Deny
+{{- end }}
+{{- if include "remediator.trialLooks" . }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "remediator.fullname" . }}-trial-looks
+  labels:
+    {{- include "remediator.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods/ephemeralcontainers
+  matchConditions:
+    - name: remediator
+      expression: request.userInfo.username == "system:serviceaccount:{{ .Release.Namespace }}:{{ include "remediator.serviceAccountName" . }}"
+  variables:
+    - name: labels
+      expression: "has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}"
+    - name: helpers
+      expression: "has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : []"
+    - name: added
+      expression: {{ $added | quote }}
+  validations:
+    - expression: "'{{ $trial }}' in variables.labels && '{{ $role }}' in variables.labels && variables.labels['{{ $role }}'] in ['control', 'candidate']"
+      message: The remediator only looks into trial pods
+    - expression: "variables.helpers.all(helper, helper.image == '{{ include "remediator.image" . }}' && !has(helper.command) && has(helper.args) && size(helper.args) == 2 && helper.args[0] == 'look')"
+      message: The remediator only looks into trial pods with its own image and command
+    - expression: "variables.helpers.all(helper, has(helper.targetContainerName) && !has(helper.volumeMounts) && !has(helper.volumeDevices) && !has(helper.env) && !has(helper.envFrom))"
+      message: A look into a trial pod takes no volumes and no variables
+    - expression: "variables.helpers.all(helper, has(helper.securityContext) && (!has(helper.securityContext.privileged) || !helper.securityContext.privileged) && has(helper.securityContext.allowPrivilegeEscalation) && !helper.securityContext.allowPrivilegeEscalation && has(helper.securityContext.readOnlyRootFilesystem) && helper.securityContext.readOnlyRootFilesystem)"
+      message: A look into a trial pod must not gain privileges
+    - expression: "variables.helpers.all(helper, !has(helper.securityContext) || !has(helper.securityContext.capabilities) || !has(helper.securityContext.capabilities.add) || helper.securityContext.capabilities.add.all(capability, capability in variables.added))"
+      message: A look into a trial pod only adds capabilities that a container has by default
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "remediator.fullname" . }}-trial-looks
+  labels:
+    {{- include "remediator.labels" . | nindent 4 }}
+spec:
+  policyName: {{ include "remediator.fullname" . }}-trial-looks
   validationActions:
     - Deny
 {{- end }}

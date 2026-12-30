@@ -39,6 +39,10 @@ fn owner<'a>(running: &[&'a Container], port: &ServicePort) -> Option<(&'a Conta
     }
 }
 
+pub fn target(spec: &PodSpec, port: &ServicePort) -> Option<(String, i32)> {
+    owner(&long_running(spec), port).map(|(container, port)| (container.name.clone(), port))
+}
+
 fn checks(spec: &PodSpec, services: &[Service]) -> Vec<TrialPort> {
     let running = long_running(spec);
     let mut checks: Vec<TrialPort> = Vec::new();

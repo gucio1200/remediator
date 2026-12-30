@@ -6,9 +6,10 @@ use super::changes::{Bundle, Context};
 use super::difference::EMPTY_DIR;
 use super::patch::{PATCH_LIMIT, merge_pod, patch_value};
 use super::verdict::covers_tmp;
-use super::{Fixed, Slot, TMP};
+use super::{Fixed, Slot};
 use crate::api::ValueChange;
 use crate::modules::platforms::Patching;
+use crate::tools::paths::TMP;
 use crate::tools::posture::{self, Check, Posture, RUNTIME_DEFAULT, Workload};
 use crate::tools::workload::Builtin;
 

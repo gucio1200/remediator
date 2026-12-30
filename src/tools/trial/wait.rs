@@ -6,7 +6,7 @@ use super::pod::containers;
 use super::status::{PULLING, STUCK, seconds, statuses};
 use super::{copies, seal};
 
-const DEADLINE_MARGIN: u32 = 120;
+const DEADLINE_MARGIN: u32 = 420;
 const WAIT_SECONDS: u32 = 900;
 const LIFETIME_LIMIT: u32 = 7_200;
 

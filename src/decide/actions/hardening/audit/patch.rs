@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
-use super::TMP;
 use crate::api::ValueChange;
+use crate::tools::paths::TMP;
 use crate::tools::posture::Workload;
 use crate::tools::workload;
 

@@ -48,6 +48,14 @@ rules:
       - create
       - delete
   {{- end }}
+  {{- if include "remediator.trialLooks" . }}
+  - apiGroups:
+      - ""
+    resources:
+      - pods/ephemeralcontainers
+    verbs:
+      - patch
+  {{- end }}
   {{- if include "remediator.trialPolicies" . }}
   - apiGroups:
       - networking.k8s.io

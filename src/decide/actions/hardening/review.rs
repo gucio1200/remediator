@@ -4,11 +4,12 @@ use serde_json::Value;
 
 use super::audit;
 use super::controls::{Control, Fix, Setting};
-use super::observed::{SYSTEM_PATHS, setuid_tool, under};
+use super::observed::setuid_tool;
 use super::site::{ContainerSite, Site, flag, texts};
 use super::text::short_key;
 use super::yaml::Node;
 use crate::api::{FailedControl, FixPath, RuntimeFacts, ValueChange};
+use crate::tools::paths::{SYSTEM_PATHS, under};
 use crate::tools::posture::{ContainerEvidence, DEFAULT_CAPABILITIES, RUNTIME_DEFAULT, normalize_capability};
 
 pub const EVIDENCE_LIMIT: usize = 30;

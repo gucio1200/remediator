@@ -102,6 +102,10 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- if and .Values.trials.enabled (ne (toString $policy) "false") }}true{{ end }}
 {{- end }}
 
+{{- define "remediator.trialLooks" -}}
+{{- if and (include "remediator.trials" .) .Values.trials.admissionPolicy.enabled .Values.trials.looks.enabled }}true{{ end }}
+{{- end }}
+
 {{- define "remediator.trialsIsolated" -}}
 {{- if and (include "remediator.trials" .) .Values.trials.networkPolicy.enabled (.Capabilities.APIVersions.Has "cilium.io/v2/CiliumClusterwideNetworkPolicy") }}true{{ end }}
 {{- end }}

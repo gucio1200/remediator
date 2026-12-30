@@ -22,6 +22,7 @@ pub struct Neighbourhood {
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct RouteSpec {
+    hostnames: Vec<String>,
     parent_refs: Vec<Reference>,
     rules: Vec<RouteRule>,
 }
@@ -30,6 +31,27 @@ struct RouteSpec {
 #[serde(default, rename_all = "camelCase")]
 struct RouteRule {
     backend_refs: Vec<Reference>,
+    matches: Vec<RouteMatch>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RouteMatch {
+    path: Option<RoutePath>,
+}
+
+#[derive(Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct RoutePath {
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    pub value: Option<String>,
+}
+
+pub struct Backend {
+    pub service: String,
+    pub port: Option<i32>,
+    pub paths: Vec<RoutePath>,
 }
 
 #[derive(Deserialize, Default)]
@@ -39,6 +61,13 @@ struct Reference {
     kind: Option<String>,
     namespace: Option<String>,
     name: String,
+    port: Option<i32>,
+}
+
+impl Reference {
+    fn is_service(&self, own: &str) -> bool {
+        self.kind.as_deref().unwrap_or("Service") == "Service" && self.group.as_deref().unwrap_or_default().is_empty() && self.namespace.as_deref().unwrap_or(own) == own
+    }
 }
 
 pub async fn neighbourhood(ctx: &Context, namespace: &str) -> Result<Neighbourhood> {
@@ -53,17 +82,41 @@ pub async fn neighbourhood(ctx: &Context, namespace: &str) -> Result<Neighbourho
     })
 }
 
-pub async fn services(ctx: &Context, reference: &WorkloadRef) -> Result<Vec<Service>> {
+async fn labels(ctx: &Context, reference: &WorkloadRef) -> Result<Option<BTreeMap<String, String>>> {
     let Live::Found(object) = workload::live(&ctx.client, reference).await? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    let Some(view) = View::of(&object) else {
+    Ok(View::of(&object).map(|view| view.labels()))
+}
+
+pub async fn services(ctx: &Context, reference: &WorkloadRef) -> Result<Vec<Service>> {
+    let Some(labels) = labels(ctx, reference).await? else {
         return Ok(Vec::new());
     };
     let found = Api::<Service>::namespaced(ctx.client.clone(), &reference.namespace).list(&ListParams::default()).await.map(|list| list.items);
     let services = optional(found).with_context(|| format!("list Services in {}", reference.namespace))?;
-    let labels = view.labels();
     Ok(services.into_iter().filter(|service| selects(service, &labels)).collect())
+}
+
+pub async fn around(ctx: &Context, reference: &WorkloadRef) -> Result<Option<Neighbourhood>> {
+    let Some(labels) = labels(ctx, reference).await? else {
+        return Ok(None);
+    };
+    let mut found = neighbourhood(ctx, &reference.namespace).await?;
+    found.services.retain(|service| selects(service, &labels));
+    Ok(Some(found))
+}
+
+pub fn backends(route: &DynamicObject, namespace: &str) -> (Vec<String>, Vec<Backend>) {
+    let spec = route_spec(route);
+    let mut found = Vec::new();
+    for rule in &spec.rules {
+        let paths: Vec<RoutePath> = rule.matches.iter().filter_map(|entry| entry.path.clone()).collect();
+        for backend in rule.backend_refs.iter().filter(|backend| backend.is_service(namespace)) {
+            found.push(Backend { service: backend.name.clone(), port: backend.port, paths: paths.clone() });
+        }
+    }
+    (spec.hostnames, found)
 }
 
 pub fn describe(namespace: &str, pod_labels: &BTreeMap<String, String>, around: &Neighbourhood) -> Vec<String> {
@@ -96,12 +149,7 @@ fn route_spec(route: &DynamicObject) -> RouteSpec {
 }
 
 fn route_reaches(route: &DynamicObject, namespace: &str, services: &[String]) -> bool {
-    route_spec(route).rules.iter().flat_map(|rule| rule.backend_refs.iter()).any(|backend| {
-        backend.kind.as_deref().unwrap_or("Service") == "Service"
-            && backend.group.as_deref().unwrap_or_default().is_empty()
-            && backend.namespace.as_deref().unwrap_or(namespace) == namespace
-            && services.contains(&backend.name)
-    })
+    route_spec(route).rules.iter().flat_map(|rule| rule.backend_refs.iter()).any(|backend| backend.is_service(namespace) && services.contains(&backend.name))
 }
 
 fn route_line(namespace: &str, route: &DynamicObject) -> String {

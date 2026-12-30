@@ -9,14 +9,17 @@ use kube::runtime::controller::Action;
 
 use super::cleanup::remove_pods;
 use super::data::{self, Progress};
+use super::look::{self, Looking};
 use super::{CLEANUP_WAIT, POLL, REASON_LIMIT, conclude, network, unsealed};
 use crate::api::{PodOutcome, Trial, TrialPhase, TrialPod, TrialSpec, TrialStatus, TrialVolume, VolumeData};
+use crate::base;
 use crate::context::Context;
+use crate::decide::evidence::runtime;
 use crate::tools::text::clip;
 use crate::tools::trial::copies::{Copied, Refusal, Subject};
 use crate::tools::trial::network::Isolation;
 use crate::tools::trial::volumes::{self, Exposure};
-use crate::tools::trial::{self, Clock, Role, seal};
+use crate::tools::trial::{self, Clock, Role, root, seal};
 use crate::tools::work;
 
 const LOG_BYTES: i64 = 256 * 1024;
@@ -77,10 +80,37 @@ pub async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<
         }
         return Ok(Action::requeue(POLL));
     }
-    let (phase, reason, finished) = compare(&pods, trial, &sides, templates.as_ref(), TrialStatus { control: Some(control_seen), candidate: Some(candidate_seen), ..status }).await;
+    let mut latest = TrialStatus { control: Some(control_seen), candidate: Some(candidate_seen), ..status.clone() };
+    if !hopeless && !looked(ctx, trial, &pods, &sides, templates.as_ref(), &mut latest, current).await? {
+        if latest != status {
+            ctx.apply_status::<Trial, _>(&trial.name_any(), &latest).await?;
+        }
+        return Ok(Action::requeue(look::POLL));
+    }
+    let (phase, reason, finished) = compare(ctx, &pods, trial, &sides, templates.as_ref(), latest).await;
     let action = conclude(ctx, trial, finished, phase, reason, seconds).await?;
     remove_pods(ctx, trial).await?;
     Ok(action)
+}
+
+async fn looked(ctx: &Context, trial: &Trial, pods: &Api<Pod>, sides: &[Side; 2], templates: Option<&(PodSpec, PodSpec)>, latest: &mut TrialStatus, now: i64) -> Result<bool> {
+    let waited = epoch(latest.looked_at.as_deref()).map(|at| now - at);
+    let turned = look::turned(templates);
+    let mut done = true;
+    for (side, seen, writes) in [(&sides[0], &mut latest.control, turned), (&sides[1], &mut latest.candidate, BTreeSet::new())] {
+        let Some(seen) = seen.as_mut() else {
+            continue;
+        };
+        let state = look::follow(ctx, trial, pods, &look::Side { pod: side.pod.as_ref(), seen, writes }, waited).await?;
+        match state {
+            Looking::Started | Looking::Busy => done = false,
+            Looking::Done(looks) => seen.looks = looks,
+        }
+    }
+    if !done && latest.looked_at.is_none() {
+        latest.looked_at = Some(base::now());
+    }
+    Ok(done)
 }
 
 async fn give_up(ctx: &Context, trial: &Trial, status: TrialStatus, reason: String, seconds: u64) -> Result<Action> {
@@ -120,6 +150,7 @@ fn copying(sides: &[Side; 2]) -> Option<String> {
 }
 
 async fn compare(
+    ctx: &Context,
     pods: &Api<Pod>,
     trial: &Trial,
     [control, candidate]: &[Side; 2],
@@ -135,12 +166,23 @@ async fn compare(
         Some((before, after)) => volumes::exposure(before, after, &trial.spec.workload, &status.volumes, &volumes::users(candidate.pod.as_ref())),
         None => Exposure::default(),
     };
-    let (phase, reason) = match (trial::verdict(&seen_control, &seen_candidate, new.len()), exposure.problem) {
-        ((TrialPhase::Passed, _), Some(problem)) => (TrialPhase::Untested, problem),
-        (verdict, _) => verdict,
+    let root = match templates {
+        Some((before, after)) if !look::turned(templates).is_empty() => {
+            let recorded = runtime::container_evidence(&ctx.client, &trial.spec.workload, None).await.unwrap_or_default();
+            root::judge(before, after, &seen_control, &seen_candidate, &recorded)
+        }
+        _ => root::Judgement::default(),
     };
+    let wanting = root.blocked.or_else(|| root::wanting(&root.directories));
+    let (phase, reason) = match (trial::verdict(&seen_control, &seen_candidate, new.len()), wanting, exposure.problem.or(root.unproven)) {
+        ((TrialPhase::Passed, _), Some(wanting), _) => (TrialPhase::Failed, wanting),
+        ((TrialPhase::Failed, reason), Some(wanting), _) => (TrialPhase::Failed, clip(&format!("{reason}; {wanting}"), REASON_LIMIT)),
+        ((TrialPhase::Passed, _), None, Some(problem)) => (TrialPhase::Untested, problem),
+        (verdict, ..) => verdict,
+    };
+    let directories = if phase == TrialPhase::Failed { root.directories } else { Vec::new() };
     let start_only = Some(trial::start_only(&seen_control));
-    let finished = TrialStatus { control: Some(seen_control), candidate: Some(seen_candidate), untested: Some(exposure.untested), start_only, ..status };
+    let finished = TrialStatus { control: Some(seen_control), candidate: Some(seen_candidate), untested: Some(exposure.untested), start_only, directories, ..status };
     (phase, reason, finished)
 }
 

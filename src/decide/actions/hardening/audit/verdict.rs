@@ -1,11 +1,9 @@
 use std::collections::BTreeSet;
 
-use super::TMP;
 use super::syscalls::BLOCKED_SYSCALLS;
-use crate::decide::actions::hardening::observed::{SYSTEM_PATHS, setuid_tool, under};
+use crate::decide::actions::hardening::observed::setuid_tool;
+use crate::tools::paths::{TMP, on_volume, under};
 use crate::tools::posture::{Check, ContainerEvidence, DEFAULT_CAPABILITIES, Posture, Workload};
-
-const KUBELET_FILES: [&str; 4] = ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf", "/dev/termination-log"];
 
 pub enum Extra {
     Nothing,
@@ -176,10 +174,6 @@ fn complete<'e>(who: &str, evidence: Option<&'e ContainerEvidence>) -> Result<&'
 
 fn inert(posture: &Posture) -> bool {
     posture.run_as_user.is_some_and(|user| user > 0) && posture.allow_privilege_escalation == Some(false) && !posture.privileged
-}
-
-fn on_volume(path: &str, mounts: &[String]) -> bool {
-    SYSTEM_PATHS.iter().any(|directory| under(path, directory)) || KUBELET_FILES.contains(&path) || mounts.iter().any(|mount| under(path, mount))
 }
 
 pub fn covers_tmp(posture: &Posture) -> bool {

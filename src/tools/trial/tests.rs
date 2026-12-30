@@ -241,7 +241,7 @@ fn a_pod_waits_for_volumes_and_images_only_while_nothing_failed() {
     let mut evicted = pending(true, [&waits, &waits, &waits, &waits, &waits]);
     evicted.status.as_mut().unwrap().phase = Some("Failed".into());
     let mut earlier = pending(true, [&waits, &waits, &waits, &waits, &waits]);
-    earlier.spec.as_mut().unwrap().active_deadline_seconds = Some(420);
+    earlier.spec.as_mut().unwrap().active_deadline_seconds = Some(720);
     assert_eq!([&unscheduled, &evicted, &earlier].map(|pod| waiting(pod, &none, 300)), [None, None, None]);
     assert_eq!(waiting(&earlier, &none, 299), Some(Wait::Image(seal::NAME.into())));
     assert_eq!(launched(&pending(true, [&up(9), &done(16), &up(20), &up(30), &creating])), Some(at(30)));
@@ -255,7 +255,7 @@ fn a_pod_waits_for_volumes_and_images_only_while_nothing_failed() {
 
 #[test]
 fn a_pod_may_wait_as_long_as_its_lifetime_leaves_beyond_the_trial() {
-    assert_eq!([lifetime(300, false), lifetime(300, true), lifetime(6_000, true), lifetime(7_200, false)], [1_320, 4_920, 7_200, 7_320]);
+    assert_eq!([lifetime(300, false), lifetime(300, true), lifetime(6_000, true), lifetime(7_200, false)], [1_620, 5_220, 7_200, 7_620]);
     let pod = |deadline: u32, started: Option<&str>| -> Pod {
         serde_json::from_value(json!({
             "metadata": {"name": "p", "creationTimestamp": "2026-12-14T10:00:00Z"},

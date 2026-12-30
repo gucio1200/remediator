@@ -4,6 +4,8 @@ pub mod dependents;
 pub mod endpoint;
 pub mod engine;
 pub mod image;
+pub mod page;
+pub mod paths;
 pub mod plan;
 pub mod posture;
 pub mod process;

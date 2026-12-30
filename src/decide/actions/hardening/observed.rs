@@ -1,5 +1,3 @@
-pub const SYSTEM_PATHS: [&str; 3] = ["/dev", "/proc", "/sys"];
-
 const SETUID_TOOLS: [&str; 25] = [
     "bbsuid",
     "chage",
@@ -34,9 +32,4 @@ pub fn setuid_tool<'e>(execs: impl IntoIterator<Item = &'e String>) -> Option<&'
         let name = program.rsplit('/').next()?;
         SETUID_TOOLS.contains(&name).then_some(name)
     })
-}
-
-pub fn under(path: &str, directory: &str) -> bool {
-    let directory = directory.trim_end_matches('/');
-    directory.is_empty() || path == directory || path.strip_prefix(directory).is_some_and(|rest| rest.starts_with('/'))
 }

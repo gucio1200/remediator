@@ -15,6 +15,17 @@ pub fn statuses(pod: &Pod) -> impl Iterator<Item = &ContainerStatus> {
     pod.status.iter().flat_map(|status| status.init_container_statuses.iter().flatten().chain(status.container_statuses.iter().flatten()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub user: i64,
+    pub group: i64,
+}
+
+pub fn identity(pod: &Pod, container: &str) -> Option<Identity> {
+    let linux = statuses(pod).find(|status| status.name == container)?.user.as_ref()?.linux.as_ref()?;
+    Some(Identity { user: linux.uid, group: linux.gid })
+}
+
 pub fn seconds(time: &Time) -> i64 {
     time.0.as_second()
 }
