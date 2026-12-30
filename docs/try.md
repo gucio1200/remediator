@@ -22,31 +22,49 @@ A failed check rejects the option and the next one gets its turn. The exception 
 
 With `trial.enabled` and `dryRun: false`, every proposal except a revert runs in the cluster before its pull request opens.
 
-1. **Two pods.** The pod template is rendered from the base branch and with the change. `<trial>-control` runs the current version and `<trial>-candidate` the changed one, in the namespace of the workload. A change that touches no pod template needs no trial; one that touches more than ten workloads is not tried and opens no pull request.
+1. **Two pods.** The pod template is rendered from the base branch and with the change. `<trial>-control` runs the current version and `<trial>-candidate` the changed one, in the namespace of the workload. A change that touches no pod template needs no trial; one that touches more than ten workloads is not tried and opens no pull request, and neither does a hardened pod that no render of the repository shows.
 2. **Cut off.** Both pods lose what ties them to the real workload: its labels, service account tokens, service links, host ports, priority and spread rules. They reach no network, not even DNS, so they cannot write to the databases or APIs of the real workload.
 3. **On copies of the data.** A change that takes rights away often breaks only on real files. Every claim a container writes to is cloned by its CSI driver, and the clone goes with the pod. The claim itself is never mounted.
-4. **Verdict.** The changed pod has to run at least as well as the current one.
+4. **Opened like a user would.** In both pods the operator opens the pages of the app: those of its probes, Services, Ingresses and HTTPRoutes. See [Pages and written files](#pages-and-written-files).
+5. **Verdict.** The changed pod has to run at least as well as the current one.
 
 | Verdict | When | Then |
 |---------|------|------|
-| `Passed` | The candidate ends like the current version, restarts no more often and logs no new permission error. | The pull request opens. |
-| `Failed` | The current version is healthy and the candidate is not. | The next weaker candidate is tried. |
+| `Passed` | The candidate ends like the current version, restarts no more often, logs no new permission error and answers its pages as before. | The pull request opens. |
+| `Failed` | The current version is healthy and the candidate is not, a page that worked fails, or the app writes to a root that becomes read-only. | The same candidate is tried again when an empty volume can help, otherwise the next weaker one. |
 | `Inconclusive` | The current version does not run in a trial pod either, or the pod cannot be tried safely. | No pull request; the target waits. |
-| `Untested` | The candidate passed, but a container that runs as root would lose a right it may need for data the trial could not copy. | The next weaker candidate is tried. |
+| `Untested` | The candidate passed, but a container that runs as root would lose a right it may need for data the trial could not copy, or a look into its pod or its image did not work or did not get through all files. | The next weaker candidate is tried. |
 
 ### Candidates
 
 Hardening has a ladder of candidates, and the strictest one that passes goes into the pull request:
 
-- `strict`: the change as planned, typically no privilege escalation, no capabilities and the RuntimeDefault seccomp profile;
-- `keep-startup-caps`: the same, but containers that drop everything keep `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID` and `SETUID`, which images need that start as root and then switch user;
+- `strict`: the change as planned, typically a read-only root, no privilege escalation, no capabilities and the RuntimeDefault seccomp profile;
+- `keep-writable-root`: the same without the read-only root;
+- `keep-startup-caps`: as before, but containers that drop everything keep `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID` and `SETUID`, which images need that start as root and then switch user;
 - `minimal`: only the seccomp profile and dropping `NET_RAW`.
 
 Other actions have one candidate. When none passes, no pull request opens and the message says why.
 
+### Pages and written files
+
+A pod that is ready may still fail on its first request. So the operator adds a short-lived helper container with its own image to each trial pod, and the helper works from inside the pod, because the pod has no network:
+
+- It opens every page it knows of the app in both pods. A page that answers worse in the candidate than in the current version, such as with an error instead of a success, fails the trial.
+- When hardening makes a root filesystem read-only, it also lists the files the current version wrote outside its volumes since it started, after the pages were opened. This needs no scanner in the cluster.
+
+What the app writes decides about the read-only root. Without this look no root becomes read-only:
+
+- **A directory of its own** gets an empty volume. Every container whose root becomes read-only starts with one on `/tmp`. When a trial shows more directories, the same candidate runs again with volumes there, up to three runs in all. A Helm release gets them through the values of its chart: as `persistence` entries, or in its lists of volumes and volume mounts. Each way is rendered and kept only when it adds exactly these volumes; when none fits, one post-renderer patch adds them. A plain manifest gets them beside the setting. The pull request body names the paths.
+- **A file its image brings** rules the read-only root out, because an empty volume would hide the other files beside it. Before the app of the candidate starts, two init containers ask its image: the first brings the program of the operator, the second runs it in the image of the app. When the image keeps files where the change puts an empty volume, the trial fails. Only `/tmp` is not asked about.
+- **A path in its runtime profile** that no volume covers rules it out too. A profile never replaces the look into the pod.
+- **No page that answers well** proves nothing about later writes. The app has to be ready in both pods and to answer a page with a success. A page that only a probe asks for is no such proof, nor is a redirect to another host or an error, and a page that answers with a server error or not at all spoils it. Such a container also needs a complete profile that lists files. Jobs and init containers that finish need neither a page nor a profile.
+
+Containers of a pod that shares its process namespace are not looked into, and one whose program changes its user without starting another one cannot be read; both keep a writable root. An update that brings a read-only root of its own is not judged by its files, only by its pages.
+
 ### What the pods keep and lose
 
-They keep containers, images, commands, environment, resources, node selector, node affinity, tolerations, and ConfigMap, Secret, projected and downward API volumes. They run with `restartPolicy: Never` and a deadline of `timeoutSeconds` plus 17 minutes, or an hour more with copies, at most two hours. They are deleted once the verdict is in, when the Trial goes away and when the operator starts.
+They keep containers, images, commands, environment, resources, node selector, node affinity, tolerations, and ConfigMap, Secret, projected and downward API volumes. They run with `restartPolicy: Never` and a deadline of `timeoutSeconds` plus 22 minutes, or an hour more with copies, at most two hours. They are deleted once the verdict is in, when the Trial goes away and when the operator starts.
 
 A pod cannot be tried safely with host namespaces, host paths, privileged containers, capabilities a container does not have by default, devices, or extended resources such as GPUs.
 
@@ -82,7 +100,7 @@ A NetworkPolicy is accepted even when no network plugin enforces it. Trials ther
 - **Kept current.** When the findings of a target change in a way that matters, or another build of the operator wrote the pull request, the target is researched again and the result goes into the same pull request. The same files add no commit. When nothing is left to propose, the pull request is closed with a neutral comment.
 - **A new change that fails** its checks or its trial leaves the pull request with its earlier change, and the message says why.
 - **Your commits stay.** Once someone else committed to the branch, the pull request stays as it is. Merging the base branch into it or rebasing it does not count.
-- **Closed means no.** When a person closes a pull request, the operator remembers what it changed, setting by setting, in `status.rejections`, and proposes the same change in no other pull request either. A change that leaves some of it out may still be proposed. A pull request that the operator or another bot closed rejects nothing. Deleting the Remediation forgets its rejections.
+- **Closed means no.** When a person closes a pull request, the operator remembers what it changed, setting by setting, in `status.rejections`, and proposes the same change in no other pull request either. A change that leaves some of it out may still be proposed. When a closed pull request holds only a part of a new change, such as the read-only root, the weaker candidates are tried that have nothing in common with it. A pull request that the operator or another bot closed rejects nothing. Deleting the Remediation forgets its rejections.
 
 ## Patched images
 

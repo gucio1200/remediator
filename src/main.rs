@@ -36,8 +36,9 @@ async fn main() -> Result<()> {
         Some("audit") => commands::audit::run(&args[1..]).await,
         Some(modules::patchers::COMMAND) => modules::patchers::run(&args[1..]).await,
         Some(tools::trial::seal::COMMAND) => tools::trial::seal::run(&args[1..]).await,
+        Some(tools::trial::look::COMMAND) => tools::trial::look::run(&args[1..]).await,
         _ => bail!(
-            "usage: remediator <run | crds | plan --image REF --repo DIR [--policy FILE] [--prefix k8s/] [--patched-prefix PREFIX] | audit --repo DIR --release NAMESPACE/NAME... [--policy FILE] [--prefix k8s/] [--cluster] [--seccomp-default] [--repository OWNER/NAME] [--branch-prefix remediation/] | patch-image --image REF@DIGEST --target REF:TAG [--platform OS/ARCH] [--source URL] [--key FILE] | await-isolation ADDRESS:PORT>"
+            "usage: remediator <run | crds | plan --image REF --repo DIR [--policy FILE] [--prefix k8s/] [--patched-prefix PREFIX] | audit --repo DIR --release NAMESPACE/NAME... [--policy FILE] [--prefix k8s/] [--cluster] [--seccomp-default] [--repository OWNER/NAME] [--branch-prefix remediation/] | patch-image --image REF@DIGEST --target REF:TAG [--platform OS/ARCH] [--source URL] [--key FILE] | await-isolation ADDRESS:PORT | look PLAN>"
         ),
     }
 }

@@ -8,11 +8,13 @@ use crate::tools::trial::STARTUP_CAPABILITIES;
 use crate::tools::yamledit;
 
 pub const STRICT: &str = "strict";
+pub const KEEP_WRITABLE_ROOT: &str = "keep-writable-root";
 pub const KEEP_STARTUP_CAPABILITIES: &str = "keep-startup-caps";
 pub const MINIMAL: &str = "minimal";
 const DROP: &str = "capabilities.drop";
 const ADD: &str = "capabilities.add";
 const SECCOMP: &str = "seccompProfile.type";
+const READ_ONLY_ROOT: &str = "readOnlyRootFilesystem";
 const ALL: &str = "ALL";
 const NET_RAW: &str = "NET_RAW";
 const CONTAINER_LISTS: [&str; 2] = ["initContainers", "containers"];
@@ -25,7 +27,9 @@ pub struct Rung {
 
 pub fn rungs(changes: &[ValueChange], files: &Files) -> Vec<Rung> {
     let mut rungs = vec![Rung { name: STRICT, changes: changes.to_vec() }];
-    for (name, changes) in [(KEEP_STARTUP_CAPABILITIES, keep_startup(changes, files)), (MINIMAL, minimal(changes, files))] {
+    let writable = keep_writable(changes);
+    let (startup, minimal) = (keep_startup(&writable, files), minimal(&writable, files));
+    for (name, changes) in [(KEEP_WRITABLE_ROOT, writable), (KEEP_STARTUP_CAPABILITIES, startup), (MINIMAL, minimal)] {
         if !changes.is_empty() && rungs.iter().all(|rung| rung.changes != changes) {
             rungs.push(Rung { name, changes });
         }
@@ -57,6 +61,26 @@ fn startup(existing: &[String]) -> Vec<String> {
     let mut added = existing.to_vec();
     added.extend(STARTUP_CAPABILITIES.iter().map(|capability| capability.to_string()).filter(|capability| !existing.contains(capability)));
     added
+}
+
+fn keep_writable(changes: &[ValueChange]) -> Vec<ValueChange> {
+    let mut kept = Vec::new();
+    for change in changes {
+        if !audit::is_patch(change) {
+            kept.extend((!change.key.ends_with(READ_ONLY_ROOT)).then(|| change.clone()));
+            continue;
+        }
+        let mut emptied = false;
+        let rewritten = audit::rewrite_patch(&change.value, |pod| {
+            let released = release(pod);
+            emptied = pod.is_empty();
+            released
+        });
+        if !emptied {
+            kept.push(ValueChange { value: rewritten.unwrap_or_else(|| change.value.clone()), ..change.clone() });
+        }
+    }
+    kept
 }
 
 fn keep_startup(changes: &[ValueChange], files: &Files) -> Vec<ValueChange> {
@@ -133,6 +157,26 @@ fn widen(pod: &mut Map<String, Value>) -> bool {
         }
     }
     widened
+}
+
+fn release(pod: &mut Map<String, Value>) -> bool {
+    let mut released = false;
+    for list in CONTAINER_LISTS {
+        let Some(containers) = pod.get_mut(list).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        containers.retain_mut(|container| {
+            let Some(context) = container.get_mut("securityContext").and_then(Value::as_object_mut) else {
+                return true;
+            };
+            released |= context.remove(READ_ONLY_ROOT).is_some();
+            !context.is_empty()
+        });
+        if containers.is_empty() {
+            pod.remove(list);
+        }
+    }
+    released
 }
 
 fn narrow(pod: &mut Map<String, Value>) -> bool {
@@ -237,6 +281,36 @@ mod tests {
         assert_eq!(named(&rungs(&strict, &files("              runAsUser: 568\n"))), vec![(STRICT, pairs(&[("readOnlyRootFilesystem", "true")]))]);
         let seccomp = vec![change("seccompProfile.type", "RuntimeDefault")];
         assert_eq!(rungs(&seccomp, &files("              runAsUser: 568\n")).len(), 1);
+    }
+
+    #[test]
+    fn a_root_that_cannot_become_read_only_leaves_the_other_settings_in_place() {
+        let strict = vec![change("readOnlyRootFilesystem", "true"), change("capabilities.drop", "[ALL]")];
+        let rungs = rungs(&strict, &files("              runAsUser: 0\n"));
+        assert_eq!(
+            named(&rungs),
+            vec![
+                (STRICT, pairs(&[("readOnlyRootFilesystem", "true"), ("capabilities.drop", "[ALL]")])),
+                (KEEP_WRITABLE_ROOT, pairs(&[("capabilities.drop", "[ALL]")])),
+                (KEEP_STARTUP_CAPABILITIES, pairs(&[("capabilities.drop", "[ALL]"), ("capabilities.add", "[CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]")])),
+                (MINIMAL, pairs(&[("capabilities.drop[+]", "NET_RAW")])),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_patch_loses_only_its_read_only_root() {
+        let patch = |containers: &str| {
+            let body = format!(r#"{{"apiVersion":"apps/v1","kind":"Deployment","metadata":{{"name":"web"}},"spec":{{"template":{{"spec":{{"containers":[{containers}]}}}}}}}}"#);
+            let value = format!("{{kustomize: {{patches: [{{target: {{\"kind\":\"Deployment\",\"name\":\"web\"}}, patch: '{body}'}}]}}}}");
+            ValueChange { file: FILE.into(), document: None, key: "spec.postRenderers[+]".into(), value, reason: "test".into() }
+        };
+        let mixed = patch(r#"{"name":"app","securityContext":{"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true}},{"name":"helper","securityContext":{"readOnlyRootFilesystem":true}}"#);
+        let laddered = rungs(&[mixed], &files("              runAsUser: 568\n"));
+        assert_eq!(laddered.iter().map(|rung| rung.name).collect::<Vec<_>>(), [STRICT, KEEP_WRITABLE_ROOT]);
+        assert_eq!(audit::describe_patch(&laddered[1].changes[0].value).unwrap().2, ["allowPrivilegeEscalation to false for app"]);
+        let only = patch(r#"{"name":"app","securityContext":{"readOnlyRootFilesystem":true}}"#);
+        assert_eq!(rungs(&[only], &files("              runAsUser: 568\n")).len(), 1);
     }
 
     #[test]

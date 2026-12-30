@@ -27,6 +27,8 @@ trials:
   enabled: true
   admissionPolicy:
     enabled: true
+  looks:
+    enabled: true
   networkPolicy:
     enabled: true
     enforced: false

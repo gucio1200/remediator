@@ -1,5 +1,6 @@
 use super::volumes;
-use crate::api::{PodOutcome, TrialPhase, TrialPod};
+use crate::api::{Page, PodOutcome, TrialPhase, TrialPod};
+use crate::tools::page;
 
 pub fn verdict(control: &TrialPod, candidate: &TrialPod, new_errors: usize) -> (TrialPhase, String) {
     let kept_running = control.outcome == PodOutcome::Running && control.restarts == 0;
@@ -18,7 +19,7 @@ pub fn verdict(control: &TrialPod, candidate: &TrialPod, new_errors: usize) -> (
         let lines = if new_errors == 1 { "1 new permission error line".to_string() } else { format!("{new_errors} new permission error lines") };
         Some(format!("the candidate logged {lines} that the current version did not"))
     } else {
-        None
+        worse_page(control, candidate)
     };
     match worse {
         Some(_) if control.restarts > 0 => {
@@ -31,6 +32,17 @@ pub fn verdict(control: &TrialPod, candidate: &TrialPod, new_errors: usize) -> (
             (TrialPhase::Passed, format!("the candidate {} {compared}", describe(candidate)))
         }
     }
+}
+
+fn worse_page(control: &TrialPod, candidate: &TrialPod) -> Option<String> {
+    let same = |one: &Page, other: &Page| (one.port, &one.host, &one.path) == (other.port, &other.host, &other.path);
+    let after = |container: &str, wanted: &Page| candidate.looks.iter().filter(|look| look.container == container).flat_map(|look| &look.pages).find(|page| same(page, wanted));
+    control.looks.iter().flat_map(|look| look.pages.iter().map(move |page| (look, page))).find_map(|(look, before)| {
+        let after = after(&look.container, before)?;
+        page::worse(before.status, after.status).then(|| {
+            format!("the candidate answers {} on port {} with {} while the current version answers with {}", page::shown(&before.path), before.port, page::answer(after.status), page::answer(before.status))
+        })
+    })
 }
 
 pub fn start_only(control: &TrialPod) -> Vec<String> {

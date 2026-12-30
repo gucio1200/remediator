@@ -8,7 +8,7 @@ use crate::tools::text::clip;
 
 const CAPABILITY: &str = "capabilit";
 const PERMISSION_CODES: [&str; 2] = ["eacces", "eperm"];
-const PERMISSION_MARKERS: [&str; 7] = [
+const PERMISSION_MARKERS: [&str; 10] = [
     "permission denied",
     "operation not permitted",
     "read-only file system",
@@ -16,6 +16,9 @@ const PERMISSION_MARKERS: [&str; 7] = [
     "unable to open database file",
     "access to the path",
     "java.nio.file.accessdeniedexception",
+    "no usable temporary directory",
+    "could not find a temporary directory",
+    "no such file or directory, mkdir",
 ];
 const CAPABILITY_TROUBLE: [&str; 8] = ["fail", "unable", "cannot", "can't", "denied", "missing", "not permitted", "required"];
 const LINE_LIMIT: usize = 400;

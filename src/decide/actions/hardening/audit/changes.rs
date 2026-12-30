@@ -113,10 +113,6 @@ impl Context<'_> {
         if changed.is_empty() || !changed.iter().all(|slot| self.plan.accepts(check, slot) && self.subject.covers(&slot.0)) {
             return None;
         }
-        let needs_tmp = changed.iter().any(|slot| self.plan.tmp.contains(slot) && !effect.tmp_mounts.contains(slot));
-        if check == Check::ReadOnlyRoot && needs_tmp {
-            return None;
-        }
         changed.iter().any(|slot| uncovered.contains(slot)).then_some(changed)
     }
 

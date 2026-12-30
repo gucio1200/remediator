@@ -51,6 +51,10 @@ impl Builtin {
     }
 }
 
+pub fn ends(kind: &str) -> bool {
+    matches!(kind, "Job" | "CronJob")
+}
+
 pub fn rolls_out(api_version: &str, kind: &str) -> bool {
     Builtin::of(api_version, kind).is_some_and(|known| known.rolls_out)
 }

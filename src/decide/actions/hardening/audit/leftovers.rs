@@ -3,16 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 
 use super::changes::{Bundle, Context};
-use super::difference::EMPTY_DIR;
 use super::patch::{PATCH_LIMIT, merge_pod, patch_value};
-use super::verdict::covers_tmp;
-use super::{Fixed, Slot, TMP};
+use super::{Fixed, Slot};
 use crate::api::ValueChange;
 use crate::modules::platforms::Patching;
 use crate::tools::posture::{self, Check, Posture, RUNTIME_DEFAULT, Workload};
 use crate::tools::workload::Builtin;
-
-const TMP_VOLUME: &str = "tmp";
 
 pub type Leftovers = BTreeMap<String, BTreeMap<Option<String>, BTreeSet<Check>>>;
 
@@ -83,11 +79,6 @@ impl Context<'_> {
         let mut pod = Map::new();
         let mut entry = Map::new();
         entry.insert("name".into(), Value::String(name.to_string()));
-        if checks.contains(&Check::ReadOnlyRoot) && self.plan.tmp.contains(&slot) && !covers_tmp(&posture) {
-            check_volumes(workload)?;
-            entry.insert("volumeMounts".into(), json!([{"name": TMP_VOLUME, "mountPath": TMP}]));
-            pod.insert("volumes".into(), json!([{"name": TMP_VOLUME, EMPTY_DIR: {}}]));
-        }
         entry.insert("securityContext".into(), Value::Object(self.security_context(&slot, &posture, checks)));
         pod.insert(found.list.into(), Value::Array(vec![Value::Object(entry)]));
         Ok(pod)
@@ -145,12 +136,4 @@ fn token_piece(checks: &BTreeSet<Check>) -> Map<String, Value> {
         pod.insert("automountServiceAccountToken".into(), Value::Bool(false));
     }
     pod
-}
-
-fn check_volumes(workload: &Workload) -> Result<(), String> {
-    let volumes = workload.pod.get("volumes").and_then(Value::as_array).cloned().unwrap_or_default();
-    if volumes.iter().any(|volume| volume.get("name").and_then(Value::as_str) == Some(TMP_VOLUME)) {
-        return Err(format!("{} already has a volume named {TMP_VOLUME}", workload.key()));
-    }
-    Ok(())
 }

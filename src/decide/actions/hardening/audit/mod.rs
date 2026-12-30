@@ -17,6 +17,7 @@ mod syscalls;
 mod values;
 mod verdict;
 mod verify;
+mod volumes;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,8 +43,8 @@ pub use chart::{Chart, HelmChart};
 pub use corrections::corrected_pull;
 pub use ids::{Images, RegistryImages};
 pub use patch::{describe_patch, is_patch, rewrite_patch};
+pub use volumes::{empty_volumes, mounts};
 
-const TMP: &str = "/tmp";
 const ERROR_LIMIT: usize = 200;
 const CONTAINER_CHECKS: [Check; 6] = [Check::Seccomp, Check::RunAsNonRoot, Check::PrivilegeEscalation, Check::Capabilities, Check::AddedCapabilities, Check::ReadOnlyRoot];
 
@@ -64,6 +65,7 @@ pub struct Subject<'a> {
     pub files: &'a Files,
     pub deployed: &'a Deployed,
     pub evidence: &'a RuntimeEvidence,
+    pub provable: Option<&'a BTreeSet<Slot>>,
     pub scope: Option<&'a str>,
     pub seccomp_default: bool,
     pub trial: bool,
@@ -150,7 +152,7 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
         audit.notes.extend(subject.scope.map(|scope| format!("The chart renders no {scope}")));
         return Ok(audit);
     }
-    let mut plan = decide(&baseline, subject.evidence, subject.seccomp_default, subject.trial);
+    let mut plan = decide(&baseline, subject.evidence, subject.provable, subject.seccomp_default, subject.trial);
     let ids = derive_ids(&baseline, subject.images).await;
     audit.notes.extend(id_notes(subject, &baseline, &ids));
     let corrected = corrections(&renderer, subject, &mut audit).await;

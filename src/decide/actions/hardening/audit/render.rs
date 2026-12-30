@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result};
 use serde_json::Value;
@@ -14,6 +14,7 @@ pub struct Rendered {
     pub workloads: Vec<Workload>,
     pub accounts: BTreeMap<String, bool>,
     pub invalid: Vec<String>,
+    pub objects: BTreeSet<String>,
 }
 
 impl Rendered {
@@ -21,7 +22,9 @@ impl Rendered {
         let documents = posture::documents(manifests);
         let mut workloads = posture::workloads(&documents);
         workloads.sort_by_key(Workload::key);
-        Rendered { workloads, accounts: posture::service_accounts(&documents), invalid: schema::problems_in(&documents) }
+        let text = |document: &Value, pointer: &str| document.pointer(pointer).and_then(Value::as_str).unwrap_or_default().to_string();
+        let objects = documents.iter().map(|document| [text(document, "/kind"), text(document, "/metadata/namespace"), text(document, "/metadata/name")].join("/")).collect();
+        Rendered { workloads, accounts: posture::service_accounts(&documents), invalid: schema::problems_in(&documents), objects }
     }
 
     pub fn workload(&self, key: &str) -> Option<&Workload> {

@@ -99,6 +99,7 @@ exit 1"#;
             controllers: Vec::new(),
             build: None,
             volume_copies: false,
+            trial_looks: None,
             trial_policies: false,
             seal: None,
             variables: stub(root, &format!("echo \"$*\" >> \"$(dirname \"$0\")/calls\"\n{script}")),

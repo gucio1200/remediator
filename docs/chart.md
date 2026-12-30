@@ -15,8 +15,9 @@
 | `exceptions.enabled` | `false` | Allow ClusterSecurityException writes. |
 | `customResources.viewerRoles` | `true` | Read the custom resources that operators publish for viewers: a ClusterRole that aggregates the roles labelled `rbac.authorization.k8s.io/aggregate-to-view: "true"`, without the ones built into Kubernetes. Kubernetes lets only a cluster admin create such a role; `false` leaves it out. |
 | `customResources.apiGroups` | `[]` | More API groups whose custom resources may be read (`get`, `list`), for the kinds a verification names as not checked. The core group and wildcards are refused. |
-| `trials.enabled` | `true` | Grant creating and deleting trial pods and reading their logs; `false`, or `trial.enabled: false` in `policy`, drops those rights and the two guards and turns trials off in the rendered policy. |
+| `trials.enabled` | `true` | Grant creating and deleting trial pods and reading their logs; `false`, or `trial.enabled: false` in `policy`, drops those rights and the guards and turns trials off in the rendered policy. |
 | `trials.admissionPolicy.enabled` | `true` | ValidatingAdmissionPolicy that holds the operator's pods to the trial shape and its NetworkPolicies to those that cut off a trial. |
+| `trials.looks.enabled` | `true` | Open the pages of the app in its trial pods and list the files it writes, with a helper container in the pod. Without it no root is made read-only. Grants adding such containers, which a ValidatingAdmissionPolicy limits to trial pods and the operator's own image; it needs `trials.admissionPolicy.enabled`. |
 | `trials.networkPolicy.enabled` | `true` | Cut trial pods off the network: with one CiliumClusterwideNetworkPolicy when the cluster serves the Cilium API, otherwise with a NetworkPolicy per trial, which the operator may then list, create and delete. |
 | `trials.networkPolicy.enforced` | `false` | States that the network plugin enforces NetworkPolicies; every trial pod then checks it before its app starts. Without it trials copy no data on clusters that do not serve the Cilium API. |
 | `trials.volumeCopies.enabled` | `true` | Run trial pods on clones of the claims they write to and on read-only NFS, and grant reading PersistentVolumeClaims, PersistentVolumes, StorageClasses and CSIDrivers; only where trial pods are cut off the network, see `trials.networkPolicy`. |
@@ -82,6 +83,7 @@ The chart sets these environment variables; `extraEnv` adds or overrides them.
 | `METRICS_PORT` | `8080` | Port of `/metrics` and `/healthz`. |
 | `PATCH_NAMESPACE`, `PATCH_RUNNER_IMAGE`, `PATCH_BUILDKIT_IMAGE` | set by the chart | Namespace and images of the patch Jobs. |
 | `TRIAL_VOLUME_COPIES` | set by the chart | `true` runs trials on clones of the claims and on read-only NFS. |
+| `TRIAL_LOOKS` | set by the chart | `true` opens the pages of the app in its trial pods and lists the files it writes. |
 | `TRIAL_NETWORK_POLICY` | set by the chart | `true` creates a NetworkPolicy for every trial. |
 | `TRIAL_PEER_ADDRESS` | set by the chart | Address of the operator, which trial pods check that they cannot reach. |
 | `GRYPE_PATH`, `HELM_PATH`, `KUSTOMIZE_PATH` | `grype`, `helm`, `kustomize` | Programs. |

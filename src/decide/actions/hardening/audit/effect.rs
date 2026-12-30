@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::candidates::POD_FIELDS;
 use super::difference::{ADD_LEAF, PROBE_LEAVES, benign, check_value, stray};
 use super::render::Rendered;
-use super::verdict::covers_tmp;
 use super::{CONTAINER_CHECKS, Slot};
 use crate::tools::posture::{self, Check, Workload};
 
@@ -18,7 +17,6 @@ pub struct Effect {
     pub workloads: BTreeSet<String>,
     pub contexts: BTreeSet<Slot>,
     pub changed: BTreeMap<Check, BTreeSet<Slot>>,
-    pub tmp_mounts: BTreeSet<Slot>,
 }
 
 pub fn effect(baseline: &Rendered, probed: &Rendered) -> Effect {
@@ -46,7 +44,6 @@ impl Effect {
         self.extra |= other.extra;
         self.workloads.extend(other.workloads);
         self.contexts.extend(other.contexts);
-        self.tmp_mounts.extend(other.tmp_mounts);
         for (check, slots) in other.changed {
             self.changed.entry(check).or_default().extend(slots);
         }
@@ -93,9 +90,6 @@ impl Effect {
                 if check_value(check, &before) != check_value(check, &after) {
                     self.changed.entry(check).or_default().insert(slot.clone());
                 }
-            }
-            if !covers_tmp(&before) && covers_tmp(&after) {
-                self.tmp_mounts.insert(slot);
             }
         }
     }

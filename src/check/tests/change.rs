@@ -92,7 +92,7 @@ fn fields_beyond_the_limit_are_known_but_not_checked() {
     let compared = |count: usize| Comparison {
         renders: 1,
         workloads: vec![workload.clone()],
-        pairs: vec![Pair { workload: workload.clone(), control: pod(count, "a"), candidate: pod(count, "b") }],
+        pairs: vec![Pair { workload: workload.clone(), release: None, control: pod(count, "a"), candidate: pod(count, "b") }],
         metadata: vec![MetadataChange { workload: workload.clone(), field: LABELS, key: "version".into() }],
         invalid: Vec::new(),
     };

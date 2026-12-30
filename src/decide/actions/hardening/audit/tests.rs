@@ -5,8 +5,8 @@ use super::*;
 use super::ids::{Ids, common_id, image_ids, spec_ids};
 use super::patch::PATCH_LIMIT;
 use super::values::set_at;
-use super::verdict::{token_verdict, verdict};
-use crate::api::{KeyScope, ObjectRef, RemediationOption};
+use super::verdict::{Look, token_verdict, verdict};
+use crate::api::{KeyScope, ObjectRef, RemediationOption, WritableDirectory};
 use crate::decide::keys::tests as keys;
 use crate::modules::forges::{Merged, MergedFile};
 use crate::modules::platforms::{Patching, Place, flux};
@@ -149,11 +149,12 @@ async fn audited(chart: &Fake, files: &Files, name: &str, evidence: &RuntimeEvid
 }
 
 async fn examined(chart: &Fake, files: &Files, name: &str, evidence: &RuntimeEvidence, patching: Patching, seccomp_default: bool, images: &dyn Images) -> Audit {
-    set_up(chart, files, name, Setup { evidence, patching, seccomp_default, images, owned: &[] }).await
+    set_up(chart, files, name, Setup { evidence, provable: Some(BTreeSet::new()), patching, seccomp_default, images, owned: &[] }).await
 }
 
 struct Setup<'s> {
     evidence: &'s RuntimeEvidence,
+    provable: Option<BTreeSet<Slot>>,
     patching: Patching,
     seccomp_default: bool,
     images: &'s dyn Images,
@@ -175,6 +176,7 @@ async fn examine(chart: &Fake, files: &Files, deployed: &Deployed, setup: Setup<
         files,
         deployed,
         evidence: setup.evidence,
+        provable: setup.provable.as_ref(),
         scope: None,
         seccomp_default: setup.seccomp_default,
         trial: true,
@@ -670,7 +672,7 @@ fn owned_by(pull: u64, keys: &[&str], value: Value) -> Vec<Owned> {
 }
 
 async fn corrected(chart: &Fake, files: &Files, name: &str, images: &dyn Images, owned: &[Owned]) -> Audit {
-    set_up(chart, files, name, Setup { evidence: &RuntimeEvidence::new(), patching: Patching::Refused("patches are off".into()), seccomp_default: false, images, owned }).await
+    set_up(chart, files, name, Setup { evidence: &RuntimeEvidence::new(), provable: Some(BTreeSet::new()), patching: Patching::Refused("patches are off".into()), seccomp_default: false, images, owned }).await
 }
 
 #[tokio::test]
@@ -759,6 +761,125 @@ async fn ids_the_owner_set_or_changed_stay() {
     assert!(found.notes.is_empty(), "{:?}", found.notes);
 }
 
+fn patched_pod(text: &str, at: &str) -> Value {
+    let renderer: Value = serde_saphyr::from_str(&yamledit::get(text, None, "spec.postRenderers[0]").expect("the renderer is there")).unwrap();
+    let patch: Value = serde_json::from_str(renderer.pointer("/kustomize/patches/0/patch").and_then(Value::as_str).unwrap()).unwrap();
+    patch.pointer(at).cloned().expect("the patch reaches the pod")
+}
+
+fn library(api_version: &'static str) -> Fake {
+    let template = move |values: &Value| -> Result<Vec<Value>> {
+        let mut documents = Vec::new();
+        for (controller, body) in values["controllers"].as_object().into_iter().flatten() {
+            let lists = ["initContainers", "containers"].map(|list| (list, body[list].as_object().into_iter().flatten().map(|(name, _)| name.clone()).collect::<Vec<_>>()));
+            let mut mounts: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            let mut volumes = Vec::new();
+            for (volume, item) in values["persistence"].as_object().into_iter().flatten() {
+                let before = mounts.values().map(Vec::len).sum::<usize>();
+                for name in lists.iter().flat_map(|(_, names)| names) {
+                    let own = [&item["globalMounts"], &item["advancedMounts"][controller][name]].into_iter().filter_map(Value::as_array).flatten();
+                    mounts.entry(name.clone()).or_default().extend(own.map(|mount| json!({"name": volume, "mountPath": mount["path"]})));
+                }
+                if mounts.values().map(Vec::len).sum::<usize>() > before {
+                    volumes.push(if item["type"] == "emptyDir" { json!({"name": volume, "emptyDir": {}}) } else { json!({"name": volume, "persistentVolumeClaim": {"claimName": volume}}) });
+                }
+            }
+            let mut pod = json!({"volumes": volumes});
+            for (list, names) in &lists {
+                pod[*list] = names.iter().map(|name| json!({"name": name, "image": "example:1", "volumeMounts": mounts.get(name)})).collect();
+            }
+            let mut document = workload("Deployment", controller, pod);
+            document["apiVersion"] = json!(api_version);
+            documents.push(document);
+        }
+        Ok(documents)
+    };
+    Fake { defaults: json!({}), template: Box::new(template) }
+}
+
+fn listing(volumes: Value) -> Fake {
+    let defaults = json!({"server": {"extraVolumeMounts": [], "volumeMounts": null}, "extraVolumes": volumes, "volumes": {"size": "1Gi"}});
+    let template = |values: &Value| -> Result<Vec<Value>> {
+        let volumes: Vec<&Value> = values["extraVolumes"].as_array().into_iter().flatten().collect();
+        Ok(vec![workload("StatefulSet", "store", json!({"volumes": volumes, "containers": [{"name": "server", "image": "example:1", "volumeMounts": values["server"]["extraVolumeMounts"]}]}))])
+    };
+    Fake { defaults, template: Box::new(template) }
+}
+
+async fn emptied(chart: &Fake, files: &Files, patching: Patching, workload: &str, directories: &[(&str, &str)]) -> Result<(String, Vec<ValueChange>), String> {
+    let mut deployed = flux::deployed(files, None, live("shop")).expect("the release resolves");
+    deployed.patching = patching;
+    let directories = directories.iter().map(|(container, path)| WritableDirectory { container: container.to_string(), path: path.to_string() }).collect();
+    let changes = empty_volumes(chart, files, &deployed, workload, &directories, &mut BTreeSet::new(), "a reason").await.unwrap()?;
+    let written = changes.iter().fold(files[RELEASE_FILE].clone(), |text, change| yamledit::set(&text, change.document.as_deref(), &change.key, &change.value).expect("the change is written"));
+    Ok((written.split_once("  values:\n").expect("the values stay").1.to_string(), changes))
+}
+
+fn shop_patches() -> Patching {
+    Patching::Allowed(Place { file: RELEASE_FILE.into(), object: Some("HelmRelease/shop".into()), root: "spec.postRenderers[+]".into() })
+}
+
+#[tokio::test]
+async fn an_empty_volume_goes_through_the_values_of_the_chart() {
+    let one = "    controllers:\n      web:\n        containers:\n          app:\n            image: example\n";
+    let more = format!("{one}          sidecar:\n            image: example\n        initContainers:\n          setup:\n            image: example\n");
+    let two = format!("{one}      jobs:\n        containers:\n          app:\n            image: example\n    persistence:\n      tmp:\n        type: emptyDir\n        advancedMounts:\n          jobs:\n            app:\n              - path: /tmp\n");
+    let empty = |name: &str, mounts: &str| format!("      {name}:\n        type: emptyDir\n{mounts}");
+    let global = |path: &str| format!("        globalMounts:\n          - path: {path}\n");
+    let precise = |controller: &str, container: &str, path: &str| format!("        advancedMounts:\n          {controller}:\n            {container}:\n              - path: {path}\n");
+    let cases = [
+        (one.to_string(), vec![("app", "/tmp")], format!("{one}    persistence:\n{}", empty("tmp", &global("/tmp")))),
+        (one.to_string(), vec![("app", "/tmp"), ("app", "/app/config")], format!("{one}    persistence:\n{}{}", empty("app-config", &global("/app/config")), empty("tmp", &global("/tmp")))),
+        (more.clone(), vec![("sidecar", "/tmp"), ("setup", "/tmp")], format!("{more}    persistence:\n{}{}", empty("tmp", &precise("web", "setup", "/tmp")), empty("sidecar-tmp", &precise("web", "sidecar", "/tmp")))),
+        (two.clone(), vec![("app", "/tmp")], format!("{two}{}", empty("app-tmp", &precise("web", "app", "/tmp")))),
+    ];
+    for (values, directories, expected) in cases {
+        for patching in [shop_patches(), Patching::Refused("patches are off".into())] {
+            let (written, changes) = emptied(&library("apps/v1"), &release_file("shop", &values), patching, "Deployment/web", &directories).await.unwrap();
+            assert_eq!(written, expected);
+            assert!(changes.iter().all(|change| change.key.starts_with("spec.values.persistence.") && change.reason == "a reason"), "{changes:?}");
+        }
+    }
+    let named = "    server:\n      image: example\n";
+    let (written, _) = emptied(&listing(json!([])), &release_file("shop", named), shop_patches(), "StatefulSet/store", &[("server", "/tmp")]).await.unwrap();
+    let merged: Value = serde_saphyr::from_str(&written).unwrap();
+    assert_eq!(merged, json!({"server": {"image": "example", "extraVolumeMounts": [{"name": "tmp", "mountPath": "/tmp"}]}, "extraVolumes": [{"name": "tmp", "emptyDir": {}}]}), "{written}");
+}
+
+#[tokio::test]
+async fn an_empty_volume_the_values_cannot_give_becomes_a_patch() {
+    let values = "    server:\n      image: example\n";
+    let files = release_file("shop", values);
+    let chart = listing(json!([{"name": "data", "configMap": {"name": "data"}}]));
+    let directories = [("server", "/tmp"), ("server", "/var/Lib_x")];
+    let (written, changes) = emptied(&chart, &files, shop_patches(), "StatefulSet/store", &directories).await.unwrap();
+    assert_eq!(changes.iter().map(|change| change.key.as_str()).collect::<Vec<_>>(), ["spec.postRenderers[+]"]);
+    assert!(written.starts_with(values), "{written}");
+    let whole = yamledit::set(&files[RELEASE_FILE], None, &changes[0].key, &changes[0].value).unwrap();
+    let mounts = json!([{"name": "tmp", "mountPath": "/tmp"}, {"name": "var-lib-x", "mountPath": "/var/Lib_x"}]);
+    assert_eq!(patched_pod(&whole, "/spec/template/spec"), json!({"containers": [{"name": "server", "volumeMounts": mounts}], "volumes": [{"name": "tmp", "emptyDir": {}}, {"name": "var-lib-x", "emptyDir": {}}]}));
+
+    let refused = |reason: &str| Err::<(String, Vec<ValueChange>), String>(reason.into());
+    assert_eq!(emptied(&chart, &files, Patching::Refused("patches are off".into()), "StatefulSet/store", &directories).await, refused("patches are off"));
+    assert_eq!(emptied(&chart, &files, shop_patches(), "Deployment/other", &directories).await, refused("the chart renders no Deployment/other"));
+    let plain = release_file("shop", "    controllers:\n      web:\n        containers:\n          app: {}\n");
+    let custom = |chart: Fake, container: &'static str| async move { emptied(&chart, &plain, shop_patches(), "Deployment/web", &[(container, "/tmp")]).await };
+    assert_eq!(custom(library("example.com/v1"), "unknown").await, refused("a patch would replace all containers of the custom resource Deployment/web"));
+}
+
+#[test]
+fn volumes_get_names_that_are_free_and_reach_containers_that_start_first() {
+    let pod = json!({
+        "volumes": [{"name": "tmp", "emptyDir": {}}, {"name": "app-tmp", "emptyDir": {}}],
+        "containers": [{"name": "app", "image": "example/app:1"}],
+        "initContainers": [{"name": "setup", "image": "example/app:1"}]
+    });
+    let directories = [("app", "/tmp"), ("setup", "/tmp"), ("setup", "/var/Lib_x")].map(|(container, path)| WritableDirectory { container: container.into(), path: path.into() }).into();
+    let found = mounts(&trial::pod_spec(&pod).unwrap(), &directories, &["var-lib-x".to_string()].into()).unwrap();
+    let named: Vec<(&str, &str, &str, &str)> = found.iter().map(|mount| (mount.list, mount.container.as_str(), mount.path.as_str(), mount.volume.as_str())).collect();
+    assert_eq!(named, [("containers", "app", "/tmp", "app-tmp-2"), ("initContainers", "setup", "/tmp", "setup-tmp"), ("initContainers", "setup", "/var/Lib_x", "setup-var-lib-x")]);
+}
+
 #[tokio::test]
 async fn no_evidence_means_no_correction() {
     let files = release_file("issuer", ISSUER_VALUES);
@@ -815,7 +936,7 @@ fn ids_follow_the_rendered_spec_then_the_image_user() {
 fn privilege_escalation_stays_for_a_program_that_gains_privileges() {
     let refused = |program: &str| {
         let found = ContainerEvidence { execs: ["/bin/sh".to_string(), program.to_string()].into(), ..profile() };
-        verdict(Check::PrivilegeEscalation, "app", &Posture::default(), Some(&found)).err().map(|refusal| (refusal.waiting, refusal.reason))
+        verdict(Check::PrivilegeEscalation, "app", &Posture::default(), Some(&found), Look::Writes).err().map(|refusal| (refusal.waiting, refusal.reason))
     };
     assert_eq!(refused("/usr/bin/sudo"), Some((false, "app runs sudo, which needs to gain privileges".to_string())));
     assert_eq!(refused("/usr/bin/sum"), None);
@@ -844,10 +965,48 @@ fn the_token_goes_only_without_any_sign_of_api_use() {
 
 #[test]
 fn a_profile_without_files_proves_nothing_about_writes() {
-    let refused = |found: ContainerEvidence| verdict(Check::ReadOnlyRoot, "app", &Posture::default(), Some(&found)).err().map(|refusal| (refusal.waiting, refusal.reason));
+    let refused = |found: ContainerEvidence| verdict(Check::ReadOnlyRoot, "app", &Posture::default(), Some(&found), Look::Writes).err().map(|refusal| (refusal.waiting, refusal.reason));
     assert_eq!(refused(profile()), None);
+    assert_eq!(refused(ContainerEvidence { writes: ["/tmp/upload".to_string()].into(), ..profile() }), None);
     assert_eq!(refused(ContainerEvidence { files: false, ..profile() }), Some((true, "the runtime profile of app lists no files".to_string())));
     assert_eq!(refused(ContainerEvidence { writes: ["/app/cache/state".to_string()].into(), ..profile() }), Some((false, "app writes to /app/cache/state, which is not on a volume".to_string())));
+}
+
+#[test]
+fn a_page_a_trial_can_open_needs_no_profile_of_the_writes() {
+    let writing = ContainerEvidence { writes: ["/app/cache/state".to_string()].into(), ..profile() };
+    for evidence in [None, Some(ContainerEvidence::default()), Some(ContainerEvidence { files: false, ..profile() }), Some(writing)] {
+        let refused = |posture: &Posture| verdict(Check::ReadOnlyRoot, "app", posture, evidence.as_ref(), Look::Page).err().map(|refusal| refusal.reason);
+        assert_eq!(refused(&Posture::default()), None, "{evidence:?}");
+        assert_eq!(refused(&Posture { read_only_root: Some(false), ..Posture::default() }).as_deref(), Some("app sets readOnlyRootFilesystem to false"));
+        assert!(verdict(Check::Capabilities, "app", &Posture::default(), None, Look::Page).is_err());
+    }
+}
+
+#[test]
+fn no_profile_is_enough_for_a_read_only_root_when_no_trial_looks_into_the_app() {
+    let refused = |evidence: Option<&ContainerEvidence>| verdict(Check::ReadOnlyRoot, "app", &Posture::default(), evidence, Look::Off).err().map(|refusal| (refusal.waiting, refusal.reason));
+    for evidence in [None, Some(&profile())] {
+        assert_eq!(refused(evidence), Some((false, "only a trial that looks into app shows what a read-only root breaks".to_string())));
+    }
+}
+
+#[tokio::test]
+async fn a_read_only_root_is_offered_without_a_profile_only_for_containers_with_a_page() {
+    let files = release_file("single", "    replicas: 1\n");
+    for (container, offered) in [("app", true), ("sidecar", false)] {
+        let setup = Setup {
+            evidence: &RuntimeEvidence::new(),
+            provable: Some([("Deployment/single".to_string(), Some(container.to_string()))].into()),
+            patching: Patching::Refused("patches are off".into()),
+            seccomp_default: false,
+            images: &Users::default(),
+            owned: &[],
+        };
+        let found = set_up(&single(json!({})), &files, "single", setup).await;
+        assert_eq!(found.checks().contains(&Check::ReadOnlyRoot), offered, "{:?}", found.concerns);
+        assert_eq!(changes(&found).contains(&("spec.values.securityContext.readOnlyRootFilesystem".into(), "true".into())), offered, "{:?}", found.changes);
+    }
 }
 
 #[tokio::test]
@@ -993,7 +1152,6 @@ async fn settings_without_a_values_key_become_one_post_renderer_patch() {
         "readOnlyRootFilesystem to true for app",
         "capabilities.drop to [ALL] for app",
         "capabilities.add to [NET_BIND_SERVICE] for app",
-        "an emptyDir on /tmp for app",
     ] {
         assert!(settings.contains(&setting.to_string()), "{setting}: {settings:?}");
     }
@@ -1012,19 +1170,16 @@ async fn settings_without_a_values_key_become_one_post_renderer_patch() {
 }
 
 #[tokio::test]
-async fn a_container_that_writes_to_tmp_gets_its_volume_with_the_read_only_root() {
+async fn a_container_that_writes_to_tmp_gets_the_read_only_root_from_its_values_key() {
     let writing = ContainerEvidence { writes: ["/tmp/upload".to_string()].into(), ..profile() };
     let runtime = evidence(vec![("Deployment/single", "app", writing)]);
     let files = release_file("single", "    replicas: 1\n");
     let renderers = Place { file: RELEASE_FILE.into(), object: Some("HelmRelease/single".into()), root: "spec.postRenderers[+]".into() };
-    let expected = vec!["readOnlyRootFilesystem to true for app".to_string(), "an emptyDir on /tmp for app".to_string()];
-    for (patching, settings, reason) in [(Patching::Allowed(renderers), expected, None), (Patching::Refused("patches are off".into()), Vec::new(), Some("and patches are off"))] {
+    for patching in [Patching::Allowed(renderers), Patching::Refused("patches are off".into())] {
         let found = run(&single(json!({})), &files, "single", &runtime, patching).await;
-        assert!(changes(&found).contains(&("spec.values.securityContext.allowPrivilegeEscalation".into(), "false".into())), "{:?}", found.changes);
-        assert!(found.changes.iter().all(|change| !change.key.ends_with("readOnlyRootFilesystem")), "{:?}", found.changes);
-        assert_eq!(found.changes.iter().filter_map(|change| describe_patch(&change.value)).flat_map(|(_, _, settings)| settings).collect::<Vec<_>>(), settings, "{:?}", found.changes);
-        assert_eq!(found.concerns.iter().any(|concern| reason.is_some_and(|reason| concern.ends_with(reason))), reason.is_some(), "{:?}", found.concerns);
-        assert!(found.concerns.iter().all(|concern| !concern.contains("did not set")), "{:?}", found.concerns);
+        assert!(changes(&found).contains(&("spec.values.securityContext.readOnlyRootFilesystem".into(), "true".into())), "{:?}", found.changes);
+        assert!(found.changes.iter().all(|change| describe_patch(&change.value).is_none()), "{:?}", found.changes);
+        assert!(found.concerns.iter().all(|concern| !concern.contains("/tmp")), "{:?}", found.concerns);
     }
 }
 
@@ -1040,7 +1195,7 @@ async fn an_application_is_hardened_in_the_values_that_win() {
         let deployed = crate::modules::platforms::named(None, &repository, &files, "shop", "web").await.expect("the application is read").expect("the application is in the repository");
         let runtime = evidence(vec![("Deployment/single", "app", profile()), ("Deployment/plain", "app", profile())]);
         let users = Users::default();
-        let setup = || Setup { evidence: &runtime, patching: deployed.patching.clone(), seccomp_default: false, images: &users, owned: &[] };
+        let setup = || Setup { evidence: &runtime, provable: Some(BTreeSet::new()), patching: deployed.patching.clone(), seccomp_default: false, images: &users, owned: &[] };
         let found = examine(&single(json!({})), &files, &deployed, setup()).await;
         let expected = BTreeSet::from(
             [("allowPrivilegeEscalation", "false"), ("capabilities.drop", "[ALL]"), ("readOnlyRootFilesystem", "true"), ("seccompProfile.type", "RuntimeDefault")]
@@ -1124,7 +1279,7 @@ async fn a_values_file_that_another_release_reads_is_left_alone() {
     };
     let worker = ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: "HelmRelease".into(), namespace: Some("apps".into()), name: "worker".into() };
     let owned = [Owned { pull: 7, file: shared.into(), path: vec!["containerSecurityContext".into(), "runAsUser".into()], value: json!(1000), before: None }];
-    let setup = || Setup { evidence: &runtime, patching: Patching::Refused("patches are off".into()), seccomp_default: false, images: &users, owned: &owned };
+    let setup = || Setup { evidence: &runtime, provable: Some(BTreeSet::new()), patching: Patching::Refused("patches are off".into()), seccomp_default: false, images: &users, owned: &owned };
     let written = |found: &Audit| found.changes.iter().map(|change| (change.file.clone(), change.key.clone())).collect::<BTreeSet<_>>();
     for inline in ["  values:\n    replicas: 1\n", ""] {
         let files = files(inline);

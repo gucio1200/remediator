@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -17,6 +18,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use super::cleanup::sweep;
+use super::watch::PATIENCE_SECONDS;
 use crate::api::{LABEL_TRIAL_ROLE, PodOutcome, RemediationPolicy, TrialPort, TrialSpec, VolumeData, WorkloadRef};
 use crate::base::settings::Settings;
 use crate::context::tests::context;
@@ -33,7 +35,11 @@ const LOCKED: &str = "sqlite3.OperationalError: attempt to write a readonly data
 #[derive(Default)]
 struct Cluster {
     objects: Mutex<BTreeMap<String, Value>>,
-    logs: Mutex<BTreeMap<String, &'static str>>,
+    logs: Mutex<BTreeMap<String, String>>,
+    closed: AtomicBool,
+    unread: AtomicBool,
+    changed: AtomicBool,
+    mute: Mutex<Option<&'static str>>,
 }
 
 fn path<K: Resource<DynamicType = ()>>(namespace: &str, name: &str) -> String {
@@ -118,6 +124,9 @@ impl Cluster {
         let sent: Value = serde_json::from_slice(body).unwrap_or_default();
         let path = uri.path();
         match *method {
+            Method::GET if path.ends_with("/containerprofiles") && self.unread.load(Ordering::SeqCst) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "InternalError", "message": "no storage", "code": 500}))
+            }
             Method::GET if path.ends_with("s") && !self.objects.lock().unwrap().contains_key(path) => {
                 let query = uri.query().unwrap_or_default();
                 let objects = self.objects.lock().unwrap();
@@ -132,6 +141,17 @@ impl Cluster {
             Method::DELETE => self.delete(path).map_or_else(missing, |object| (StatusCode::OK, object)),
             Method::PATCH => {
                 let mut objects = self.objects.lock().unwrap();
+                if let Some(pod) = path.strip_suffix("/ephemeralcontainers") {
+                    if self.changed.load(Ordering::SeqCst) {
+                        return (StatusCode::CONFLICT, json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "Conflict", "message": "the object has been modified", "code": 409}));
+                    }
+                    if self.closed.load(Ordering::SeqCst) {
+                        return (StatusCode::FORBIDDEN, json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "Forbidden", "message": "not here", "code": 403}));
+                    }
+                    let stored = objects.get_mut(pod).unwrap();
+                    stored["spec"]["ephemeralContainers"] = sent["spec"]["ephemeralContainers"].clone();
+                    return (StatusCode::OK, stored.clone());
+                }
                 let key = path.trim_end_matches("/status");
                 let Some(stored) = objects.get_mut(key) else {
                     return missing();
@@ -153,8 +173,13 @@ impl Cluster {
 
 async fn handle(State(cluster): State<Arc<Cluster>>, method: Method, uri: Uri, body: Bytes) -> (StatusCode, Vec<u8>) {
     if let Some(pod) = uri.path().strip_suffix("/log").and_then(|path| path.rsplit('/').next()) {
-        let log = cluster.logs.lock().unwrap().get(pod).copied().unwrap_or("ready\n");
-        return (StatusCode::OK, log.into());
+        if cluster.mute.lock().unwrap().is_some_and(|mute| uri.query().unwrap_or_default().contains(mute)) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new());
+        }
+        let logs = cluster.logs.lock().unwrap();
+        let helper = uri.query().and_then(|query| query.split('&').find_map(|part| part.strip_prefix("container="))).and_then(|container| logs.get(&format!("{pod}/{container}")));
+        let log = helper.or_else(|| logs.get(pod)).cloned().unwrap_or_else(|| "ready\n".into());
+        return (StatusCode::OK, log.into_bytes());
     }
     let (status, value) = cluster.answer(&method, &uri, &body);
     (status, serde_json::to_vec(&value).unwrap())
@@ -189,6 +214,7 @@ impl Case {
             copy_volumes: true,
             copy_limit_gi: 10,
             storage_class_copy_limits_gi: BTreeMap::new(),
+            prove_root: true,
         };
         let mut trial = Trial::new(TRIAL, spec);
         trial.metadata.finalizers = Some(vec![FINALIZER.into()]);
@@ -299,6 +325,7 @@ impl Case {
         let status = if ready { "True" } else { "False" };
         objects.get_mut(&pod).unwrap()["status"] = json!({
             "phase": "Running",
+            "podIP": "10.0.0.7",
             "conditions": [{"type": "PodScheduled", "status": "True", "lastTransitionTime": ago(80)}, {"type": "Ready", "status": status, "lastTransitionTime": ago(60)}],
             "containerStatuses": [{"name": "app", "image": "app", "imageID": "", "ready": ready, "restartCount": 0, "state": {"running": {"startedAt": ago(70)}}, "user": {"linux": {"uid": 0, "gid": 1000}}}]
         });
@@ -320,7 +347,18 @@ impl Case {
     }
 
     fn log(&self, role: Role, text: &'static str) {
-        self.cluster.logs.lock().unwrap().insert(trial::pod_name(TRIAL, role), text);
+        self.cluster.logs.lock().unwrap().insert(trial::pod_name(TRIAL, role), text.into());
+    }
+
+    fn helpers(&self, role: Role) -> Value {
+        self.cluster.object(&self.pod(role))["spec"]["ephemeralContainers"].clone()
+    }
+
+    fn look(&self, role: Role, report: Value) {
+        let helper = "trial-look-0";
+        let status = json!({"name": helper, "image": "operator", "imageID": "", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 0}}});
+        self.cluster.objects.lock().unwrap().get_mut(&self.pod(role)).unwrap()["status"]["ephemeralContainerStatuses"] = json!([status]);
+        self.cluster.logs.lock().unwrap().insert(format!("{}/{helper}", trial::pod_name(TRIAL, role)), report.to_string());
     }
 
     fn serve(&self, selector: &str, ports: Value) {
@@ -506,7 +544,7 @@ async fn a_claim_is_copied_only_by_its_own_csi_driver_and_a_class_that_deletes_i
 
 #[tokio::test]
 async fn data_is_copied_only_where_the_cluster_and_the_trial_allow_it() {
-    let cases = [(true, true, VolumeData::Copy, None, 4_920), (false, true, VolumeData::Empty, Some(volumes::COPIES_OFF), 1_320), (true, false, VolumeData::Empty, Some(volumes::COPIES_OFF), 1_320)];
+    let cases = [(true, true, VolumeData::Copy, None, 5_220), (false, true, VolumeData::Empty, Some(volumes::COPIES_OFF), 1_620), (true, false, VolumeData::Empty, Some(volumes::COPIES_OFF), 1_620)];
     for (cluster, trial, data, reason, deadline) in cases {
         let mut case = Case::new(DRIVER, strict()).await;
         case.ctx.settings.volume_copies = cluster;
@@ -799,7 +837,7 @@ async fn every_trial_pod_waits_until_it_is_cut_off_and_its_time_starts_then() {
     let case = Case::guarded().await;
     case.change("copyVolumes", json!(false));
     case.step().await;
-    assert_eq!((case.step().await.status.unwrap().phase, case.sealed(), case.deadline()), (TrialPhase::Running, true, 4_920));
+    assert_eq!((case.step().await.status.unwrap().phase, case.sealed(), case.deadline()), (TrialPhase::Running, true, 5_220));
 
     let case = Case::begun().await;
     assert!(case.sealed() && case.mounts("ephemeral"));
@@ -965,4 +1003,256 @@ async fn a_root_container_whose_data_is_not_copied_stays_untested() {
     startup.report(Role::Candidate, true);
     let status = startup.step().await.status.unwrap();
     assert_eq!((status.phase, status.untested.unwrap()[0].settings.clone()), (TrialPhase::Passed, vec!["capabilities".to_string()]));
+}
+
+fn locked(volumes: &[&str]) -> Value {
+    let mut pod = library_server();
+    pod["containers"][0]["securityContext"]["readOnlyRootFilesystem"] = json!(true);
+    pod["volumes"].as_array_mut().unwrap().truncate(2);
+    pod["containers"][0]["volumeMounts"].as_array_mut().unwrap().truncate(2);
+    for (index, path) in volumes.iter().enumerate() {
+        let name = format!("empty-{index}");
+        pod["volumes"].as_array_mut().unwrap().push(json!({"name": name, "emptyDir": {}}));
+        pod["containers"][0]["volumeMounts"].as_array_mut().unwrap().push(json!({"name": name, "mountPath": path}));
+    }
+    pod
+}
+
+async fn looking(candidate: Value) -> Case {
+    let mut control = library_server();
+    control["shareProcessNamespace"] = candidate["shareProcessNamespace"].clone();
+    let mut case = Case::new(DRIVER, candidate).await;
+    case.change("controlPod", control);
+    case.ctx.settings.trial_looks = Some("operator".into());
+    case.serve("library", json!([{"port": 80, "targetPort": 8095}]));
+    case.step().await;
+    for role in [Role::Control, Role::Candidate] {
+        case.report(role, true);
+    }
+    case
+}
+
+fn report(status: u16, writes: Option<&[&str]>) -> Value {
+    let writes = writes.map(|directories| json!({"directories": directories, "files": [], "complete": true}));
+    json!({"look": 1, "pages": [{"port": 8095, "path": "/", "status": status}], "writes": writes})
+}
+
+#[tokio::test]
+async fn a_trial_opens_the_app_and_learns_which_directories_it_writes() {
+    let cases: [(&[&str], u16, &[&str], TrialPhase, &str, &[&str]); 5] = [
+        (&["/tmp"], 200, &["/tmp"], TrialPhase::Passed, "the candidate became ready after 20 s like the current version", &[]),
+        (&[], 200, &[], TrialPhase::Failed, "with a read-only root the app needs an empty volume on /tmp", &["/tmp"]),
+        (&["/tmp"], 200, &["/app/cache", "/tmp"], TrialPhase::Failed, "with a read-only root the app needs an empty volume on /app/cache", &["/app/cache"]),
+        (&["/tmp"], 500, &[], TrialPhase::Failed, "the candidate answers / on port 8095 with HTTP 500 while the current version answers with HTTP 200", &[]),
+        (
+            &["/tmp"],
+            500,
+            &["/app/cache"],
+            TrialPhase::Failed,
+            "the candidate answers / on port 8095 with HTTP 500 while the current version answers with HTTP 200; with a read-only root the app needs an empty volume on /app/cache",
+            &["/app/cache"],
+        ),
+    ];
+    for (volumes, answer, writes, phase, reason, directories) in cases {
+        let case = looking(locked(volumes)).await;
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.looked_at.is_some()), (TrialPhase::Running, true));
+        let plans = [Role::Control, Role::Candidate].map(|role| serde_json::from_str::<Value>(case.helpers(role)[0]["args"][1].as_str().unwrap()).unwrap());
+        let page = json!([{"port": 8095, "path": "/"}]);
+        assert_eq!(plans, [true, false].map(|writes| json!({"address": "10.0.0.7", "pages": page, "writes": writes})));
+        let rights = &case.helpers(Role::Control)[0];
+        assert_eq!((&rights["image"], &rights["targetContainerName"], &rights["securityContext"]["runAsUser"], &rights["securityContext"]["runAsGroup"]), (&json!("operator"), &json!("app"), &json!(0), &json!(1000)));
+        case.look(Role::Control, report(200, Some(writes)));
+        assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+        case.look(Role::Candidate, report(answer, None));
+        let trial = case.step().await;
+        let status = trial.status.clone().unwrap();
+        assert_eq!((status.phase, status.reason.as_deref()), (phase, Some(reason)));
+        assert_eq!(status.directories.iter().map(|directory| (directory.container.as_str(), directory.path.as_str())).collect::<Vec<_>>(), directories.iter().map(|path| ("app", *path)).collect::<Vec<_>>());
+        assert_eq!(status.control.unwrap().looks[0].writes.as_ref().unwrap().directories, writes);
+        assert_eq!(case.left(), source());
+    }
+}
+
+#[tokio::test]
+async fn a_read_only_root_that_nothing_proves_stays_untested() {
+    let refused = looking(locked(&["/tmp"])).await;
+    refused.cluster.closed.store(true, Ordering::SeqCst);
+    let status = refused.step().await.status.unwrap();
+    assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Untested, Some("nothing shows where app writes (the helper container was refused: not here)")));
+
+    let late = looking(locked(&["/tmp"])).await;
+    late.step().await;
+    assert_eq!(late.step().await.status.unwrap().phase, TrialPhase::Running);
+    late.recorded("lookedAt", json!(ago(310)));
+    let status = late.step().await.status.unwrap();
+    assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Untested, Some("nothing shows where app writes (the look did not finish in time)")));
+
+    let mut shared = locked(&["/tmp"]);
+    shared["shareProcessNamespace"] = json!(true);
+    let shared = looking(shared).await;
+    shared.step().await;
+    for role in [Role::Control, Role::Candidate] {
+        assert_eq!(serde_json::from_str::<Value>(shared.helpers(role)[0]["args"][1].as_str().unwrap()).unwrap()["writes"], false);
+        shared.look(role, report(200, None));
+    }
+    let status = shared.step().await.status.unwrap();
+    assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Untested, Some("nothing shows where app writes")));
+}
+
+#[tokio::test]
+async fn a_server_that_only_stops_in_a_trial_proves_nothing_but_a_job_that_finishes_does() {
+    for (kind, phase) in [("Deployment", TrialPhase::Untested), ("CronJob", TrialPhase::Passed)] {
+        let case = looking(locked(&["/tmp"])).await;
+        case.cluster.objects.lock().unwrap().get_mut(&path::<Trial>("remediator", TRIAL)).unwrap()["spec"]["workload"]["kind"] = json!(kind);
+        for role in [Role::Control, Role::Candidate] {
+            case.cluster.objects.lock().unwrap().get_mut(&case.pod(role)).unwrap()["status"] = json!({
+                "phase": "Succeeded",
+                "conditions": [{"type": "PodScheduled", "status": "True", "lastTransitionTime": ago(80)}],
+                "containerStatuses": [{"name": "app", "image": "app", "imageID": "", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 0, "reason": "Completed", "startedAt": ago(70), "finishedAt": ago(60)}}}]
+            });
+        }
+        let status = case.step().await.status.unwrap();
+        assert_eq!(status.phase, phase, "{kind}: {:?}", status.reason);
+    }
+}
+
+#[tokio::test]
+async fn an_update_that_brings_a_read_only_root_is_judged_by_its_pages_alone() {
+    let case = looking(locked(&[])).await;
+    case.cluster.objects.lock().unwrap().get_mut(&path::<Trial>("remediator", TRIAL)).unwrap()["spec"]["proveRoot"] = json!(false);
+    case.step().await;
+    for role in [Role::Control, Role::Candidate] {
+        assert_eq!(serde_json::from_str::<Value>(case.helpers(role)[0]["args"][1].as_str().unwrap()).unwrap()["writes"], false);
+        case.look(role, report(200, None));
+    }
+    let status = case.step().await.status.unwrap();
+    assert_eq!((status.phase, status.directories.len()), (TrialPhase::Passed, 0), "{:?}", status.reason);
+}
+
+#[tokio::test]
+async fn a_recording_that_cannot_be_read_delays_a_trial_but_does_not_stop_it() {
+    let case = looking(locked(&["/tmp"])).await;
+    case.step().await;
+    case.look(Role::Control, report(200, Some(&["/tmp"])));
+    case.look(Role::Candidate, report(200, None));
+    case.cluster.unread.store(true, Ordering::SeqCst);
+    let error = step(&case.ctx, &case.cluster.trial()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("read what Deployment library was recorded doing"), "{error:#}");
+    assert_eq!(case.cluster.trial().status.unwrap().phase, TrialPhase::Running);
+    case.recorded("lookedAt", json!(ago(PATIENCE_SECONDS + 5)));
+    assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Passed);
+}
+
+#[tokio::test]
+async fn an_app_whose_pages_never_answer_in_a_trial_keeps_its_writable_root() {
+    let mute = looking(locked(&["/tmp"])).await;
+    mute.step().await;
+    for role in [Role::Control, Role::Candidate] {
+        mute.look(role, json!({"look": 1, "writes": {"directories": ["/app/cache"], "complete": true}}));
+    }
+    let status = mute.step().await.status.unwrap();
+    assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Failed, Some("no page of app answered well in the trial, so it only shows where app writes at its start")));
+    assert!(status.directories.is_empty(), "{:?}", status.directories);
+}
+
+#[tokio::test]
+async fn an_error_or_a_health_page_is_no_proof_that_an_app_works_with_a_read_only_root() {
+    let main = |status: Value| json!({"kind": "Web", "port": 8095, "path": "/", "status": status});
+    let health = json!({"kind": "Probe", "port": 8095, "path": "/healthz", "status": 200});
+    let answers = [308, 400, 401, 403, 404].map(|status| (true, json!([main(json!(status))])));
+    let others = [(true, json!([main(json!(500)), health])), (true, json!([health])), (false, json!([main(Value::Null), {"port": 9090, "path": "/", "status": 404}])), (false, json!([main(json!(200))]))];
+    for (ready, pages) in answers.into_iter().chain(others) {
+        let case = looking(locked(&["/tmp"])).await;
+        for role in [Role::Control, Role::Candidate] {
+            case.run(role, ready);
+        }
+        if !ready {
+            case.step().await;
+            case.expire();
+        }
+        assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+        case.look(Role::Control, json!({"look": 1, "pages": pages, "writes": {"directories": ["/tmp"], "complete": true}}));
+        case.look(Role::Candidate, json!({"look": 1, "pages": pages}));
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Failed, Some("no page of app answered well in the trial, so it only shows where app writes at its start")), "{ready} {pages}");
+    }
+}
+
+#[tokio::test]
+async fn an_empty_volume_must_not_hide_files_of_the_image() {
+    let cases = [
+        (Some(json!([])), TrialPhase::Passed, "the candidate became ready after 20 s like the current version"),
+        (Some(json!(["/app/cache"])), TrialPhase::Failed, "an empty volume on /app/cache would hide files that the image of app keeps there"),
+        (None, TrialPhase::Untested, "nothing shows whether the image of app keeps files in /app/cache"),
+    ];
+    for (filled, phase, reason) in cases {
+        let case = looking(locked(&["/tmp", "/app/cache"])).await;
+        let steps = |role: Role| case.cluster.object(&case.pod(role))["spec"]["initContainers"].clone();
+        let names = |role: Role| steps(role).as_array().into_iter().flatten().map(|step| step["name"].as_str().unwrap().to_string()).filter(|name| name.starts_with("trial-")).collect::<Vec<_>>();
+        assert_eq!((names(Role::Control), names(Role::Candidate)), (vec![], vec!["trial-image-copy".to_string(), "trial-image-0".to_string()]));
+        assert_eq!((&steps(Role::Candidate)[0]["image"], &steps(Role::Candidate)[1]["args"]), (&json!("operator"), &json!(["look", "image", "/app/cache"])));
+        case.step().await;
+        if let Some(filled) = filled {
+            case.cluster.logs.lock().unwrap().insert(format!("{}/trial-image-0", trial::pod_name(TRIAL, Role::Candidate)), json!({"look": 1, "filled": filled}).to_string());
+        }
+        case.look(Role::Control, report(200, Some(&["/app/cache", "/tmp"])));
+        case.look(Role::Candidate, report(200, None));
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.reason.as_deref(), status.directories.len()), (phase, Some(reason), 0));
+    }
+}
+
+#[tokio::test]
+async fn a_look_into_the_image_that_fails_leaves_the_change_untested() {
+    let case = looking(locked(&["/tmp", "/app/cache"])).await;
+    let step = |name: &str, state: Value| json!({"name": name, "image": "", "imageID": "", "ready": false, "restartCount": 0, "state": {"terminated": state}});
+    let steps = [step("trial-image-copy", json!({"exitCode": 0})), step("trial-image-0", json!({"exitCode": 128, "reason": "StartError"}))];
+    case.cluster.objects.lock().unwrap().get_mut(&case.pod(Role::Candidate)).unwrap()["status"] = json!({"phase": "Failed", "initContainerStatuses": steps});
+    let status = case.step().await.status.unwrap();
+    assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Untested, Some("the look into the image of the app failed (exit code 128, StartError)")));
+    assert_eq!(case.left(), source());
+}
+
+#[tokio::test]
+async fn a_passing_problem_of_the_cluster_does_not_decide_a_trial() {
+    let case = looking(locked(&["/tmp", "/app/cache"])).await;
+    case.cluster.logs.lock().unwrap().insert(format!("{}/trial-image-0", trial::pod_name(TRIAL, Role::Candidate)), json!({"look": 1}).to_string());
+    case.cluster.changed.store(true, Ordering::SeqCst);
+    let error = step(&case.ctx, &case.cluster.trial()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("add the helper containers to pod"), "{error:#}");
+    case.cluster.changed.store(false, Ordering::SeqCst);
+    case.step().await;
+    case.look(Role::Control, report(200, Some(&["/tmp"])));
+    case.look(Role::Candidate, report(200, None));
+    let mute = |container: Option<&'static str>| *case.cluster.mute.lock().unwrap() = container;
+    mute(Some("trial-look-0"));
+    assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+    mute(Some("trial-image-0"));
+    let error = step(&case.ctx, &case.cluster.trial()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("read what the image of app keeps"), "{error:#}");
+    mute(None);
+    assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Passed);
+}
+
+#[tokio::test]
+async fn a_change_that_keeps_the_root_writable_still_has_its_page_compared() {
+    for (answer, phase) in [(200, TrialPhase::Passed), (503, TrialPhase::Failed)] {
+        let mut calm = library_server();
+        calm["containers"][0]["securityContext"] = json!({"allowPrivilegeEscalation": false});
+        let case = looking(calm).await;
+        case.step().await;
+        case.look(Role::Control, report(302, None));
+        case.look(Role::Candidate, report(answer, None));
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.directories.len()), (phase, 0), "{:?}", status.reason);
+    }
+    let refused = looking({
+        let mut calm = library_server();
+        calm["containers"][0]["securityContext"] = json!({"allowPrivilegeEscalation": false});
+        calm
+    })
+    .await;
+    refused.cluster.closed.store(true, Ordering::SeqCst);
+    assert_eq!(refused.step().await.status.unwrap().phase, TrialPhase::Passed);
 }

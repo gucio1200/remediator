@@ -5,7 +5,7 @@ use serde_json::Value;
 use super::candidates::{Origin, Shape};
 use super::probe::Probed;
 use super::render::Rendered;
-use super::verdict::{Extra, Refusal, token_verdict, verdict};
+use super::verdict::{Extra, Look, Refusal, token_verdict, verdict};
 use super::{CONTAINER_CHECKS, RuntimeEvidence, Slot};
 use crate::modules::platforms::release::{dotted, pointer};
 use crate::tools::posture::{self, Check};
@@ -15,7 +15,6 @@ use crate::tools::trial;
 pub struct Plan {
     safe: BTreeMap<Check, BTreeSet<Slot>>,
     pub add_back: BTreeMap<Slot, BTreeSet<String>>,
-    pub tmp: BTreeSet<Slot>,
     pub concerns: BTreeMap<Slot, Vec<String>>,
     pub waiting: BTreeSet<Slot>,
 }
@@ -26,14 +25,10 @@ impl Plan {
     }
 
     fn accept(&mut self, check: Check, slot: Slot, extra: Extra) {
-        match extra {
-            Extra::AddBack(capabilities) if !capabilities.is_empty() => {
-                self.add_back.insert(slot.clone(), capabilities);
-            }
-            Extra::Tmp => {
-                self.tmp.insert(slot.clone());
-            }
-            _ => {}
+        if let Extra::AddBack(capabilities) = extra
+            && !capabilities.is_empty()
+        {
+            self.add_back.insert(slot.clone(), capabilities);
         }
         self.safe.entry(check).or_default().insert(slot);
     }
@@ -46,7 +41,7 @@ impl Plan {
     }
 }
 
-pub fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, seccomp_default: bool, tried: bool) -> Plan {
+pub fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, provable: Option<&BTreeSet<Slot>>, seccomp_default: bool, tried: bool) -> Plan {
     let mut plan = Plan::default();
     for workload in &rendered.workloads {
         let key = workload.key();
@@ -61,8 +56,9 @@ pub fn decide(rendered: &Rendered, evidence: &RuntimeEvidence, seccomp_default: 
             let slot = (key.clone(), Some(container.name.clone()));
             let found = profiles.and_then(|profiles| profiles.get(&container.name));
             seen.push((container.name.clone(), found));
+            let look = provable.map_or(Look::Off, |provable| if provable.contains(&slot) { Look::Page } else { Look::Writes });
             for check in CONTAINER_CHECKS.into_iter().filter(|check| !posture.compliant(*check) && !(seccomp_default && *check == Check::Seccomp)) {
-                match verdict(check, &format!("{} in {key}", container.name), &posture, found) {
+                match verdict(check, &format!("{} in {key}", container.name), &posture, found, look) {
                     Ok(extra) => plan.accept(check, slot.clone(), extra),
                     Err(refusal) => plan.refuse(slot.clone(), refusal),
                 }

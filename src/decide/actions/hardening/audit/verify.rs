@@ -5,10 +5,9 @@ use serde_json::Value;
 use super::changes::{Bundle, Context};
 use super::difference::{benign, check_value, expected, stray};
 use super::patch::is_patch;
-use super::plan::Plan;
 use super::render::{Rendered, Renderer};
-use super::verdict::covers_tmp;
-use super::{CONTAINER_CHECKS, Fixed, Subject};
+use super::{CONTAINER_CHECKS, Fixed};
+use crate::modules::platforms::Deployed;
 use crate::tools::posture::{self, Check, Container, Posture, Workload};
 use crate::tools::repo::Files;
 use crate::tools::yamledit;
@@ -16,14 +15,14 @@ use crate::tools::yamledit;
 const STRAY_LIMIT: usize = 3;
 
 pub async fn verify(renderer: &Renderer<'_>, context: &Context<'_>, bundle: &Bundle) -> Result<Rendered, Vec<String>> {
-    let after = applied(renderer, context.subject, bundle).await.map_err(|error| vec![error])?;
+    let after = applied(renderer, context.subject.files, context.subject.deployed, bundle).await.map_err(|error| vec![error])?;
     let violations = violations(context, bundle, &after);
     if violations.is_empty() { Ok(after) } else { Err(violations) }
 }
 
-async fn applied(renderer: &Renderer<'_>, subject: &Subject<'_>, bundle: &Bundle) -> Result<Rendered, String> {
-    let files = written(subject.files, bundle)?;
-    let changed = subject.deployed.read(&files).ok_or("the changed values could not be read")?;
+pub async fn applied(renderer: &Renderer<'_>, files: &Files, deployed: &Deployed, bundle: &Bundle) -> Result<Rendered, String> {
+    let files = written(files, bundle)?;
+    let changed = deployed.read(&files).ok_or("the changed values could not be read")?;
     let added: Vec<Value> = bundle.changes.iter().filter(|change| is_patch(change)).filter_map(|change| serde_saphyr::from_str::<Value>(&change.value).ok()).collect();
     renderer.rendered(&changed.merged(), &added).await.map_err(|error| format!("the chart could not be rendered with the proposed values: {error:#}"))
 }
@@ -45,7 +44,7 @@ fn violations(context: &Context<'_>, bundle: &Bundle, after: &Rendered) -> Vec<S
     for problem in after.invalid.iter().filter(|problem| !baseline.invalid.contains(problem)) {
         violations.push(format!("the proposed change renders a manifest that Kubernetes rejects: {problem}"));
     }
-    for fixed in bundle.fixed.iter().filter(|fixed| !after.holds(fixed, context.plan)) {
+    for fixed in bundle.fixed.iter().filter(|fixed| !after.holds(fixed)) {
         let target = fixed.container.as_ref().map_or_else(|| fixed.workload.clone(), |name| format!("{name} in {}", fixed.workload));
         violations.push(format!("the proposed change did not set {} for {target}", fixed.check.field().unwrap_or_default()));
     }
@@ -132,16 +131,13 @@ impl Pair<'_> {
 }
 
 impl Rendered {
-    pub fn holds(&self, fixed: &Fixed, plan: &Plan) -> bool {
+    pub fn holds(&self, fixed: &Fixed) -> bool {
         let Some(workload) = self.workload(&fixed.workload) else {
             return false;
         };
         match &fixed.container {
             None => !workload.automount(&self.accounts),
-            Some(name) => workload.posture(name).is_some_and(|posture| {
-                let slot = (fixed.workload.clone(), fixed.container.clone());
-                posture.compliant(fixed.check) && (fixed.check != Check::ReadOnlyRoot || !plan.tmp.contains(&slot) || covers_tmp(&posture))
-            }),
+            Some(name) => workload.posture(name).is_some_and(|posture| posture.compliant(fixed.check)),
         }
     }
 }

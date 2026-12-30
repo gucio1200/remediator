@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
 
@@ -154,11 +154,19 @@ struct Case {
     evidence: Evidence,
     live: Option<Value>,
     containers: audit::RuntimeEvidence,
+    provable: Option<BTreeSet<String>>,
 }
 
 impl Case {
     fn manifest(text: &str, evidence: Evidence) -> Case {
-        Case { files: Files::from([(MANIFEST_PATH.to_string(), text.to_string())]), locations: vec![manifest_location()], evidence, live: None, containers: audit::RuntimeEvidence::new() }
+        Case {
+            files: Files::from([(MANIFEST_PATH.to_string(), text.to_string())]),
+            locations: vec![manifest_location()],
+            evidence,
+            live: None,
+            containers: audit::RuntimeEvidence::new(),
+            provable: Some(BTreeSet::new()),
+        }
     }
 
     fn options(&self, controls: Vec<FailedControl>) -> Vec<RemediationOption> {
@@ -174,6 +182,7 @@ impl Case {
             evidence: &self.evidence,
             live: self.live.as_ref(),
             containers: &self.containers,
+            provable: self.provable.clone(),
         };
         plan(&relevant_controls(findings), &facts)
     }
@@ -355,14 +364,29 @@ fn analyst_controls_get_their_own_option() {
 fn read_only_root_filesystem_needs_writes_on_volumes() {
     let refused = |evidence: Evidence| Case::manifest(WEB, evidence).options(vec![immutable("app", 0)]).is_empty();
     assert!(refused(runtime(&["/config/web.db", "/app/data/state"], &[], &[])));
-    assert!(refused(runtime(&["/tmp/upload"], &[], &[])));
     assert!(refused(Evidence::default()));
-    let covered = WEB.replace("mountPath: /cache", "mountPath: /tmp");
-    let options = Case::manifest(&covered, runtime(&["/tmp/upload"], &[], &[])).options(vec![immutable("app", 0)]);
+    let options = Case::manifest(WEB, runtime(&["/tmp/upload"], &[], &[])).options(vec![immutable("app", 0)]);
     assert_eq!(values(&options[0]), BTreeMap::from([(container_key("app", "readOnlyRootFilesystem"), "true".to_string())]));
     let many: Vec<String> = (0..EVIDENCE_LIMIT).map(|index| format!("/config/{index}")).collect();
     let many: Vec<&str> = many.iter().map(String::as_str).collect();
     assert!(refused(runtime(&many, &[], &[])));
+}
+
+#[test]
+fn a_manifest_keeps_its_writable_root_when_no_trial_looks_into_the_app() {
+    let blind = Case { provable: None, ..Case::manifest(WEB, runtime(&["/tmp/upload"], &[], &[])) };
+    assert!(blind.options(vec![immutable("app", 0)]).is_empty());
+}
+
+#[test]
+fn a_page_a_trial_can_open_replaces_the_recorded_writes_of_a_manifest() {
+    for (container, offered) in [("app", true), ("other", false)] {
+        for evidence in [Evidence::default(), runtime(&["/app/data/state"], &[], &[])] {
+            let case = Case { provable: Some([container.to_string()].into()), ..Case::manifest(WEB, evidence) };
+            let options = case.options(vec![immutable("app", 0)]);
+            assert_eq!(options.iter().map(values).collect::<Vec<_>>(), if offered { vec![BTreeMap::from([(container_key("app", "readOnlyRootFilesystem"), "true".to_string())])] } else { Vec::new() });
+        }
+    }
 }
 
 #[test]
@@ -495,7 +519,7 @@ fn manifests_use_container_names_in_keys() {
     let mounted = Case::manifest(MANIFEST, runtime(&["/data/cache"], &[], &[])).options(vec![immutable("sidecar", 1)]);
     let read_only = "spec.template.spec.containers[name=sidecar].securityContext.readOnlyRootFilesystem".to_string();
     assert_eq!(values(&mounted[0]), BTreeMap::from([(read_only, "true".to_string())]));
-    assert!(Case::manifest(MANIFEST, runtime(&["/tmp/x"], &[], &[])).options(vec![immutable("sidecar", 1)]).is_empty());
+    assert!(Case::manifest(MANIFEST, runtime(&["/srv/x"], &[], &[])).options(vec![immutable("sidecar", 1)]).is_empty());
 }
 
 #[test]
@@ -512,6 +536,7 @@ fn manifests_are_edited_where_the_pod_of_their_kind_is() {
             evidence: &Evidence::default(),
             live: None,
             containers: &audit::RuntimeEvidence::new(),
+            provable: Some(BTreeSet::new()),
         };
         let options = plan(&relevant_controls(&findings), &facts);
         let changes: Vec<_> = options.iter().map(values).collect();

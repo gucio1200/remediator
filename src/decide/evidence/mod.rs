@@ -1,6 +1,7 @@
 pub mod baseline;
 pub mod exposure;
 pub mod locations;
+pub mod pages;
 pub mod releases;
 pub mod runtime;
 pub mod workload;

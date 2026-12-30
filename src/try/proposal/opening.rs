@@ -42,12 +42,13 @@ impl Opening<'_> {
         })
     }
 
-    pub async fn repeated(&self, base: &Files, gate: &Gate) -> Result<Option<String>> {
+    pub async fn repeated(&self, base: &Files, gate: &Gate, partly: bool) -> Result<Option<String>> {
         if !gate.passed() {
             return Ok(None);
         }
-        let number = rejections::repeated(self.ctx, base, &gate.changed).await?;
-        Ok(number.map(|number| format!("The change repeats all of PR #{number}, which was closed without merging")))
+        let number = rejections::repeated(self.ctx, base, &gate.changed, partly).await?;
+        let much = if partly { "a part" } else { "all" };
+        Ok(number.map(|number| format!("The change repeats {much} of PR #{number}, which was closed without merging")))
     }
 
     pub async fn submit(&self, spec: &ProposalSpec, gate: &Gate, base: &str, status: &mut ProposalStatus) -> Result<Option<Duration>> {

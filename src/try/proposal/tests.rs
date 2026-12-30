@@ -220,7 +220,7 @@ impl Templates for FakeTemplates {
 const RENDERED: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: shop\nspec:\n  selector:\n    matchLabels:\n      app: shop\n  template:\n    spec:\n      securityContext:\n        runAsNonRoot: true\n      containers:\n        - name: app\n          image: ghcr.io/example/shop:4.0.12\n";
 
 fn rendering(control: &str, candidate: &str) -> Rendering {
-    Rendering { source: "HelmRelease store/shop".into(), namespace: Some("store".into()), control: control.into(), candidate: candidate.into() }
+    Rendering { source: "HelmRelease store/shop".into(), release: None, namespace: Some("store".into()), control: control.into(), candidate: candidate.into() }
 }
 
 #[test]

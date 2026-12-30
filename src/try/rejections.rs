@@ -80,10 +80,16 @@ fn made(option: &str, changes: &[RejectedChange]) -> bool {
     }
 }
 
-pub async fn repeated(ctx: &Context, base: &Files, changed: &Files) -> Result<Option<u64>> {
+pub async fn repeated(ctx: &Context, base: &Files, changed: &Files, partly: bool) -> Result<Option<u64>> {
     let remediations = ctx.api::<Remediation>().list(&ListParams::default()).await.context("list the remediations with closed pull requests")?;
     let rejections: Vec<Rejection> = remediations.items.into_iter().filter_map(|remediation| remediation.status).flat_map(|status| status.rejections).collect();
-    Ok(matching(&rejections, base, changed))
+    Ok(if partly { sharing(&rejections, base, changed) } else { matching(&rejections, base, changed) })
+}
+
+fn sharing(rejections: &[Rejection], base: &Files, changed: &Files) -> Option<u64> {
+    let own: Vec<RejectedChange> = changed.iter().flat_map(|(path, text)| changes(path, base.get(path).map(String::as_str).unwrap_or_default(), text)).collect();
+    let set = |change: &RejectedChange| own.iter().any(|own| (&own.file, &own.document, &own.key) == (&change.file, &change.document, &change.key));
+    rejections.iter().filter(|rejection| rejection.changes.iter().any(set)).map(|rejection| rejection.pull_request).max()
 }
 
 fn matching(rejections: &[Rejection], base: &Files, changed: &Files) -> Option<u64> {
@@ -355,6 +361,18 @@ mod tests {
         assert_eq!(matching(&[rejection(5, Vec::new())], &files(&bare), &files(&both)), None);
         let several = [rejection(8, changes(FILE, &bare, &both)), rejection(5, changes(FILE, &bare, &escalation)), rejection(9, changes(FILE, &bare, &other))];
         assert_eq!(matching(&several, &files(&bare), &files(&more)), Some(8));
+    }
+
+    #[test]
+    fn a_rung_may_share_nothing_with_a_closed_pull_request() {
+        let bare = release("privileged: false");
+        let set = |settings: &str| release(&format!("privileged: false\n{settings}"));
+        let closed = [rejection(5, changes(FILE, &bare, &set("readOnlyRootFilesystem: true\ncapabilities:\n  drop: [ALL]")))];
+        let shares = |before: &str, after: &str| sharing(&closed, &files(before), &files(after));
+        let (weaker, escalation) = (set("capabilities:\n  drop: [NET_RAW]"), set("allowPrivilegeEscalation: false"));
+        assert_eq!((shares(&bare, &weaker), shares(&bare, &escalation)), (Some(5), None));
+        assert_eq!(shares(&weaker, &set("capabilities:\n  drop: [NET_RAW]\nallowPrivilegeEscalation: false")), None);
+        assert_eq!(matching(&closed, &files(&bare), &files(&weaker)), None);
     }
 
     #[test]

@@ -4,11 +4,12 @@ use serde_json::Value;
 
 use super::audit;
 use super::controls::{Control, Fix, Setting};
-use super::observed::{SYSTEM_PATHS, setuid_tool, under};
+use super::observed::setuid_tool;
 use super::site::{ContainerSite, Site, flag, texts};
 use super::text::short_key;
 use super::yaml::Node;
 use crate::api::{FailedControl, FixPath, RuntimeFacts, ValueChange};
+use crate::tools::paths::{TMP, on_volume, under};
 use crate::tools::posture::{ContainerEvidence, DEFAULT_CAPABILITIES, RUNTIME_DEFAULT, normalize_capability};
 
 pub const EVIDENCE_LIMIT: usize = 30;
@@ -56,6 +57,7 @@ pub struct Reviewer<'a> {
     pub privileged: bool,
     pub live: Option<&'a Value>,
     pub containers: &'a audit::RuntimeEvidence,
+    pub provable: Option<&'a BTreeSet<String>>,
 }
 
 impl Reviewer<'_> {
@@ -140,9 +142,10 @@ impl Reviewer<'_> {
     fn read_only_root(&self, container: &ContainerSite, reason: &str) -> Outcome {
         let key = container.field("readOnlyRootFilesystem");
         let mounts = self.site.mounts(&container.key);
-        let mounted = |path: &String| SYSTEM_PATHS.iter().copied().chain(mounts.iter().map(String::as_str)).any(|directory| under(path, directory));
         let writes = self.runtime.map(|runtime| &runtime.writes).filter(|writes| writes.len() < EVIDENCE_LIMIT);
-        if flag(self.site.get(&key)).is_none() && writes.is_some_and(|writes| writes.iter().all(mounted)) {
+        let recorded = writes.is_some_and(|writes| writes.iter().all(|path| on_volume(path, &mounts) || under(path, TMP)));
+        let proven = self.provable.is_some_and(|provable| recorded || provable.contains(&container.name));
+        if proven && flag(self.site.get(&key)).is_none() {
             Outcome::Changes(vec![self.site.change(key, "true", reason)])
         } else {
             Outcome::Done

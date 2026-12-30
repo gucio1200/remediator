@@ -33,6 +33,10 @@ pub struct Edited {
     pub overrides: Vec<String>,
 }
 
+pub fn scalar(text: &str) -> String {
+    quote::format_scalar(text, true, None, true)
+}
+
 pub fn set(content: &str, document: Option<&str>, key: &str, value: &str) -> Result<String> {
     edit(content, document, key, value).map(|edited| edited.text)
 }
