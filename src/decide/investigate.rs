@@ -12,7 +12,7 @@ use crate::api::{
 use crate::context::Context;
 use crate::decide::actions::Input;
 use crate::modules::profilers;
-use crate::tools::engine::upstream_of;
+use crate::tools::engine::{self, upstream_of};
 use crate::tools::image::ImageRef;
 use crate::tools::repo::{self, Files, Occurrence};
 use crate::tools::scan::gone;
@@ -40,23 +40,26 @@ pub async fn investigate(ctx: &Context, research: &Research) -> Result<ResearchS
     let current = locations::current(&occurrences);
     let mut notes = Vec::new();
     let evidence = case.evidence(current.as_ref(), &workloads, &mut notes).await?;
-    let clean = case.clean(&evidence);
-    let options = if clean {
-        Vec::new()
-    } else {
-        let input = Input {
-            ctx,
-            policy: &policy,
-            name: case.name,
-            target: case.target,
-            findings: &findings,
-            snapshot: &snapshot,
-            locations: &locations,
-            evidence: &evidence,
-            rejected: &research.spec.rejected,
-        };
-        options::collect(&input, &mut notes).await?
+    let input = Input {
+        ctx,
+        policy: &policy,
+        name: case.name,
+        target: case.target,
+        findings: &findings,
+        snapshot: &snapshot,
+        locations: &locations,
+        evidence: &evidence,
+        rejected: &research.spec.rejected,
     };
+    let harmless = case.clean(&evidence);
+    let options = if !harmless {
+        options::collect(&input, &mut notes).await?
+    } else if current.is_some_and(|image| engine::patched(policy.spec.patched_prefix(), &image)) {
+        options::back_to_upstream(&input, &mut notes).await?
+    } else {
+        Vec::new()
+    };
+    let clean = harmless && options.is_empty();
     Ok(ResearchStatus {
         phase: StepPhase::Completed,
         clean,
@@ -84,8 +87,7 @@ impl Case<'_> {
         match self.target.kind {
             TargetType::Image => {
                 let wanted = self.target.image.as_ref().and_then(|image| ImageRef::parse(&image.name)).ok_or("The target has no valid image name")?;
-                let prefix = self.policy.spec.patching.as_ref().map(|patching| patching.registry_prefix.as_str());
-                let images = images(&wanted, self.findings, prefix);
+                let images = images(&wanted, self.findings, self.policy.spec.patched_prefix());
                 if images.is_empty() { Err(format!("No finding names an image of {}", wanted.name())) } else { Ok(images) }
             }
             TargetType::Workload if workloads.is_empty() => Err("The target names no workload".into()),

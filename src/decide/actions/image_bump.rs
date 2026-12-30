@@ -30,7 +30,7 @@ impl ActionModule for ImageBump {
         if disabled(input.policy, self.kind()) {
             return Ok(Vec::new());
         }
-        let Some((current, _)) = pinned_current(input.target, input.findings, &input.snapshot.files, patched_prefix(input.policy))? else {
+        let Some((current, _)) = pinned_current(input.target, input.findings, &input.snapshot.files, input.policy.spec.patched_prefix())? else {
             return Ok(Vec::new());
         };
         let baseline = input.baseline(&current.image).await?;
@@ -47,7 +47,7 @@ impl ActionModule for ImageBump {
             bail!("{base} is no longer pinned in the repository");
         }
         let replacements = replacements(&input.snapshot.files, &occurrences, &base, &target)?;
-        let current = Current::new(base, patched_prefix(input.policy));
+        let current = Current::new(base, input.policy.spec.patched_prefix());
         let hosts = input.ctx.hosts().await?;
         let (title, body) = bump_text(&current, &target, &input.evidence.releases, &hosts)?;
         Ok(Rendered { title, body, replacements, ..Rendered::default() })
@@ -140,10 +140,6 @@ fn version_part(tag: &str) -> &str {
 
 pub(super) fn disabled(policy: &RemediationPolicy, action: ActionKind) -> bool {
     policy.spec.mode(action) == Mode::Disabled
-}
-
-pub(super) fn patched_prefix(policy: &RemediationPolicy) -> Option<&str> {
-    policy.spec.patching.as_ref().map(|patching| patching.registry_prefix.as_str()).filter(|prefix| !prefix.is_empty())
 }
 
 pub(super) fn image_of(target: Option<&ImageTarget>) -> Option<ImageRef> {
@@ -791,7 +787,7 @@ pub mod tests {
         assert!(disabled(&policy, ActionKind::ImagePatch));
         policy.spec.actions.image_bump = Mode::Disabled;
         assert!(disabled(&policy, ActionKind::ImageBump));
-        assert_eq!(patched_prefix(&self::policy(true)), Some(PREFIX));
-        assert_eq!(patched_prefix(&policy), None);
+        assert_eq!(self::policy(true).spec.patched_prefix(), Some(PREFIX));
+        assert_eq!(policy.spec.patched_prefix(), None);
     }
 }

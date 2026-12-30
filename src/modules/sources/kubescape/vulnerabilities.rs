@@ -133,7 +133,9 @@ fn repository(image: &ImageRef, patched_prefix: Option<&str>) -> String {
 
 fn upstream(image: &ImageRef, patched_prefix: Option<&str>) -> Option<ImageRef> {
     let prefix = format!("{}/", patched_prefix?.trim_end_matches('/'));
-    image.tag.as_deref().filter(|tag| tag.ends_with(PATCHED_SUFFIX))?;
+    if image.tag.as_deref().is_some_and(|tag| !tag.ends_with(PATCHED_SUFFIX)) {
+        return None;
+    }
     ImageRef::parse(image.name().strip_prefix(&prefix)?)
 }
 

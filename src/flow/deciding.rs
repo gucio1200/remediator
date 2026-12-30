@@ -16,6 +16,8 @@ use crate::tools::engine;
 use crate::tools::image::ImageRef;
 use crate::tools::unavailable::unavailable;
 
+const PATCHED: &str = "the patched build stays until the upstream image has the same fixes";
+
 pub fn disabled(action: ActionKind) -> String {
     format!("{action:?} is disabled in the policy")
 }
@@ -149,7 +151,8 @@ impl Orchestrator<'_> {
         match status.phase {
             StepPhase::Completed if status.clean => {
                 self.status.decision = None;
-                self.settle(Reason::Clean, "No serious findings remain");
+                let message = if self.runs_patched() { format!("No serious findings remain; {PATCHED}") } else { "No serious findings remain".into() };
+                self.settle(Reason::Clean, message);
             }
             StepPhase::Completed if status.locations.is_empty() => {
                 self.held(Reason::NotInRepository, "The target was not found in the repository".into())
@@ -281,7 +284,8 @@ impl Orchestrator<'_> {
         if matches!(action, ActionKind::Wait | ActionKind::NoAction) {
             let reason = if decision.is_some() { Reason::Deferred } else { Reason::NoFix };
             let message = decision.map(|decision| decision.summary).filter(|summary| !summary.is_empty()).or(why);
-            self.settle(reason, message.unwrap_or_else(|| "Waiting for an upstream fix".into()));
+            let waiting = if self.runs_patched() { format!("Waiting for an upstream fix; {PATCHED}") } else { "Waiting for an upstream fix".into() };
+            self.settle(reason, message.unwrap_or(waiting));
             return Ok(());
         }
         let mode = self.policy.spec.mode(action);
@@ -299,6 +303,12 @@ impl Orchestrator<'_> {
             None if action == ActionKind::ImagePatch && mode == Mode::Propose => self.patch(option).await,
             None => self.propose(research, option, decision, mode == Mode::DryRun).await,
         }
+    }
+
+    fn runs_patched(&self) -> bool {
+        let images = self.findings.iter().filter_map(|finding| ImageRef::parse(&finding.image.as_ref()?.to_string()));
+        let prefix = self.policy.spec.patched_prefix();
+        images.into_iter().any(|image| engine::patched(prefix, &image))
     }
 
     async fn apply_in_cluster(&mut self, module: &dyn ActionModule, research: &Research, option: &RemediationOption, decision: Option<&Decision>) -> Result<()> {

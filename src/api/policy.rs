@@ -502,6 +502,10 @@ impl RemediationPolicySpec {
         if self.scanner.kind == ScannerType::Grype { self.sources.fingerprint() } else { fingerprint(&(&self.sources, &self.scanner)) }
     }
 
+    pub fn patched_prefix(&self) -> Option<&str> {
+        self.patching.as_ref().map(|patching| patching.registry_prefix.as_str()).filter(|prefix| !prefix.is_empty())
+    }
+
     pub fn mode(&self, action: super::common::ActionKind) -> Mode {
         use super::common::ActionKind::*;
         let mode = match action {

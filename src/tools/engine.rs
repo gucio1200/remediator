@@ -53,6 +53,10 @@ pub fn upstream_of(prefix: &str, image: &ImageRef) -> Option<ImageRef> {
     Some(upstream)
 }
 
+pub fn patched(prefix: Option<&str>, image: &ImageRef) -> bool {
+    prefix.is_some_and(|prefix| upstream_of(prefix, image).is_some())
+}
+
 pub fn patched_target(prefix: &str, base: &ImageRef) -> Option<ImageRef> {
     let tag = base.tag.as_ref()?;
     ImageRef::parse(&format!("{}/{}:{tag}{PATCHED_SUFFIX}", prefix.trim_end_matches('/'), base.name()))
@@ -160,6 +164,7 @@ mod tests {
         assert_eq!(patched.to_string(), "ghcr.io/gucio1200/patched/docker.io/library/python:3.15-alpine-patched");
         assert_eq!(upstream_of(PREFIX, &patched).unwrap(), ImageRef { tag: Some("3.15-alpine".into()), digest: None, ..python.clone() });
         assert!(upstream_of(PREFIX, &base).is_none());
+        assert!(super::patched(Some(PREFIX), &target) && !super::patched(Some(PREFIX), &base) && !super::patched(None, &target));
         assert!(patched_target(PREFIX, &ImageRef::parse("registry.local:5000/tools/app:1.0").unwrap()).is_none());
         assert_eq!(patched_target(&format!("{PREFIX}/"), &base), Some(target.clone()));
         assert_eq!(upstream_of(&format!("{PREFIX}/"), &target).map(|image| image.to_string()), Some(upstream.to_string()));

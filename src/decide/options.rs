@@ -7,8 +7,18 @@ use crate::decide::actions::{self, Input};
 use crate::tools::unavailable::unavailable;
 
 pub async fn collect(input: &Input<'_>, notes: &mut Vec<String>) -> Result<Vec<RemediationOption>> {
+    offered(input, |_| true, notes).await
+}
+
+pub async fn back_to_upstream(input: &Input<'_>, notes: &mut Vec<String>) -> Result<Vec<RemediationOption>> {
+    let options = offered(input, |kind| matches!(kind, ActionKind::ImageBump | ActionKind::Wait), notes).await?;
+    let caught_up = options.iter().any(|option| option.action == ActionKind::ImageBump);
+    Ok(if caught_up { options } else { Vec::new() })
+}
+
+async fn offered(input: &Input<'_>, wanted: impl Fn(ActionKind) -> bool, notes: &mut Vec<String>) -> Result<Vec<RemediationOption>> {
     let mut found = Vec::new();
-    for (order, module) in actions::all().into_iter().enumerate() {
+    for (order, module) in actions::all().into_iter().enumerate().filter(|(_, module)| wanted(module.kind())) {
         let kind = module.kind();
         if kind != ActionKind::Wait && input.policy.spec.mode(kind) == Mode::Disabled {
             continue;
@@ -127,5 +137,8 @@ mod tests {
             notes[0]
         );
         assert_eq!(notes[1], "ImagePatch options failed: the digest of nginx-unprivileged 1.27.4-alpine is gone upstream, so there is no base to patch");
+        let mut only_bump = Vec::new();
+        assert!(back_to_upstream(&input, &mut only_bump).await.unwrap().is_empty());
+        assert_eq!(only_bump, notes[..1]);
     }
 }
