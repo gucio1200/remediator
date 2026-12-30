@@ -69,6 +69,7 @@ Without analysts the best-ranked option that needs no judgment is used.
 | `limits.scanTimeoutSeconds` | `900` | One image scan. |
 | `limits.verificationMinutes` | `30` | Longest wait after a merge for the change to be applied, and from that moment again for its pods to become ready. |
 | `limits.verificationSoakMinutes` | `10` | How long the live pods with the change are watched before a verdict. |
+| `limits.verificationWatchDays` | `7` | How many days the logs are read for [later errors](check.md#later-errors) after a security setting passed its check; `0` turns this off. |
 | `limits.exceptionMaxDays` | `30` | Longest exception expiry. |
 | `limits.patchTimeoutMinutes` | `60` | One patch build. More than 60 does not help with `patching.packageWorkflow`, because the token of a build lasts an hour. |
 

@@ -5,10 +5,11 @@ mod troubles;
 
 use chrono::{DateTime, TimeDelta, Utc};
 
-use super::facts::{Facts, WorkloadFacts};
+use super::facts::{Facts, Fresh, WorkloadFacts};
 use super::signals::{SETTLED, parse_time};
 use super::{deadline_of, plural, soak_of, stamp};
 use crate::api::{Baseline, GateCheck, VerificationSpec, VerificationStatus};
+use crate::tools::trial;
 
 use rules::{Verdict, decide};
 
@@ -151,6 +152,11 @@ fn evidence(baseline: &Baseline, status: &VerificationStatus, notes: &[String]) 
     lines.extend(notes.iter().cloned());
     lines.truncate(EVIDENCE);
     lines
+}
+
+pub fn new_errors(found: &[&Fresh]) -> String {
+    let lines = trial::excerpts(found.iter().map(|found| &found.line)).join(" | ");
+    format!("{}: {lines}", plural(found.len(), "new permission error line", "new permission error lines"))
 }
 
 fn named(items: &[String]) -> String {

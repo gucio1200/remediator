@@ -151,6 +151,7 @@ spec:
                   scanTimeoutSeconds: 900
                   verificationMinutes: 30
                   verificationSoakMinutes: 10
+                  verificationWatchDays: 7
                 properties:
                   evaluationIntervalHours:
                     default: 24
@@ -178,6 +179,10 @@ spec:
                     type: integer
                   verificationSoakMinutes:
                     default: 10
+                    minimum: 0.0
+                    type: integer
+                  verificationWatchDays:
+                    default: 7
                     minimum: 0.0
                     type: integer
                 type: object
@@ -2811,6 +2816,39 @@ spec:
                 default: 0
                 minimum: 0.0
                 type: integer
+              decision:
+                nullable: true
+                properties:
+                  action:
+                    enum:
+                    - ImageBump
+                    - ImagePatch
+                    - ChartBump
+                    - ValuesImageOverride
+                    - Hardening
+                    - Exception
+                    - Wait
+                    - NoAction
+                    type: string
+                  analyst:
+                    nullable: true
+                    type: string
+                  option:
+                    type: string
+                  risk:
+                    enum:
+                    - Low
+                    - Medium
+                    - High
+                    type: string
+                  target:
+                    nullable: true
+                    type: string
+                required:
+                - action
+                - option
+                - risk
+                type: object
               expectedImages:
                 default: []
                 items:
@@ -2933,6 +2971,35 @@ spec:
                     items:
                       type: string
                     type: array
+                  pages:
+                    additionalProperties:
+                      items:
+                        properties:
+                          host:
+                            nullable: true
+                            type: string
+                          kind:
+                            enum:
+                            - Port
+                            - Probe
+                            - Web
+                            type: string
+                          path:
+                            type: string
+                          port:
+                            format: int32
+                            type: integer
+                          status:
+                            maximum: 65535.0
+                            minimum: 0.0
+                            nullable: true
+                            type: integer
+                        required:
+                        - path
+                        - port
+                        type: object
+                      type: array
+                    type: object
                   permissionErrors:
                     items:
                       type: string
@@ -3115,6 +3182,21 @@ spec:
               unready:
                 additionalProperties:
                   type: string
+                type: object
+              watch:
+                nullable: true
+                properties:
+                  lookedAt:
+                    type: string
+                  phrases:
+                    items:
+                      type: string
+                    type: array
+                  until:
+                    type: string
+                required:
+                - lookedAt
+                - until
                 type: object
               webhookFailures:
                 additionalProperties:

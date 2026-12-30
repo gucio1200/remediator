@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
+use futures::future::join_all;
 use k8s_openapi::api::core::v1::Pod;
 use kube::ResourceExt;
 use tracing::warn;
@@ -8,6 +9,7 @@ use tracing::warn;
 use super::expected::{Expected, checked_fields, checked_workloads, expect};
 use super::live::{Events, RESTART_WINDOW, Workload, created, examine, job_pods, jobs_of, last_finished, load, missing_images};
 use super::logs::read_logs;
+use super::pages::Visit;
 use super::signals::events::webhook_failures;
 use super::signals::hooks::Consumer;
 use super::signals::jobs::{JobState, job_state};
@@ -44,6 +46,7 @@ pub async fn record(ctx: &Context, policy: &RemediationPolicy, verification: &Ve
     recorder.record_webhooks().await;
     if recorder.baseline.before {
         recorder.record_logs().await;
+        recorder.record_pages().await;
     }
     let mut baseline = recorder.baseline;
     if !merged && !still_open(ctx, policy, spec).await {
@@ -68,6 +71,7 @@ struct Recorder<'a> {
     operators: Vec<Operator>,
     consumers: Vec<Consumer>,
     logs: Vec<LogSource>,
+    visits: Vec<Visit>,
 }
 
 struct LogSource {
@@ -81,7 +85,7 @@ impl<'a> Recorder<'a> {
         let (change, expected) = expect(ctx, policy, spec, earlier).await;
         let Expected { fields, workloads, known, summary, complete } = expected;
         let baseline = Baseline { at: stamp(now), pull_request: spec.pull_request, change, fields, workloads, rendered: summary, complete, ..Baseline::default() };
-        Recorder { ctx, policy, spec, earlier, now, baseline, known, comparable: false, carried: false, operators: Vec::new(), consumers: Vec::new(), logs: Vec::new() }
+        Recorder { ctx, policy, spec, earlier, now, baseline, known, comparable: false, carried: false, operators: Vec::new(), consumers: Vec::new(), logs: Vec::new(), visits: Vec::new() }
     }
 
     async fn record_workload(&mut self, workload: &WorkloadRef) {
@@ -106,6 +110,7 @@ impl<'a> Recorder<'a> {
         self.baseline.pods.extend(pods.iter().map(|pod| format!("{}/{}", workload.namespace, pod.name_any())));
         self.baseline.problems.extend(examine(workload, &state, &pods, self.now));
         self.logs.push(LogSource::of(workload, &pods));
+        self.visits.extend(Visit::of(workload, &pods));
     }
 
     fn leaves(&self, label: &str, state: &Workload, pods: &[Pod]) -> TemplateLeaves {
@@ -156,14 +161,14 @@ impl<'a> Recorder<'a> {
 
     async fn record_logs(&mut self) {
         let (baseline, earlier) = (&mut self.baseline, self.earlier);
-        baseline.phrases = trial::phrases();
+        baseline.phrases = lines::phrases();
         baseline.excerpts = earlier.map(|earlier| earlier.excerpts.clone()).unwrap_or_default();
         let mut shapes: BTreeSet<String> = earlier.into_iter().flat_map(|earlier| earlier.permission_errors.iter().cloned()).collect();
         let same = earlier.filter(|earlier| earlier.pods == baseline.pods && earlier.jobs == baseline.jobs && earlier.phrases == baseline.phrases);
         for LogSource { label, namespace, pods } in std::mem::take(&mut self.logs) {
             let known = same.and_then(|earlier| Some((*earlier.whole_logs.get(&label)?, parse_time(&earlier.at)?)));
             let since = known.map(|(_, at)| (self.now - at + LAG).num_seconds());
-            let log = read_logs(self.ctx, &namespace, &pods, since, &baseline.phrases).await;
+            let log = read_logs(self.ctx, &namespace, &pods, &[], since, &baseline.phrases).await;
             let whole = match known {
                 Some((whole, _)) => (!log.missed).then_some(whole && log.whole),
                 None => (log.read > 0).then_some(log.whole),
@@ -180,6 +185,12 @@ impl<'a> Recorder<'a> {
             baseline.whole_logs.values_mut().for_each(|whole| *whole = false);
         }
         baseline.permission_errors = shapes.into_iter().take(SHAPES).collect();
+    }
+
+    async fn record_pages(&mut self) {
+        let visits = std::mem::take(&mut self.visits);
+        let opened = join_all(visits.iter().map(|visit| visit.look(self.ctx))).await;
+        self.baseline.pages = visits.iter().map(Visit::label).zip(opened).filter(|(_, pages)| !pages.is_empty()).collect();
     }
 }
 
@@ -204,8 +215,8 @@ async fn still_open(ctx: &Context, policy: &RemediationPolicy, spec: &Verificati
 }
 
 pub fn unproven(baseline: Baseline) -> Baseline {
-    let Baseline { owners, problems, whole_logs, phrases, permission_errors, excerpts, .. } = Baseline::default();
-    Baseline { owners, problems, whole_logs, phrases, permission_errors, excerpts, ..baseline }
+    let Baseline { owners, problems, whole_logs, phrases, permission_errors, excerpts, pages, .. } = Baseline::default();
+    Baseline { owners, problems, whole_logs, phrases, permission_errors, excerpts, pages, ..baseline }
 }
 
 async fn survey(ctx: &Context, earlier: Option<&Baseline>, operators: &[Operator], now: DateTime<Utc>) -> Option<Survey> {

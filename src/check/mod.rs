@@ -3,10 +3,12 @@ mod blame;
 mod expected;
 mod facts;
 mod inspect;
+mod late;
 pub mod live;
 pub mod log;
 mod logs;
 mod observe;
+mod pages;
 mod pull_request;
 mod signals;
 mod verdict;
@@ -70,7 +72,10 @@ async fn verify(ctx: &Context, verification: &Verification) -> anyhow::Result<Ac
     }
     let policy = ctx.policy().await?;
     let spec = &verification.spec;
-    let (status, wait) = if spec.merged_sha.is_empty() {
+    let days = policy.spec.limits.verification_watch_days;
+    let (status, wait) = if previous.phase == VerificationPhase::Passed {
+        late::look(ctx, spec, previous, days, now).await
+    } else if spec.merged_sha.is_empty() {
         match step_for(fate(ctx, spec).await, spec, now) {
             Step::Record => {
                 let baseline = record(ctx, &policy, verification, previous.baseline.as_ref(), now).await;
@@ -96,8 +101,8 @@ async fn verify(ctx: &Context, verification: &Verification) -> anyhow::Result<Ac
         };
         let previous = VerificationStatus { baseline: Some(baseline), ..previous };
         let facts = observe(ctx, &policy, verification, delivered.as_ref(), &previous, now).await;
-        let judged = judge(&previous, facts, spec, now);
-        let wait = (judged.phase == VerificationPhase::Running).then_some(POLL);
+        let judged = late::begin(judge(&previous, facts, spec, now), delivered.as_ref(), days, now);
+        let wait = if judged.phase == VerificationPhase::Running { Some(POLL) } else { judged.watch.as_ref().map(|_| late::PAUSE) };
         (judged, wait)
     };
     let status = VerificationStatus { observed_generation: verification.metadata.generation, ..status };

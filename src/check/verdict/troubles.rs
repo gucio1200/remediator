@@ -1,11 +1,10 @@
 use chrono::{DateTime, Utc};
 
-use super::{CALLS_CHECK, Case, LOGS_CHECK, Signal, WEBHOOKS_CHECK, check, explained, failing, named, stamped};
+use super::{CALLS_CHECK, Case, LOGS_CHECK, Signal, WEBHOOKS_CHECK, check, explained, failing, named, new_errors, stamped};
 use crate::check::facts::{Fresh, JobFacts, PodFacts, WorkloadFacts};
 use crate::check::signals::jobs::JobState;
 use crate::check::signals::{SETTLED, parse_time};
 use crate::check::{POLL, blame, plural, stamp};
-use crate::tools::trial;
 
 const REPEATED_CALLS: i32 = 3;
 const CONTAINERS: &str = " containers";
@@ -26,6 +25,7 @@ impl<'a> Case<'a> {
         for workload in self.checked() {
             troubles.push(self.broken_containers(workload));
             troubles.extend(self.new_restarts(workload));
+            troubles.extend(self.broken_pages(workload));
             self.signals.extend(self.failed_job(workload));
         }
         if self.live().is_some() {
@@ -81,6 +81,11 @@ impl<'a> Case<'a> {
         let problem = climbing.iter().map(|(pod, count)| format!("{} restarted {}", pod.name, plural(usize::try_from(*count).unwrap_or_default(), "time", "times"))).collect::<Vec<_>>().join("; ");
         let last = climbing.iter().filter_map(|(pod, _)| pod.resumed).max().unwrap_or(self.now);
         Some(Trouble { name: format!("{} restarts", workload.label), problem, last, workload: Some(workload), lead: None })
+    }
+
+    fn broken_pages(&self, workload: &'a WorkloadFacts) -> Option<Trouble<'a>> {
+        let problem = named(workload.pages.as_ref()?);
+        Some(Trouble { name: format!("{} pages", workload.label), problem, last: self.now, workload: Some(workload), lead: None })
     }
 
     fn failed_job(&self, workload: &WorkloadFacts) -> Option<Signal> {
@@ -171,7 +176,7 @@ impl<'a> Case<'a> {
         let message = match (logs.read, found.len()) {
             (0, _) => "no container logs could be read".to_string(),
             (_, 0) => format!("no new permission errors in {}", plural(logs.read, "log read", "log reads")),
-            (_, fresh) => format!("{}: {}", plural(fresh, "new permission error line", "new permission error lines"), trial::excerpts(found.iter().map(|found| &found.line)).join(" | ")),
+            _ => new_errors(&found),
         };
         self.status.checks.push(check(LOGS_CHECK, found.is_empty(), &message));
         if let Some(first) = found.first() {

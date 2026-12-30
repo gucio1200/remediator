@@ -18,7 +18,7 @@ const HANDOVER: TimeDelta = TimeDelta::minutes(5);
 pub fn resume(verification: &Verification, now: DateTime<Utc>) -> Option<VerificationStatus> {
     let merged = !verification.spec.merged_sha.is_empty();
     match verification.status.clone().filter(|status| current(verification, status.observed_generation)) {
-        Some(status) if status.phase.finished() => None,
+        Some(status) if status.phase.finished() => Some(status).filter(|status| status.phase == VerificationPhase::Passed && status.watch.is_some()),
         Some(status) if !merged => Some(status),
         Some(status) if status.phase == VerificationPhase::Running && status.started_at.as_deref().and_then(parse_time).is_some() => Some(status),
         _ => {

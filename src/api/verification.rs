@@ -4,7 +4,8 @@ use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::common::{GateCheck, ImageTarget, WorkloadRef};
+use super::common::{GateCheck, ImageTarget, Page, WorkloadRef};
+use super::remediation::DecisionSummary;
 
 #[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[kube(
@@ -27,6 +28,8 @@ pub struct VerificationSpec {
     pub merged_sha: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DecisionSummary>,
     #[serde(default)]
     pub expected_images: Vec<ImageTarget>,
     #[serde(default)]
@@ -136,6 +139,8 @@ pub struct Baseline {
     pub permission_errors: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excerpts: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pages: BTreeMap<String, Vec<Page>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub survey: Option<Survey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -150,6 +155,15 @@ pub struct Baseline {
     pub webhooks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LateWatch {
+    pub until: String,
+    pub looked_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phrases: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -185,6 +199,8 @@ pub struct VerificationStatus {
     pub started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<LateWatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revert_proposal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

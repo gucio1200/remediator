@@ -43,6 +43,10 @@ pub fn opened(status: Option<u16>) -> bool {
     matches!(status, Some(200..=299))
 }
 
+pub fn same(one: &Page, other: &Page) -> bool {
+    (one.port, &one.host, &one.path) == (other.port, &other.host, &other.path)
+}
+
 pub fn shown(path: &str) -> &str {
     path.split(['?', '#']).next().unwrap_or_default()
 }

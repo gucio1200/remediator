@@ -38,6 +38,12 @@ spec:
           protocol: TCP
         - port: {{ .Values.networkPolicy.apiServerPort }}
           protocol: TCP
+    {{- if .Values.networkPolicy.pages }}
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+    {{- end }}
     {{- with .Values.networkPolicy.extraEgress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
