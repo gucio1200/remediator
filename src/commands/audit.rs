@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result, bail};
 use super::{only, policy};
 use crate::api::{RepositorySpec, Target};
 use crate::base::hosts;
-use crate::decide::actions::hardening::audit::{Audit, RuntimeEvidence};
+use crate::decide::actions::hardening::audit::{Audit, Correction, RuntimeEvidence};
 use crate::decide::actions::hardening::{provenance, release, text};
 use crate::modules::forges::{self, Forge, Merged};
 use crate::modules::platforms::release::{dotted, unreadable};
@@ -152,7 +152,10 @@ fn print(found: &Audit) {
         println!("change    {} [{}] {} = {}", change.file, change.document.as_deref().unwrap_or("-"), change.key, change.value);
     }
     for correction in &found.corrections {
-        println!("correct   {} {} {} -> {} (PR #{})", correction.file, correction.key, correction.from, correction.to, correction.pull);
+        match correction {
+            Correction::Id { pull, file, key, from, to } => println!("correct   {file} {key} {from} -> {to} (PR #{pull})"),
+            Correction::Temporary { pull, workload, containers } => println!("correct   {workload} {} without a writable /tmp (PR #{pull})", containers.join(", ")),
+        }
     }
     for allowed in &found.allowed {
         let id = allowed.run_as_id.map(|id| format!(" runAsId={id}")).unwrap_or_default();

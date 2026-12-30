@@ -29,7 +29,7 @@ One `RemediationPolicy` per operator, in its namespace. The chart value `policyN
 | `sources.kubescape.vulnerabilities` | `true` | Image vulnerability findings. |
 | `sources.kubescape.posture` | `true` | Failed posture controls. |
 | `sources.kubescape.postureMinimumSeverity` | `Medium` | Lowest control severity that counts. |
-| `sources.valuesAudit.enabled` | `true` | Audit the security settings of every Helm release. |
+| `sources.valuesAudit.enabled` | `true` | Audit the security settings of every Helm release, and look for own earlier changes that need a correction. |
 | `sources.excludeNamespaces` | `[]` | Workloads in these namespaces are ignored. |
 | `sources.seccompDefault` | `false` | Set it to `true` when your nodes run the kubelet with `seccompDefault`: every container then has a seccomp profile already, so nothing reports or sets one. |
 

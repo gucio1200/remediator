@@ -18,7 +18,6 @@ use crate::tools::workload::{self, View};
 
 const NOTE_LIMIT: usize = 12;
 const ERROR_LIMIT: usize = 200;
-const CORRECTED: &str = "corrected-ids";
 const RELEASE_GUIDANCE: &str = "allowedKeys lists the values keys that a render of the chart showed to change the pod or container securityContext or the service account token of this release; change only fields under those keys";
 
 pub async fn release_options(input: &Input<'_>, owner: &ObjectRef, workload: Option<&WorkloadRef>) -> anyhow::Result<Vec<RemediationOption>> {
@@ -146,18 +145,22 @@ fn check_ids(checks: impl IntoIterator<Item = Check>) -> String {
     ids.into_iter().collect::<Vec<_>>().join("+")
 }
 
-pub fn option_ids(checks: impl IntoIterator<Item = Check>, corrected: bool) -> String {
-    let checks = check_ids(checks);
-    match (checks.is_empty(), corrected) {
-        (_, false) => checks,
-        (true, true) => CORRECTED.to_string(),
-        (false, true) => format!("{checks}+{CORRECTED}"),
-    }
+pub fn option_ids(checks: impl IntoIterator<Item = Check>, corrections: &[audit::Correction]) -> String {
+    let labels: BTreeSet<&str> = corrections
+        .iter()
+        .map(|correction| match correction {
+            audit::Correction::Id { .. } => "corrected-ids",
+            audit::Correction::Temporary { .. } => "writable-tmp",
+        })
+        .collect();
+    std::iter::once(check_ids(checks)).filter(|checks| !checks.is_empty()).chain(labels.into_iter().map(String::from)).collect::<Vec<_>>().join("+")
 }
 
 fn describe_correction(correction: &audit::Correction) -> String {
-    let key = platforms::values_key(&correction.key);
-    format!("Sets {key} from {} to {}, the id its evidence gives, as a correction of PR #{}", correction.from, correction.to, correction.pull)
+    match correction {
+        audit::Correction::Id { pull, key, from, to, .. } => format!("Sets {} from {from} to {to}, the id its evidence gives, as a correction of PR #{pull}", platforms::values_key(key)),
+        audit::Correction::Temporary { pull, workload, containers } => format!("Mounts an empty volume on /tmp for {} in {workload}, because PR #{pull} made the root filesystem read-only", containers.join(", ")),
+    }
 }
 
 fn describe_fixed(fixed: &audit::Fixed) -> String {
@@ -186,7 +189,7 @@ pub fn audit_options(name: &str, found: &audit::Audit) -> Vec<RemediationOption>
         notes.extend(found.corrections.iter().take(NOTE_LIMIT).map(describe_correction));
         notes.extend(found.fixed.iter().take(NOTE_LIMIT).map(describe_fixed));
         options.push(RemediationOption {
-            id: format!("harden:{}", option_ids(checks, !found.corrections.is_empty())),
+            id: format!("harden:{}", option_ids(checks, &found.corrections)),
             action: ActionKind::Hardening,
             changes: found.changes.clone(),
             notes,
@@ -204,7 +207,7 @@ pub fn audit_options(name: &str, found: &audit::Audit) -> Vec<RemediationOption>
         notes.extend(found.notes.iter().cloned());
         let checks: BTreeSet<Check> = open.iter().map(|item| item.gap.check).chain(found.checks()).collect();
         options.push(RemediationOption {
-            id: format!("harden-review:{}", option_ids(checks, !found.corrections.is_empty())),
+            id: format!("harden-review:{}", option_ids(checks, &found.corrections)),
             action: ActionKind::Hardening,
             requires_analyst: true,
             changes: found.changes.clone(),

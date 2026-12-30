@@ -1,7 +1,7 @@
 pub mod checkout;
 pub(crate) mod github;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -116,6 +116,9 @@ pub trait Forge: Send + Sync {
     }
     async fn merged(&self, _branch: &str, _paths: &[String]) -> anyhow::Result<Vec<Merged>> {
         anyhow::bail!("this repository provider cannot read merged pull requests")
+    }
+    async fn merged_branches(&self, _prefix: &str, _mention: &str) -> anyhow::Result<BTreeSet<String>> {
+        Ok(BTreeSet::new())
     }
     async fn closed(&self, _branch: &str, number: u64, _withdrawals: &[&str]) -> anyhow::Result<Option<Closed>> {
         Err(Refused(format!("this repository provider cannot read what closed PR #{number} changed")).into())

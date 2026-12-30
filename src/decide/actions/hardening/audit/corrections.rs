@@ -5,22 +5,30 @@ use serde_json::{Map, Value};
 use super::changes::Bundle;
 use super::difference::stray;
 use super::ids::{Ids, common_id, derive_ids, numeric};
+use super::patch::PATCH_LIMIT;
 use super::place::Spot;
 use super::render::{Rendered, Renderer};
 use super::values::{merge, remove_at, set_at};
+use super::volumes::Volumes;
 use super::{Audit, Correction, ERROR_LIMIT, Slot, Subject};
-use crate::api::ValueChange;
+use crate::api::{ValueChange, WritableDirectory};
 use crate::decide::actions::hardening::provenance::Owned;
 use crate::modules::platforms::release::{clip, dotted, pointer, read_by};
 use crate::modules::platforms::{Place, Release};
-use crate::tools::posture::{self, Posture, Workload};
+use crate::tools::paths::TMP;
+use crate::tools::posture::{self, Check, Posture, Workload};
 
 const CORRECTION: &str = "correction of PR #";
+const FURNISHED: &str = "writable temporary directory after PR #";
 const ID_FIELDS: [&str; 3] = ["runAsUser", "runAsGroup", "fsGroup"];
 const FS_GROUP: &str = "fsGroup";
 
 pub fn corrected_pull(change: &ValueChange) -> Option<u64> {
     change.reason.strip_prefix(CORRECTION)?.parse().ok()
+}
+
+pub fn furnished_pull(change: &ValueChange) -> Option<u64> {
+    change.reason.strip_prefix(FURNISHED)?.parse().ok()
 }
 
 #[derive(Default)]
@@ -35,7 +43,7 @@ impl Corrected {
         let value = id.to_string();
         self.leaves.extend(leaves.into_iter().map(|leaf| (leaf, value.clone())));
         self.bundle.push(ValueChange { file: spot.file.clone(), document: spot.document.clone(), key: spot.key.clone(), value, reason: format!("{CORRECTION}{}", owned.pull) });
-        self.found.push(Correction { pull: owned.pull, file: spot.file, key: spot.key, from: scalar(&owned.value), to: id });
+        self.found.push(Correction::Id { pull: owned.pull, file: spot.file, key: spot.key, from: scalar(&owned.value), to: id });
     }
 }
 
@@ -60,6 +68,44 @@ pub async fn corrections(renderer: &Renderer<'_>, subject: &Subject<'_>, audit: 
             Ok(Some((id, leaves))) => corrected.add(owned, Spot::at(source_place(release, &owned.file), subject.files, &owned.path), id, leaves),
             Ok(None) => {}
             Err(reason) => audit.notes.push(format!("{} keeps {}, which PR #{} set, because {reason}", dotted(&owned.path), scalar(&owned.value), owned.pull)),
+        }
+    }
+    corrected
+}
+
+pub async fn writable_tmp(renderer: &Renderer<'_>, subject: &Subject<'_>, baseline: &Rendered, audit: &mut Audit) -> Corrected {
+    let mut corrected = Corrected::default();
+    let release = &subject.deployed.release;
+    let own: Vec<&Owned> = subject.owned.iter().filter(|owned| owned.path.last().map(String::as_str) == Check::ReadOnlyRoot.field() && owned.value == true && current(release, owned) == Some(&owned.value)).collect();
+    let pulls: BTreeSet<u64> = own.iter().map(|owned| owned.pull).collect();
+    let volumes = Volumes { renderer, files: subject.files, deployed: subject.deployed, before: baseline };
+    let (mut furnished, mut reserved): (BTreeSet<Slot>, BTreeSet<String>) = Default::default();
+    for pull in pulls {
+        let set: Vec<&Owned> = own.iter().copied().filter(|owned| owned.pull == pull).collect();
+        let bare = match renderer.rendered(&restored(release, &set, None), &[]).await {
+            Ok(bare) => bare,
+            Err(error) => {
+                audit.notes.push(format!("The read-only root filesystem PR #{pull} set is not looked at because the chart could not be rendered without it: {}", clip(&format!("{error:#}"), ERROR_LIMIT)));
+                continue;
+            }
+        };
+        for workload in baseline.workloads.iter().filter(|workload| subject.covers(&workload.key())) {
+            let key = workload.key();
+            let writable = |name: &str| bare.workload(&key).and_then(|before| before.posture(name)).is_some_and(|posture| posture.read_only_root != Some(true));
+            let lacking = |name: &str| workload.posture(name).is_some_and(|posture| posture.lacks_temporary());
+            let open: Vec<String> = workload.containers().into_iter().map(|container| container.name).filter(|name| writable(name) && lacking(name) && furnished.insert((key.clone(), Some(name.clone())))).collect();
+            if open.is_empty() {
+                continue;
+            }
+            let directories = open.iter().map(|container| WritableDirectory { container: container.clone(), path: TMP.into() }).collect();
+            let changes = volumes.changes(&key, &directories, &mut reserved, &format!("{FURNISHED}{pull}")).await;
+            match changes.and_then(|changes| if changes.iter().all(|change| change.value.chars().count() <= PATCH_LIMIT) { Ok(changes) } else { Err("the patch for it is too long".into()) }) {
+                Ok(changes) => {
+                    changes.into_iter().for_each(|change| corrected.bundle.push(change));
+                    corrected.found.push(Correction::Temporary { pull, workload: key, containers: open });
+                }
+                Err(reason) => audit.notes.push(format!("{key} keeps the read-only root filesystem without a writable {TMP}, which PR #{pull} set, because {reason}")),
+            }
         }
     }
     corrected

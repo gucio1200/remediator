@@ -8,6 +8,7 @@ use crate::api::{Decision, RemediationOption, ValueChange};
 use crate::decide::actions::Rendered;
 use crate::decide::keys;
 use crate::modules::platforms;
+use crate::tools::paths::TMP;
 use crate::tools::sanitize::{self, Hosts};
 use crate::tools::text::clip;
 use crate::tools::trial::volumes::listed;
@@ -15,6 +16,7 @@ use crate::tools::trial::volumes::listed;
 pub const WORKLOAD_TITLE: &str = "Set the security context of ";
 pub const RELEASE_TITLE: &str = "Harden the Helm values of ";
 pub const CORRECTION_TITLE: &str = "Correct the run-as ids of ";
+pub const TEMPORARY_TITLE: &str = "Mount a writable temporary directory in ";
 const MAX_BULLETS: usize = 3;
 
 pub fn preview(name: &str, option: &RemediationOption, hosts: &Hosts) -> anyhow::Result<(String, String)> {
@@ -38,6 +40,8 @@ pub fn release_rendered(name: &str, option: &RemediationOption, decision: Option
     ensure!(sanitize::name(name), "the name {} cannot be published", clip(name, 80));
     let title = if changes.iter().all(|change| correction(change, &option.changes).is_some()) {
         format!("{CORRECTION_TITLE}{name}")
+    } else if changes.iter().all(|change| furnished(change, &option.changes).is_some()) {
+        format!("{TEMPORARY_TITLE}{name}")
     } else {
         format!("{RELEASE_TITLE}{name}")
     };
@@ -45,16 +49,22 @@ pub fn release_rendered(name: &str, option: &RemediationOption, decision: Option
 }
 
 pub fn correction(change: &ValueChange, offered: &[ValueChange]) -> Option<u64> {
-    offered
-        .iter()
-        .find(|own| own.file == change.file && own.document == change.document && own.key == change.key && own.value.trim() == change.value.trim())
-        .and_then(audit::corrected_pull)
+    own(change, offered).and_then(audit::corrected_pull)
+}
+
+fn furnished(change: &ValueChange, offered: &[ValueChange]) -> Option<u64> {
+    own(change, offered).and_then(audit::furnished_pull)
+}
+
+fn own<'a>(change: &ValueChange, offered: &'a [ValueChange]) -> Option<&'a ValueChange> {
+    offered.iter().find(|own| own.file == change.file && own.document == change.document && own.key == change.key && own.value.trim() == change.value.trim())
 }
 
 pub fn release_body(name: &str, changes: &[ValueChange], offered: &[ValueChange]) -> anyhow::Result<String> {
     let mut items: Vec<String> = Vec::new();
     let mut corrected: Vec<(u64, String, Vec<String>)> = Vec::new();
-    for change in changes {
+    let mounted: BTreeSet<u64> = changes.iter().filter_map(|change| furnished(change, offered)).collect();
+    for change in changes.iter().filter(|change| furnished(change, offered).is_none()) {
         if let Some(pull) = correction(change, offered) {
             let key = platforms::values_key(&change.key);
             let value = change.value.trim();
@@ -92,10 +102,13 @@ pub fn release_body(name: &str, changes: &[ValueChange], offered: &[ValueChange]
     if !items.is_empty() {
         issues.push(format!("- {name} leaves pod and container settings unset that its chart can tighten"));
     }
+    let named = |pulls: &BTreeSet<u64>| listed(&pulls.iter().map(|pull| format!("PR #{pull}")).collect::<Vec<_>>());
     if !corrected.is_empty() {
-        let pulls: BTreeSet<u64> = corrected.iter().map(|(pull, _, _)| *pull).collect();
-        let named: Vec<String> = pulls.iter().map(|pull| format!("PR #{pull}")).collect();
-        issues.push(format!("- {} set run-as ids for {name} that differ from the ids its evidence gives", listed(&named)));
+        issues.push(format!("- {} set run-as ids for {name} that differ from the ids its evidence gives", named(&corrected.iter().map(|(pull, _, _)| *pull).collect())));
+    }
+    if !mounted.is_empty() {
+        issues.push(format!("- {} made the root filesystem of {name} read-only and left no place for temporary files", named(&mounted)));
+        items.push(format!("mount an empty volume on {} as a correction of {}", sanitize::code(TMP), named(&mounted)));
     }
     items.extend(corrected.iter().map(|(pull, value, keys)| format!("set {} to {} as a correction of PR #{pull}", listed(keys), sanitize::code(value))));
     let per_bullet = items.len().div_ceil(MAX_BULLETS).max(1);

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::json;
 
 use super::*;
+use super::audit::Correction;
 use super::controls::{PLACEHOLDER, Setting, classify, needs_containers, relevant_controls};
 use super::observed::setuid_tool;
 use super::release::option_ids;
@@ -638,9 +639,13 @@ fn corrections_are_labelled_only_when_the_option_offers_them() {
     let option = RemediationOption { changes: offered, ..option };
     let (title, _) = preview("issuer", &option, &Hosts::default()).unwrap();
     assert_eq!(title, "Harden the Helm values of issuer");
-    assert_eq!(option_ids([Check::ReadOnlyRoot], true), "read-only-root+corrected-ids");
-    assert_eq!(option_ids([], true), "corrected-ids");
-    assert_eq!(option_ids([Check::ReadOnlyRoot], false), "read-only-root");
+    let id = Correction::Id { pull: 5077, file: RELEASE_PATH.into(), key: "spec.values.runAsGroup".into(), from: "1000".into(), to: 65532 };
+    let temporary = Correction::Temporary { pull: 5101, workload: "Deployment/web".into(), containers: vec!["app".into()] };
+    assert_eq!(option_ids([Check::ReadOnlyRoot], std::slice::from_ref(&id)), "read-only-root+corrected-ids");
+    assert_eq!(option_ids([], std::slice::from_ref(&id)), "corrected-ids");
+    assert_eq!(option_ids([], std::slice::from_ref(&temporary)), "writable-tmp");
+    assert_eq!(option_ids([Check::Seccomp], &[temporary, id]), "seccomp+corrected-ids+writable-tmp");
+    assert_eq!(option_ids([Check::ReadOnlyRoot], &[]), "read-only-root");
 }
 
 #[test]

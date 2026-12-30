@@ -1,4 +1,5 @@
 pub(crate) mod kubescape;
+mod own_changes;
 mod values_audit;
 
 use async_trait::async_trait;
@@ -26,7 +27,7 @@ pub trait Source: Send + Sync {
 }
 
 pub fn all() -> Vec<Box<dyn Source>> {
-    vec![Box::new(kubescape::Kubescape), Box::new(values_audit::ValuesAudit)]
+    vec![Box::new(kubescape::Kubescape), Box::new(values_audit::ValuesAudit), Box::new(own_changes::OwnChanges)]
 }
 
 pub fn title(name: &str) -> &str {

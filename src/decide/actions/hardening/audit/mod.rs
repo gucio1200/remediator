@@ -31,7 +31,7 @@ use crate::tools::repo::Files;
 
 use allowed::allowed_keys;
 use changes::Context;
-use corrections::corrections;
+use corrections::{corrections, writable_tmp};
 use ids::{derive_ids, id_notes};
 use plan::{Plan, decide, intended};
 use probe::probes;
@@ -40,7 +40,7 @@ use render::{Rendered, Renderer};
 use values::merge;
 
 pub use chart::{Chart, HelmChart};
-pub use corrections::corrected_pull;
+pub use corrections::{corrected_pull, furnished_pull};
 pub use ids::{Images, RegistryImages};
 pub use patch::{describe_patch, is_patch, rewrite_patch};
 pub use volumes::{empty_volumes, mounts};
@@ -93,12 +93,9 @@ pub struct Fixed {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Correction {
-    pub pull: u64,
-    pub file: String,
-    pub key: String,
-    pub from: String,
-    pub to: u32,
+pub enum Correction {
+    Id { pull: u64, file: String, key: String, from: String, to: u32 },
+    Temporary { pull: u64, workload: String, containers: Vec<String> },
 }
 
 #[derive(Debug, Default)]
@@ -156,6 +153,7 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
     let ids = derive_ids(&baseline, subject.images).await;
     audit.notes.extend(id_notes(subject, &baseline, &ids));
     let corrected = corrections(&renderer, subject, &mut audit).await;
+    let furnished = writable_tmp(&renderer, subject, &baseline, &mut audit).await;
     let probes = probes(&mut renderer, subject, &values, &baseline, &mut audit).await;
     let mut merged = chart.defaults().clone();
     merge(&mut merged, &values);
@@ -167,6 +165,7 @@ pub async fn audit(chart: &dyn Chart, subject: &Subject<'_>) -> Result<Audit> {
     let leftovers = proof.values().await;
     proof.patches(leftovers).await;
     proof.corrections(&corrected).await;
+    proof.corrections(&furnished).await;
     proof.finish();
     Ok(audit)
 }

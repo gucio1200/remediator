@@ -53,7 +53,7 @@ impl Proof<'_> {
 
     pub async fn corrections(&mut self, corrected: &Corrected) {
         if !corrected.bundle.changes.is_empty() && self.accept(&corrected.bundle).await {
-            self.audit.corrections = corrected.found.clone();
+            self.audit.corrections.extend(corrected.found.iter().cloned());
         }
     }
 
