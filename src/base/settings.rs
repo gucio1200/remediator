@@ -40,6 +40,7 @@ pub struct Settings {
     pub controllers: Vec<String>,
     pub build: Option<String>,
     pub volume_copies: bool,
+    pub trial_looks: Option<String>,
     pub trial_policies: bool,
     pub seal: Option<Seal>,
     pub variables: Variables,
@@ -87,6 +88,7 @@ impl Settings {
                 .map(|value| value.split(',').map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect())
                 .unwrap_or_default(),
             build: var("BUILD"),
+            trial_looks: var("BUILD").filter(|_| enabled("TRIAL_LOOKS")),
             volume_copies: enabled("TRIAL_VOLUME_COPIES") && (seal.is_some() || !trial_policies),
             trial_policies,
             seal,
@@ -119,7 +121,7 @@ mod tests {
         let defaults = settings(&[]).unwrap();
         assert_eq!(defaults.metrics_port, 8080);
         assert_eq!(defaults.resync, Duration::from_secs(900));
-        assert_eq!((defaults.build, defaults.volume_copies, defaults.trial_policies, defaults.seal), (None, false, false, None));
+        assert_eq!((defaults.build, defaults.trial_looks, defaults.volume_copies, defaults.trial_policies, defaults.seal), (None, None, false, false, None));
         assert_eq!(defaults.kustomize, PathBuf::from("kustomize"));
         let set = settings(&[("METRICS_PORT", " 9090 "), ("RESYNC_SECONDS", "60"), ("BUILD", "ghcr.io/example/remediator:abc1234"), ("KUSTOMIZE_PATH", "/opt/kustomize")]).unwrap();
         assert_eq!(set.kustomize, PathBuf::from("/opt/kustomize"));
@@ -133,6 +135,14 @@ mod tests {
         for seconds in ["0", "59", "1.5", "soon"] {
             let error = settings(&[("RESYNC_SECONDS", seconds)]).unwrap_err();
             assert!(error.to_string().starts_with("RESYNC_SECONDS must be a whole number of seconds, at least 60"), "{error}");
+        }
+    }
+
+    #[test]
+    fn trials_look_into_their_pods_with_the_image_of_the_operator() {
+        let (build, looks) = (("BUILD", "ghcr.io/example/remediator:abc1234"), ("TRIAL_LOOKS", "true"));
+        for (pairs, image) in [(vec![build, looks], Some(build.1)), (vec![build], None), (vec![looks], None), (vec![build, ("TRIAL_LOOKS", "false")], None)] {
+            assert_eq!(settings(&pairs).unwrap().trial_looks.as_deref(), image, "{pairs:?}");
         }
     }
 

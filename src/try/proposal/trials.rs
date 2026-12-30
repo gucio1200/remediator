@@ -14,7 +14,7 @@ use crate::base::child_meta;
 use crate::context::Context;
 use crate::r#try::trial::FINALIZER;
 use crate::decide::actions::hardening::audit::{Chart, HelmChart};
-use crate::modules::platforms::{self, release::{Release, charted, unreadable}};
+use crate::modules::platforms::{self, Patching, release::{Release, charted, unreadable}};
 use crate::tools::posture::{self, Workload};
 use crate::tools::repo::Files;
 use crate::tools::sanitize::{self, Hosts};
@@ -26,12 +26,13 @@ pub const MAX_WORKLOADS: usize = 10;
 pub const LABELS: &str = "labels";
 pub const ANNOTATIONS: &str = "annotations";
 const NAME_LIMIT: usize = 63;
-const CHECKS: &str = "ports";
+const CHECKS: &str = "pages";
 const NOTED_CHANGES: usize = 3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pair {
     pub workload: WorkloadRef,
+    pub release: Option<ObjectRef>,
     pub control: Value,
     pub candidate: Value,
 }
@@ -39,6 +40,7 @@ pub struct Pair {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rendering {
     pub source: String,
+    pub release: Option<ObjectRef>,
     pub namespace: Option<String>,
     pub control: String,
     pub candidate: String,
@@ -49,6 +51,9 @@ pub trait Templates: Send + Sync {
     async fn renderings(&self, base: &Files, files: &Files, changed: &Files) -> Result<Vec<Rendering>>;
     async fn unrendered(&self, _base: &Files, _changed: &Files) -> Result<Vec<String>> {
         Ok(Vec::new())
+    }
+    async fn patching(&self, _base: &Files, release: &ObjectRef) -> Result<Patching> {
+        Ok(Patching::Refused(format!("{} {} takes no patches", release.kind, release.name)))
     }
 }
 
@@ -96,7 +101,7 @@ pub fn compare(renderings: &[Rendering]) -> Comparison {
                 found.workloads.push(after.workload.clone());
             }
             if old.pod != after.pod && !found.pairs.iter().any(|known| known.workload == after.workload) {
-                found.pairs.push(Pair { workload: after.workload, control: old.pod, candidate: after.pod });
+                found.pairs.push(Pair { workload: after.workload, release: rendering.release.clone(), control: old.pod, candidate: after.pod });
             }
         }
     }
@@ -247,6 +252,7 @@ pub fn result_of(trial: &Trial) -> TrialResult {
         reason: status.reason,
         untested: status.untested,
         start_only: status.start_only,
+        directories: status.directories,
     }
 }
 
@@ -362,7 +368,7 @@ impl Templates for Cluster {
             let control = helm(control_chart, &before, &before.namespace, &control_values, &before.renderers).await?;
             let candidate = helm(candidate_chart, &after, &before.namespace, &candidate_values, &after.renderers).await?;
             let source = format!("{} {}/{}", owner.kind, before.namespace, owner.name);
-            renderings.push(Rendering { source, namespace: Some(before.namespace.clone()), control, candidate });
+            renderings.push(Rendering { source, release: Some(owner.clone()), namespace: Some(before.namespace.clone()), control, candidate });
         }
         let directories = app_directories(files, changed);
         if directories.is_empty() {
@@ -373,7 +379,7 @@ impl Templates for Cluster {
         for directory in directories {
             let control = render::kustomize_build(&self.kustomize, control_tree.path(), &directory).await?;
             let candidate = render::kustomize_build(&self.kustomize, candidate_tree.path(), &directory).await?;
-            renderings.push(Rendering { source: format!("kustomize build {directory}"), namespace: self.namespace.clone(), control, candidate });
+            renderings.push(Rendering { source: format!("kustomize build {directory}"), release: None, namespace: self.namespace.clone(), control, candidate });
         }
         Ok(renderings)
     }
@@ -392,6 +398,11 @@ impl Templates for Cluster {
         }
         Ok(reasons)
     }
+
+    async fn patching(&self, base: &Files, release: &ObjectRef) -> Result<Patching> {
+        let deployed = platforms::release(Some(&self.client), &self.repository, base, release).await?;
+        Ok(deployed.map_or_else(|| Patching::Refused(format!("{} {} is not in the repository", release.kind, release.name)), |deployed| deployed.patching))
+    }
 }
 
 #[cfg(test)]
@@ -406,11 +417,11 @@ mod tests {
     }
 
     fn result(workload: &str, phase: TrialPhase, reason: &str) -> TrialResult {
-        TrialResult { candidate: "strict".into(), workload: workload.into(), trial: "t".into(), phase, reason: Some(reason.into()), untested: Some(Vec::new()), start_only: Some(Vec::new()) }
+        TrialResult { candidate: "strict".into(), workload: workload.into(), trial: "t".into(), phase, reason: Some(reason.into()), untested: Some(Vec::new()), start_only: Some(Vec::new()), directories: Vec::new() }
     }
 
     fn rendered(control: &str, candidate: &str, namespace: Option<&str>) -> Rendering {
-        Rendering { source: "HelmRelease web/web".into(), namespace: namespace.map(Into::into), control: control.into(), candidate: candidate.into() }
+        Rendering { source: "HelmRelease web/web".into(), release: None, namespace: namespace.map(Into::into), control: control.into(), candidate: candidate.into() }
     }
 
     fn paired(renderings: &[Rendering]) -> Vec<String> {
@@ -578,7 +589,7 @@ mod tests {
     fn without_trials_a_root_container_keeps_its_data_capabilities() {
         use crate::tools::trial::volumes::tests::{library_server, without_capabilities};
         let workload = WorkloadRef { kind: "Deployment".into(), namespace: "store".into(), name: "library".into(), ..WorkloadRef::default() };
-        let pair = |candidate: Value| Pair { workload: workload.clone(), control: library_server(), candidate };
+        let pair = |candidate: Value| Pair { workload: workload.clone(), release: None, control: library_server(), candidate };
         let reason = unproven(&[pair(without_capabilities(library_server(), &["NET_BIND_SERVICE"]))]).unwrap();
         assert!(reason.starts_with("Deployment store/library: app runs as root, writes to data and store and would lose CHOWN, DAC_OVERRIDE and FOWNER"), "{reason}");
         assert_eq!(unproven(&[pair(without_capabilities(library_server(), &trial::STARTUP_CAPABILITIES))]), None);
@@ -589,7 +600,7 @@ mod tests {
     fn trial_names_are_short_and_follow_the_content_not_the_candidate_name() {
         let mut proposal = Proposal::new("a-very-long-remediation-name-for-some-workload-0a1b2c3d4e", ProposalSpec::default());
         proposal.metadata.uid = Some("uid-1".into());
-        let pair = Pair { workload: WorkloadRef { kind: "Deployment".into(), namespace: "web".into(), name: "web".into(), ..WorkloadRef::default() }, control: json!({}), candidate: json!({"a": 1}) };
+        let pair = Pair { workload: WorkloadRef { kind: "Deployment".into(), namespace: "web".into(), name: "web".into(), ..WorkloadRef::default() }, release: None, control: json!({}), candidate: json!({"a": 1}) };
         let settings = TrialSettings::default();
         let trial = trial_object(&proposal, &settings, true, "keep-startup-caps", pair.clone());
         let name = trial.name_any();

@@ -25,7 +25,7 @@ use crate::tools::workload::{self, View};
 
 use controls::{needs_container_names, needs_containers, relevant_controls};
 use manifest::{Facts, plan};
-use release::{collect_evidence, release_options};
+use release::{collect_evidence, provable, release_options};
 use text::{body, release_body, release_rendered, rendered};
 
 pub struct Hardening;
@@ -65,6 +65,7 @@ impl ActionModule for Hardening {
         if needs_containers(&controls) {
             containers = collect_evidence(&input.ctx.client, std::iter::once(workload)).await;
         }
+        let provable = provable(input, std::iter::once(workload)).await.into_iter().filter_map(|(_, container)| container).collect();
         let facts = Facts {
             workload,
             locations: input.locations,
@@ -72,6 +73,7 @@ impl ActionModule for Hardening {
             evidence: input.evidence,
             live: live.as_ref(),
             containers: &containers,
+            provable,
         };
         Ok(plan(&controls, &facts))
     }

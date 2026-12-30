@@ -5,13 +5,16 @@ use tracing::info;
 
 use super::{audit, provenance};
 use crate::api::{ActionKind, ObjectRef, RemediationOption, WorkloadRef};
+use crate::context::Context;
 use crate::decide::actions::Input;
-use crate::decide::evidence::runtime;
+use crate::decide::evidence::{pages, runtime};
 use crate::modules::forges::Merged;
 use crate::modules::platforms::{self, Deployed, Release};
 use crate::tools::posture::Check;
 use crate::tools::repo::Files;
 use crate::tools::text::clip;
+use crate::tools::trial;
+use crate::tools::workload::{self, View};
 
 const NOTE_LIMIT: usize = 12;
 const ERROR_LIMIT: usize = 200;
@@ -34,10 +37,10 @@ async fn audited(input: &Input<'_>, owner: &ObjectRef, workload: Option<&Workloa
         Some(workload) => BTreeSet::from([workload.clone()]),
         None => input.findings.iter().flat_map(|finding| finding.workloads.iter().cloned()).collect(),
     };
-    let evidence = collect_evidence(client, workloads.iter()).await;
+    let known = Known { evidence: collect_evidence(client, workloads.iter()).await, provable: provable(input, workloads.iter()).await };
     let scope = workload.map(|workload| format!("{}/{}", workload.kind, workload.name));
     let (merged, unread) = merged_pulls(input, &deployed.release).await;
-    let mut found = audit_release(&deployed, files, &evidence, scope.as_deref(), mode(input), &merged).await?;
+    let mut found = audit_release(&deployed, files, &known, scope.as_deref(), mode(input), &merged).await?;
     if let Some(scope) = scope {
         ensure!(!found.workloads.is_empty(), "the chart renders no {scope}");
     }
@@ -78,6 +81,33 @@ pub async fn collect_evidence<'w>(client: &kube::Client, workloads: impl Iterato
     evidence
 }
 
+pub async fn provable<'w>(input: &Input<'_>, workloads: impl Iterator<Item = &'w WorkloadRef>) -> BTreeSet<audit::Slot> {
+    let mut found = BTreeSet::new();
+    if !input.policy.spec.trial.enabled || input.ctx.settings.trial_looks.is_none() {
+        return found;
+    }
+    for workload in workloads {
+        let reference = WorkloadRef { container: None, ..workload.clone() };
+        found.extend(opened(input.ctx, &reference).await.into_iter().map(|container| (format!("{}/{}", reference.kind, reference.name), Some(container))));
+    }
+    found
+}
+
+async fn opened(ctx: &Context, reference: &WorkloadRef) -> BTreeSet<String> {
+    let live = workload::readable(&ctx.client, reference).await;
+    let Some(spec) = live.as_ref().and_then(|live| trial::pod_spec(View::of(live)?.pod).ok()) else {
+        return BTreeSet::new();
+    };
+    let found = pages::pages(ctx, reference, &spec).await.unwrap_or_default();
+    found.into_iter().filter(|opening| opening.web).map(|opening| opening.container).collect()
+}
+
+#[derive(Debug, Default)]
+pub struct Known {
+    pub evidence: audit::RuntimeEvidence,
+    pub provable: BTreeSet<audit::Slot>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Mode {
     pub seccomp_default: bool,
@@ -87,7 +117,7 @@ pub struct Mode {
 pub async fn audit_release(
     deployed: &Deployed,
     files: &Files,
-    evidence: &audit::RuntimeEvidence,
+    known: &Known,
     scope: Option<&str>,
     mode: Mode,
     merged: &[Merged],
@@ -100,7 +130,8 @@ pub async fn audit_release(
     let subject = audit::Subject {
         files,
         deployed,
-        evidence,
+        evidence: &known.evidence,
+        provable: &known.provable,
         scope,
         seccomp_default: mode.seccomp_default,
         trial: mode.trial,

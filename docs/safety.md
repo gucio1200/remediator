@@ -13,7 +13,7 @@
 - **Reads** workloads, network objects, GitOps objects and Kubescape results, and for checking a rollout also events, pod logs, EndpointSlices, webhook configurations and the custom resources that installed operators publish for viewers. It may ask the API server what a service account may do.
 - **Writes** its own objects and events in its namespace.
 - **Secrets** only by name, and only those the policy or the chart value `secrets` names.
-- **Trial pods** are the only pods it creates. With volume copies it also reads PersistentVolumeClaims, StorageClasses and CSIDrivers by name and lists PersistentVolumes; it never creates or deletes a claim itself. On clusters without Cilium it lists, creates and deletes NetworkPolicies.
+- **Trial pods** are the only pods it creates, and the only ones it may add a helper container to, see [below](#guards-around-trials). With volume copies it also reads PersistentVolumeClaims, StorageClasses and CSIDrivers by name and lists PersistentVolumes; it never creates or deletes a claim itself. On clusters without Cilium it lists, creates and deletes NetworkPolicies.
 - **Patch namespace:** it creates and deletes Jobs and reads their pods and logs. With `patching.packageWorkflow` it also creates a Secret per Job, with a token that lasts an hour and can only write the contents of `packageRepository`. That token, push credentials and the signing key are mounted only into the patch container, not into BuildKit, which runs the package manager of the image.
 - **Exceptions** only with `exceptions.enabled=true` in the chart.
 
@@ -26,6 +26,7 @@ Two prices to know:
 
 - A ValidatingAdmissionPolicy that applies only to the operator's service account refuses every pod that is not shaped like a trial: other labels or restart policy, no deadline of at most two hours, a service account token, host namespaces, a node name, privileged containers, extra capabilities, host ports, devices, or volumes other than the allowed kinds.
 - A second one holds its NetworkPolicies to those that deny all traffic of a trial.
+- A third one lets it add helper containers only to pods with the trial label, only with its own image and command, and without volumes, variables, privileges or a capability that a container does not have by default. `trials.looks.enabled: false` takes this right away; then no page is opened in a trial, and a root becomes read-only only when a profile lists the files of its container.
 - Trial pods reach no network, see [try.md](try.md#trials).
 - The status keeps counts and at most three redacted excerpts of permission errors. Log text never reaches a pull request.
 

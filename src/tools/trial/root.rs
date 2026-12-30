@@ -49,17 +49,20 @@ fn answered(look: Option<&TrialLook>) -> bool {
     look.is_some_and(|look| look.pages.iter().any(|page| !page::failing(page.status)))
 }
 
-fn doubt(control: &TrialPod, candidate: &TrialPod, container: &str) -> Option<String> {
-    let seen = look(control, container);
-    match seen.and_then(|look| look.writes.as_ref()) {
-        None => {
-            let problem = seen.and_then(|look| look.problem.as_deref()).map(|problem| format!(" ({problem})")).unwrap_or_default();
-            Some(format!("nothing shows where {container} writes{problem}"))
-        }
-        Some(writes) if !writes.complete => Some(format!("the trial did not get through all files of {container}")),
-        Some(_) if !answered(seen) || !answered(look(candidate, container)) => Some(format!("no page of {container} answered in the trial, so it only shows where {container} writes at its start")),
-        Some(_) => None,
+fn cause(look: Option<&TrialLook>) -> String {
+    look.and_then(|look| look.problem.as_deref()).map(|problem| format!(" ({problem})")).unwrap_or_default()
+}
+
+fn unprovable(look: &TrialLook, container: &str) -> Option<String> {
+    if look.writes.as_ref().is_some_and(|writes| !writes.complete) {
+        return Some(format!("the trial did not get through all files of {container}"));
     }
+    (!answered(Some(look))).then(|| format!("no page of {container} answered in the trial, so it only shows where {container} writes at its start"))
+}
+
+pub fn without_tmp(before: &PodSpec, after: &PodSpec) -> Vec<WritableDirectory> {
+    let open = turned(before, after).into_iter().filter(|container| !on_volume(TMP, &writable(after, container)));
+    open.map(|container| WritableDirectory { container: container.name.clone(), path: TMP.to_string() }).collect()
 }
 
 pub fn judge(before: &PodSpec, after: &PodSpec, control: &TrialPod, candidate: &TrialPod, recorded: &BTreeMap<String, ContainerEvidence>) -> Judgement {
@@ -69,21 +72,26 @@ pub fn judge(before: &PodSpec, after: &PodSpec, control: &TrialPod, candidate: &
     for container in turned(before, after) {
         let name = container.name.as_str();
         let mounts = writable(after, container);
-        let writes = look(control, name).and_then(|look| look.writes.as_ref());
-        let record = recorded.get(name).filter(|record| record.complete && record.files);
+        let (current, changed) = (look(control, name), look(candidate, name));
+        let writes = current.and_then(|look| look.writes.as_ref());
+        let record = recorded.get(name);
         let own = writes.iter().flat_map(|writes| &writes.directories).map(String::as_str);
         let missing: BTreeSet<&str> = own.chain([TMP]).filter(|path| !on_volume(path, &mounts)).collect();
         let covered: Vec<String> = mounts.iter().map(String::as_str).chain(missing.iter().copied()).map(String::from).collect();
-        let changed = writes.iter().flat_map(|writes| &writes.files).find(|path| !on_volume(path, &covered)).map(|path| format!("{name} changes {path}, which its image brings"));
+        let replaced = writes.iter().flat_map(|writes| &writes.files).find(|path| !on_volume(path, &covered)).map(|path| format!("{name} changes {path}, which its image brings"));
         let noted = || record.and_then(|record| record.writes.iter().find(|path| !harmless(path) && !on_volume(path, &covered))).map(|path| format!("{name} was recorded writing to {path}"));
-        if found.blocked.is_none() {
-            found.blocked = changed.or_else(noted);
-        }
-        found.directories.extend(missing.into_iter().map(|path| WritableDirectory { container: name.to_string(), path: path.to_string() }));
         let once = after.init_containers.iter().flatten().any(|init| init.name == name && init.restart_policy.as_deref() != Some(ALWAYS));
-        if found.unproven.is_none() && record.is_none() && !finished && !(once && started) {
-            found.unproven = doubt(control, candidate, name);
-        }
+        let proven = record.is_some_and(|record| record.complete && record.files) || finished || (once && started);
+        let unprovable = current.filter(|look| look.writes.is_some() && !proven).and_then(|look| unprovable(look, name));
+        let unseen = match writes {
+            _ if proven => None,
+            None => Some(format!("nothing shows where {name} writes{}", cause(current))),
+            Some(_) if !answered(changed) => Some(format!("no page of {name} answered with the change{}", cause(changed))),
+            Some(_) => None,
+        };
+        found.blocked = found.blocked.or(replaced).or_else(noted).or(unprovable);
+        found.unproven = found.unproven.or(unseen);
+        found.directories.extend(missing.into_iter().map(|path| WritableDirectory { container: name.to_string(), path: path.to_string() }));
     }
     if found.blocked.is_some() {
         found.directories.clear();
@@ -158,19 +166,46 @@ mod tests {
 
     #[test]
     fn only_an_opened_page_or_a_recording_with_files_proves_a_read_only_root() {
-        let doubt = |control: &TrialPod, records: &BTreeMap<String, ContainerEvidence>| verdict(&TMP_ONLY, control, records).2.unwrap_or_default();
+        let blocked = |control: &TrialPod, records: &BTreeMap<String, ContainerEvidence>| verdict(&TMP_ONLY, control, records).1.unwrap_or_default();
         let nothing = BTreeMap::new();
         for status in [None, Some(500)] {
-            assert!(doubt(&seen(&[], &[], status), &nothing).starts_with("no page of app answered in the trial"));
-            assert_eq!(doubt(&seen(&[], &[], status), &recorded(&[], true)), "");
-            assert!(!doubt(&seen(&[], &[], status), &recorded(&[], false)).is_empty());
+            assert!(blocked(&seen(&[], &[], status), &nothing).starts_with("no page of app answered in the trial"));
+            assert_eq!(blocked(&seen(&[], &[], status), &recorded(&[], true)), "");
+            assert!(!blocked(&seen(&[], &[], status), &recorded(&[], false)).is_empty());
         }
         let mut partly = seen(&[], &[], Some(200));
         partly.looks[0].writes.as_mut().unwrap().complete = false;
-        assert_eq!(doubt(&partly, &nothing), "the trial did not get through all files of app");
-        partly.looks[0] = TrialLook { container: "app".into(), problem: Some("refused".into()), ..TrialLook::default() };
-        assert_eq!(doubt(&partly, &nothing), "nothing shows where app writes (refused)");
-        assert_eq!(doubt(&TrialPod { outcome: PodOutcome::Completed, ..TrialPod::default() }, &nothing), "");
+        assert_eq!(blocked(&partly, &nothing), "the trial did not get through all files of app");
+    }
+
+    #[test]
+    fn a_look_that_did_not_work_is_no_reason_against_a_read_only_root() {
+        let nothing = BTreeMap::new();
+        let (before, after) = (pod(mounts(&TMP_ONLY), false), pod(mounts(&TMP_ONLY), true));
+        let judged = |control: &TrialPod, candidate: &TrialPod| judge(&before, &after, control, candidate, &nothing);
+        let open = |unproven: &str| Judgement { unproven: Some(unproven.into()), ..Judgement::default() };
+        let failed = TrialPod { looks: vec![TrialLook { container: "app".into(), problem: Some("refused".into()), ..TrialLook::default() }], ..seen(&[], &[], None) };
+        let fine = seen(&[], &[], Some(200));
+        assert_eq!(judged(&failed, &fine), open("nothing shows where app writes (refused)"));
+        assert_eq!(judged(&fine, &failed), open("no page of app answered with the change (refused)"));
+        assert_eq!(judged(&fine, &fine), Judgement::default());
+        let done = TrialPod { outcome: PodOutcome::Completed, ..TrialPod::default() };
+        assert_eq!(judged(&done, &done), Judgement::default());
+    }
+
+    #[test]
+    fn a_page_that_fails_for_want_of_a_directory_still_names_the_directory() {
+        let (before, after) = (pod(mounts(&TMP_ONLY), false), pod(mounts(&TMP_ONLY), true));
+        let found = judge(&before, &after, &seen(&["/app/config"], &[], Some(200)), &seen(&[], &[], Some(500)), &BTreeMap::new());
+        assert_eq!((found.directories.len(), found.blocked), (1, None));
+    }
+
+    #[test]
+    fn a_read_only_root_without_a_writable_tmp_is_named_before_any_trial() {
+        let open = |before: bool, volumes: &[(&str, &str)]| without_tmp(&pod(mounts(volumes), before), &pod(mounts(volumes), true)).into_iter().map(|directory| (directory.container, directory.path)).collect::<Vec<_>>();
+        assert_eq!(open(false, &[("data", "/data")]), [("app".to_string(), "/tmp".to_string())]);
+        assert_eq!(open(false, &[("settings", "/tmp")]), [("app".to_string(), "/tmp".to_string())]);
+        assert!(open(false, &TMP_ONLY).is_empty() && open(true, &[("data", "/data")]).is_empty());
     }
 
     #[test]

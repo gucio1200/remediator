@@ -26,6 +26,7 @@ pub async fn running(ctx: &Context, records: &mut [TrialResult]) -> bool {
                 record.reason = found.reason;
                 record.untested = found.untested;
                 record.start_only = found.start_only;
+                record.directories = found.directories;
             }
             Ok(None) => return false,
             Err(_) => return true,
@@ -90,7 +91,7 @@ async fn review(ctx: &Context, proposal: &Proposal, pull: &PullRequestRef, statu
             }
             refreshed
         }
-        Outcome::NotNeeded => match late_trial(ctx, proposal, pull, &policy, &spec.with_candidate(&candidate), &name, status).await? {
+        Outcome::NotNeeded => match late_trial(ctx, proposal, pull, &policy, &spec.with_candidate(&candidate).with_added(&status.added_changes), &name, status).await? {
             Some(outcome) => outcome,
             None => return Ok(None),
         },

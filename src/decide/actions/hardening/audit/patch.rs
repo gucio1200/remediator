@@ -3,30 +3,32 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use crate::api::ValueChange;
-use crate::tools::paths::TMP;
 use crate::tools::posture::Workload;
-use crate::tools::workload;
+use crate::tools::workload::{self, PodPath};
 
 pub const PATCH_LIMIT: usize = 500;
 
 pub fn patch_value(workload: &Workload, pod: Map<String, Value>) -> Option<String> {
+    pod_patch(&workload.api_version, &workload.kind, &workload.name, workload.path, pod).filter(|value| value.chars().count() <= PATCH_LIMIT)
+}
+
+pub fn pod_patch(api_version: &str, kind: &str, name: &str, path: PodPath, pod: Map<String, Value>) -> Option<String> {
     let mut spec = Value::Object(pod);
-    for step in workload.path.iter().rev() {
+    for step in path.iter().rev() {
         let mut wrapper = Map::new();
         wrapper.insert((*step).to_string(), spec);
         spec = Value::Object(wrapper);
     }
     let mut patch = Map::new();
-    patch.insert("apiVersion".into(), Value::String(workload.api_version.clone()));
-    patch.insert("kind".into(), Value::String(workload.kind.clone()));
-    patch.insert("metadata".into(), json!({"name": workload.name}));
+    patch.insert("apiVersion".into(), Value::String(api_version.into()));
+    patch.insert("kind".into(), Value::String(kind.into()));
+    patch.insert("metadata".into(), json!({"name": name}));
     if let Value::Object(body) = spec {
         patch.extend(body);
     }
     let text = serde_json::to_string(&Value::Object(patch)).ok()?;
-    let target = serde_json::to_string(&json!({"kind": workload.kind, "name": workload.name})).ok()?;
-    let value = format!("{{kustomize: {{patches: [{{target: {target}, patch: '{text}'}}]}}}}");
-    (value.chars().count() <= PATCH_LIMIT && !text.contains('\'')).then_some(value)
+    let target = serde_json::to_string(&json!({"kind": kind, "name": name})).ok()?;
+    (!text.contains('\'')).then(|| format!("{{kustomize: {{patches: [{{target: {target}, patch: '{text}'}}]}}}}"))
 }
 
 pub fn merge_pod(pod: &mut Map<String, Value>, piece: &Map<String, Value>) {
@@ -83,9 +85,6 @@ pub fn describe_patch(value: &str) -> Option<(String, String, Vec<String>)> {
             flatten_leaves("", entry.get("securityContext"), &mut leaves);
             for (leaf, setting) in leaves {
                 settings.push(format!("{leaf} to {setting} for {container}"));
-            }
-            if entry.get("volumeMounts").is_some() {
-                settings.push(format!("an emptyDir on {TMP} for {container}"));
             }
         }
     }

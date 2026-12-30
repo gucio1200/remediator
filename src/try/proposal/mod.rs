@@ -2,6 +2,7 @@ mod attempt;
 mod candidates;
 mod diff;
 mod follow;
+mod furnish;
 pub mod gate;
 mod kustomize;
 pub mod opening;
@@ -146,7 +147,7 @@ pub fn delivered(proposal: &Proposal, policy: &RemediationPolicySpec) -> Option<
     let spec = policed(&proposal.spec, policy)?;
     let name = status.candidate.as_deref().unwrap_or_else(|| spec.candidate_name());
     let candidate = spec.candidates().into_iter().find(|candidate| candidate.name == name)?;
-    Some(spec.with_candidate(&candidate))
+    Some(spec.with_candidate(&candidate).with_added(&status.added_changes))
 }
 
 fn policed(spec: &ProposalSpec, policy: &RemediationPolicySpec) -> Option<ProposalSpec> {

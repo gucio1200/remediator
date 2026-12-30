@@ -17,6 +17,7 @@ pub struct Facts<'a> {
     pub evidence: &'a Evidence,
     pub live: Option<&'a Value>,
     pub containers: &'a audit::RuntimeEvidence,
+    pub provable: BTreeSet<String>,
 }
 
 pub fn plan(controls: &[Control], facts: &Facts) -> Vec<RemediationOption> {
@@ -42,6 +43,7 @@ pub fn plan(controls: &[Control], facts: &Facts) -> Vec<RemediationOption> {
         privileged: facts.evidence.workload.as_ref().is_some_and(|workload| workload.privileged),
         live: facts.live,
         containers: facts.containers,
+        provable: &facts.provable,
     };
     let reviews: Vec<Review> = controls.iter().map(|entry| reviewer.review(entry)).collect();
     options(&facts.workload.name, &reviews, reviewer.site.guidance())

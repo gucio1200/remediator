@@ -56,13 +56,13 @@ impl Auditor {
         };
         let chart = deployed.release.chart.as_ref().map(|chart| format!("{} {}", chart.name, chart.version)).unwrap_or_default();
         println!("release   {wanted} chart {chart}");
-        let evidence = self.evidence(&deployed).await;
+        let known = release::Known { evidence: self.evidence(&deployed).await, ..release::Known::default() };
         let merged = self.merged(&deployed).await;
         for owned in provenance::owned(&deployed.release, &merged) {
             println!("owned     PR #{} {} {} = {}", owned.pull, owned.file, dotted(&owned.path), owned.value);
         }
         let mode = release::Mode { seccomp_default: self.seccomp_default, trial: true };
-        match release::audit_release(&deployed, &self.files, &evidence, None, mode, &merged).await {
+        match release::audit_release(&deployed, &self.files, &known, None, mode, &merged).await {
             Ok(found) => {
                 print(&found);
                 self.print_options(name, &found);

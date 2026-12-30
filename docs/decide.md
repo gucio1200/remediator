@@ -31,9 +31,9 @@ Options carry a rank. Without an analyst, or when the analyst gives no answer, t
 - It changes a setting only where a complete container profile shows that the workload does not need what the setting takes away:
   - no syscall that RuntimeDefault blocks, and no setuid helper;
   - only default capabilities; the ones it uses are added back;
-  - writes only to volumes or `/tmp`, which then becomes an emptyDir;
   - no API server traffic and no token reads before the token goes.
-- A profile that lists no file at all proves nothing about writes and token reads, so both settings wait for a better one.
+- A read-only root needs no profile when a route, an Ingress or an HTTP probe names a page of the container. The [trial](try.md#pages-and-written-files) opens it, sees where the app writes and adds empty volumes there. Without such a page, or with trials off, a complete profile has to show writes only to volumes or `/tmp`.
+- A profile that lists no file at all proves nothing about writes and token reads.
 - A container that runs as a non-zero user without privilege escalation can never use a capability, so it loses all of them, whatever the profile shows. Other workloads wait for their profile or go to an analyst with the reason.
 - It prefers pod-level keys for `seccompProfile` and `runAsNonRoot`, keys outside YAML anchors, and keys the release already sets. Every change is written to a copy of the repository, rendered again and kept only when exactly the intended settings change on the intended containers.
 - A setting no values key controls becomes one `spec.postRenderers` patch per workload in the HelmRelease. That is left out when the live HelmRelease has post-renderers its file does not have, or when the container belongs to a custom resource. Argo CD runs no post-renderers, so there such a setting stays open and is named as a concern.

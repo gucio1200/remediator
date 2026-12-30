@@ -240,7 +240,7 @@ mod tests {
             };
             (0..600).map(document).collect()
         };
-        let rendering = Rendering { source: "HelmRelease store/apps".into(), namespace: Some("store".into()), control: manifest("app:1"), candidate: manifest("app:2") };
+        let rendering = Rendering { source: "HelmRelease store/apps".into(), release: None, namespace: Some("store".into()), control: manifest("app:1"), candidate: manifest("app:2") };
         let compared = tokio::spawn(trials::compared(vec![rendering]));
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
         stream.write_all(b"GET /healthz HTTP/1.1\r\nHost: operator\r\nConnection: close\r\n\r\n").await.unwrap();

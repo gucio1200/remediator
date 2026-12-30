@@ -18,6 +18,7 @@ const LISTED: usize = 12;
 pub struct Opening {
     pub container: String,
     pub page: Page,
+    pub web: bool,
 }
 
 pub async fn pages(ctx: &Context, reference: &WorkloadRef, spec: &PodSpec) -> Result<Vec<Opening>> {
@@ -26,11 +27,12 @@ pub async fn pages(ctx: &Context, reference: &WorkloadRef, spec: &PodSpec) -> Re
 
 pub fn openings(found: &Neighbourhood, namespace: &str, spec: &PodSpec) -> Vec<Opening> {
     let mut pages: Vec<Opening> = Vec::new();
-    let mut add = |container: &str, port: i32, host: Option<&str>, path: &str| {
+    let mut add = |container: &str, port: i32, host: Option<&str>, path: &str, web: bool| {
         let page = Page { port, host: host.map(String::from), path: path.to_string(), status: None };
-        let opening = Opening { container: container.to_string(), page };
-        if !pages.contains(&opening) && pages.iter().filter(|known| known.container == container).count() < LISTED {
-            pages.push(opening);
+        if let Some(known) = pages.iter_mut().find(|known| known.container == container && known.page == page) {
+            known.web |= web;
+        } else if pages.iter().filter(|known| known.container == container).count() < LISTED {
+            pages.push(Opening { container: container.to_string(), page, web });
         }
     };
     for service in &found.services {
@@ -40,16 +42,16 @@ pub fn openings(found: &Neighbourhood, namespace: &str, spec: &PodSpec) -> Vec<O
             };
             let public: Vec<(Option<String>, String)> = routed(&found.routes, namespace, service, port).into_iter().chain(entered(&found.ingresses, service, port)).collect();
             let host = public.iter().find_map(|(host, _)| host.as_deref());
-            add(&container, number, host, ROOT);
+            add(&container, number, host, ROOT, !public.is_empty());
             for (host, path) in &public {
-                add(&container, number, host.as_deref(), path);
+                add(&container, number, host.as_deref(), path, true);
             }
         }
     }
     for container in &spec.containers {
         for probe in [&container.readiness_probe, &container.liveness_probe, &container.startup_probe].into_iter().flatten() {
             if let Some((port, host, path)) = probed(probe, container.ports.iter().flatten().map(|port| (port.name.as_deref(), port.container_port))) {
-                add(&container.name, port, host.as_deref(), &path);
+                add(&container.name, port, host.as_deref(), &path, true);
             }
         }
     }

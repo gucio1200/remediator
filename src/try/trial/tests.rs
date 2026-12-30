@@ -1009,7 +1009,7 @@ async fn looking(candidate: Value) -> Case {
     control["shareProcessNamespace"] = candidate["shareProcessNamespace"].clone();
     let mut case = Case::new(DRIVER, candidate).await;
     case.change("controlPod", control);
-    case.ctx.settings.build = Some("operator".into());
+    case.ctx.settings.trial_looks = Some("operator".into());
     case.serve("library", json!([{"port": 80, "targetPort": 8095}]));
     case.step().await;
     for role in [Role::Control, Role::Candidate] {
@@ -1084,14 +1084,18 @@ async fn a_read_only_root_that_nothing_proves_stays_untested() {
     }
     let status = shared.step().await.status.unwrap();
     assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Untested, Some("nothing shows where app writes")));
+}
 
+#[tokio::test]
+async fn an_app_whose_pages_never_answer_in_a_trial_keeps_its_writable_root() {
     let mute = looking(locked(&["/tmp"])).await;
     mute.step().await;
     for role in [Role::Control, Role::Candidate] {
-        mute.look(role, json!({"look": 1, "writes": {"complete": true}}));
+        mute.look(role, json!({"look": 1, "writes": {"directories": ["/app/cache"], "complete": true}}));
     }
     let status = mute.step().await.status.unwrap();
-    assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Untested, Some("no page of app answered in the trial, so it only shows where app writes at its start")));
+    assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Failed, Some("no page of app answered in the trial, so it only shows where app writes at its start")));
+    assert!(status.directories.is_empty(), "{:?}", status.directories);
 }
 
 #[tokio::test]

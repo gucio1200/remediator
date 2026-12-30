@@ -97,7 +97,7 @@ impl Proof<'_> {
         let refused = matches!(self.context.subject.deployed.patching, Patching::Refused(_));
         for slot in uncovered {
             let fixed = Fixed { workload: slot.0.clone(), container: slot.1.clone(), check };
-            if self.current.as_ref().is_some_and(|after| after.holds(&fixed, self.context.plan)) {
+            if self.current.as_ref().is_some_and(|after| after.holds(&fixed)) {
                 self.accepted.fixed.push(fixed);
             } else if let Some(reasons) = blocked.get(&slot).filter(|_| refused) {
                 for reason in reasons {

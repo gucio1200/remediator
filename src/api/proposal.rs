@@ -3,7 +3,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::common::{ActionKind, GateCheck, Replacement, ValueChange};
-use super::trial::{TrialPhase, UntestedChange};
+use super::trial::{TrialPhase, UntestedChange, WritableDirectory};
 
 #[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[kube(
@@ -89,6 +89,11 @@ impl ProposalSpec {
         }
     }
 
+    pub fn with_added(mut self, added: &[ValueChange]) -> ProposalSpec {
+        self.changes.extend_from_slice(added);
+        self
+    }
+
     pub fn promoted(&self, name: &str) -> Option<ProposalSpec> {
         let candidates = self.candidates();
         let position = candidates.iter().position(|candidate| candidate.name == name).filter(|position| *position > 0)?;
@@ -155,6 +160,8 @@ pub struct ProposalStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_changes: Vec<ValueChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trials: Vec<TrialResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sources: Option<String>,
@@ -177,6 +184,8 @@ pub struct TrialResult {
     pub untested: Option<Vec<UntestedChange>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_only: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directories: Vec<WritableDirectory>,
 }
 
 #[cfg(test)]

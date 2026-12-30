@@ -25,24 +25,42 @@ With `trial.enabled` and `dryRun: false`, every proposal except a revert runs in
 1. **Two pods.** The pod template is rendered from the base branch and with the change. `<trial>-control` runs the current version and `<trial>-candidate` the changed one, in the namespace of the workload. A change that touches no pod template needs no trial; one that touches more than ten workloads is not tried and opens no pull request.
 2. **Cut off.** Both pods lose what ties them to the real workload: its labels, service account tokens, service links, host ports, priority and spread rules. They reach no network, not even DNS, so they cannot write to the databases or APIs of the real workload.
 3. **On copies of the data.** A change that takes rights away often breaks only on real files. Every claim a container writes to is cloned by its CSI driver, and the clone goes with the pod. The claim itself is never mounted.
-4. **Verdict.** The changed pod has to run at least as well as the current one.
+4. **Opened like a user would.** In both pods the operator opens the pages of the app: those of its probes, Services, Ingresses and HTTPRoutes. See [Pages and written files](#pages-and-written-files).
+5. **Verdict.** The changed pod has to run at least as well as the current one.
 
 | Verdict | When | Then |
 |---------|------|------|
-| `Passed` | The candidate ends like the current version, restarts no more often and logs no new permission error. | The pull request opens. |
-| `Failed` | The current version is healthy and the candidate is not. | The next weaker candidate is tried. |
+| `Passed` | The candidate ends like the current version, restarts no more often, logs no new permission error and answers its pages as before. | The pull request opens. |
+| `Failed` | The current version is healthy and the candidate is not, a page that worked fails, or the app writes to a root that becomes read-only. | The same candidate is tried again when an empty volume can help, otherwise the next weaker one. |
 | `Inconclusive` | The current version does not run in a trial pod either, or the pod cannot be tried safely. | No pull request; the target waits. |
-| `Untested` | The candidate passed, but a container that runs as root would lose a right it may need for data the trial could not copy. | The next weaker candidate is tried. |
+| `Untested` | The candidate passed, but a container that runs as root would lose a right it may need for data the trial could not copy, or the look into a pod with a read-only root did not work. | The next weaker candidate is tried. |
 
 ### Candidates
 
 Hardening has a ladder of candidates, and the strictest one that passes goes into the pull request:
 
-- `strict`: the change as planned, typically no privilege escalation, no capabilities and the RuntimeDefault seccomp profile;
-- `keep-startup-caps`: the same, but containers that drop everything keep `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID` and `SETUID`, which images need that start as root and then switch user;
+- `strict`: the change as planned, typically a read-only root, no privilege escalation, no capabilities and the RuntimeDefault seccomp profile;
+- `keep-writable-root`: the same without the read-only root;
+- `keep-startup-caps`: as before, but containers that drop everything keep `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID` and `SETUID`, which images need that start as root and then switch user;
 - `minimal`: only the seccomp profile and dropping `NET_RAW`.
 
 Other actions have one candidate. When none passes, no pull request opens and the message says why.
+
+### Pages and written files
+
+A pod that is ready may still fail on its first request. So the operator adds a short-lived helper container with its own image to each trial pod, and the helper works from inside the pod, because the pod has no network:
+
+- It opens every page it knows of the app in both pods. A page that answers in the current version and fails or answers with a server error in the candidate fails the trial.
+- When the change makes a root filesystem read-only, it also lists the files the current version wrote outside its volumes since it started, after the pages were opened. This needs no scanner in the cluster.
+
+What the app writes decides about the read-only root:
+
+- **A directory of its own** gets an empty volume. Every container whose root becomes read-only starts with one on `/tmp`. When a trial shows more directories, the same candidate runs again with volumes there, at most three times. A Helm release gets them from one post-renderer patch, a plain manifest beside the setting. The pull request body names the paths.
+- **A file its image brings** rules the read-only root out, because an empty volume would hide the other files beside it.
+- **A path in its runtime profile** that no volume covers rules it out too. A profile can only object: it never replaces the look into the pod, unless it is complete and lists files.
+- **No page that answers** proves nothing about later writes. Such a container only gets a read-only root with a complete profile that lists files. Jobs and init containers that finish need neither.
+
+Containers of a pod that shares its process namespace are not looked into, and one whose program changes its user without starting another one cannot be read; both keep a writable root unless a profile proves more.
 
 ### What the pods keep and lose
 

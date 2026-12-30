@@ -46,6 +46,14 @@ impl Builtin {
         BUILTIN.iter().find(|known| known.api_version == api_version && known.kind == kind)
     }
 
+    pub fn pod_path(&self) -> PodPath {
+        match self.kind {
+            "CronJob" => POD_PATHS[0],
+            "Pod" => OWN_POD,
+            _ => POD_PATHS[1],
+        }
+    }
+
     pub fn group(&self) -> &'static str {
         self.api_version.split_once('/').map_or("", |(group, _)| group)
     }

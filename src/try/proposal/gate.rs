@@ -15,6 +15,7 @@ use crate::tools::yamledit;
 pub const MESSAGE_LIMIT: usize = 600;
 const NOTED_PATHS: usize = 3;
 
+#[derive(Clone)]
 pub struct Gate {
     pub checks: Vec<GateCheck>,
     pub changed: Files,

@@ -8,7 +8,6 @@ use crate::tools::posture::{Check, ContainerEvidence, DEFAULT_CAPABILITIES, Post
 pub enum Extra {
     Nothing,
     AddBack(BTreeSet<String>),
-    Tmp,
 }
 
 pub struct Refusal {
@@ -26,8 +25,8 @@ impl Refusal {
     }
 }
 
-pub fn verdict(check: Check, who: &str, posture: &Posture, evidence: Option<&ContainerEvidence>) -> Result<Extra, Refusal> {
-    let case = Case { who, posture, evidence };
+pub fn verdict(check: Check, who: &str, posture: &Posture, evidence: Option<&ContainerEvidence>, provable: bool) -> Result<Extra, Refusal> {
+    let case = Case { who, posture, evidence, provable };
     match check {
         Check::Seccomp => case.seccomp(),
         Check::RunAsNonRoot => case.run_as_non_root(),
@@ -43,6 +42,7 @@ struct Case<'a> {
     who: &'a str,
     posture: &'a Posture,
     evidence: Option<&'a ContainerEvidence>,
+    provable: bool,
 }
 
 impl Case<'_> {
@@ -133,15 +133,17 @@ impl Case<'_> {
         if posture.read_only_root == Some(false) {
             return Err(Refusal::because(format!("{who} sets readOnlyRootFilesystem to false")));
         }
+        if self.provable {
+            return Ok(Extra::Nothing);
+        }
         let found = complete(who, self.evidence)?;
         if !found.files {
             return Err(Refusal::wait(format!("the runtime profile of {who} lists no files")));
         }
-        let unmounted: Vec<&String> = found.writes.iter().filter(|path| !on_volume(path, &posture.mounts)).collect();
-        if let Some(path) = unmounted.iter().find(|path| !under(path, TMP)) {
+        if let Some(path) = found.writes.iter().find(|path| !on_volume(path, &posture.mounts) && !under(path, TMP)) {
             return Err(Refusal::because(format!("{who} writes to {path}, which is not on a volume")));
         }
-        Ok(if unmounted.is_empty() { Extra::Nothing } else { Extra::Tmp })
+        Ok(Extra::Nothing)
     }
 }
 
@@ -174,8 +176,4 @@ fn complete<'e>(who: &str, evidence: Option<&'e ContainerEvidence>) -> Result<&'
 
 fn inert(posture: &Posture) -> bool {
     posture.run_as_user.is_some_and(|user| user > 0) && posture.allow_privilege_escalation == Some(false) && !posture.privileged
-}
-
-pub fn covers_tmp(posture: &Posture) -> bool {
-    posture.mounts.iter().any(|mount| under(TMP, mount))
 }

@@ -37,7 +37,7 @@ pub fn turned(templates: Option<&(PodSpec, PodSpec)>) -> BTreeSet<String> {
 
 pub async fn follow(ctx: &Context, trial: &Trial, pods: &Api<Pod>, side: &Side<'_>, waited: Option<i64>) -> Result<Looking> {
     let running = matches!(side.seen.outcome, PodOutcome::Healthy | PodOutcome::Running);
-    let (Some(pod), Some(image), true) = (side.pod, ctx.settings.build.as_deref(), running) else {
+    let (Some(pod), Some(image), true) = (side.pod, ctx.settings.trial_looks.as_deref(), running) else {
         return Ok(Looking::Done(Vec::new()));
     };
     let Some(spec) = pod.spec.as_ref() else {

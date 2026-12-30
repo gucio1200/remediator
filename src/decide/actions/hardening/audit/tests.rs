@@ -149,11 +149,12 @@ async fn audited(chart: &Fake, files: &Files, name: &str, evidence: &RuntimeEvid
 }
 
 async fn examined(chart: &Fake, files: &Files, name: &str, evidence: &RuntimeEvidence, patching: Patching, seccomp_default: bool, images: &dyn Images) -> Audit {
-    set_up(chart, files, name, Setup { evidence, patching, seccomp_default, images, owned: &[] }).await
+    set_up(chart, files, name, Setup { evidence, provable: BTreeSet::new(), patching, seccomp_default, images, owned: &[] }).await
 }
 
 struct Setup<'s> {
     evidence: &'s RuntimeEvidence,
+    provable: BTreeSet<Slot>,
     patching: Patching,
     seccomp_default: bool,
     images: &'s dyn Images,
@@ -175,6 +176,7 @@ async fn examine(chart: &Fake, files: &Files, deployed: &Deployed, setup: Setup<
         files,
         deployed,
         evidence: setup.evidence,
+        provable: &setup.provable,
         scope: None,
         seccomp_default: setup.seccomp_default,
         trial: true,
@@ -670,7 +672,7 @@ fn owned_by(pull: u64, keys: &[&str], value: Value) -> Vec<Owned> {
 }
 
 async fn corrected(chart: &Fake, files: &Files, name: &str, images: &dyn Images, owned: &[Owned]) -> Audit {
-    set_up(chart, files, name, Setup { evidence: &RuntimeEvidence::new(), patching: Patching::Refused("patches are off".into()), seccomp_default: false, images, owned }).await
+    set_up(chart, files, name, Setup { evidence: &RuntimeEvidence::new(), provable: BTreeSet::new(), patching: Patching::Refused("patches are off".into()), seccomp_default: false, images, owned }).await
 }
 
 #[tokio::test]
@@ -815,7 +817,7 @@ fn ids_follow_the_rendered_spec_then_the_image_user() {
 fn privilege_escalation_stays_for_a_program_that_gains_privileges() {
     let refused = |program: &str| {
         let found = ContainerEvidence { execs: ["/bin/sh".to_string(), program.to_string()].into(), ..profile() };
-        verdict(Check::PrivilegeEscalation, "app", &Posture::default(), Some(&found)).err().map(|refusal| (refusal.waiting, refusal.reason))
+        verdict(Check::PrivilegeEscalation, "app", &Posture::default(), Some(&found), false).err().map(|refusal| (refusal.waiting, refusal.reason))
     };
     assert_eq!(refused("/usr/bin/sudo"), Some((false, "app runs sudo, which needs to gain privileges".to_string())));
     assert_eq!(refused("/usr/bin/sum"), None);
@@ -844,10 +846,40 @@ fn the_token_goes_only_without_any_sign_of_api_use() {
 
 #[test]
 fn a_profile_without_files_proves_nothing_about_writes() {
-    let refused = |found: ContainerEvidence| verdict(Check::ReadOnlyRoot, "app", &Posture::default(), Some(&found)).err().map(|refusal| (refusal.waiting, refusal.reason));
+    let refused = |found: ContainerEvidence| verdict(Check::ReadOnlyRoot, "app", &Posture::default(), Some(&found), false).err().map(|refusal| (refusal.waiting, refusal.reason));
     assert_eq!(refused(profile()), None);
+    assert_eq!(refused(ContainerEvidence { writes: ["/tmp/upload".to_string()].into(), ..profile() }), None);
     assert_eq!(refused(ContainerEvidence { files: false, ..profile() }), Some((true, "the runtime profile of app lists no files".to_string())));
     assert_eq!(refused(ContainerEvidence { writes: ["/app/cache/state".to_string()].into(), ..profile() }), Some((false, "app writes to /app/cache/state, which is not on a volume".to_string())));
+}
+
+#[test]
+fn a_page_a_trial_can_open_needs_no_profile_of_the_writes() {
+    let writing = ContainerEvidence { writes: ["/app/cache/state".to_string()].into(), ..profile() };
+    for evidence in [None, Some(ContainerEvidence::default()), Some(ContainerEvidence { files: false, ..profile() }), Some(writing)] {
+        let refused = |posture: &Posture| verdict(Check::ReadOnlyRoot, "app", posture, evidence.as_ref(), true).err().map(|refusal| refusal.reason);
+        assert_eq!(refused(&Posture::default()), None, "{evidence:?}");
+        assert_eq!(refused(&Posture { read_only_root: Some(false), ..Posture::default() }).as_deref(), Some("app sets readOnlyRootFilesystem to false"));
+        assert!(verdict(Check::Capabilities, "app", &Posture::default(), None, true).is_err());
+    }
+}
+
+#[tokio::test]
+async fn a_read_only_root_is_offered_without_a_profile_only_for_containers_with_a_page() {
+    let files = release_file("single", "    replicas: 1\n");
+    for (container, offered) in [("app", true), ("sidecar", false)] {
+        let setup = Setup {
+            evidence: &RuntimeEvidence::new(),
+            provable: [("Deployment/single".to_string(), Some(container.to_string()))].into(),
+            patching: Patching::Refused("patches are off".into()),
+            seccomp_default: false,
+            images: &Users::default(),
+            owned: &[],
+        };
+        let found = set_up(&single(json!({})), &files, "single", setup).await;
+        assert_eq!(found.checks().contains(&Check::ReadOnlyRoot), offered, "{:?}", found.concerns);
+        assert_eq!(changes(&found).contains(&("spec.values.securityContext.readOnlyRootFilesystem".into(), "true".into())), offered, "{:?}", found.changes);
+    }
 }
 
 #[tokio::test]
@@ -993,7 +1025,6 @@ async fn settings_without_a_values_key_become_one_post_renderer_patch() {
         "readOnlyRootFilesystem to true for app",
         "capabilities.drop to [ALL] for app",
         "capabilities.add to [NET_BIND_SERVICE] for app",
-        "an emptyDir on /tmp for app",
     ] {
         assert!(settings.contains(&setting.to_string()), "{setting}: {settings:?}");
     }
@@ -1012,19 +1043,16 @@ async fn settings_without_a_values_key_become_one_post_renderer_patch() {
 }
 
 #[tokio::test]
-async fn a_container_that_writes_to_tmp_gets_its_volume_with_the_read_only_root() {
+async fn a_container_that_writes_to_tmp_gets_the_read_only_root_from_its_values_key() {
     let writing = ContainerEvidence { writes: ["/tmp/upload".to_string()].into(), ..profile() };
     let runtime = evidence(vec![("Deployment/single", "app", writing)]);
     let files = release_file("single", "    replicas: 1\n");
     let renderers = Place { file: RELEASE_FILE.into(), object: Some("HelmRelease/single".into()), root: "spec.postRenderers[+]".into() };
-    let expected = vec!["readOnlyRootFilesystem to true for app".to_string(), "an emptyDir on /tmp for app".to_string()];
-    for (patching, settings, reason) in [(Patching::Allowed(renderers), expected, None), (Patching::Refused("patches are off".into()), Vec::new(), Some("and patches are off"))] {
+    for patching in [Patching::Allowed(renderers), Patching::Refused("patches are off".into())] {
         let found = run(&single(json!({})), &files, "single", &runtime, patching).await;
-        assert!(changes(&found).contains(&("spec.values.securityContext.allowPrivilegeEscalation".into(), "false".into())), "{:?}", found.changes);
-        assert!(found.changes.iter().all(|change| !change.key.ends_with("readOnlyRootFilesystem")), "{:?}", found.changes);
-        assert_eq!(found.changes.iter().filter_map(|change| describe_patch(&change.value)).flat_map(|(_, _, settings)| settings).collect::<Vec<_>>(), settings, "{:?}", found.changes);
-        assert_eq!(found.concerns.iter().any(|concern| reason.is_some_and(|reason| concern.ends_with(reason))), reason.is_some(), "{:?}", found.concerns);
-        assert!(found.concerns.iter().all(|concern| !concern.contains("did not set")), "{:?}", found.concerns);
+        assert!(changes(&found).contains(&("spec.values.securityContext.readOnlyRootFilesystem".into(), "true".into())), "{:?}", found.changes);
+        assert!(found.changes.iter().all(|change| describe_patch(&change.value).is_none()), "{:?}", found.changes);
+        assert!(found.concerns.iter().all(|concern| !concern.contains("/tmp")), "{:?}", found.concerns);
     }
 }
 
@@ -1040,7 +1068,7 @@ async fn an_application_is_hardened_in_the_values_that_win() {
         let deployed = crate::modules::platforms::named(None, &repository, &files, "shop", "web").await.expect("the application is read").expect("the application is in the repository");
         let runtime = evidence(vec![("Deployment/single", "app", profile()), ("Deployment/plain", "app", profile())]);
         let users = Users::default();
-        let setup = || Setup { evidence: &runtime, patching: deployed.patching.clone(), seccomp_default: false, images: &users, owned: &[] };
+        let setup = || Setup { evidence: &runtime, provable: BTreeSet::new(), patching: deployed.patching.clone(), seccomp_default: false, images: &users, owned: &[] };
         let found = examine(&single(json!({})), &files, &deployed, setup()).await;
         let expected = BTreeSet::from(
             [("allowPrivilegeEscalation", "false"), ("capabilities.drop", "[ALL]"), ("readOnlyRootFilesystem", "true"), ("seccompProfile.type", "RuntimeDefault")]
@@ -1124,7 +1152,7 @@ async fn a_values_file_that_another_release_reads_is_left_alone() {
     };
     let worker = ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: "HelmRelease".into(), namespace: Some("apps".into()), name: "worker".into() };
     let owned = [Owned { pull: 7, file: shared.into(), path: vec!["containerSecurityContext".into(), "runAsUser".into()], value: json!(1000), before: None }];
-    let setup = || Setup { evidence: &runtime, patching: Patching::Refused("patches are off".into()), seccomp_default: false, images: &users, owned: &owned };
+    let setup = || Setup { evidence: &runtime, provable: BTreeSet::new(), patching: Patching::Refused("patches are off".into()), seccomp_default: false, images: &users, owned: &owned };
     let written = |found: &Audit| found.changes.iter().map(|change| (change.file.clone(), change.key.clone())).collect::<BTreeSet<_>>();
     for inline in ["  values:\n    replicas: 1\n", ""] {
         let files = files(inline);
