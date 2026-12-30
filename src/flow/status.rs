@@ -92,7 +92,8 @@ impl Orchestrator<'_> {
     }
 
     pub fn reject(&mut self, option: &str) {
-        if !option.is_empty() && !self.status.rejected.iter().any(|id| id == option) {
+        if !option.is_empty() && !rejected(option, &self.status.rejected) {
+            self.status.rejected.retain(|id| whole(id) != whole(option));
             self.status.rejected.push(option.to_string());
         }
     }

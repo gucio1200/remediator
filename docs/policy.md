@@ -94,6 +94,9 @@ Without analysts the best-ranked option that needs no judgment is used.
 | `patching.signing.secret` | none | Secret in the patch namespace with `cosign.key` and, if the key has one, `cosign.password`; the Job signs the final digest. |
 | `patching.signing.transparencyLog` | `false` | Also upload the signature to the public Rekor log. |
 | `patching.packageRepository` | `""` | Sets the `org.opencontainers.image.source` label, for example `https://github.com/<owner>/patched`, so GHCR links each package to that repository. |
+| `patching.packageWorkflow` | `""` | Workflow file of `packageRepository` that creates a package before its first push, for example `create.yaml`; see [packages on GHCR](try.md#packages-on-ghcr). The credentials of `repository.credentialsSecret` need write access to Actions there. |
+| `patching.nodeSelector` | `{}` | Labels of the nodes that may run the builds. |
+| `patching.maxConcurrent` | `1` | Builds running at once; the others wait. |
 | `patching.buildkitConfig` | `""` | ConfigMap in the patch namespace whose `buildkitd.toml` configures BuildKit, for example registry mirrors or plain-HTTP registries. |
 | `patching.resources.cpu`, `memory`, `storage` | `2`, `4Gi`, `20Gi` | Limits of the BuildKit container and the size of its state volume. |
 | `patching.ttlSecondsAfterFinished` | `86400` | How long finished Jobs stay for inspection. |

@@ -77,7 +77,7 @@ impl Orchestrator<'_> {
             return Ok(ControlFlow::Continue(None));
         }
         let offered = |planned: &str| research.status.iter().flat_map(|status| &status.options).any(|other| other.id == planned);
-        let dropped = planned.is_some_and(|planned| !offered(&planned) || self.status.rejected.contains(&planned));
+        let dropped = planned.is_some_and(|planned| !offered(&planned) || rejected(&planned, &self.status.rejected));
         if !dropped {
             self.keep(&format!("{} is only checked as a dry run", option.id));
             return Ok(ControlFlow::Break(()));
@@ -122,6 +122,7 @@ impl Orchestrator<'_> {
         if !covered {
             return format!("{pull} was closed, its change will not be proposed again");
         }
+        let option = whole(option);
         self.reject(option);
         format!("{pull} was closed, option {option} will not be proposed again")
     }

@@ -6,7 +6,7 @@ use kube::api::DeleteParams;
 
 use super::deciding::{Choice, disabled};
 use super::pull_request::{NO_PULL, kept};
-use super::{Orchestrator, SOON};
+use super::{GONE, Orchestrator, SOON};
 use crate::api::*;
 use crate::base::{child_meta, current};
 use crate::decide::actions::{self, Input, Rendered};
@@ -28,7 +28,7 @@ fn ended_without_pull(phase: ProposalPhase) -> bool {
 impl Orchestrator<'_> {
     pub async fn trying(&mut self, round: &Round) -> Result<Option<Duration>> {
         match self.status.state() {
-            Reason::Patching => self.patching().await,
+            Reason::Patching => self.patching(round).await,
             _ => self.following(round).await,
         }
     }
@@ -106,7 +106,7 @@ impl Orchestrator<'_> {
         }
     }
 
-    async fn patching(&mut self) -> Result<Option<Duration>> {
+    async fn patching(&mut self, round: &Round) -> Result<Option<Duration>> {
         let patch = self.ctx.api::<Patch>().get_opt(&self.name).await?;
         let research = self.ctx.api::<Research>().get_opt(&self.name).await?;
         let (Some(patch), Some(research)) = (patch, research) else {
@@ -122,8 +122,35 @@ impl Orchestrator<'_> {
                 self.setback(&self.chosen(), format!("Patching did not help: {reason}"));
                 Ok(Some(SOON))
             }
-            _ => Ok(Some(Duration::from_secs(300))),
+            PatchPhase::Pending if self.findings.is_empty() => {
+                self.held(Reason::Clean, GONE.into());
+                Ok(None)
+            }
+            PatchPhase::Pending if self.status.seed.as_ref() != Some(&round.seed) => self.research(round, Cause::Changed).await,
+            PatchPhase::Pending if self.policy.spec.mode(ActionKind::ImagePatch) != Mode::Propose => {
+                self.restart("The policy no longer builds patched images, checking the options again".into()).await
+            }
+            _ => {
+                if status.waiting_for.is_some_and(PatchWait::needs_help) {
+                    self.status.problem = status.message.clone();
+                }
+                self.transition(Reason::Patching, status.message.unwrap_or_else(|| format!("Building {}", patch.spec.target)));
+                Ok(Some(Duration::from_secs(300)))
+            }
         }
+    }
+
+    pub async fn cancel_build(&mut self) -> Result<()> {
+        if self.before.reason != Some(Reason::Patching) || self.status.state() == Reason::Patching {
+            return Ok(());
+        }
+        let patches = self.ctx.api::<Patch>();
+        let waits = |patch: Patch| patch.status.is_none_or(|status| status.phase == PatchPhase::Pending);
+        if patches.get_opt(&self.name).await?.is_some_and(waits) {
+            patches.delete(&self.name, &DeleteParams::default()).await?;
+            self.status.patch = None;
+        }
+        Ok(())
     }
 
     async fn patched(&mut self, research: &Research, image: Option<ImageTarget>) -> Result<Option<Duration>> {
@@ -200,7 +227,7 @@ impl Orchestrator<'_> {
             ProposalPhase::DryRun if self.policy.spec.mode(spec.action) == Mode::Disabled => self.settle(Reason::Disabled, disabled(spec.action)),
             ProposalPhase::DryRun => self.settle(Reason::DryRun, format!("Would open: {}", spec.title)),
             ProposalPhase::TrialFailed => {
-                self.reject(&self.chosen());
+                self.reject(whole(&self.chosen()));
                 self.settle(Reason::TrialFailed, format!("{NO_PULL}{reason}"));
             }
             ProposalPhase::Inconclusive => self.settle(Reason::Inconclusive, format!("{NO_PULL}{reason}")),

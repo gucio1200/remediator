@@ -12,7 +12,7 @@ use crate::api::{
 use crate::context::Context;
 use crate::decide::actions::Input;
 use crate::modules::profilers;
-use crate::tools::engine::{PATCHED_SUFFIX, upstream_of};
+use crate::tools::engine::upstream_of;
 use crate::tools::image::ImageRef;
 use crate::tools::repo::{self, Files, Occurrence};
 use crate::tools::scan::gone;
@@ -40,7 +40,7 @@ pub async fn investigate(ctx: &Context, research: &Research) -> Result<ResearchS
     let current = locations::current(&occurrences);
     let mut notes = Vec::new();
     let evidence = case.evidence(current.as_ref(), &workloads, &mut notes).await?;
-    let clean = case.clean(current.as_ref(), &evidence);
+    let clean = case.clean(&evidence);
     let options = if clean {
         Vec::new()
     } else {
@@ -123,12 +123,9 @@ impl Case<'_> {
         Ok(evidence)
     }
 
-    fn clean(&self, image: Option<&ImageRef>, evidence: &Evidence) -> bool {
+    fn clean(&self, evidence: &Evidence) -> bool {
         match self.target.kind {
-            TargetType::Image => {
-                let patched = image.is_some_and(|image| patched_image(self.policy, image));
-                !patched && evidence.baseline.as_ref().is_some_and(|baseline| baseline.serious == 0)
-            }
+            TargetType::Image => evidence.baseline.as_ref().is_some_and(|baseline| baseline.serious == 0),
             TargetType::Workload | TargetType::Release => self.findings.iter().all(|finding| finding.controls.is_empty()),
         }
     }
@@ -237,14 +234,6 @@ fn group(workloads: &[WorkloadRef]) -> BTreeMap<WorkloadRef, Option<BTreeSet<Str
     grouped
 }
 
-fn patched_image(policy: &RemediationPolicy, image: &ImageRef) -> bool {
-    let Some(patching) = policy.spec.patching.as_ref() else {
-        return false;
-    };
-    let prefix = format!("{}/", patching.registry_prefix.trim_end_matches('/'));
-    image.name().starts_with(&prefix) && image.tag.as_deref().is_some_and(|tag| tag.ends_with(PATCHED_SUFFIX))
-}
-
 fn evidence_hash(evidence: &Evidence, options: &[RemediationOption]) -> String {
     let bytes = serde_json::to_vec(&(evidence, options)).unwrap_or_default();
     hex::encode(&Sha256::digest(&bytes)[..8])
@@ -277,17 +266,6 @@ fn message(kind: TargetType, clean: bool, options: usize, locations: usize, note
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn patched_images_need_the_prefix_and_the_suffix() {
-        let mut policy = RemediationPolicy::new("default", Default::default());
-        let image = ImageRef::parse("ghcr.io/owner/patched/docker.io/library/python:3.15-alpine-patched").unwrap();
-        assert!(!patched_image(&policy, &image));
-        policy.spec.patching = Some(crate::api::PatchingSpec { registry_prefix: "ghcr.io/owner/patched/".into(), ..Default::default() });
-        assert!(patched_image(&policy, &image));
-        assert!(!patched_image(&policy, &ImageRef::parse("ghcr.io/owner/patched/docker.io/library/python:3.15-alpine").unwrap()));
-        assert!(!patched_image(&policy, &ImageRef::parse("docker.io/library/python:3.15-alpine-patched").unwrap()));
-    }
     use std::net::Ipv4Addr;
     use std::sync::{Arc, Mutex};
 

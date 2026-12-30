@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use super::common::{ActionKind, ImageTarget, ObjectRef, ScanSummary, StepPhase, Target, ValueChange};
 
+const FINDINGS_MARK: char = '#';
+
 #[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[kube(
     group = "remediation.gucio1200.github.io",
@@ -107,6 +109,8 @@ pub struct RemediationOption {
     pub base: Option<ImageTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<ImageTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<ImageTarget>,
     #[serde(default)]
     pub requires_analyst: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,6 +125,18 @@ pub struct RemediationOption {
     pub rank: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_keys: Vec<AllowedKey>,
+}
+
+pub fn narrowed(option: &str, findings: &str) -> String {
+    format!("{option}{FINDINGS_MARK}{findings}")
+}
+
+pub fn whole(option: &str) -> &str {
+    option.split_once(FINDINGS_MARK).map_or(option, |(whole, _)| whole)
+}
+
+pub fn rejected(option: &str, by: &[String]) -> bool {
+    by.iter().any(|id| id == option || id == whole(option))
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -250,6 +266,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_rejected_option_returns_with_new_findings_unless_all_of_it_was_rejected() {
+        let (old, new) = (narrowed("patch:1.0.0", "0a1b2c3d"), narrowed("patch:1.0.0", "4e5f6a7b"));
+        assert_eq!((old.as_str(), whole(&old), whole("bump:1.1.0")), ("patch:1.0.0#0a1b2c3d", "patch:1.0.0", "bump:1.1.0"));
+        let once = vec![old.clone()];
+        assert!(rejected(&old, &once) && !rejected(&new, &once));
+        let always = vec!["patch:1.0.0".to_string()];
+        assert!(rejected(&old, &always) && rejected(&new, &always) && !rejected("patch:1.1.0", &always));
+    }
 
     #[test]
     fn a_key_scope_of_another_version_does_not_make_the_stored_research_unreadable() {

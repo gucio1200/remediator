@@ -209,7 +209,17 @@ spec:
                 properties:
                   buildkitConfig:
                     type: string
+                  maxConcurrent:
+                    default: 1
+                    minimum: 0.0
+                    type: integer
+                  nodeSelector:
+                    additionalProperties:
+                      type: string
+                    type: object
                   packageRepository:
+                    type: string
+                  packageWorkflow:
                     type: string
                   platform:
                     default: linux/amd64
@@ -1474,6 +1484,20 @@ spec:
                       default: 0
                       minimum: 0.0
                       type: integer
+                    replaces:
+                      nullable: true
+                      properties:
+                        digest:
+                          nullable: true
+                          type: string
+                        name:
+                          type: string
+                        tag:
+                          nullable: true
+                          type: string
+                      required:
+                      - name
+                      type: object
                     requiresAnalyst:
                       default: false
                       type: boolean
@@ -1747,6 +1771,9 @@ spec:
     - jsonPath: .status.phase
       name: Phase
       type: string
+    - jsonPath: .status.waitingFor
+      name: Waiting for
+      type: string
     - jsonPath: .status.job
       name: Job
       priority: 1
@@ -1778,8 +1805,24 @@ spec:
                 required:
                 - name
                 type: object
+              option:
+                type: string
               remediation:
                 type: string
+              replaces:
+                nullable: true
+                properties:
+                  digest:
+                    nullable: true
+                    type: string
+                  name:
+                    type: string
+                  tag:
+                    nullable: true
+                    type: string
+                required:
+                - name
+                type: object
               target:
                 type: string
             required:
@@ -1796,6 +1839,10 @@ spec:
               completedAt:
                 nullable: true
                 type: string
+              failures:
+                default: 0
+                minimum: 0.0
+                type: integer
               job:
                 nullable: true
                 type: string
@@ -1806,6 +1853,9 @@ spec:
                 format: int64
                 nullable: true
                 type: integer
+              packageRequestedAt:
+                nullable: true
+                type: string
               patched:
                 nullable: true
                 properties:
@@ -1878,6 +1928,16 @@ spec:
               signed:
                 type: boolean
               startedAt:
+                nullable: true
+                type: string
+              waitingFor:
+                enum:
+                - Build
+                - PullRequest
+                - Package
+                - Retry
+                - Settings
+                - null
                 nullable: true
                 type: string
             type: object

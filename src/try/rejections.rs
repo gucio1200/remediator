@@ -6,7 +6,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
-use crate::api::{RejectedChange, Rejection, Remediation};
+use crate::api::{RejectedChange, Rejection, Remediation, whole};
 use crate::context::Context;
 use crate::modules::forges::{Forge, MergedFile, Refused};
 use crate::modules::platforms::release;
@@ -71,7 +71,7 @@ pub fn applied(files: &[MergedFile], base: &Files) -> bool {
 }
 
 fn made(option: &str, changes: &[RejectedChange]) -> bool {
-    let (kind, version) = option.split_once(':').unwrap_or((option, ""));
+    let (kind, version) = whole(option).split_once(':').unwrap_or((option, ""));
     let mut values = changes.iter().flat_map(|change| &change.values);
     match kind {
         _ if changes.is_empty() => true,
@@ -370,6 +370,8 @@ mod tests {
             ("bump:1.2.3", &digest, true),
             ("bump:1.2.4", &vec![set("HelmRelease/web", "1.2.3")], false),
             ("patch:1.2.3", &vec![set("HelmRelease/web", "1.2.3-patched")], true),
+            ("patch:1.2.3#0a1b2c3d", &vec![set("HelmRelease/web", "1.2.3-patched")], true),
+            ("patch:1.2.4#0a1b2c3d", &vec![set("HelmRelease/web", "1.2.3-patched")], false),
             ("chart:4.5.6", &vec![set("OCIRepository/web", "4.5.6")], true),
             ("override:1.2.3", &hardened, false),
             ("harden:C-0211", &hardened, true),

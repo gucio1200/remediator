@@ -7,11 +7,13 @@ use tracing::warn;
 use super::job::{BUILDKIT, RUNNER};
 use super::pod::{Finished, blocked, finished, outcome, progress, restarts, started, terminated};
 use super::runner::{Outcome, clip};
+use super::start::waiting;
 use super::{Builder, parse_time, stamp};
 use crate::api::{ImageTarget, PatchPhase, PatchStatus};
 use crate::tools::image::ImageRef;
 
 const START_GRACE: TimeDelta = TimeDelta::minutes(10);
+const REFUSED_PAUSE: TimeDelta = TimeDelta::minutes(30);
 const BUILDKIT_RESTARTS: i32 = 3;
 
 impl Builder<'_> {
@@ -27,6 +29,10 @@ impl Builder<'_> {
         match finished(&found) {
             Some(Finished::Complete) => return Ok(self.built(status, pod.as_ref().map(outcome), base, target)),
             Some(Finished::Failed(reason)) => {
+                let ended = pod.as_ref().filter(|pod| terminated(pod, RUNNER)).map(outcome);
+                if let Some(Outcome { refused: true, error, .. }) = ended {
+                    return Ok(self.refused(status, target, error.unwrap_or(reason)));
+                }
                 let detail = self.failure(pod.as_ref(), &reason).await;
                 let message = format!("the Job {job} failed: {}", detail.unwrap_or(reason));
                 return Ok(self.finish(status, PatchPhase::Failed, message));
@@ -40,6 +46,13 @@ impl Builder<'_> {
             return Ok(self.finish(status, PatchPhase::Failed, format!("the Job {job} was stopped: {problem}")));
         }
         Ok(PatchStatus { message: Some(progress(pod.as_ref(), &job, base)), ..status })
+    }
+
+    fn refused(&self, status: PatchStatus, target: &ImageRef, reason: String) -> PatchStatus {
+        let secret = Some(self.patching.registry_auth.secret.as_str()).filter(|secret| !secret.is_empty());
+        let with = secret.map(|secret| format!(" with the credentials of the Secret {}/{secret}", self.settings.namespace)).unwrap_or_default();
+        let message = format!("{} may not be written{with}: {reason}", target.name());
+        PatchStatus { retry_at: Some(stamp(self.now + REFUSED_PAUSE)), job: None, ..waiting(status, message) }
     }
 
     async fn failure(&self, pod: Option<&Pod>, reason: &str) -> Option<String> {
@@ -81,6 +94,7 @@ impl Builder<'_> {
         match outcome {
             None => self.finish(status, PatchPhase::Failed, format!("the Job {job} finished without a pod")),
             Some(Outcome { error: Some(error), .. }) => self.finish(status, PatchPhase::Failed, format!("the Job {job} failed: {error}")),
+            Some(Outcome { patched: false, reason: Some(reason), .. }) => self.finish(status, PatchPhase::NothingToPatch, format!("Copa cannot patch {base}: {reason}")),
             Some(Outcome { patched: false, .. }) => self.finish(status, PatchPhase::NothingToPatch, format!("Copa found no package updates for {base}")),
             Some(Outcome { digest: None, .. }) => self.finish(status, PatchPhase::Failed, format!("the Job {job} reported no digest")),
             Some(Outcome { digest: Some(digest), signed, .. }) => {

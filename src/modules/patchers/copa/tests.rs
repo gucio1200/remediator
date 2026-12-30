@@ -13,7 +13,7 @@ use super::runner::Request;
 use super::settings::{DEFAULT_NAMESPACE, JobSettings};
 use super::start::{ANNOTATION_PATCH, DOCKER_CONFIG_TYPE, LABEL_GENERATION, job_name};
 use super::verify::Images;
-use crate::api::{PatchSpec, RegistryAuthSpec, RegistryAuthType, SigningSpec};
+use crate::api::{PatchSpec, PatchWait, RegistryAuthSpec, RegistryAuthType, SigningSpec};
 use crate::tools::scan::{Finding, Report};
 use crate::tools::unavailable::Unavailable;
 
@@ -110,7 +110,7 @@ fn base() -> ImageTarget {
 }
 
 fn patch(status: Option<PatchStatus>) -> Patch {
-    let mut patch = Patch::new("catalog-0a1b2c3d4e", PatchSpec { remediation: "catalog-0a1b2c3d4e".into(), base: base(), target: TARGET.into() });
+    let mut patch = Patch::new("catalog-0a1b2c3d4e", PatchSpec { remediation: "catalog-0a1b2c3d4e".into(), base: base(), target: TARGET.into(), ..PatchSpec::default() });
     patch.metadata.namespace = Some("remediator".into());
     patch.metadata.uid = Some("6c1f0b9e-1d2a-4f3b-8c5d-7e6f5a4b3c2d".into());
     patch.metadata.generation = Some(2);
@@ -260,6 +260,8 @@ fn job_names_are_short_stable_and_change_with_the_generation() {
     let mut next = patch(None);
     next.metadata.generation = Some(3);
     assert_ne!(job_name(&next), first);
+    let tried = patch(Some(PatchStatus { started_at: Some(stamp(at(0))), ..PatchStatus::default() }));
+    assert_ne!(job_name(&tried), first);
     let mut long = patch(None);
     long.metadata.name = Some(format!("{}.example", "a".repeat(80)));
     let name = job_name(&long);
@@ -287,7 +289,7 @@ async fn anonymous_patching_needs_no_secrets() {
 async fn missing_credentials_keep_the_patch_waiting() {
     let cluster = FakeJobs::default();
     let status = advance_with(&cluster, &images(&[]), &secured(), &settings(), &patch(None), 0).await;
-    assert_eq!(status.phase, PatchPhase::Pending);
+    assert_eq!((status.phase, status.waiting_for), (PatchPhase::Pending, Some(PatchWait::Settings)));
     assert_eq!(message(&status), "Waiting for the Secret remediator-patch/ghcr-push with the registry credentials");
     assert!(cluster.created.lock().unwrap().is_empty());
     let wrong = FakeJobs { secrets: BTreeMap::from([("ghcr-push".to_string(), secret("Opaque", &["token"]))]), ..FakeJobs::default() };
@@ -309,7 +311,7 @@ async fn missing_operator_settings_keep_the_patch_waiting() {
     let cluster = FakeJobs::default();
     let unset = JobSettings { runner_image: String::new(), ..settings() };
     let status = advance_with(&cluster, &images(&[]), &patching(), &unset, &patch(None), 0).await;
-    assert_eq!(status.phase, PatchPhase::Pending);
+    assert_eq!((status.phase, status.waiting_for), (PatchPhase::Pending, Some(PatchWait::Settings)));
     assert!(message(&status).contains("PATCH_RUNNER_IMAGE"));
     assert!(cluster.created.lock().unwrap().is_empty());
 }
@@ -388,11 +390,56 @@ async fn completed_jobs_record_the_pushed_digest_and_verify_it() {
 async fn patches_that_do_not_remove_serious_findings_have_nothing_to_patch() {
     let outcome = format!(r#"{{"patched":true,"signed":false,"digest":"{PATCHED}"}}"#);
     let cluster = FakeJobs { job: Some(job_with(Some(("Complete", "CompletionsReached")))), pod: Some(finished_pod(&outcome)), ..FakeJobs::default() };
-    let same = advance(&cluster, &images(&["A", "B"]), &patch(building()), 12).await;
-    assert_eq!(same.phase, PatchPhase::NothingToPatch);
-    assert_eq!(same.patched, None);
-    let traded = advance(&cluster, &images(&["Z"]), &patch(building()), 12).await;
-    assert_eq!(traded.phase, PatchPhase::NothingToPatch);
+    for left in [["A", "B"], ["Y", "Z"]] {
+        let same = advance(&cluster, &images(&left), &patch(building()), 12).await;
+        assert_eq!(same.phase, PatchPhase::NothingToPatch);
+        assert_eq!(same.patched, None);
+    }
+    let fewer = advance(&cluster, &images(&["Z"]), &patch(building()), 12).await;
+    assert_eq!(fewer.phase, PatchPhase::Succeeded);
+    assert!(message(&fewer).ends_with("2 serious findings before, 1 after (1 new)"), "{}", message(&fewer));
+}
+
+#[tokio::test]
+async fn a_new_build_of_a_patched_image_is_compared_with_the_running_one() {
+    let running = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+    let outcome = format!(r#"{{"patched":true,"signed":false,"digest":"{PATCHED}"}}"#);
+    let cluster = FakeJobs { job: Some(job_with(Some(("Complete", "CompletionsReached")))), pod: Some(finished_pod(&outcome)), ..FakeJobs::default() };
+    let mut again = patch(building());
+    again.spec.replaces = Some(ImageTarget { name: "ghcr.io/gucio1200/patched/ghcr.io/example/catalog".into(), tag: Some("3.2.0-patched".into()), digest: Some(running.into()) });
+    let mut known = images(&["A"]);
+    known.reports.insert(format!("ghcr.io/gucio1200/patched/ghcr.io/example/catalog@{running}"), report(&["A"]));
+    assert_eq!(advance(&cluster, &known, &again, 12).await.phase, PatchPhase::NothingToPatch);
+    known.reports.insert(format!("ghcr.io/gucio1200/patched/ghcr.io/example/catalog@{running}"), report(&["A", "C", "D"]));
+    let better = advance(&cluster, &known, &again, 12).await;
+    assert_eq!(better.phase, PatchPhase::Succeeded);
+    assert!(message(&better).ends_with("3 serious findings before, 1 after"), "{}", message(&better));
+}
+
+#[tokio::test]
+async fn images_that_cannot_be_patched_say_why() {
+    let outcome = r#"{"patched":false,"signed":false,"reason":"unsupported osType chainguard"}"#;
+    let cluster = FakeJobs { job: Some(job_with(Some(("Complete", "CompletionsReached")))), pod: Some(finished_pod(outcome)), ..FakeJobs::default() };
+    let status = advance(&cluster, &images(&[]), &patch(building()), 8).await;
+    assert_eq!(status.phase, PatchPhase::NothingToPatch);
+    assert_eq!(message(&status), format!("Copa cannot patch ghcr.io/example/catalog:3.2.0@{BASE}: unsupported osType chainguard"));
+}
+
+#[tokio::test]
+async fn a_refused_login_waits_for_the_credentials_instead_of_failing() {
+    let outcome = r#"{"patched":false,"signed":false,"refused":true,"error":"crane auth failed with exit status: 1: DENIED: denied"}"#;
+    let pod = pod_with(state(false, Some(("Completed", "")), None), 0, Some(state(false, Some(("Error", outcome)), None)));
+    let cluster = FakeJobs { secrets: credentials(), job: Some(job_with(Some(("Failed", "BackoffLimitExceeded")))), pod: Some(pod), ..FakeJobs::default() };
+    let status = advance_with(&cluster, &images(&[]), &secured(), &settings(), &patch(building()), 9).await;
+    assert_eq!((status.phase, status.waiting_for), (PatchPhase::Pending, Some(PatchWait::Settings)));
+    assert_eq!(
+        message(&status),
+        "ghcr.io/gucio1200/patched/ghcr.io/example/catalog may not be written with the credentials of the Secret remediator-patch/ghcr-push: crane auth failed with exit status: 1: DENIED: denied"
+    );
+    assert_eq!((status.job.as_deref(), status.failures, status.retry_at.as_deref()), (None, 0, Some("2026-12-10T10:39:00Z")));
+    let next = advance_with(&cluster, &images(&[]), &secured(), &settings(), &patch(Some(status)), 40).await;
+    assert_eq!(next.phase, PatchPhase::Building);
+    assert_ne!(next.job.as_deref(), Some(format!("remediator-patch/{}", job_name(&patch(None))).as_str()));
 }
 
 #[tokio::test]

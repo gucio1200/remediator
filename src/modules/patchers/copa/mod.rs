@@ -64,6 +64,7 @@ impl Builder<'_> {
             Ok(base) => base,
             Err(problem) => return Ok(self.finish(status, PatchPhase::Failed, problem)),
         };
+        let replaced = patch.spec.replaces.as_ref().and_then(|image| ImageRef::parse(&image.to_string())).unwrap_or_else(|| base.clone());
         let Some(target) = ImageRef::parse(&patch.spec.target).filter(|image| image.tag.is_some() && image.digest.is_none()) else {
             return Ok(self.finish(status, PatchPhase::Failed, format!("the patch target {} is not a valid image reference with a tag", patch.spec.target)));
         };
@@ -71,9 +72,9 @@ impl Builder<'_> {
             PatchPhase::Pending => self.start(status, patch, &base).await,
             PatchPhase::Building => {
                 let next = self.follow(status, &base, &target).await?;
-                Ok(if next.phase == PatchPhase::Scanning { self.verify(next, &base).await } else { next })
+                Ok(if next.phase == PatchPhase::Scanning { self.verify(next, &replaced).await } else { next })
             }
-            PatchPhase::Scanning => Ok(self.verify(status, &base).await),
+            PatchPhase::Scanning => Ok(self.verify(status, &replaced).await),
             PatchPhase::Succeeded | PatchPhase::NothingToPatch | PatchPhase::Failed => Ok(status),
         }
     }

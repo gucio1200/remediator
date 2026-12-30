@@ -453,7 +453,7 @@ impl Case {
         case.files = [("k8s/apps/default/catalog/app/helmrelease.yaml".to_string(), format!("image: {IMAGE}:1.0.0@{OLD}\n"))].into();
         let built = ImageTarget { name: format!("{PATCHED}/{IMAGE}"), tag: Some("1.0.0-patched".into()), digest: Some(NEW.into()) };
         let status = PatchStatus { observed_generation: Some(1), phase: PatchPhase::Succeeded, patched: Some(built), ..PatchStatus::default() };
-        let spec = PatchSpec { remediation: case.name.clone(), base: running, target: format!("{PATCHED}/{IMAGE}:1.0.0-patched") };
+        let spec = PatchSpec { remediation: case.name.clone(), option: "patch:1.0.0".into(), base: running, target: format!("{PATCHED}/{IMAGE}:1.0.0-patched"), replaces: None };
         case.cluster.put(&Patch { metadata: meta(&case.name, 1), spec, status: Some(status) });
         case
     }
@@ -804,6 +804,56 @@ async fn a_built_patch_opens_its_pull_request_only_when_the_policy_allows_it() {
             assert_eq!(status.message.as_deref(), Some("ImagePatch is disabled in the policy"));
         }
     }
+}
+
+fn building_allowed() -> RemediationPolicy {
+    let mut allowed = policy(false, |actions| actions.image_patch = Mode::Propose);
+    allowed.spec.patching = Some(serde_json::from_value(json!({"registryPrefix": PATCHED})).unwrap());
+    allowed
+}
+
+fn waiting_patch(waiting_for: PatchWait, message: &str) -> PatchStatus {
+    PatchStatus { phase: PatchPhase::Pending, waiting_for: Some(waiting_for), message: Some(message.into()), ..PatchStatus::default() }
+}
+
+#[tokio::test]
+async fn a_waiting_build_says_what_it_waits_for_and_when_a_person_is_needed() {
+    for (waiting_for, message, helped) in [(PatchWait::PullRequest, "Waiting for a free pull request slot", false), (PatchWait::Settings, "Waiting for the Secret builds/push", true)] {
+        let case = Case::patched();
+        case.settle(Reason::Patching, "Building the patched image");
+        finish_patch(&case, waiting_patch(waiting_for, message));
+        let (status, _) = case.reconcile(&building_allowed()).await;
+        assert_eq!((status.reason, status.message.as_deref()), (Some(Reason::Patching), Some(message)));
+        assert_eq!(status.problem.as_deref(), helped.then_some(message));
+        assert!(case.cluster.has::<Patch>(&case.name));
+    }
+}
+
+#[tokio::test]
+async fn a_waiting_build_that_nobody_needs_any_more_is_dropped() {
+    let slot = || waiting_patch(PatchWait::PullRequest, "Waiting for a free pull request slot");
+    let case = Case::patched();
+    case.settle(Reason::Patching, "Building the patched image");
+    finish_patch(&case, slot());
+    let (status, _) = case.reconcile(&policy(false, |_| {})).await;
+    assert_eq!((status.reason, status.message.as_deref()), (Some(Reason::Starting), Some("The policy no longer builds patched images, checking the options again")));
+    assert!(status.patch.is_none() && !case.cluster.has::<Patch>(&case.name));
+
+    let case = Case::patched();
+    case.settle(Reason::Patching, "Building the patched image");
+    finish_patch(&case, slot());
+    case.observe(Vec::clear);
+    let (status, _) = case.reconcile(&building_allowed()).await;
+    assert_eq!((status.reason, status.message.as_deref()), (Some(Reason::Clean), Some(GONE)));
+    assert!(!case.cluster.has::<Patch>(&case.name));
+
+    let case = Case::patched();
+    case.settle(Reason::Patching, "Building the patched image");
+    finish_patch(&case, PatchStatus { phase: PatchPhase::Building, ..PatchStatus::default() });
+    case.observe(Vec::clear);
+    let (status, _) = case.reconcile(&building_allowed()).await;
+    assert_eq!(status.reason, Some(Reason::Patching));
+    assert!(case.cluster.has::<Patch>(&case.name));
 }
 
 #[tokio::test]

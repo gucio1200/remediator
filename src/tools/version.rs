@@ -128,7 +128,7 @@ pub fn candidates(current: &str, tags: &[String]) -> Vec<String> {
 }
 
 pub fn newest(current: &str, tags: &[String]) -> Option<String> {
-    candidates(current, tags).pop()
+    candidates(current, tags).into_iter().rfind(|tag| jump(current, tag) != Jump::Major)
 }
 
 #[cfg(test)]
@@ -190,9 +190,9 @@ mod tests {
     }
 
     #[test]
-    fn newest_is_the_latest_tag_of_the_same_family() {
+    fn newest_is_the_latest_tag_of_the_same_family_and_major_version() {
         let available = tags(&["3.2.0.5840", "3.3.0.6000", "4.0.0.1", "5.0.0.1-develop", "3.15-alpine", "latest"]);
-        assert_eq!(newest("3.2.0.5840", &available).as_deref(), Some("4.0.0.1"));
+        assert_eq!(newest("3.2.0.5840", &available).as_deref(), Some("3.3.0.6000"));
         assert_eq!(newest("4.0.0.1", &available), None);
         assert_eq!(newest("latest", &available), None);
     }

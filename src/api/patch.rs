@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::common::{ImageTarget, ScanSummary};
 
-#[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[kube(
     group = "remediation.gucio1200.github.io",
     version = "v1alpha1",
@@ -17,6 +17,7 @@ use super::common::{ImageTarget, ScanSummary};
     printcolumn = r#"{"name":"Remediation","type":"string","jsonPath":".spec.remediation"}"#,
     printcolumn = r#"{"name":"Target","type":"string","jsonPath":".spec.target"}"#,
     printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#,
+    printcolumn = r#"{"name":"Waiting for","type":"string","jsonPath":".status.waitingFor"}"#,
     printcolumn = r#"{"name":"Job","type":"string","priority":1,"jsonPath":".status.job"}"#,
     printcolumn = r#"{"name":"Message","type":"string","priority":1,"jsonPath":".status.message"}"#,
     printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#
@@ -24,8 +25,12 @@ use super::common::{ImageTarget, ScanSummary};
 #[serde(rename_all = "camelCase")]
 pub struct PatchSpec {
     pub remediation: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub option: String,
     pub base: ImageTarget,
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<ImageTarget>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -39,6 +44,21 @@ pub enum PatchPhase {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+pub enum PatchWait {
+    Build,
+    PullRequest,
+    Package,
+    Retry,
+    Settings,
+}
+
+impl PatchWait {
+    pub fn needs_help(self) -> bool {
+        self == PatchWait::Settings
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchStatus {
@@ -47,7 +67,13 @@ pub struct PatchStatus {
     #[serde(default)]
     pub phase: PatchPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<PatchWait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(default)]
+    pub failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_requested_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

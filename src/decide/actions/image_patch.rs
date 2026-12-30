@@ -1,13 +1,16 @@
-use anyhow::{Context as _, Result, bail};
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result, bail, ensure};
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
 
 use super::image_bump::{disabled, image_of, patched_prefix, pinned_current, public_fields, replacements, tagged};
 use super::{ActionModule, Input, Rendered};
-use crate::api::{ActionKind, Decision, ImageTarget, RemediationOption};
+use crate::api::{ActionKind, Decision, ImageTarget, RemediationOption, narrowed, rejected};
 use crate::tools::engine::{self, Current};
 use crate::tools::image::ImageRef;
 use crate::tools::registry::Registry;
-use crate::tools::scan::{Report, SERIOUS, gone};
+use crate::tools::scan::{Report, gone};
 use crate::tools::{plan, version};
 
 pub struct ImagePatch;
@@ -28,15 +31,11 @@ impl ActionModule for ImagePatch {
         let Some((current, _)) = pinned_current(input.target, input.findings, &input.snapshot.files, Some(prefix))? else {
             return Ok(Vec::new());
         };
-        let base = if current.patched { engine::newest_upstream(&Registry::new(), &current).await? } else { Some(current.image.clone()) };
-        let Some(base) = base.filter(|base| !input.rejected.contains(&patch_id(base))) else {
-            return Ok(Vec::new());
+        let found = match (current.patched, again(input, prefix, &current).await?) {
+            (true, None) => newer(input, prefix, &current).await?,
+            (_, found) => found,
         };
-        let report = match input.scan("patch-base", &engine::reference(&base), base.tag.as_deref()).await {
-            Err(error) if gone(&error).is_some() => bail!("the digest of {} is gone upstream, so there is no base to patch", tagged(&base.short(), base.tag.as_deref().unwrap_or_default())),
-            scanned => scanned?,
-        };
-        Ok(patch_option(prefix, &current, &base, &report).into_iter().collect())
+        Ok(found.into_iter().collect())
     }
 
     async fn render(&self, input: &Input<'_>, option: &RemediationOption, _decision: Option<&Decision>) -> Result<Rendered> {
@@ -44,6 +43,8 @@ impl ActionModule for ImagePatch {
         let target = image_of(option.target.as_ref()).context("the option names no patched image")?;
         let (current, occurrences) = pinned_current(input.target, input.findings, &input.snapshot.files, patched_prefix(input.policy))?
             .with_context(|| format!("{} is no longer pinned in the repository", base.name()))?;
+        let planned = option.replaces.as_ref().map_or(Some(base.clone()), |image| image_of(Some(image))).context("the option names no running image")?;
+        ensure!(unmoved(&planned, &current.image), "the repository pins {} by now, not {planned}", current.image);
         let replacements = replacements(&input.snapshot.files, &occurrences, &current.image, &target)?;
         let (title, body) = patch_text(&current, &base, &target)?;
         Ok(Rendered { title, body, replacements, ..Rendered::default() })
@@ -54,31 +55,70 @@ fn patch_id(base: &ImageRef) -> String {
     format!("patch:{}", base.tag.as_deref().unwrap_or_default())
 }
 
-fn worth_patching(current: &Current, report: &Report) -> bool {
-    if !current.patched {
-        return report.serious_os_fixable() > 0;
+async fn again(input: &Input<'_>, prefix: &str, current: &Current) -> Result<Option<RemediationOption>> {
+    if rejected(&patch_id(&current.upstream), input.rejected) {
+        return Ok(None);
     }
-    let serious = report.findings.iter().filter(|finding| SERIOUS.contains(&finding.severity.as_str())).count();
-    serious > 0 && serious == report.serious_os_fixable()
+    if !current.patched {
+        let report = scanned(input, &current.image).await?;
+        return Ok(patch_option(prefix, current, &current.image, &report));
+    }
+    let report = input.baseline(&current.image).await?;
+    let Some(tag) = current.upstream.tag.as_deref().filter(|_| report.serious_os_fixable() > 0) else {
+        return Ok(None);
+    };
+    let digest = Registry::new().digest(&current.upstream, tag).await?;
+    Ok(digest.and_then(|digest| patch_option(prefix, current, &current.upstream.with(tag, &digest), &report)))
+}
+
+async fn newer(input: &Input<'_>, prefix: &str, current: &Current) -> Result<Option<RemediationOption>> {
+    let newest = engine::newest_upstream(&Registry::new(), current).await?;
+    let Some(base) = newest.filter(|base| !rejected(&patch_id(base), input.rejected)) else {
+        return Ok(None);
+    };
+    let report = scanned(input, &base).await?;
+    Ok(patch_option(prefix, current, &base, &report).filter(|_| all_patchable(&report)))
+}
+
+async fn scanned(input: &Input<'_>, base: &ImageRef) -> Result<Arc<Report>> {
+    match input.scan("patch-base", &engine::reference(base), base.tag.as_deref()).await {
+        Err(error) if gone(&error).is_some() => bail!("the digest of {} is gone upstream, so there is no base to patch", tagged(&base.short(), base.tag.as_deref().unwrap_or_default())),
+        scanned => scanned,
+    }
+}
+
+fn all_patchable(report: &Report) -> bool {
+    report.serious().len() == report.patchable().len()
+}
+
+fn unmoved(planned: &ImageRef, pinned: &ImageRef) -> bool {
+    let same = |a: &Option<String>, b: &Option<String>| a.is_none() || b.is_none() || a == b;
+    planned.name() == pinned.name() && planned.tag == pinned.tag && same(&planned.digest, &pinned.digest)
+}
+
+fn fingerprint(base: &ImageRef, report: &Report) -> String {
+    let seen = serde_json::to_vec(&(&base.digest, report.patchable())).unwrap_or_default();
+    hex::encode(&Sha256::digest(&seen)[..4])
 }
 
 fn patch_option(prefix: &str, current: &Current, base: &ImageRef, report: &Report) -> Option<RemediationOption> {
-    if !worth_patching(current, report) {
+    if report.serious_os_fixable() == 0 {
         return None;
     }
     let tag = base.tag.as_deref()?;
     let target = engine::patched_target(prefix, base)?;
     let mut notes = Vec::new();
-    if current.patched {
+    if current.patched && current.upstream.tag != base.tag {
         let from = current.upstream.tag.as_deref().unwrap_or_default();
         notes.push(version::jump(from, tag).describe().to_string());
     }
-    notes.push("patches the OS packages of the base image; the scan shows the base image before patching".into());
+    notes.push("updates the OS packages of the image; the scan shows the image before that".into());
     Some(RemediationOption {
-        id: patch_id(base),
+        id: narrowed(&patch_id(base), &fingerprint(base, report)),
         action: ActionKind::ImagePatch,
         base: Some(engine::image_target(base)),
         target: Some(ImageTarget { digest: None, ..engine::image_target(&target) }),
+        replaces: current.patched.then(|| engine::image_target(&current.image)),
         scan: Some(report.summary()),
         notes,
         rank: plan::rank(ActionKind::ImagePatch, 0),
@@ -91,10 +131,12 @@ fn patch_text(current: &Current, base: &ImageRef, target: &ImageRef) -> Result<(
     let short = base.short();
     let (from, source) = (current.image.name(), base.name());
     public_fields(&[&from, &target.name(), &source], &[tag, target.tag.as_deref().unwrap_or_default()])?;
-    let issue = if current.patched {
-        format!("{short} runs a patched build and upstream has released {tag}")
-    } else {
+    let issue = if !current.patched {
         format!("The OS packages in {short} {tag} are out of date")
+    } else if current.upstream.tag == base.tag {
+        format!("The OS packages in the patched build of {short} {tag} are out of date")
+    } else {
+        format!("{short} runs a patched build and upstream has released {tag}")
     };
     let body = format!("Issue:\n- {issue}\n\nSolution:\n- Move {from} to {}, a build of {source}:{tag} with updated OS packages", pinned_name(target));
     Ok((format!("Update {short} {tag} OS packages"), body))
@@ -131,7 +173,8 @@ mod tests {
     fn upstream_images_patch_into_the_patched_registry() {
         let current = upstream();
         let option = patch_option(PREFIX, &current, &current.image, &report(&[("A", "apk", true), ("B", "go-module", true)])).unwrap();
-        assert_eq!(option.id, "patch:3.2.0.5840");
+        assert!(option.id.starts_with("patch:3.2.0.5840#") && option.id.len() == "patch:3.2.0.5840#".len() + 8, "{}", option.id);
+        assert_eq!((option.replaces.as_ref(), option.notes.len()), (None, 1));
         assert_eq!(option.base.as_ref().unwrap().to_string(), format!("ghcr.io/example/catalog:3.2.0.5840@{OLD}"));
         assert_eq!(option.target.as_ref().unwrap().to_string(), "ghcr.io/gucio1200/patched/ghcr.io/example/catalog:3.2.0.5840-patched");
         assert_eq!(option.rank, plan::rank(ActionKind::ImagePatch, 0));
@@ -144,8 +187,8 @@ mod tests {
     fn patched_images_patch_the_newest_upstream_tag() {
         let base = image(&format!("ghcr.io/example/catalog:3.3.0.6000@{NEW}"));
         let option = patch_option(PREFIX, &patched(), &base, &report(&[("A", "apk", true), ("B", "deb", true)])).unwrap();
-        assert_eq!(option.id, "patch:3.3.0.6000");
-        assert_eq!(option.id, patch_id(&base));
+        assert!(option.id.starts_with("patch:3.3.0.6000#"), "{}", option.id);
+        assert_eq!(option.replaces.as_ref().unwrap().to_string(), format!("{PREFIX}/ghcr.io/example/catalog:3.2.0.5840-patched@{OLD}"));
         assert_eq!(option.base.as_ref().unwrap().to_string(), format!("ghcr.io/example/catalog:3.3.0.6000@{NEW}"));
         assert_eq!(option.target.as_ref().unwrap().to_string(), "ghcr.io/gucio1200/patched/ghcr.io/example/catalog:3.3.0.6000-patched");
         assert_eq!(option.notes[0], "minor update");
@@ -153,11 +196,46 @@ mod tests {
     }
 
     #[test]
-    fn patched_images_need_an_upstream_tag_with_only_os_fixable_findings() {
+    fn a_newer_version_replaces_a_patched_image_only_if_patching_fixes_all_of_it() {
+        assert!(all_patchable(&report(&[("A", "apk", true), ("B", "deb", true)])));
+        assert!(!all_patchable(&report(&[("A", "apk", true), ("B", "go-module", true)])));
+        assert!(!all_patchable(&report(&[("A", "apk", true), ("C", "apk", false)])));
         let base = image(&format!("ghcr.io/example/catalog:3.3.0.6000@{NEW}"));
-        assert!(patch_option(PREFIX, &patched(), &base, &report(&[("A", "apk", true), ("B", "go-module", true)])).is_none());
-        assert!(patch_option(PREFIX, &patched(), &base, &report(&[("A", "apk", true), ("C", "apk", false)])).is_none());
         assert!(patch_option(PREFIX, &patched(), &base, &report(&[])).is_none());
+    }
+
+    #[test]
+    fn a_patched_image_is_built_again_from_the_same_version() {
+        let base = image(&format!("ghcr.io/example/catalog:3.2.0.5840@{NEW}"));
+        let option = patch_option(PREFIX, &patched(), &base, &report(&[("A", "apk", true)])).unwrap();
+        assert_eq!(option.target.as_ref().unwrap().to_string(), format!("{PREFIX}/ghcr.io/example/catalog:3.2.0.5840-patched"));
+        assert_eq!(option.notes, ["updates the OS packages of the image; the scan shows the image before that"]);
+        let (title, body) = patch_text(&patched(), &base, &image_of(option.target.as_ref()).unwrap()).unwrap();
+        assert_eq!(title, "Update catalog 3.2.0.5840 OS packages");
+        assert!(body.starts_with("Issue:\n- The OS packages in the patched build of catalog 3.2.0.5840 are out of date\n"), "{body}");
+        assert_public(&title);
+        assert_public(&body);
+    }
+
+    #[test]
+    fn the_option_changes_with_the_base_and_its_fixable_findings_only() {
+        let id = |digest: &str, findings: &[(&str, &str, bool)]| {
+            let current = Current::new(image(&format!("ghcr.io/x/app:1.0.0@{digest}")), Some(PREFIX));
+            patch_option(PREFIX, &current, &current.image, &report(findings)).unwrap().id
+        };
+        let first = id(OLD, &[("A", "apk", true)]);
+        assert_eq!(first, id(OLD, &[("A", "apk", true), ("B", "go-module", true), ("C", "apk", false)]));
+        assert_ne!(first, id(OLD, &[("A", "apk", true), ("D", "apk", true)]));
+        assert_ne!(first, id(NEW, &[("A", "apk", true)]));
+    }
+
+    #[test]
+    fn a_build_never_replaces_another_image_than_the_planned_one() {
+        let planned = image(&format!("ghcr.io/x/app:1.0.0@{OLD}"));
+        assert!(unmoved(&planned, &planned) && unmoved(&planned, &image("ghcr.io/x/app:1.0.0")));
+        for moved in [format!("ghcr.io/x/app:1.1.0@{NEW}"), format!("ghcr.io/x/app:1.0.0@{NEW}"), format!("{PREFIX}/ghcr.io/x/app:1.0.0@{OLD}")] {
+            assert!(!unmoved(&planned, &image(&moved)), "{moved}");
+        }
     }
 
     #[test]

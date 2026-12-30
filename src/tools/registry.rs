@@ -44,6 +44,17 @@ const ERROR_CODES: [&str; 14] = [
     "UNSUPPORTED",
 ];
 
+#[derive(Debug)]
+struct Closed(String);
+
+impl std::fmt::Display for Closed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Closed {}
+
 #[derive(Default)]
 pub struct Registry {
     clients: Mutex<HashMap<String, reqwest::Client>>,
@@ -139,7 +150,7 @@ impl Registry {
         }
         let response = self.request(&image.registry, &method, &url, accept, Some(&token)).await?;
         if response.status() == StatusCode::UNAUTHORIZED {
-            bail!("{} refused anonymous access to {}", image.registry, image.repository);
+            return Err(Closed(format!("{} refused anonymous access to {}", image.registry, image.repository)).into());
         }
         Ok(response)
     }
@@ -149,7 +160,8 @@ impl Registry {
         let response = self.request(&image.registry, &Method::GET, &url, None, None).await?;
         let status = response.status();
         if !status.is_success() {
-            bail!("the token service of {} answered HTTP {status}", image.registry);
+            let answer = format!("the token service of {} answered HTTP {status}", image.registry);
+            return Err(if closed(status) { Closed(answer).into() } else { anyhow!(answer) });
         }
         let body = read_limited(response, MAX_TOKEN).await?;
         let token: Option<Token> = serde_json::from_slice(&body).ok();
@@ -187,6 +199,18 @@ impl Registry {
             bail!("the image config does not match digest {digest}");
         }
         Ok(String::from_utf8_lossy(&body).into_owned())
+    }
+
+    pub async fn readable(&self, image: &ImageRef) -> Result<bool> {
+        let answer = bounded(async { self.send(image, Method::GET, address(image, "tags/list")?, None).await }).await;
+        let readable = match answer {
+            Ok(response) if response.status().is_success() => Ok(true),
+            Ok(response) if closed(response.status()) => Ok(false),
+            Ok(response) => Err(failure(response).await),
+            Err(error) if error.is::<Closed>() => Ok(false),
+            Err(error) => Err(error),
+        };
+        readable.with_context(|| format!("look for the package {}", image.name()))
     }
 
     pub async fn tags(&self, image: &ImageRef) -> Result<Vec<String>> {
@@ -260,6 +284,10 @@ async fn bounded<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(CALL_TIMEOUT, work)
         .await
         .map_err(|elapsed| anyhow::Error::new(elapsed).context(format!("the registry did not answer within {} seconds", CALL_TIMEOUT.as_secs())))?
+}
+
+fn closed(status: StatusCode) -> bool {
+    matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
 }
 
 fn api_host(registry: &str) -> &str {
@@ -481,6 +509,12 @@ mod tests {
         assert_eq!(platform(&index.manifests, "amd64").as_deref(), Some(DIGEST));
         assert_eq!(platform(&index.manifests, "riscv64").as_deref(), Some(DIGEST));
         assert_eq!(platform(&index.manifests[..1], "amd64"), None);
+    }
+
+    #[test]
+    fn a_missing_package_and_a_hidden_one_look_the_same() {
+        assert!([401, 403, 404].map(|code| StatusCode::from_u16(code).unwrap()).into_iter().all(closed));
+        assert!(![200, 429, 500, 503].map(|code| StatusCode::from_u16(code).unwrap()).into_iter().any(closed));
     }
 
     #[test]

@@ -86,6 +86,29 @@ fn draft() -> Draft {
 }
 
 #[tokio::test]
+async fn a_workflow_runs_on_the_default_branch_of_its_repository() {
+    use crate::tools::endpoint::tests::reply;
+    let json = [("content-type", "application/json")];
+    let found = json!({"id": 1, "name": "builds", "url": "https://api.github.com/repos/o/builds", "default_branch": "trunk"}).to_string();
+    let inputs = [("package", "ghcr.io/o/builds/app")];
+    let (github, requests) = recording(vec![reply("200 OK", &json, &found), reply("204 No Content", &json, "")]).await;
+    github.run_workflow("https://github.com/o/builds/", "create.yaml", &inputs).await.unwrap();
+    assert_eq!(*requests.lock().unwrap(), ["GET /repos/o/builds", "POST /repos/o/builds/actions/workflows/create.yaml/dispatches"]);
+
+    let missing = reply("404 Not Found", &json, r#"{"message":"Not Found"}"#);
+    let (github, _) = recording(vec![reply("200 OK", &json, &found), missing]).await;
+    let error = github.run_workflow("https://github.com/o/builds", "create.yaml", &inputs).await.unwrap_err();
+    assert!(error.is::<Refused>(), "{error:#}");
+    assert_eq!(error.to_string(), "GitHub refused to run the workflow create.yaml of https://github.com/o/builds: 404 Not Found");
+
+    for (repository, workflow) in [("", "create.yaml"), ("https://example.com/o/builds", "create.yaml"), ("https://github.com/o/builds/pulls", "create.yaml"), ("https://github.com/o/builds", "../x")] {
+        let (github, requests) = recording(Vec::new()).await;
+        let error = github.run_workflow(repository, workflow, &inputs).await.unwrap_err();
+        assert!(error.is::<Refused>() && requests.lock().unwrap().is_empty(), "{error:#}");
+    }
+}
+
+#[tokio::test]
 async fn operator_pull_requests_get_its_label() {
     use crate::tools::endpoint::tests::reply;
     let json = [("content-type", "application/json")];

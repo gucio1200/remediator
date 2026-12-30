@@ -164,7 +164,7 @@ mod tests {
         let proposal = Proposal::new(NAME, ProposalSpec { remediation: NAME.into(), title: "Update app to 1.1.0".into(), dry_run: true, ..ProposalSpec::default() });
         let gated = ProposalStatus { phase: ProposalPhase::DryRun, ..ProposalStatus::default() };
         let base = ImageTarget { name: IMAGE.into(), tag: Some("1.0.0".into()), digest: None };
-        let patch = Patch::new(NAME, PatchSpec { remediation: NAME.into(), base, target: "ghcr.io/example/patched/app:1.0.0-patched".into() });
+        let patch = Patch::new(NAME, PatchSpec { remediation: NAME.into(), base, target: "ghcr.io/example/patched/app:1.0.0-patched".into(), ..PatchSpec::default() });
         let patched = PatchStatus { phase: PatchPhase::Succeeded, ..PatchStatus::default() };
         let spec = VerificationSpec { remediation: NAME.into(), proposal: NAME.into(), merged_sha: "abc".into(), workloads: vec![workload()], deadline_minutes: 30, ..VerificationSpec::default() };
         let verification = Verification::new(NAME, spec);

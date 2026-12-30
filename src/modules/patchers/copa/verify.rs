@@ -9,7 +9,7 @@ use crate::modules::scanners::Scans;
 use crate::tools::image::ImageRef;
 use crate::tools::scan::Report;
 use crate::tools::unavailable::unavailable;
-use crate::tools::{engine, plan};
+use crate::tools::engine;
 
 #[async_trait]
 pub trait Images: Send + Sync {
@@ -30,12 +30,12 @@ impl Images for LiveImages<'_> {
 }
 
 impl Builder<'_> {
-    pub async fn verify(&self, status: PatchStatus, base: &ImageRef) -> PatchStatus {
+    pub async fn verify(&self, status: PatchStatus, replaced: &ImageRef) -> PatchStatus {
         let Some(patched) = status.pushed.as_ref().and_then(|pushed| ImageRef::parse(&pushed.to_string())) else {
             return self.finish(status, PatchPhase::Failed, "the patched image is unknown".into());
         };
         let scans = async {
-            let before = self.images.scan(&engine::reference(base)).await?;
+            let before = self.images.scan(&engine::reference(replaced)).await?;
             let after = self.images.scan(&engine::reference(&patched)).await?;
             anyhow::Ok((before, after))
         };
@@ -52,9 +52,14 @@ impl Builder<'_> {
                 return PatchStatus { message: Some(format!("Retrying the scan of {patched}: {error:#}")), ..status };
             }
         };
-        let counts = format!("{} serious findings before, {} after", before.serious().len(), after.serious().len());
+        let (found, left) = (before.serious(), after.serious());
+        let new = match left.difference(&found).count() {
+            0 => String::new(),
+            new => format!(" ({new} new)"),
+        };
+        let counts = format!("{} serious findings before, {} after{new}", found.len(), left.len());
         let status = PatchStatus { scan: Some(summary(&after)), ..status };
-        if !plan::acceptable(&before, &after, false) {
+        if left.len() >= found.len() {
             return self.finish(status, PatchPhase::NothingToPatch, format!("Copa did not remove serious findings: {counts}"));
         }
         let signature = if status.signed { ", signed" } else { "" };

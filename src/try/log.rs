@@ -51,6 +51,8 @@ pub fn patch_phase(target: &str, patch: &Patch, patcher: &str, from: Option<Patc
         patcher,
         from = %phase_name(from),
         to = ?status.phase,
+        waiting_for = status.waiting_for.map(|wait| format!("{wait:?}")),
+        failures = (status.failures > 0).then_some(status.failures),
         base = %patch.spec.base,
         image = %patch.spec.target,
         job = status.job.as_deref(),

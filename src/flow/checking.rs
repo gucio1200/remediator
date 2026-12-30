@@ -129,7 +129,7 @@ impl Orchestrator<'_> {
         let revert = self.revert(&change);
         self.clear_stale_proposal(&format!("{}-revert", self.name)).await?;
         self.ctx.apply(&revert).await?;
-        self.reject(&self.chosen());
+        self.reject(whole(&self.chosen()));
         self.status.revert_pull_request = None;
         let mut lines = vec![reason.clone(), "A revert pull request is being opened".into()];
         lines.extend(status.evidence.into_iter().take(4));
@@ -177,7 +177,7 @@ impl Orchestrator<'_> {
             ProposalPhase::Merged => self.conclude(Reason::Reverted, format!("{pull} merged")),
             ProposalPhase::Closed => {
                 let chosen = self.chosen();
-                self.forget(&chosen);
+                self.forget(whole(&chosen));
                 self.conclude(Reason::Unverified, format!("{pull} was closed, the change stays"));
             }
             ProposalPhase::DryRun => self.settle(Reason::RevertFailed, format!("Would open: {}, the change is still in place", proposal.spec.title)),
