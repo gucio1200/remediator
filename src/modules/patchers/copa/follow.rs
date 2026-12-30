@@ -6,7 +6,7 @@ use tracing::warn;
 
 use super::job::{BUILDKIT, RUNNER};
 use super::pod::{Finished, finished, outcome, progress, restarts, started, terminated, unstarted};
-use super::runner::{Outcome, clip};
+use super::runner::{Outcome, clip, gist};
 use super::start::waiting;
 use super::{Builder, parse_time, stamp};
 use crate::api::{ImageTarget, PatchPhase, PatchStatus};
@@ -81,7 +81,7 @@ impl Builder<'_> {
         if elapsed > START_GRACE
             && let Some(cause) = unstarted(pod)
         {
-            return Some(format!("{cause} within {} minutes", START_GRACE.num_minutes()));
+            return Some(format!("after {} minutes {cause}", START_GRACE.num_minutes()));
         }
         let deadline = TimeDelta::seconds(job.spec.as_ref().and_then(|spec| spec.active_deadline_seconds).unwrap_or_default());
         (elapsed > deadline + START_GRACE).then(|| format!("it did not finish within {} minutes", deadline.num_minutes()))
@@ -89,7 +89,7 @@ impl Builder<'_> {
 
     async fn buildkit_log(&self, pod: &Pod) -> Option<String> {
         match self.jobs.log(&pod.name_any(), BUILDKIT).await {
-            Ok(log) => Some(clip(log.trim())).filter(|log| !log.is_empty()),
+            Ok(log) => Some(clip(&gist(&log))).filter(|log| !log.is_empty()),
             Err(error) => Some(format!("{error:#}")),
         }
     }
