@@ -139,28 +139,14 @@ impl Reviewer<'_> {
 
     fn read_only_root(&self, container: &ContainerSite, reason: &str) -> Outcome {
         let key = container.field("readOnlyRootFilesystem");
-        match flag(self.site.get(&key)) {
-            Some(true) => return Outcome::Done,
-            Some(false) => return Outcome::Analyst(format!("{} sets readOnlyRootFilesystem to false", container.name)),
-            None => {}
-        }
-        let Some(runtime) = self.runtime.filter(|runtime| runtime.writes.len() < EVIDENCE_LIMIT) else {
-            return Outcome::Analyst(format!("no complete list of runtime writes shows where {} writes", container.name));
-        };
         let mounts = self.site.mounts(&container.key);
-        let unmounted: Vec<&str> = runtime
-            .writes
-            .iter()
-            .map(String::as_str)
-            .filter(|path| !SYSTEM_PATHS.iter().copied().chain(mounts.iter().map(String::as_str)).any(|directory| under(path, directory)))
-            .collect();
-        if let Some(path) = unmounted.iter().find(|path| !under(path, "/tmp")) {
-            return Outcome::Analyst(format!("{} writes to {path}, which is not on a volume", container.name));
+        let mounted = |path: &String| SYSTEM_PATHS.iter().copied().chain(mounts.iter().map(String::as_str)).any(|directory| under(path, directory));
+        let writes = self.runtime.map(|runtime| &runtime.writes).filter(|writes| writes.len() < EVIDENCE_LIMIT);
+        if flag(self.site.get(&key)).is_none() && writes.is_some_and(|writes| writes.iter().all(mounted)) {
+            Outcome::Changes(vec![self.site.change(key, "true", reason)])
+        } else {
+            Outcome::Done
         }
-        if !unmounted.is_empty() {
-            return Outcome::Analyst(format!("{} writes to /tmp, which needs an emptyDir volume in the manifest", container.name));
-        }
-        Outcome::Changes(vec![self.site.change(key, "true", reason)])
     }
 
     fn drop_capabilities(&self, container: &ContainerSite, suggested: &[String], reason: &str) -> Outcome {
@@ -219,6 +205,8 @@ impl Reviewer<'_> {
             Outcome::Analyst("the workload talks to the Kubernetes API".into())
         } else if any(|found| found.token) {
             Outcome::Analyst("the workload reads its service account token".into())
+        } else if any(|found| !found.files) {
+            Outcome::Analyst("no recorded files show whether the workload reads its service account token".into())
         } else {
             Outcome::Changes(vec![self.site.change(key, "false", reason)])
         }

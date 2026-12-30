@@ -208,7 +208,7 @@ fn valid_decisions_pass() {
     assert_eq!(accepted.option, "bump-1.2.3");
     let mut hardening = decision("hardening", ActionKind::Hardening);
     hardening.changes = vec![
-        change("spec.template.spec.containers[name=app].securityContext.readOnlyRootFilesystem"),
+        ValueChange { value: "false".into(), ..change("spec.template.spec.containers[name=app].securityContext.allowPrivilegeEscalation") },
         ValueChange { value: "ALL".into(), ..change("spec.template.spec.containers[name=app].securityContext.capabilities.drop[+]") },
         change("spec.template.spec.securityContext.runAsNonRoot"),
     ];
@@ -282,7 +282,6 @@ fn free_analyst_changes_only_tighten_hardening_settings() {
     for (key, value) in [
         ("spec.template.spec.containers[name=app].securityContext.allowPrivilegeEscalation", "false"),
         ("spec.template.spec.containers[name=app].securityContext.privileged", "false"),
-        ("spec.template.spec.containers[name=app].securityContext.readOnlyRootFilesystem", "true"),
         ("spec.template.spec.securityContext.runAsNonRoot", "true"),
         ("spec.template.spec.containers[name=app].securityContext.capabilities.drop", "[ALL]"),
         ("spec.template.spec.containers[name=app].securityContext.capabilities.drop", "[NET_RAW, ALL]"),
@@ -306,6 +305,7 @@ fn free_analyst_changes_only_tighten_hardening_settings() {
         "spec.template.spec.containers[name=app].securityContext.capabilities",
         "spec.template.spec.containers[name=app].securityContext.capabilities.add[+]",
         "spec.template.spec.containers[name=app].securityContext.seLinuxOptions.type",
+        "spec.template.spec.containers[name=app].securityContext.readOnlyRootFilesystem",
         "spec.template.spec.containers[name=app].securityContext.seccompProfile.localhostProfile",
         "spec.template.spec.containers[name=app].args[+]",
         "spec.template.spec.containers[name=app].image",
@@ -370,7 +370,6 @@ fn chart_proven_keys_open_upstream_layouts() {
         ("spec.values.gateway.containerSecurityContext.seccompProfile.type", "RuntimeDefault"),
         ("spec.values.containerSecurityContext.seccompProfile.type", "RuntimeDefault"),
         ("spec.values.containerSecurityContext.allowPrivilegeEscalation", "false"),
-        ("spec.values.containerSecurityContext.readOnlyRootFilesystem", "true"),
         ("spec.values.containerSecurityContext.capabilities.drop", "[ALL]"),
         ("spec.values.containerSecurityContext.capabilities.drop[+]", "ALL"),
         ("spec.values.containerSecurityContext.enabled", "true"),
@@ -398,6 +397,7 @@ fn chart_proven_keys_open_upstream_layouts() {
         "spec.values.logstore.containerSecurityContextExtra.privileged",
         "spec.values.logstore.podSecurityContext.allowPrivilegeEscalation",
         "spec.values.logstore.podSecurityContext.sysctls[0].name",
+        "spec.values.logstore.containerSecurityContext.readOnlyRootFilesystem",
         "spec.values.logstore.containerSecurityContext.seLinuxOptions.type",
         "spec.values.sidecar.securityContext.seccompProfile.type",
         "spec.values.networkPolicy.enabled",
@@ -495,9 +495,9 @@ fn privileged_false_is_dropped_where_nothing_runs_privileged() {
     for (privileged, kept) in [(Some(false), false), (Some(true), true), (None, true)] {
         let mut research = standard();
         research.status.get_or_insert_default().evidence.workload = privileged.map(|privileged| WorkloadFacts { privileged, ..WorkloadFacts::default() });
-        let mixed = validate(answer(&[("privileged", "false"), ("readOnlyRootFilesystem", "true")]), &research, &policy()).unwrap();
+        let mixed = validate(answer(&[("privileged", "false"), ("allowPrivilegeEscalation", "false")]), &research, &policy()).unwrap();
         assert_eq!(mixed.changes.iter().any(|change| change.key.ends_with(".privileged")), kept, "{privileged:?}");
-        assert!(mixed.changes.iter().any(|change| change.key.ends_with(".readOnlyRootFilesystem")));
+        assert!(mixed.changes.iter().any(|change| change.key.ends_with(".allowPrivilegeEscalation")));
         assert_eq!(validate(answer(&[("privileged", "false")]), &research, &policy()).is_ok(), kept, "{privileged:?}");
         assert!(validate(decision("wait", ActionKind::Wait), &research, &policy()).is_ok());
     }
@@ -549,7 +549,7 @@ fn free_container_fields_need_a_container_security_context() {
     let check = |key: &str, value: &str| check_change(&ValueChange { value: value.into(), ..change(key) }, &free).err().map(|error| format!("{error:#}"));
     for (key, value) in [
         ("spec.template.spec.containers[name=app].securityContext.allowPrivilegeEscalation", "false"),
-        ("spec.template.spec.initContainers[name=init].securityContext.readOnlyRootFilesystem", "true"),
+        ("spec.template.spec.initContainers[name=init].securityContext.allowPrivilegeEscalation", "false"),
         ("spec.template.spec.containers[name=app].securityContext.privileged", "false"),
         ("spec.jobTemplate.spec.template.spec.containers[0].securityContext.capabilities.drop", "[ALL]"),
         ("spec.containers[name=app].securityContext.allowPrivilegeEscalation", "false"),
@@ -567,7 +567,7 @@ fn free_container_fields_need_a_container_security_context() {
     for (key, value) in [
         ("spec.values.securityContext.allowPrivilegeEscalation", "false"),
         ("spec.values.securityContext.capabilities.drop", "[ALL]"),
-        ("spec.values.operator.securityContext.readOnlyRootFilesystem", "true"),
+        ("spec.values.operator.securityContext.allowPrivilegeEscalation", "false"),
         ("spec.values.controllers.app.containers.app.securityContext.privileged", "false"),
         ("spec.values.controllers.app.containers[name=app].securityContext.privileged", "false"),
         ("spec.template.spec.containers.securityContext.privileged", "false"),

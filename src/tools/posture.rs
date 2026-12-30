@@ -31,6 +31,7 @@ pub struct ContainerEvidence {
     pub complete: bool,
     pub capabilities: BTreeSet<String>,
     pub execs: BTreeSet<String>,
+    pub files: bool,
     pub writes: BTreeSet<String>,
     pub syscalls: BTreeSet<String>,
     pub calls_api: Option<bool>,

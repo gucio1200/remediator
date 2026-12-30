@@ -68,6 +68,7 @@ pub fn evidence(profiles: &[Profile], api: Option<&ApiServer>) -> BTreeMap<Strin
                 complete: profile.complete,
                 capabilities: profile.capabilities.iter().map(|capability| normalize_capability(capability)).collect(),
                 execs: profile.execs.iter().filter(|path| !path.is_empty()).cloned().collect(),
+                files: !profile.opens.is_empty(),
                 writes: profile.writes.iter().cloned().collect(),
                 syscalls: profile.syscalls.iter().cloned().collect(),
                 calls_api: api.map(|api| profile.egress.iter().any(|neighbor| api.reached_by(neighbor))),
@@ -83,7 +84,7 @@ pub fn facts(profiles: &[Profile]) -> Option<RuntimeFacts> {
         return None;
     }
     Some(RuntimeFacts {
-        profile_complete: profiles.iter().all(|profile| profile.complete),
+        profile_complete: profiles.iter().all(|profile| profile.complete && !profile.opens.is_empty()),
         capabilities: limited(profiles.iter().flat_map(|profile| profile.capabilities.iter().cloned())),
         execs: limited(profiles.iter().flat_map(|profile| profile.execs.iter().cloned())),
         writes: limited(profiles.iter().flat_map(|profile| profile.writes.iter().cloned())),
@@ -197,6 +198,11 @@ mod tests {
         assert_eq!(found.egress, vec!["host", "service depot/transfer", "updates.example.com TCP-443"]);
         assert!(facts(&profiles[..1]).unwrap().profile_complete);
         assert!(facts(&[]).is_none());
+        let mut blind = app_spec();
+        blind["opens"] = json!(null);
+        let blind = [Profile::from(&profile("replicaset-shop-bbb-app-2222", "shop", "app", "2026-12-01T10:00:00Z", "complete", blind))];
+        assert!(blind[0].complete && !facts(&blind).unwrap().profile_complete);
+        assert!(!evidence(&blind, None)["app"].files);
     }
 
     #[test]
@@ -210,7 +216,7 @@ mod tests {
         ];
         let found = evidence(&profiles, None);
         let app = &found["app"];
-        assert!(app.complete && app.token);
+        assert!(app.complete && app.files && app.token);
         assert_eq!(app.syscalls.len(), 40);
         assert_eq!(app.capabilities, BTreeSet::from(["CHOWN".to_string(), "NET_BIND_SERVICE".to_string()]));
         assert_eq!(app.writes, BTreeSet::from(["/config/shop.db".to_string()]));

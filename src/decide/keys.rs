@@ -163,7 +163,7 @@ fn scoped(scope: KeyScope, rest: &str, run_as_id: Option<u32>) -> Option<Allowed
             }
             match names.as_slice() {
                 ["allowPrivilegeEscalation" | "privileged"] => Some(Allowed::Exactly("false")),
-                ["readOnlyRootFilesystem" | "runAsNonRoot"] | ["enabled"] => Some(Allowed::Exactly("true")),
+                ["runAsNonRoot"] | ["enabled"] => Some(Allowed::Exactly("true")),
                 ["runAsUser" | "runAsGroup"] => Some(Allowed::RunAs(run_as_id)),
                 ["seccompProfile", "type"] => Some(Allowed::Exactly("RuntimeDefault")),
                 ["capabilities", "add"] => Some(Allowed::Exactly("[]")),
@@ -208,7 +208,6 @@ fn setting(key: &str) -> Option<(Allowed, Placement)> {
     let last = parts.last()?.1;
     let (allowed, container_only) = match names.as_slice() {
         [.., "securityContext", "allowPrivilegeEscalation" | "privileged"] => (Allowed::Exactly("false"), true),
-        [.., "securityContext", "readOnlyRootFilesystem"] => (Allowed::Exactly("true"), true),
         [.., "securityContext", "runAsNonRoot"] => (Allowed::Exactly("true"), false),
         [.., "securityContext", "runAsUser" | "runAsGroup"] => (Allowed::RunAs(None), false),
         [.., "securityContext", "capabilities", "drop"] => {
