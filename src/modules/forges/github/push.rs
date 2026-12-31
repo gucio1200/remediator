@@ -46,7 +46,7 @@ impl GitHub {
     async fn commit(&self, base: &str, draft: &Draft, entries: &[Value]) -> Result<String> {
         let parent = self.git_commit(base).await?;
         let tree = self.tree(&parent.tree.sha, entries).await?;
-        let message = commit_message(&draft.title, &draft.body);
+        let message = commit_message(&draft.title, &draft.commit);
         let commit: Created = self
             .client
             .post(self.route("git/commits"), Some(&json!({"message": message, "tree": tree, "parents": [base]})))

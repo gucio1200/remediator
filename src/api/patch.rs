@@ -3,6 +3,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::common::{ImageTarget, ScanSummary};
+use super::packages::PackageUpdates;
 
 #[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[kube(
@@ -95,6 +96,10 @@ pub struct PatchStatus {
     pub patched: Option<ImageTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan: Option<ScanSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_before: Option<ScanSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packages: Option<PackageUpdates>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

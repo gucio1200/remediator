@@ -102,6 +102,15 @@ Without analysts the best-ranked option that needs no judgment is used.
 | `patching.resources.cpu`, `memory`, `storage` | `2`, `4Gi`, `20Gi` | Limits of the BuildKit container and the size of its state volume. With `packageWorkflow`, `storage` also limits the volume that holds the image until it is handed over. |
 | `patching.ttlSecondsAfterFinished` | `86400` | How long finished Jobs stay for inspection. |
 
+## Pull request texts
+
+What the pull request of a patched image tells, see [what the pull request says](try.md#what-the-pull-request-says).
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `pullRequests.packages` | `true` | Name the updated system packages with their versions, in the title, the commit and the pull request. |
+| `pullRequests.vulnerabilities` | `false` | Show the advisory ids the update closes and the number of critical and high findings before and after, in the pull request only. Everybody who can read the repository then sees what the running version is vulnerable to. |
+
 ## Notifications
 
 | Field | Default | Meaning |
@@ -112,4 +121,4 @@ Without analysts the best-ranked option that needs no judgment is used.
 
 Changes of `dryRun`, `actions` or `patching` apply within seconds, also to targets that already settled. A target in `DryRun` or `Disabled` whose action gets another mode acts again on its stored research and decision, without a new question to an analyst. If those are gone, it is researched again.
 
-A proposal still on its way to a pull request becomes a dry run once its action is no longer `Propose`. Open pull requests are never touched by a policy change.
+A proposal still on its way to a pull request becomes a dry run once its action is no longer `Propose`. Open pull requests are never touched by a policy change, so `pullRequests` counts for the texts written from then on.

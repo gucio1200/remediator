@@ -409,7 +409,7 @@ echo '{"matches":[]}'"#;
         let target = Target::image("ghcr.io/example/catalog");
         let snapshot = Snapshot { sha: "abc".into(), files: repo() };
         let evidence = Evidence::default();
-        let input = Input { ctx: &waiting, policy: &policy, name: "catalog-0a1b2c3d4e", target: &target, findings: &[], snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[] };
+        let input = Input { ctx: &waiting, policy: &policy, name: "catalog-0a1b2c3d4e", target: &target, findings: &[], snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[], patch: None };
         let images = vec![image("ghcr.io/example/catalog:3.2.0.5840")];
         let error = scan_all(&input, images.clone()).await.unwrap_err();
         assert!(unavailable(&error).is_some(), "{error:#}");

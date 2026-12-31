@@ -311,7 +311,7 @@ impl Orchestrator<'_> {
             }
             Some(module) => self.apply_in_cluster(module.as_ref(), research, &option, decision.as_ref()).await,
             None if action == ActionKind::ImagePatch && mode == Mode::Propose => self.patch(option).await,
-            None => self.propose(research, option, decision, mode == Mode::DryRun).await,
+            None => self.propose(research, option, decision, None, mode == Mode::DryRun).await,
         }
     }
 

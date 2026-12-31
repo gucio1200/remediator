@@ -250,7 +250,7 @@ mod tests {
         for (source, note) in [("kubescape", Some("Applies a ClusterSecurityException in the cluster that expires and ends once a fix exists")), ("scanner", None)] {
             let mut findings = [finding(Some(0))];
             findings[0].source = source.into();
-            let input = Input { ctx: &ctx, policy: &policy, name: "catalog", target: &target, findings: &findings, snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[] };
+            let input = Input { ctx: &ctx, policy: &policy, name: "catalog", target: &target, findings: &findings, snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[], patch: None };
             let options = Exception.options(&input).await.unwrap();
             assert_eq!(options.iter().map(|option| option.notes[2].as_str()).next(), note, "{source}");
         }

@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Datelike};
 use reqwest::header::{ACCEPT, WWW_AUTHENTICATE};
 use reqwest::{Method, Response, StatusCode, Url};
 use serde::Deserialize;
@@ -26,6 +27,7 @@ const MAX_CONFIG: usize = 8 << 20;
 const MAX_TAG_PAGE: usize = 32 << 20;
 const MAX_TOKEN: usize = 256 << 10;
 const MAX_ERROR: usize = 64 << 10;
+const FIRST_YEAR: i32 = 2000;
 const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
 const ERROR_CODES: [&str; 14] = [
     "BLOB_UNKNOWN",
@@ -288,6 +290,11 @@ impl Registry {
         let config = bounded(self.config(image)).await.with_context(|| format!("read the image config of {image}"))?;
         config_user(&config).with_context(|| format!("the image config of {image} is not JSON"))
     }
+
+    pub async fn built(&self, image: &ImageRef) -> Result<Option<String>> {
+        let config = bounded(self.config(image)).await.with_context(|| format!("read the image config of {image}"))?;
+        config_day(&config).with_context(|| format!("the image config of {image} is not JSON"))
+    }
 }
 
 async fn bounded<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
@@ -397,6 +404,12 @@ fn config_user(config: &str) -> Result<String> {
     Ok(value.pointer("/config/User").and_then(serde_json::Value::as_str).unwrap_or_default().to_string())
 }
 
+fn config_day(config: &str) -> Result<Option<String>> {
+    let value: serde_json::Value = serde_json::from_str(config)?;
+    let created = value.get("created").and_then(serde_json::Value::as_str).and_then(|created| DateTime::parse_from_rfc3339(created).ok());
+    Ok(created.map(|at| at.to_utc()).filter(|at| at.year() >= FIRST_YEAR).map(|at| at.format("%Y-%m-%d").to_string()))
+}
+
 fn config_labels(config: &str) -> Result<BTreeMap<String, String>> {
     let value: serde_json::Value = serde_json::from_str(config)?;
     let labels = value.pointer("/config/Labels").and_then(serde_json::Value::as_object);
@@ -420,6 +433,17 @@ mod tests {
         assert_eq!(config_user(r#"{"config":{"Env":["PATH=/bin"]}}"#).unwrap(), "");
         assert_eq!(config_user(r#"{"config":null}"#).unwrap(), "");
         assert!(config_user("not json").is_err());
+    }
+
+    #[test]
+    fn reads_the_day_an_image_was_built() {
+        let day = |config: &str| config_day(config).unwrap();
+        assert_eq!(day(r#"{"created":"2026-11-17T23:59:30.123456789Z","os":"linux"}"#).as_deref(), Some("2026-11-17"));
+        assert_eq!(day(r#"{"created":"2026-11-18T00:30:00+02:00"}"#).as_deref(), Some("2026-11-17"));
+        for config in [r#"{"created":"1970-01-01T00:00:00Z"}"#, r#"{"created":"0001-01-01T00:00:00Z"}"#, r#"{"created":"soon"}"#, r#"{"created":null}"#, "{}"] {
+            assert_eq!(day(config), None, "{config}");
+        }
+        assert!(config_day("not json").is_err());
     }
 
     #[test]

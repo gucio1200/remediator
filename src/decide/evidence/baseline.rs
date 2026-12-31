@@ -72,7 +72,7 @@ exit 1"#;
             Some("The running digest sha256:c0b9a4ee62da of nginx-unprivileged 1.27.4-alpine is gone upstream, so the baseline is the Kubescape scan of it")
         );
         assert_eq!(found.report.summary().serious, 3);
-        assert_eq!(calls(root.path()).last().map(String::as_str), Some(format!("registry:{NGINX}@{RUNNING} -o json").as_str()));
+        assert!(calls(root.path()).last().unwrap().starts_with(&format!("registry:{NGINX}@{RUNNING} -o json ")));
         assert_eq!(requests.lock().unwrap().clone(), vec![SUMMARY_PATH, MANIFEST_PATH]);
         let error = current(&ctx, &policy, "nginx-unprivileged-307c1cee1e", &target, &[], &running).await.err().unwrap();
         assert!(gone(&error).is_some());

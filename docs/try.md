@@ -146,6 +146,30 @@ A failed Job reports the error of the tool; its log, kept for `patching.ttlSecon
 
 A build that failed or did not help is not repeated until the image has other fixes. An `Unsupported` image or a failed trial rules out the version.
 
+### What the pull request says
+
+The operator compares the package lists of both images. Packages built from the same source share a row, and the reason in the last column comes from the two scans, not from a model:
+
+- **needed**: the old version had a critical or high finding that the update removes;
+- **updated along**: the tool updates every outdated package of the system at once.
+
+```markdown
+Issue:
+- The image was built on 2026-11-02, Alpine 3.24 has newer builds of 4 of its 20 system packages
+
+Solution:
+- Same web 1.4.0, only system packages replaced
+
+| Package | Before | After | Why |
+|---|---|---|---|
+| openssl | 3.5.4-r0 | 3.5.5-r1 | needed |
+| musl | 1.2.5-r21 | 1.2.5-r23 | updated along |
+```
+
+The title names up to three needed packages and the commit message lists the same versions as text. With more than ten rows, those updated along are folded.
+
+`pullRequests.vulnerabilities` adds the advisory ids to the needed rows and the number of critical and high findings before and after, but never to the commit message. With `pullRequests.packages: false` the text only names both images. Both settings are part of the [policy](policy.md#pull-request-texts). An image whose scan lists no packages keeps the short text too.
+
 ### Nodes
 
 BuildKit runs rootless as user 1000 in a sidecar with the seccomp and AppArmor profiles `Unconfined`, which the `privileged` Pod Security level allows, so the chart labels only the patch namespace that way. The nodes need unprivileged user namespaces: `user.max_user_namespaces` above 0, which Talos sets to 0 by default. `patching.nodeSelector` keeps the builds on the nodes that have them.

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -36,10 +36,17 @@ impl Scanner for Grype {
     }
 
     async fn scan(&self, reference: &str, timeout: Duration) -> Result<Report> {
-        let mut command = self.program.command();
-        command.arg(format!("registry:{reference}")).args(["-o", "json"]).env("GRYPE_DB_AUTO_UPDATE", "false");
-        let output = self.program.scan(command, reference, timeout, missing).await?;
-        work::heavy(move || parse(&String::from_utf8_lossy(&output))).await?.map(Option::unwrap_or_default).context("parse grype json")
+        let command = |list: &Path| {
+            let mut command = self.program.command();
+            command.arg(format!("registry:{reference}")).args(["-o", "json", "-o", &format!("cyclonedx-json={}", list.display())]).env("GRYPE_DB_AUTO_UPDATE", "false");
+            command
+        };
+        let scanned = self.program.scan(reference, timeout, missing, command).await?;
+        let read = move || {
+            let found = parse(&String::from_utf8_lossy(&scanned.printed))?;
+            serde_json::Result::Ok(Report { installed: scanned.installed(), ..found.unwrap_or_default() })
+        };
+        work::heavy(read).await?.context("parse grype json")
     }
 
     fn read(&self, document: &str) -> Result<Option<Report>> {
@@ -207,13 +214,12 @@ fn detail(found: &Match) -> Detail {
 
 #[cfg(test)]
 pub mod tests {
-    use std::path::Path;
-
     use super::*;
     use crate::modules::scanners::program::ERROR_LENGTH;
     use crate::modules::scanners::tests::{Samples, keeps_the_contract, tool};
+    use crate::tools::bom::tests::LISTING;
     use crate::tools::scan::tests::enriched;
-    use crate::tools::scan::{gone, one_line};
+    use crate::tools::scan::{Installed, gone, one_line};
     use crate::tools::unavailable::unavailable;
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -342,6 +348,28 @@ echo '{"matches":[]}'"#,
         assert!(!scratch.exists());
         scanner.scan("docker.io/library/alpine:3", WAIT).await.unwrap();
         assert_ne!(used(root.path()), scratch);
+    }
+
+    #[tokio::test]
+    async fn a_scan_lists_the_installed_packages() {
+        let list = |text: &str| {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("list"), text).unwrap();
+            let copy = r#"for argument; do case "$argument" in cyclonedx-json=*) cp "$(dirname "$0")/list" "${argument#*=}";; esac; done; echo '{"matches":[]}'"#;
+            let mut scanner = scanner(root.path(), copy);
+            scanner.program.limit = LISTING.len();
+            (root, scanner)
+        };
+        let (_root, listing) = list(LISTING);
+        let installed = listing.scan("docker.io/library/alpine:3", WAIT).await.unwrap().installed;
+        assert_eq!((installed.system.as_str(), installed.packages.len()), ("Alpine 3.24", 2));
+        for text in ["", "not json", &format!("{LISTING} ")] {
+            let (_root, listing) = list(text);
+            assert_eq!(listing.scan("docker.io/library/alpine:3", WAIT).await.unwrap().installed, Installed::default(), "{text}");
+        }
+        let root = tempfile::tempdir().unwrap();
+        let silent = scanner(root.path(), r#"echo '{"matches":[]}'"#);
+        assert_eq!(silent.scan("docker.io/library/alpine:3", WAIT).await.unwrap().installed, Installed::default());
     }
 
     pub const GONE: &str = "[0002] ERROR failed to catalog: errors occurred attempting to resolve 'ghcr.io/nginxinc/nginx-unprivileged:1.27.4-alpine@sha256:c0b9a4ee62daf4e8b59c39215d0d5184859a0e0e169dd73bd1f057e3e70d0f73':

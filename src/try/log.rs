@@ -59,8 +59,10 @@ pub fn patch_phase(target: &str, patch: &Patch, patcher: &str, from: Option<Patc
         pushed = status.pushed.as_ref().map(ToString::to_string),
         signed = status.signed,
         patched = status.patched.as_ref().map(ToString::to_string),
+        serious_before = status.scan_before.as_ref().map(|summary| summary.serious),
         serious = scan.map(|summary| summary.serious),
         fixable = scan.map(|summary| summary.fixable),
+        packages = status.packages.as_ref().map(|packages| list(packages.updates.iter().map(ToString::to_string))),
         detail = %clean(status.message.as_deref().unwrap_or_default(), TEXT_LIMIT),
         "patch for {target}: {} to {:?}",
         phase_name(from),
@@ -110,7 +112,7 @@ pub fn trial_finished(target: &str, trial: &Trial, status: &TrialStatus, seconds
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{ActionKind, GateCheck, ProposalSpec, PullRequestRef, ValueChange};
+    use crate::api::{ActionKind, GateCheck, PackageUpdate, PackageUpdates, PatchSpec, ProposalSpec, PullRequestRef, ScanSummary, ValueChange};
     use crate::base::log::tests::capture;
 
     const NAME: &str = "app-0a1b2c3d4e";
@@ -143,5 +145,26 @@ mod tests {
         let second = &events[1]["fields"];
         assert!(second.get("blocked").is_none());
         assert_eq!((second["pull_request"].as_str(), second["checks"].as_str()), (Some("https://github.com/example/infra/pull/7"), Some("pending")));
+    }
+
+    #[test]
+    fn a_finished_patch_lists_its_packages_and_both_counts() {
+        let patch = Patch::new(NAME, PatchSpec { remediation: NAME.into(), ..PatchSpec::default() });
+        let summary = |serious: u32| Some(ScanSummary { serious, ..ScanSummary::default() });
+        let version = |text: &str| Some(text.to_string());
+        let updates = vec![
+            PackageUpdate { name: "openssl".into(), before: version("3.5.9-r0"), after: version("3.5.10-r0"), needed: true, closes: None },
+            PackageUpdate { name: "libnew".into(), after: version("1.0-r0"), ..PackageUpdate::default() },
+        ];
+        let packages = Some(PackageUpdates { updates, ..PackageUpdates::default() });
+        let finished = PatchStatus { phase: PatchPhase::Succeeded, scan_before: summary(42), scan: summary(8), packages, ..PatchStatus::default() };
+        let events = capture(|| {
+            patch_phase(IMAGE, &patch, "copa", Some(PatchPhase::Scanning), &finished);
+            patch_phase(IMAGE, &patch, "copa", None, &PatchStatus::default());
+        });
+        let fields = &events[0]["fields"];
+        assert_eq!((fields["serious_before"].as_u64(), fields["serious"].as_u64()), (Some(42), Some(8)));
+        assert_eq!(fields["packages"], "openssl 3.5.9-r0 → 3.5.10-r0; libnew 1.0-r0 (new)");
+        assert!(events[1]["fields"].get("packages").is_none() && events[1]["fields"].get("serious_before").is_none());
     }
 }

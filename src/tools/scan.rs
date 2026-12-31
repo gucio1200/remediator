@@ -25,10 +25,24 @@ pub struct Detail {
     pub description: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Package {
+    pub version: String,
+    pub source: String,
+    pub source_version: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Installed {
+    pub system: String,
+    pub packages: BTreeMap<String, Package>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Report {
     pub findings: BTreeSet<Finding>,
     pub details: BTreeMap<(String, String), Detail>,
+    pub installed: Installed,
 }
 
 pub fn one_line(text: &str, limit: usize) -> String {

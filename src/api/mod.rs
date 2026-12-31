@@ -1,6 +1,7 @@
 mod analysis;
 mod common;
 mod finding;
+mod packages;
 mod patch;
 mod policy;
 mod proposal;
@@ -12,6 +13,7 @@ mod verification;
 pub use analysis::*;
 pub use common::*;
 pub use finding::*;
+pub use packages::*;
 pub use patch::*;
 pub use policy::*;
 pub use proposal::*;
