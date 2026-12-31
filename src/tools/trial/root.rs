@@ -234,10 +234,10 @@ mod tests {
 
     #[test]
     fn only_recorded_paths_without_a_volume_are_followed() {
-        let records = recorded(&["/data/x", "/tmp/x", "/dev/null", "/etc/hosts", "/app/__pycache__/a.pyc", "/settings/x", "/var/tmp/x"], true);
+        let records = recorded(&["/data/x", "/tmp/x", "/dev/null", "/etc/hosts", "/etc/resolv.conf", "/app/__pycache__/a.pyc", "/settings/x"], true);
         let volumes = || mounts(&[("data", "/data"), ("settings", "/settings")]);
         let open = |before: bool, records: &BTreeMap<String, ContainerEvidence>| uncovered(&pod(volumes(), before), &pod(volumes(), true), records);
-        assert_eq!(open(false, &records), BTreeMap::from([("app".to_string(), vec!["/settings/x".to_string(), "/var/tmp/x".to_string()])]));
+        assert_eq!(open(false, &records), BTreeMap::from([("app".to_string(), vec!["/etc/resolv.conf".to_string(), "/settings/x".to_string()])]));
         assert_eq!(open(false, &BTreeMap::new()), BTreeMap::from([("app".to_string(), Vec::new())]));
         assert!(open(true, &records).is_empty());
         let many: Vec<String> = (0..=FOLLOWED).map(|number| format!("/cache/{number}")).collect();

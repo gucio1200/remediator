@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 
 use crate::api::TrialWrites;
-use crate::tools::paths::under;
+use crate::tools::paths::{ROOT_FILES, under};
 
 const MARKS: [&str; 2] = ["dev/fd", "dev/null"];
 const HARMLESS_DIRECTORY: &str = "__pycache__";
@@ -126,7 +126,7 @@ impl Walk<'_> {
             }
             let inner = child(&at, &name);
             if self.mounts.contains(&inner) {
-                return Some(Landing::Elsewhere);
+                return (!ROOT_FILES.contains(&inner.as_str())).then_some(Landing::Elsewhere);
             }
             let metadata = match fs::symlink_metadata(self.real(&inner)) {
                 Ok(metadata) => metadata,
@@ -239,6 +239,8 @@ pub fn walk(root: &Path, mounts: &BTreeSet<String>, recorded: &[String]) -> Resu
     let top = fs::symlink_metadata(root.join(".")).context("read the root directory of the container")?;
     let mut walk = Walk { root, mounts, began, until: Instant::now() + LIMIT, found: TrialWrites { complete: true, ..TrialWrites::default() } };
     let mut seen = walk.visit("/", &top, 0);
+    let written = |path: &&str| fs::symlink_metadata(walk.real(path)).is_ok_and(|metadata| modified(&metadata) > began);
+    seen.files.extend(ROOT_FILES.into_iter().filter(written).map(String::from));
     let followed = walk.follow(recorded, &mut seen);
     let mut complete = walk.found.complete;
     let (directories, files) = (listed(topmost(&seen.directories), &mut complete), listed(seen.files, &mut complete));
@@ -462,6 +464,18 @@ mod tests {
             }
             assert_eq!(image.followed(&[], &["/srv/two", "/etc/passwd", "/etc/group", "/tmp/y"]), expected, "{files:?}");
         }
+    }
+
+    #[test]
+    fn a_mounted_file_that_becomes_read_only_with_the_root_counts_when_it_is_written() {
+        let mounted = ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"];
+        let image = Image::new(&["app/server.js", "etc/hosts", "etc/hostname", "etc/resolv.conf"], &[]);
+        let recorded = ["/etc/hosts", "/etc/resolv.conf"];
+        let expected = |files: &[&str]| TrialWrites { directories: Vec::new(), files: names(files), followed: names(&["/etc/hosts"]), complete: true };
+        assert_eq!(image.followed(&mounted, &recorded), expected(&[]));
+        image.write("etc/hosts");
+        image.write("etc/resolv.conf");
+        assert_eq!(image.followed(&mounted, &recorded), expected(&["/etc/resolv.conf"]));
     }
 
     #[test]
