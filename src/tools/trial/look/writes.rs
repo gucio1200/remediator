@@ -1,19 +1,22 @@
 use std::collections::BTreeSet;
-use std::fs::{self, Metadata};
+use std::fs::{self, DirEntry, Metadata};
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 
 use crate::api::TrialWrites;
+use crate::tools::paths::under;
 
 const MARKS: [&str; 2] = ["dev/fd", "dev/null"];
 const HARMLESS_DIRECTORY: &str = "__pycache__";
 const HARMLESS_SUFFIX: &str = ".pyc";
 pub const DEPTH: usize = 128;
 const LISTED: usize = 20;
+const LINKS: usize = 40;
+const WILDCARDS: [char; 2] = ['*', '\u{22EF}'];
 const LIMIT: Duration = Duration::from_secs(40);
 
 type Stamp = (i64, i64);
@@ -58,6 +61,11 @@ struct Walk<'a> {
     found: TrialWrites,
 }
 
+enum Landing {
+    Elsewhere,
+    Directory(String),
+}
+
 #[derive(Default)]
 struct Seen {
     brought: bool,
@@ -77,9 +85,85 @@ pub fn hollow(metadata: &Metadata) -> bool {
     metadata.is_file() && metadata.len() == 0
 }
 
+pub fn filled(root: &Path, mounts: &BTreeSet<String>, path: &str, since: Option<Stamp>, depth: usize) -> bool {
+    let entries = match fs::read_dir(root.join(path.trim_start_matches('/'))) {
+        Ok(entries) => entries,
+        Err(error) => return error.kind() != ErrorKind::NotFound,
+    };
+    let counts = |entry: DirEntry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let inner = child(path, &name);
+        match entry.metadata() {
+            _ if harmless(&name) || mounts.contains(&inner) => false,
+            Ok(metadata) if metadata.is_dir() => filled(root, mounts, &inner, since, depth + 1),
+            Ok(metadata) => !hollow(&metadata) && since.is_none_or(|since| changed(&metadata) <= since),
+            Err(_) => true,
+        }
+    };
+    depth > DEPTH || entries.flatten().any(counts)
+}
+
+fn steps(path: &Path) -> Vec<String> {
+    let mut steps: Vec<String> = path.components().filter(|part| matches!(part, Component::Normal(_) | Component::ParentDir)).map(|part| part.as_os_str().to_string_lossy().into_owned()).collect();
+    steps.reverse();
+    steps
+}
+
 impl Walk<'_> {
     fn real(&self, path: &str) -> PathBuf {
         self.root.join(path.trim_start_matches('/'))
+    }
+
+    fn landing(&self, path: &str) -> Option<Landing> {
+        let (mut at, mut rest, mut links) = ("/".to_string(), steps(Path::new(path)), 0);
+        while let Some(name) = rest.pop() {
+            if name == ".." {
+                at.truncate(at.rfind('/').unwrap_or_default().max(1));
+                continue;
+            }
+            if name.contains(WILDCARDS) {
+                break;
+            }
+            let inner = child(&at, &name);
+            if self.mounts.contains(&inner) {
+                return Some(Landing::Elsewhere);
+            }
+            let metadata = match fs::symlink_metadata(self.real(&inner)) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound && rest.is_empty() => break,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Some(Landing::Directory(inner)),
+                Err(_) => return None,
+            };
+            if metadata.is_dir() {
+                at = inner;
+            } else if metadata.is_symlink() {
+                links += 1;
+                let target = fs::read_link(self.real(&inner)).ok().filter(|_| links <= LINKS)?;
+                if target.is_absolute() {
+                    at = "/".into();
+                }
+                rest.extend(steps(&target));
+            } else if !metadata.is_file() || changed(&metadata) > self.began {
+                return Some(Landing::Elsewhere);
+            } else {
+                break;
+            }
+        }
+        let shared = at == "/" || filled(self.root, self.mounts, &at, Some(self.began), 0);
+        (!shared).then_some(Landing::Directory(at))
+    }
+
+    fn follow(&self, recorded: &[String], seen: &mut Seen) -> Vec<String> {
+        let mut followed = Vec::new();
+        for path in recorded.iter().take_while(|_| Instant::now() <= self.until) {
+            match self.landing(path) {
+                Some(Landing::Directory(directory)) if !seen.files.iter().any(|file| under(file, &directory)) => seen.directories.push(directory),
+                Some(Landing::Elsewhere) => {}
+                _ => continue,
+            }
+            followed.push(path.clone());
+        }
+        followed
     }
 
     fn visit(&mut self, path: &str, metadata: &Metadata, depth: usize) -> Seen {
@@ -146,14 +230,19 @@ fn listed(found: Vec<String>, complete: &mut bool) -> Vec<String> {
     found
 }
 
-pub fn walk(root: &Path, mounts: &BTreeSet<String>) -> Result<TrialWrites> {
+fn topmost(found: &[String]) -> Vec<String> {
+    found.iter().filter(|path| !found.iter().any(|other| other != *path && under(path, other))).cloned().collect()
+}
+
+pub fn walk(root: &Path, mounts: &BTreeSet<String>, recorded: &[String]) -> Result<TrialWrites> {
     let began = MARKS.iter().find_map(|mark| fs::symlink_metadata(root.join(mark)).ok()).map(|metadata| modified(&metadata)).context("nothing shows when the container started")?;
     let top = fs::symlink_metadata(root.join(".")).context("read the root directory of the container")?;
     let mut walk = Walk { root, mounts, began, until: Instant::now() + LIMIT, found: TrialWrites { complete: true, ..TrialWrites::default() } };
-    let seen = walk.visit("/", &top, 0);
+    let mut seen = walk.visit("/", &top, 0);
+    let followed = walk.follow(recorded, &mut seen);
     let mut complete = walk.found.complete;
-    let (directories, files) = (listed(seen.directories, &mut complete), listed(seen.files, &mut complete));
-    Ok(TrialWrites { directories, files, complete })
+    let (directories, files) = (listed(topmost(&seen.directories), &mut complete), listed(seen.files, &mut complete));
+    Ok(TrialWrites { directories, files, followed, complete })
 }
 
 pub struct Target {
@@ -197,6 +286,10 @@ mod tests {
 
     impl Image {
         fn new(files: &[&str], directories: &[&str]) -> Image {
+            Image::linked(files, directories, &[])
+        }
+
+        fn linked(files: &[&str], directories: &[&str], links: &[(&str, &str)]) -> Image {
             let root = tempfile::tempdir().unwrap();
             for directory in directories.iter().chain(&["dev"]) {
                 create_dir_all(root.path().join(directory)).unwrap();
@@ -205,6 +298,9 @@ mod tests {
                 let path = root.path().join(file);
                 create_dir_all(path.parent().unwrap()).unwrap();
                 write(path, "image").unwrap();
+            }
+            for (link, target) in links {
+                symlink(target, root.path().join(link)).unwrap();
             }
             sleep(STEP);
             symlink("/proc/self/fd", root.path().join("dev/fd")).unwrap();
@@ -218,10 +314,15 @@ mod tests {
             write(path, "app").unwrap();
         }
 
-        fn found(&self, mounts: &[&str]) -> (Vec<String>, Vec<String>) {
+        fn followed(&self, mounts: &[&str], recorded: &[&str]) -> TrialWrites {
             let mounts = mounts.iter().map(|path| path.to_string()).chain(["/dev".to_string()]).collect();
-            let found = walk(self.root.path(), &mounts).unwrap();
+            let found = walk(self.root.path(), &mounts, &names(recorded)).unwrap();
             assert!(found.complete);
+            found
+        }
+
+        fn found(&self, mounts: &[&str]) -> (Vec<String>, Vec<String>) {
+            let found = self.followed(mounts, &[]);
             (found.directories, found.files)
         }
     }
@@ -260,7 +361,7 @@ mod tests {
         for (count, complete) in [(LISTED, true), (LISTED + 1, false)] {
             let image = Image::new(&["app/server.js"], &[]);
             (0..count).for_each(|number| image.write(&format!("data-{number}/state")));
-            let found = walk(image.root.path(), &["/dev".to_string()].into()).unwrap();
+            let found = walk(image.root.path(), &["/dev".to_string()].into(), &[]).unwrap();
             assert_eq!((found.directories.len(), found.complete), (LISTED, complete));
         }
     }
@@ -319,6 +420,51 @@ mod tests {
     }
 
     #[test]
+    fn a_recorded_path_is_followed_to_where_the_write_lands() {
+        let links = [("var/log/app/error.log", "/dev/stderr"), ("var/run", "/run"), ("app/cache", "../var/cache/app"), ("app/data", "/data/app"), ("app/loop", "loop")];
+        let image = Image::linked(&["app/server.js", "app/lib/index.js"], &["var/tmp", "var/log/app", "var/spool", "srv", "home"], &links);
+        let (volume, cannot): (Option<&[&str]>, Option<&[&str]>) = (Some(&[]), None);
+        let cases = [
+            ("/var/log/app/error.log", volume),
+            ("/data/state", volume),
+            ("/app/data/state", volume),
+            ("/app/logs/access.log", volume),
+            ("/var/tmp/etilqs_1", Some(&["/var/tmp"])),
+            ("/var/spool/x", Some(&["/var/spool"])),
+            ("/var/run/app.pid", Some(&["/run"])),
+            ("/app/cache/thumbs/1", Some(&["/var/cache"])),
+            ("/srv/../var/tmp/x", Some(&["/var/tmp"])),
+            ("/home/app/.cache/fonts", Some(&["/home/app"])),
+            ("/srv/\u{22EF}/x", Some(&["/srv"])),
+            ("/srv/app-*/x", Some(&["/srv"])),
+            ("/var/log/app/access.log", cannot),
+            ("/app/server.js", cannot),
+            ("/app/state.db", cannot),
+            ("/app/\u{22EF}/x", cannot),
+            ("/app/loop/x", cannot),
+            ("/state.db", cannot),
+            ("/*", cannot),
+        ];
+        for (path, lands) in cases {
+            let found = image.followed(&["/data", "/app/logs"], &[path]);
+            let expected = TrialWrites { directories: names(lands.unwrap_or_default()), files: Vec::new(), followed: names(&[path][..lands.iter().len()]), complete: true };
+            assert_eq!(found, expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_recorded_path_adds_to_what_the_look_finds_itself() {
+        let expected = TrialWrites { directories: names(&["/srv", "/tmp"]), files: names(&["/etc/passwd"]), followed: names(&["/srv/two", "/etc/passwd", "/tmp/y"]), complete: true };
+        for files in [&["app/server.js", "etc/passwd"][..], &["app/server.js", "etc/passwd", "etc/fstab"]] {
+            let image = Image::new(files, &["srv/one", "tmp"]);
+            for path in ["srv/one/state", "etc/passwd", "tmp/x"] {
+                image.write(path);
+            }
+            assert_eq!(image.followed(&[], &["/srv/two", "/etc/passwd", "/etc/group", "/tmp/y"]), expected, "{files:?}");
+        }
+    }
+
+    #[test]
     fn mount_points_come_from_the_mount_table() {
         let table = "2072 1738 0:148 / / rw,relatime - overlay overlay rw\n2073 2072 0:151 / /proc rw - proc proc rw\n2080 2072 8:1 /a /srv/my\\040files rw - ext4 /dev/sda1 rw\n";
         assert_eq!(mounts(table), BTreeSet::from(["/proc".to_string(), "/srv/my files".to_string()]));
@@ -327,6 +473,6 @@ mod tests {
     #[test]
     fn a_root_without_a_start_mark_proves_nothing() {
         let root = tempfile::tempdir().unwrap();
-        assert!(walk(root.path(), &BTreeSet::new()).is_err());
+        assert!(walk(root.path(), &BTreeSet::new(), &[]).is_err());
     }
 }

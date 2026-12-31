@@ -11,6 +11,7 @@ use crate::tools::posture::ContainerEvidence;
 
 const ALWAYS: &str = "Always";
 const HARMLESS: [&str; 2] = ["/__pycache__/", "/__pycache__"];
+const FOLLOWED: usize = 100;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Judgement {
@@ -91,6 +92,15 @@ pub fn without_tmp(before: &PodSpec, after: &PodSpec) -> Vec<WritableDirectory> 
     open.map(|container| WritableDirectory { container: container.name.clone(), path: TMP.to_string() }).collect()
 }
 
+pub fn uncovered(before: &PodSpec, after: &PodSpec, records: &BTreeMap<String, ContainerEvidence>) -> BTreeMap<String, Vec<String>> {
+    let open = |container: &Container| {
+        let covered: Vec<String> = writable(after, container).into_iter().chain([TMP.to_string()]).collect();
+        let writes = records.get(&container.name).into_iter().flat_map(|record| &record.writes);
+        writes.filter(|path| !harmless(path) && !on_volume(path, &covered)).take(FOLLOWED).cloned().collect()
+    };
+    turned(before, after).into_iter().map(|container| (container.name.clone(), open(container))).collect()
+}
+
 pub fn judge(before: &PodSpec, after: &PodSpec, control: &TrialPod, candidate: &TrialPod, recorded: &BTreeMap<String, ContainerEvidence>, ends: bool) -> Judgement {
     let mut found = Judgement::default();
     let finished = ends && control.outcome == PodOutcome::Completed && candidate.outcome == PodOutcome::Completed;
@@ -105,7 +115,8 @@ pub fn judge(before: &PodSpec, after: &PodSpec, control: &TrialPod, candidate: &
         let missing: BTreeSet<&str> = own.chain([TMP]).filter(|path| !on_volume(path, &mounts)).collect();
         let covered: Vec<String> = mounts.iter().map(String::as_str).chain(missing.iter().copied()).map(String::from).collect();
         let replaced = writes.iter().flat_map(|writes| &writes.files).find(|path| !on_volume(path, &covered)).map(|path| format!("{name} changes {path}, which its image brings"));
-        let noted = || record.and_then(|record| record.writes.iter().find(|path| !harmless(path) && !on_volume(path, &covered))).map(|path| format!("{name} was recorded writing to {path}"));
+        let followed = |path: &String| writes.is_some_and(|writes| writes.followed.contains(path));
+        let noted = || record.and_then(|record| record.writes.iter().find(|path| !harmless(path) && !on_volume(path, &covered) && !followed(path))).map(|path| format!("{name} was recorded writing to {path}"));
         let once = after.init_containers.iter().flatten().any(|init| init.name == name && init.restart_policy.as_deref() != Some(ALWAYS));
         let ran = finished || (once && started);
         let watched = record.is_some_and(|record| record.complete && record.files);
@@ -153,7 +164,7 @@ mod tests {
 
     fn seen(directories: &[&str], files: &[&str], status: Option<u16>) -> TrialPod {
         let own = |paths: &[&str]| paths.iter().map(|path| path.to_string()).collect();
-        let writes = TrialWrites { directories: own(directories), files: own(files), complete: true };
+        let writes = TrialWrites { directories: own(directories), files: own(files), complete: true, ..TrialWrites::default() };
         let pages = vec![Page { port: 3000, path: "/".into(), status, ..Page::default() }];
         TrialPod { outcome: PodOutcome::Healthy, looks: vec![TrialLook { container: "app".into(), pages, writes: Some(writes), ..TrialLook::default() }], ..TrialPod::default() }
     }
@@ -211,6 +222,27 @@ mod tests {
         assert_eq!(verdict(&TMP_ONLY, &quiet, &recorded(&["/tmp/x", "/app/__pycache__/a.pyc"], true)), (vec![], None, None));
         assert_eq!(verdict(&TMP_ONLY, &quiet, &recorded(&["/app/cache/thumb"], true)).1.as_deref(), Some("app was recorded writing to /app/cache/thumb"));
         assert_eq!(verdict(&TMP_ONLY, &seen(&["/app/cache"], &[], Some(200)), &recorded(&["/app/cache/thumb"], true)), (vec!["/app/cache".into()], None, None));
+    }
+
+    #[test]
+    fn a_recorded_path_that_the_look_followed_does_not_block() {
+        let mut control = seen(&["/var/tmp"], &[], Some(200));
+        control.looks[0].writes.as_mut().unwrap().followed = vec!["/logs/access.log".into(), "/spool/x".into()];
+        assert_eq!(verdict(&TMP_ONLY, &control, &recorded(&["/logs/access.log", "/spool/x"], true)), (vec!["/var/tmp".into()], None, None));
+        assert_eq!(verdict(&TMP_ONLY, &control, &recorded(&["/logs/access.log", "/logs/error.log"], true)).1.as_deref(), Some("app was recorded writing to /logs/error.log"));
+    }
+
+    #[test]
+    fn only_recorded_paths_without_a_volume_are_followed() {
+        let records = recorded(&["/data/x", "/tmp/x", "/dev/null", "/etc/hosts", "/app/__pycache__/a.pyc", "/settings/x", "/var/tmp/x"], true);
+        let volumes = || mounts(&[("data", "/data"), ("settings", "/settings")]);
+        let open = |before: bool, records: &BTreeMap<String, ContainerEvidence>| uncovered(&pod(volumes(), before), &pod(volumes(), true), records);
+        assert_eq!(open(false, &records), BTreeMap::from([("app".to_string(), vec!["/settings/x".to_string(), "/var/tmp/x".to_string()])]));
+        assert_eq!(open(false, &BTreeMap::new()), BTreeMap::from([("app".to_string(), Vec::new())]));
+        assert!(open(true, &records).is_empty());
+        let many: Vec<String> = (0..=FOLLOWED).map(|number| format!("/cache/{number}")).collect();
+        let many = recorded(&many.iter().map(String::as_str).collect::<Vec<_>>(), true);
+        assert_eq!(open(false, &many)["app"].len(), FOLLOWED);
     }
 
     #[test]

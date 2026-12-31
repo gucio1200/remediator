@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
-use std::fs::{self, DirEntry};
-use std::io::ErrorKind;
+use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
@@ -84,25 +83,7 @@ pub fn ask(paths: &[String]) -> Result<Report> {
 }
 
 fn held(root: &Path, mounts: &BTreeSet<String>, paths: &[String]) -> Vec<String> {
-    paths.iter().filter(|path| filled(root, mounts, path, 0)).cloned().collect()
-}
-
-fn filled(root: &Path, mounts: &BTreeSet<String>, path: &str, depth: usize) -> bool {
-    let entries = match fs::read_dir(root.join(path.trim_start_matches('/'))) {
-        Ok(entries) => entries,
-        Err(error) => return error.kind() != ErrorKind::NotFound,
-    };
-    let counts = |entry: DirEntry| {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let inner = writes::child(path, &name);
-        match entry.metadata() {
-            _ if writes::harmless(&name) || mounts.contains(&inner) => false,
-            Ok(metadata) if metadata.is_dir() => filled(root, mounts, &inner, depth + 1),
-            Ok(metadata) => !writes::hollow(&metadata),
-            Err(_) => true,
-        }
-    };
-    depth > writes::DEPTH || entries.flatten().any(counts)
+    paths.iter().filter(|path| writes::filled(root, mounts, path, None, 0)).cloned().collect()
 }
 
 #[cfg(test)]
