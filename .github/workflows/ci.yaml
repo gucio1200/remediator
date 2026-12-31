@@ -117,7 +117,12 @@ jobs:
         env:
           IMAGE: ${{ steps.names.outputs.image }}
           DIGEST: ${{ steps.build.outputs.digest }}
-        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+        run: |
+          for attempt in 1 2 3 4 5; do
+            cosign sign --yes "${IMAGE}@${DIGEST}" && exit 0
+            sleep "$((attempt * 5))"
+          done
+          exit 1
 
       - name: Install Helm
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
@@ -154,4 +159,8 @@ jobs:
             echo "::error::helm push printed no chart reference or digest."
             exit 1
           fi
-          cosign sign --yes "${reference%:*}@${digest}"
+          for attempt in 1 2 3 4 5; do
+            cosign sign --yes "${reference%:*}@${digest}" && exit 0
+            sleep "$((attempt * 5))"
+          done
+          exit 1
