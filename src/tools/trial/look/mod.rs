@@ -1,4 +1,5 @@
 pub mod image;
+mod pages;
 mod writes;
 
 use std::os::unix::process::CommandExt;
@@ -7,7 +8,6 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use futures::future::join_all;
 use k8s_openapi::api::core::v1::{Container, EphemeralContainer, SecurityContext};
 use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
@@ -93,7 +93,7 @@ pub async fn run(args: &[String]) -> Result<()> {
 async fn look(plan: &Plan) -> Report {
     let mut report = Report { look: VERSION, ..Report::default() };
     match page::client() {
-        Ok(http) => report.pages = join_all(plan.pages.iter().map(|wanted| page::open(&http, &plan.address, wanted))).await,
+        Ok(http) => report.pages = pages::answers(&http, &plan.address, &plan.pages).await,
         Err(error) => report.problem = Some(format!("{error:#}")),
     }
     if plan.writes {

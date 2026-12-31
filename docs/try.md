@@ -51,7 +51,7 @@ Other actions have one candidate. When none passes, no pull request opens and th
 
 A pod that is ready may still fail on its first request. So the operator adds a short-lived helper container with its own image to each trial pod, and the helper works from inside the pod, because the pod has no network:
 
-- It opens every page it knows of the app in both pods. A page that answers worse in the candidate than in the current version, such as with an error instead of a success, fails the trial.
+- It opens every page it knows of the app in both pods. An app may answer on its port long before it has finished starting. So the helper asks again every 20 seconds until the answers no longer change and a page with a public route answers with a success, for up to two minutes, and then takes the worse of the last two answers. A page that answers worse in the candidate than in the current version, such as with an error instead of a success, fails the trial.
 - When hardening makes a root filesystem read-only, it also lists the files the current version wrote outside its volumes since it started, after the pages were opened. This needs no scanner in the cluster.
 
 What the app writes decides about the read-only root. Without this look no root becomes read-only:
