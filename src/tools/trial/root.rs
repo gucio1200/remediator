@@ -101,9 +101,9 @@ pub fn uncovered(before: &PodSpec, after: &PodSpec, records: &BTreeMap<String, C
     turned(before, after).into_iter().map(|container| (container.name.clone(), open(container))).collect()
 }
 
-pub fn judge(before: &PodSpec, after: &PodSpec, control: &TrialPod, candidate: &TrialPod, recorded: &BTreeMap<String, ContainerEvidence>, ends: bool) -> Judgement {
+pub fn judge(before: &PodSpec, after: &PodSpec, control: &TrialPod, candidate: &TrialPod, recorded: &BTreeMap<String, ContainerEvidence>) -> Judgement {
     let mut found = Judgement::default();
-    let finished = ends && control.outcome == PodOutcome::Completed && candidate.outcome == PodOutcome::Completed;
+    let finished = control.outcome == PodOutcome::Completed && candidate.outcome == PodOutcome::Completed;
     let started = matches!(candidate.outcome, PodOutcome::Healthy | PodOutcome::Running | PodOutcome::Completed);
     for container in turned(before, after) {
         let name = container.name.as_str();
@@ -175,7 +175,7 @@ mod tests {
     }
 
     fn verdict(volumes: &[(&str, &str)], control: &TrialPod, records: &BTreeMap<String, ContainerEvidence>) -> (Vec<String>, Option<String>, Option<String>) {
-        let found = judge(&pod(mounts(volumes), false), &pod(mounts(volumes), true), control, control, records, false);
+        let found = judge(&pod(mounts(volumes), false), &pod(mounts(volumes), true), control, control, records);
         (found.directories.into_iter().map(|directory| directory.path).collect(), found.blocked, found.unproven)
     }
 
@@ -285,7 +285,7 @@ mod tests {
     fn a_look_that_did_not_work_is_no_reason_against_a_read_only_root() {
         let nothing = BTreeMap::new();
         let (before, after) = (pod(mounts(&TMP_ONLY), false), pod(mounts(&TMP_ONLY), true));
-        let judged = |control: &TrialPod, candidate: &TrialPod| judge(&before, &after, control, candidate, &nothing, false);
+        let judged = |control: &TrialPod, candidate: &TrialPod| judge(&before, &after, control, candidate, &nothing);
         let open = |unproven: &str| Judgement { unproven: Some(unproven.into()), ..Judgement::default() };
         let failed = TrialPod { looks: vec![TrialLook { container: "app".into(), problem: Some("refused".into()), ..TrialLook::default() }], ..seen(&[], &[], None) };
         let fine = seen(&[], &[], Some(200));
@@ -293,14 +293,14 @@ mod tests {
         assert_eq!(judged(&fine, &failed), open("no page of app answered well with the change (refused)"));
         assert_eq!(judged(&fine, &fine), Judgement::default());
         let done = TrialPod { outcome: PodOutcome::Completed, ..TrialPod::default() };
-        assert_eq!(judge(&before, &after, &done, &done, &nothing, true), Judgement::default());
-        assert_eq!(judged(&done, &done), open("nothing shows where app writes"));
+        assert_eq!(judged(&done, &done), Judgement::default());
+        assert_eq!(judged(&fine, &done), open("no page of app answered well with the change"));
     }
 
     #[test]
     fn a_page_that_fails_for_want_of_a_directory_still_names_the_directory() {
         let (before, after) = (pod(mounts(&TMP_ONLY), false), pod(mounts(&TMP_ONLY), true));
-        let found = judge(&before, &after, &seen(&["/app/config"], &[], Some(200)), &seen(&[], &[], Some(500)), &BTreeMap::new(), false);
+        let found = judge(&before, &after, &seen(&["/app/config"], &[], Some(200)), &seen(&[], &[], Some(500)), &BTreeMap::new());
         assert_eq!((found.directories.len(), found.blocked), (1, None));
     }
 
@@ -317,11 +317,11 @@ mod tests {
         let nothing = BTreeMap::new();
         let silent = TrialPod { outcome: PodOutcome::Healthy, ..TrialPod::default() };
         for (before, after) in [(true, true), (true, false), (false, false)] {
-            assert_eq!(judge(&pod(json!([]), before), &pod(json!([]), after), &silent, &silent, &nothing, false), Judgement::default(), "{before} {after}");
+            assert_eq!(judge(&pod(json!([]), before), &pod(json!([]), after), &silent, &silent, &nothing), Judgement::default(), "{before} {after}");
         }
         let setup = |read_only: bool| pod_spec(&json!({"volumes": [{"name": "tmp", "emptyDir": {}}], "initContainers": [{"name": "setup", "volumeMounts": mounts(&TMP_ONLY), "securityContext": {"readOnlyRootFilesystem": read_only}}], "containers": [{"name": "app"}]})).unwrap();
-        assert_eq!(judge(&setup(false), &setup(true), &silent, &silent, &nothing, false), Judgement::default());
-        assert!(judge(&setup(false), &setup(true), &silent, &TrialPod::default(), &nothing, false).unproven.is_some());
+        assert_eq!(judge(&setup(false), &setup(true), &silent, &silent, &nothing), Judgement::default());
+        assert!(judge(&setup(false), &setup(true), &silent, &TrialPod::default(), &nothing).unproven.is_some());
     }
 
     #[test]

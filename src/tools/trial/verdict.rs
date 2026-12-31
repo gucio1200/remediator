@@ -1,27 +1,29 @@
 use super::volumes;
-use crate::api::{Page, PodOutcome, TrialPhase, TrialPod};
+use crate::api::{Page, PodOutcome, TrialPhase, TrialPod, TrialProbe};
 use crate::tools::page;
 
 pub fn verdict(control: &TrialPod, candidate: &TrialPod, new_errors: usize) -> (TrialPhase, String) {
     let kept_running = control.outcome == PodOutcome::Running && control.restarts == 0;
     if !kept_running && !matches!(control.outcome, PodOutcome::Healthy | PodOutcome::Completed) {
-        return (TrialPhase::Inconclusive, format!("the current version {} in a trial pod, so the trial proves nothing", describe(control)));
+        return (TrialPhase::Inconclusive, format!("the current version {} in a trial pod, so the trial proves nothing{}", describe(control), blamed(control)));
     }
     if candidate.outcome == PodOutcome::Unscheduled {
         return (TrialPhase::Inconclusive, format!("the candidate {}", describe(candidate)));
     }
     let alike = candidate.outcome == control.outcome;
-    let worse = if !alike && !(kept_running && candidate.outcome == PodOutcome::Healthy) {
-        Some(format!("the candidate {} while the current version {}", describe(candidate), describe(control)))
-    } else if candidate.restarts > control.restarts {
-        Some(format!("the candidate restarted {} times, the current version {}", candidate.restarts, control.restarts))
+    let unlike = !alike && !(kept_running && candidate.outcome == PodOutcome::Healthy);
+    let ended = unlike || candidate.restarts > control.restarts;
+    let worse = if unlike {
+        Some(format!("the candidate {} while the current version {}{}", describe(candidate), describe(control), blamed(candidate)))
+    } else if ended {
+        Some(format!("the candidate restarted {} times, the current version {}{}", candidate.restarts, control.restarts, blamed(candidate)))
     } else {
         denials(new_errors).or_else(|| worse_page(control, candidate))
     };
     match worse {
         Some(_) if control.restarts > 0 => {
             let times = if control.restarts == 1 { "once".to_string() } else { format!("{} times", control.restarts) };
-            (TrialPhase::Inconclusive, format!("the current version restarted {times} by itself, so the trial proves nothing"))
+            (TrialPhase::Inconclusive, format!("the current version restarted {times} by itself, so the trial proves nothing{}", blamed(control)))
         }
         Some(problem) => (TrialPhase::Failed, problem),
         None => {
@@ -29,6 +31,16 @@ pub fn verdict(control: &TrialPod, candidate: &TrialPod, new_errors: usize) -> (
             (TrialPhase::Passed, format!("the candidate {} {compared}", describe(candidate)))
         }
     }
+}
+
+fn check(pod: &TrialPod) -> Option<&TrialProbe> {
+    let failed = || pod.probes.iter().filter(|check| check.problem.is_some());
+    failed().find(|check| check.stopped).or_else(|| failed().next())
+}
+
+fn blamed(pod: &TrialPod) -> String {
+    let named = |check: &TrialProbe| format!("; the {} probe of {} failed: {}", check.probe, check.container, check.problem.as_deref().unwrap_or_default());
+    check(pod).map(named).unwrap_or_default()
 }
 
 pub(super) fn denials(new_errors: usize) -> Option<String> {
@@ -57,10 +69,11 @@ pub fn start_only(control: &TrialPod) -> Vec<String> {
 
 pub(super) fn describe(pod: &TrialPod) -> String {
     match pod.outcome {
-        PodOutcome::Healthy => match pod.seconds_to_ready {
-            Some(seconds) => format!("became ready after {seconds} s"),
-            None => "became ready".into(),
-        },
+        PodOutcome::Healthy => {
+            let ready = pod.seconds_to_ready.map(|seconds| format!(" after {seconds} s")).unwrap_or_default();
+            let passed = !pod.probes.is_empty() && pod.probes.iter().all(|check| check.problem.is_none());
+            format!("became ready{ready}{}", if passed { " and passed its health checks" } else { "" })
+        }
         PodOutcome::Running => {
             let closed: Vec<String> = pod.ports.iter().filter(|port| !port.opened).map(|port| port.port.to_string()).collect();
             let ports = format!("{} {}", if closed.len() == 1 { "port" } else { "ports" }, volumes::listed(&closed));

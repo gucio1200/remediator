@@ -2755,6 +2755,27 @@ spec:
                       - service
                       type: object
                     type: array
+                  probes:
+                    items:
+                      properties:
+                        container:
+                          type: string
+                        probe:
+                          enum:
+                          - Startup
+                          - Readiness
+                          - Liveness
+                          type: string
+                        problem:
+                          nullable: true
+                          type: string
+                        stopped:
+                          type: boolean
+                      required:
+                      - container
+                      - probe
+                      type: object
+                    type: array
                   ready:
                     default: false
                     type: boolean
@@ -2880,6 +2901,27 @@ spec:
                       - container
                       - port
                       - service
+                      type: object
+                    type: array
+                  probes:
+                    items:
+                      properties:
+                        container:
+                          type: string
+                        probe:
+                          enum:
+                          - Startup
+                          - Readiness
+                          - Liveness
+                          type: string
+                        problem:
+                          nullable: true
+                          type: string
+                        stopped:
+                          type: boolean
+                      required:
+                      - container
+                      - probe
                       type: object
                     type: array
                   ready:
@@ -3151,6 +3193,10 @@ spec:
                     items:
                       type: string
                     type: array
+                  failedProbes:
+                    items:
+                      type: string
+                    type: array
                   fields:
                     items:
                       properties:
@@ -3361,6 +3407,11 @@ spec:
                 items:
                   type: string
                 type: array
+              failedProbes:
+                additionalProperties:
+                  format: int32
+                  type: integer
+                type: object
               liveSince:
                 nullable: true
                 type: string

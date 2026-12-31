@@ -8,6 +8,7 @@ While the pull request is open, a baseline is recorded every five minutes in `st
 
 - failing Flux or Argo CD owners, unfinished rollouts, and pods that are not ready, crash or restarted in the last hour;
 - the shapes of permission errors in the logs of the current pods, as counts with at most three redacted excerpts;
+- the probes of the current pods that failed at least three times, failures while a pod starts aside;
 - the answers of the [web pages](#web-pages) of one ready pod;
 - the custom resources the workload looks after and the admission webhooks it serves;
 - the fields the change sets, at most 40, to tell new pods from old ones, and a short hash of every field of the pod templates to notice other changes.
@@ -26,6 +27,7 @@ When the Remediation does not hand over the merge within five minutes, the Verif
    - a custom resource the workload looks after that is no longer ready;
    - a webhook without a caBundle or ready endpoints;
    - calls to the webhook that failed at least three times while it had ready endpoints.
+4. **Health checks.** Kubernetes acts on a probe only when it fails several times in a row; then the pod is not ready or restarts, which is trouble as above. A startup, readiness or liveness probe that fails now and then shows only in the events. When one failed at least three times since its pod became ready and still fails three minutes after the soak, the check ends `Inconclusive`, because Kubernetes kept the pod ready. A probe that fails all the time gets an event only every five minutes, so it counts as working again after six minutes without one. One that failed like this before the merge too does not count, and one that works again is only noted.
 
 At the end all pods must be ready, and the logs may hold no permission error that the old pods did not log. A line counts as known when it differs only in numbers, ids or the name of its pod. For a CronJob the first Job created after the change must succeed; when none is due before the deadline, the check passes with a note.
 
@@ -37,7 +39,7 @@ After a restart of the operator the soak, the deadline and the counts begin anew
 |---------|------|------|
 | `Passed` | The change is live and healthy. | `Done`, reason `Verified`. The logs of some changes are [read further](#later-errors). |
 | `Failed` | The baseline before the change was healthy, the change reached the workload, and trouble as above, a failed Job, an owner error that names the change, or pods that do not become ready before the deadline came after that. | A revert pull request opens and the option is rejected. |
-| `Inconclusive` | The change was never applied, nothing could be checked, or the trouble has another possible cause. | `Waiting`, reason `Unverified`, with a notification. Nothing is reverted or rejected. |
+| `Inconclusive` | The change was never applied, nothing could be checked, a health check keeps failing while the pods stay ready, or the trouble has another possible cause. | `Waiting`, reason `Unverified`, with a notification. Nothing is reverted or rejected. |
 
 Another possible cause is, for example: a baseline that was not healthy or was taken after the merge, a node that is down, an image the change does not set, trouble that began before the change was applied, or another change to the same pod template.
 

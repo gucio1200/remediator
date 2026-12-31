@@ -139,6 +139,8 @@ pub struct Baseline {
     pub permission_errors: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excerpts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_probes: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pages: BTreeMap<String, Vec<Page>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,6 +189,8 @@ pub struct VerificationStatus {
     pub stalled: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub restarts: BTreeMap<String, i32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub failed_probes: BTreeMap<String, i32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub webhook_failures: BTreeMap<String, i32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

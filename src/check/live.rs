@@ -12,13 +12,14 @@ use kube::core::Selector;
 use serde_json::Value;
 use tracing::warn;
 
-use super::signals::events::{Seen, seen};
 use super::signals::jobs::{JobState, job_state};
 use super::signals::template;
 use super::{label, stamp};
 use crate::api::{ImageTarget, WorkloadRef};
 use crate::context::Context;
+use crate::tools::events::{Seen, seen};
 use crate::tools::image::ImageRef;
+use crate::tools::probes::FailedProbe;
 use crate::tools::trial;
 use crate::tools::workload::{self, Live, Progress, Schedule, View};
 
@@ -157,10 +158,16 @@ pub fn started(pod: &Pod, container: &str) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(time.0.as_second(), 0)
 }
 
+pub fn failed_at_start(pod: &Pod, probe: &FailedProbe) -> bool {
+    let times = || Some((started(pod, &probe.container)?.timestamp(), probe.last?.timestamp(), trial::ready_since(pod)?));
+    times().is_some_and(|(started, last, ready)| started <= last && last <= ready && ready - started <= RESTART_WINDOW.num_seconds())
+}
+
 #[derive(Default)]
 pub struct Events {
     pub namespaces: BTreeMap<String, Vec<Seen>>,
     pub everywhere: Option<Vec<Seen>>,
+    pub unread: bool,
 }
 
 impl Events {
@@ -168,7 +175,7 @@ impl Events {
         if let Some(found) = self.namespaces.get(namespace) {
             return found.clone();
         }
-        let found = warnings(Api::<Event>::namespaced(ctx.client.clone(), namespace)).await;
+        let found = self.warnings(Api::<Event>::namespaced(ctx.client.clone(), namespace)).await;
         self.namespaces.insert(namespace.to_string(), found.clone());
         found
     }
@@ -177,18 +184,19 @@ impl Events {
         if let Some(found) = &self.everywhere {
             return found.clone();
         }
-        let found = warnings(Api::<Event>::all(ctx.client.clone())).await;
+        let found = self.warnings(Api::<Event>::all(ctx.client.clone())).await;
         self.everywhere = Some(found.clone());
         found
     }
-}
 
-async fn warnings(api: Api<Event>) -> Vec<Seen> {
-    match api.list(&ListParams::default().fields("type=Warning")).await {
-        Ok(list) => list.items.iter().filter_map(seen).collect(),
-        Err(error) => {
-            warn!(error = %format!("{error:#}"), "warning events could not be listed");
-            Vec::new()
+    async fn warnings(&mut self, api: Api<Event>) -> Vec<Seen> {
+        match api.list(&ListParams::default().fields("type=Warning")).await {
+            Ok(list) => list.items.iter().filter_map(seen).collect(),
+            Err(error) => {
+                warn!(error = %format!("{error:#}"), "warning events could not be listed");
+                self.unread |= !matches!(&error, kube::Error::Api(response) if response.is_forbidden());
+                Vec::new()
+            }
         }
     }
 }

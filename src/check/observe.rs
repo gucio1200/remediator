@@ -42,6 +42,7 @@ pub async fn observe(ctx: &Context, policy: &RemediationPolicy, verification: &V
     };
     facts.look_at_dependents(ctx, &baseline).await;
     facts.look_at_webhooks(ctx, &baseline, &consumers, &mut events).await;
+    facts.events_unread = events.unread;
     let applied_at = previous.applied_at.as_deref().and_then(parse_time);
     let soaked = now - live.max(ctx.started) >= soak_of(spec);
     if let Some(applied) = applied_at.filter(|_| facts.ready_for_logs(soaked)) {

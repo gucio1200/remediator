@@ -4,8 +4,9 @@ use k8s_openapi::api::core::v1::{Pod, PodSpec};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::api::{LABEL_TRIAL, LABEL_TRIAL_ROLE, PodOutcome, TrialPhase, TrialPod, TrialPort};
+use crate::api::{LABEL_TRIAL, LABEL_TRIAL_ROLE, PodOutcome, ProbeKind, TrialPhase, TrialPod, TrialPort, TrialProbe};
 use crate::tools::posture::DEFAULT_CAPABILITIES;
+use crate::tools::probes::FailedProbe;
 
 fn spec(value: Value) -> PodSpec {
     pod_spec(&value).unwrap()
@@ -151,42 +152,69 @@ fn a_pod_settles_once_ready_long_enough_or_at_the_deadline() {
     assert_eq!(at(0), 1_797_242_400);
     let ready = json!([scheduled(), {"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-14T10:00:12Z"}]);
     let pod = status("Running", ready.clone(), running(true));
-    let (early, settled) = observe("p", Some(&pod), &clock(20), &[]);
+    let (early, settled) = observe("p", Some(&pod), &clock(20), &Known::default());
     assert!(!settled && early.outcome == PodOutcome::Waiting && early.ready);
-    let (healthy, settled) = observe("p", Some(&pod), &clock(42), &[]);
+    let (healthy, settled) = observe("p", Some(&pod), &clock(42), &Known::default());
     assert!(settled);
     assert_eq!((healthy.outcome, healthy.seconds_to_ready, healthy.scheduled), (PodOutcome::Healthy, Some(12), true));
     let late = status("Running", json!([scheduled(), {"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-14T10:04:59Z"}]), running(true));
-    assert_eq!(observe("p", Some(&late), &clock(300), &[]).0.outcome, PodOutcome::Healthy);
+    assert_eq!(observe("p", Some(&late), &clock(300), &Known::default()).0.outcome, PodOutcome::Healthy);
     let never = status("Running", json!([scheduled()]), running(false));
-    assert_eq!(observe("p", Some(&never), &clock(100), &[]), (TrialPod { name: "p".into(), scheduled: true, ..TrialPod::default() }, false));
-    assert_eq!(observe("p", Some(&never), &clock(300), &[]).0.outcome, PodOutcome::NotReady);
+    assert_eq!(observe("p", Some(&never), &clock(100), &Known::default()), (TrialPod { name: "p".into(), scheduled: true, ..TrialPod::default() }, false));
+    assert_eq!(observe("p", Some(&never), &clock(300), &Known::default()).0.outcome, PodOutcome::NotReady);
     let pending = status("Pending", json!([]), json!([]));
-    assert_eq!(observe("p", Some(&pending), &clock(300), &[]).0.outcome, PodOutcome::Unscheduled);
-    assert_eq!(observe("p", None, &clock(1), &[]), (TrialPod { name: "p".into(), outcome: PodOutcome::Missing, ..TrialPod::default() }, true));
+    assert_eq!(observe("p", Some(&pending), &clock(300), &Known::default()).0.outcome, PodOutcome::Unscheduled);
+    assert_eq!(observe("p", None, &clock(1), &Known::default()), (TrialPod { name: "p".into(), outcome: PodOutcome::Missing, ..TrialPod::default() }, true));
+}
+
+#[test]
+fn a_pod_is_healthy_only_once_its_liveness_probe_could_have_stopped_it() {
+    let ready = json!([scheduled(), {"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-14T10:00:12Z"}]);
+    let seen = |liveness: Value, offset: i64| {
+        let mut pod = status("Running", ready.clone(), running(true));
+        pod.spec = Some(spec(json!({"containers": [{"name": "app", "livenessProbe": liveness, "readinessProbe": {}}]})));
+        let (seen, settled) = observe("p", Some(&pod), &clock(offset), &Known::default());
+        (seen.outcome, settled, seen.probes.iter().map(|check| check.probe).collect::<Vec<_>>())
+    };
+    assert_eq!(seen(json!({"periodSeconds": 20}), 100), (PodOutcome::Waiting, false, Vec::new()));
+    assert_eq!(seen(json!({"periodSeconds": 20}), 101), (PodOutcome::Healthy, true, vec![ProbeKind::Readiness, ProbeKind::Liveness]));
+    assert_eq!(seen(json!({"initialDelaySeconds": 600}), 300), (PodOutcome::Healthy, true, vec![ProbeKind::Readiness]));
 }
 
 #[test]
 fn crashes_completions_and_stuck_containers_settle_at_once() {
     let crashed = json!([{"name": "app", "image": "app", "imageID": "", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 1, "reason": "Error"}}}]);
-    let (seen, settled) = observe("p", Some(&status("Running", json!([scheduled()]), crashed)), &clock(10), &[]);
+    let (seen, settled) = observe("p", Some(&status("Running", json!([scheduled()]), crashed)), &clock(10), &Known::default());
     assert!(settled);
     assert_eq!((seen.outcome, seen.exit_code, seen.terminated.as_deref()), (PodOutcome::Crashed, Some(1), Some("Error")));
     let done = json!([{"name": "app", "image": "app", "imageID": "", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}]);
-    assert_eq!(observe("p", Some(&status("Succeeded", json!([scheduled()]), done)), &clock(10), &[]).0.outcome, PodOutcome::Completed);
+    let done = status("Succeeded", json!([scheduled()]), done);
+    let seen = |ends: bool| observe("p", Some(&done), &clock(10), &Known { ends, ..Known::default() }).0;
+    assert_eq!(seen(true).outcome, PodOutcome::Completed);
+    assert_eq!((seen(false).outcome, seen(false).exit_code), (PodOutcome::Crashed, Some(0)));
+    let mut job = done.clone();
+    job.spec = Some(spec(json!({"initContainers": [{"name": "proxy", "livenessProbe": {}}], "containers": [{"name": "app", "livenessProbe": {}}]})));
+    let ended = |name: &str| json!({"name": name, "image": "", "imageID": "", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 0, "finishedAt": "2026-12-14T10:01:00Z"}}});
+    job.status.as_mut().unwrap().init_container_statuses = Some(serde_json::from_value(json!([ended("proxy")])).unwrap());
+    job.status.as_mut().unwrap().container_statuses = Some(serde_json::from_value(json!([ended("app")])).unwrap());
+    for (container, outcome) in [("proxy", PodOutcome::Completed), ("app", PodOutcome::Crashed)] {
+        let failed = [FailedProbe { pod: "uid".into(), container: container.into(), probe: ProbeKind::Liveness, count: 3, message: "EOF".into(), last: "2026-12-14T10:00:58Z".parse().ok() }];
+        let (seen, _) = observe("p", Some(&job), &clock(70), &Known { ends: true, failed: &failed, ..Known::default() });
+        assert_eq!((seen.outcome, seen.probes.iter().map(|check| check.container.as_str()).collect::<Vec<_>>()), (outcome, vec![container]));
+    }
     let failed: Pod = serde_json::from_value(json!({"metadata": {"name": "p"}, "status": {"phase": "Failed", "reason": "DeadlineExceeded"}})).unwrap();
-    let (seen, _) = observe("p", Some(&failed), &clock(10), &[]);
+    let (seen, _) = observe("p", Some(&failed), &clock(10), &Known::default());
     assert_eq!((seen.outcome, seen.terminated.as_deref()), (PodOutcome::Crashed, Some("DeadlineExceeded")));
     let config = json!([{"name": "app", "image": "app", "imageID": "", "ready": false, "restartCount": 0, "state": {"waiting": {"reason": "CreateContainerConfigError"}}}]);
-    let (seen, settled) = observe("p", Some(&status("Pending", json!([scheduled()]), config)), &clock(10), &[]);
+    let (seen, settled) = observe("p", Some(&status("Pending", json!([scheduled()]), config)), &clock(10), &Known::default());
     assert!(settled);
     assert_eq!((seen.outcome, seen.terminated.as_deref()), (PodOutcome::Blocked, Some("CreateContainerConfigError")));
     let pulling = json!([{"name": "app", "image": "app", "imageID": "", "ready": false, "restartCount": 0, "state": {"waiting": {"reason": "ImagePullBackOff"}}}]);
     let pod = status("Pending", json!([scheduled()]), pulling);
-    assert!(!observe("p", Some(&pod), &clock(10), &[]).1);
-    assert_eq!(observe("p", Some(&pod), &clock(300), &[]).0.outcome, PodOutcome::Blocked);
+    assert!(!observe("p", Some(&pod), &clock(10), &Known::default()).1);
+    assert_eq!(observe("p", Some(&pod), &clock(300), &Known::default()).0.outcome, PodOutcome::Blocked);
     let restarted = json!([{"name": "app", "image": "app", "imageID": "", "ready": true, "restartCount": 2, "state": {"running": {}}}]);
-    assert_eq!(observe("p", Some(&status("Running", json!([scheduled()]), restarted)), &clock(10), &[]).0.restarts, 2);
+    assert_eq!(observe("p", Some(&status("Running", json!([scheduled()]), restarted)), &clock(10), &Known::default()).0.restarts, 2);
 }
 
 fn pending(sandbox: bool, states: [&Value; 5]) -> Pod {
@@ -296,7 +324,7 @@ fn with_sidecar(app: Value, sidecar_ready: bool) -> Value {
 #[test]
 fn only_a_port_the_trial_checks_may_stay_closed() {
     let checks = [check(false)];
-    let seen = |containers: Value, offset: i64| observe("p", Some(&status("Running", json!([scheduled()]), containers)), &clock(offset), &checks);
+    let seen = |containers: Value, offset: i64| observe("p", Some(&status("Running", json!([scheduled()]), containers)), &clock(offset), &Known { ports: &checks, ..Known::default() });
     let (early, settled) = seen(running(false), 100);
     assert!(!settled && early.outcome == PodOutcome::Waiting);
     assert_eq!(early.ports, checks);
@@ -310,7 +338,7 @@ fn only_a_port_the_trial_checks_may_stay_closed() {
     let starting = json!([{"name": "app", "image": "app", "imageID": "", "ready": false, "restartCount": 0, "state": {"waiting": {"reason": "PodInitializing"}}}]);
     assert_eq!(seen(starting, 300).0.outcome, PodOutcome::NotReady);
     let ready = json!([scheduled(), {"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-14T10:01:01Z"}]);
-    let (opened, settled) = observe("p", Some(&status("Running", ready, running(true))), &clock(100), &checks);
+    let (opened, settled) = observe("p", Some(&status("Running", ready, running(true))), &clock(100), &Known { ports: &checks, ..Known::default() });
     assert!(settled);
     assert_eq!((opened.outcome, opened.ports, opened.seconds_to_ready), (PodOutcome::Healthy, vec![check(true)], Some(61)));
 }
@@ -360,6 +388,33 @@ fn the_verdict_compares_the_candidate_with_the_current_version() {
         assert!(reason.starts_with("the current version "), "{reason}");
     }
     assert_eq!(verdict(&healthy, &pod(PodOutcome::Unscheduled), 0), (TrialPhase::Inconclusive, "the candidate was not scheduled".into()));
+}
+
+#[test]
+fn a_verdict_names_the_probe_that_failed() {
+    let probe = |probe: ProbeKind, problem: Option<&str>, stopped: bool| TrialProbe { container: "app".into(), probe, problem: problem.map(Into::into), stopped };
+    let crashed = |probes: Vec<TrialProbe>| TrialPod { exit_code: Some(137), terminated: Some("Error".into()), probes, ..pod(PodOutcome::Crashed) };
+    let healthy = TrialPod { seconds_to_ready: Some(9), probes: vec![probe(ProbeKind::Liveness, None, false)], ..pod(PodOutcome::Healthy) };
+    let (refused, late) = ("connection refused", "context deadline exceeded");
+    let fine = "while the current version became ready after 9 s and passed its health checks";
+    let cases = [
+        (crashed(vec![probe(ProbeKind::Startup, Some("not yet"), false), probe(ProbeKind::Liveness, Some(refused), true)]), TrialPhase::Failed, format!("the candidate stopped with exit code 137 (Error) {fine}; the liveness probe of app failed: {refused}")),
+        (TrialPod { probes: vec![probe(ProbeKind::Readiness, Some(late), false)], ..pod(PodOutcome::NotReady) }, TrialPhase::Failed, format!("the candidate never became ready {fine}; the readiness probe of app failed: {late}")),
+        (crashed(Vec::new()), TrialPhase::Failed, format!("the candidate stopped with exit code 137 (Error) {fine}")),
+        (healthy.clone(), TrialPhase::Passed, "the candidate became ready after 9 s and passed its health checks like the current version".into()),
+    ];
+    for (candidate, phase, reason) in cases {
+        assert_eq!(verdict(&healthy, &candidate, 0), (phase, reason));
+    }
+    let unready = TrialPod { probes: vec![probe(ProbeKind::Readiness, Some(refused), false)], ..pod(PodOutcome::NotReady) };
+    assert_eq!(verdict(&unready, &healthy, 0), (TrialPhase::Inconclusive, format!("the current version never became ready in a trial pod, so the trial proves nothing; the readiness probe of app failed: {refused}")));
+    let restarted = |problem: &str| TrialPod { restarts: 2, probes: vec![probe(ProbeKind::Liveness, Some(problem), true)], ..healthy.clone() };
+    let again = "the candidate restarted 2 times, the current version 0; the liveness probe of app failed";
+    assert_eq!(verdict(&healthy, &restarted(refused), 0), (TrialPhase::Failed, format!("{again}: {refused}")));
+    assert_eq!(verdict(&healthy, &healthy, 1), (TrialPhase::Failed, "the candidate logged 1 new permission error line that the current version did not".into()));
+    let unstable = "the current version restarted 2 times by itself, so the trial proves nothing; the liveness probe of app failed";
+    assert_eq!(verdict(&restarted(refused), &unready, 0), (TrialPhase::Inconclusive, format!("{unstable}: {refused}")));
+    assert_eq!(verdict(&restarted(refused), &restarted(refused), 0), (TrialPhase::Passed, "the candidate became ready after 9 s like the current version".into()));
 }
 
 #[test]

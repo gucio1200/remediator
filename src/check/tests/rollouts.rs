@@ -34,7 +34,7 @@ fn pods_that_are_refused_fail_the_change_at_the_deadline() {
 #[test]
 fn a_pod_without_a_node_is_explained_but_not_blamed_on_the_change() {
     let note = "0/6 nodes are available: 6 Insufficient memory. preemption: 0/6 nodes are available: 6 No preemption victims found for incoming pod.";
-    let event = Seen { kind: "Pod".into(), name: NEW_POD.into(), reason: "FailedScheduling".into(), note: note.into(), count: 1, at: Some(minutes(5)) };
+    let event = Seen { kind: "Pod".into(), name: NEW_POD.into(), reason: "FailedScheduling".into(), note: note.into(), count: 1, at: Some(minutes(5)), ..Seen::default() };
     let events = failures(&[event], &BTreeSet::from([("Pod".to_string(), NEW_POD.to_string())]), minutes(1));
     let pending = || WorkloadFacts { events: events.clone(), progress: Some((false, "1/1 updated, 0 ready, 0 available".into())), ..rollout(&[], vec![PodFacts { ready: false, ..running_pod(NEW_POD, true) }]) };
     let verdict = follow(baseline(), |_| applied(vec![pending()]));

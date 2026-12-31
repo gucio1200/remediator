@@ -5,12 +5,13 @@ use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::events::v1::Event;
 use serde_json::{Value, json};
 
-use super::events::{FailedCalls, Seen, failures, replica_set, seen, webhook_failures};
+use super::events::{FailedCalls, failures, replica_set, webhook_failures};
 use super::hooks::{Hook, hooks, ready_endpoints, selects};
 use super::jobs::{Cron, JobState, job_state};
 use super::lines::{Line, fresh, permission_lines, reaches_back, shapes};
 use super::template::{LEAF_LIMIT, PRINT_LENGTH, changed_fields, image_path, missing, others, prints, same, unset};
 use crate::api::ExpectedField;
+use crate::tools::events::{Seen, seen};
 
 fn at(text: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(text).unwrap().with_timezone(&Utc)
@@ -74,6 +75,22 @@ fn warnings_are_named_once_and_transient_ones_are_ignored() {
     assert!(found[1].starts_with("BackOff on Pod loader-5d7bbdc85-zcsz2 (x4)"), "{found:?}");
     assert!(failures(&events, &objects("orders-1"), since).is_empty());
     assert!(failures(&events, &objects(pod), at("2026-12-14T00:06:00Z")).is_empty());
+}
+
+#[test]
+fn the_latest_warnings_come_first_and_each_probe_is_named_once() {
+    let events = [
+        event(kubelet("web-1", "Unhealthy", "Readiness probe failed: EOF", 5, "2026-12-14T00:01:00Z")),
+        event(kubelet("web-1", "Unhealthy", "Liveness probe failed: EOF", 2, "2026-12-14T00:05:00Z")),
+        event(kubelet("web-1", "Unhealthy", "Readiness probe failed: connection refused", 1, "2026-12-14T00:03:00Z")),
+        event(kubelet("web-1", "BackOff", "Back-off restarting failed container", 4, "2026-12-14T00:04:00Z")),
+    ];
+    let expected = [
+        "Unhealthy on Pod web-1 (x2): Liveness probe failed: EOF",
+        "BackOff on Pod web-1 (x4): Back-off restarting failed container",
+        "Unhealthy on Pod web-1: Readiness probe failed: connection refused",
+    ];
+    assert_eq!(failures(&events, &BTreeSet::from([("Pod".to_string(), "web-1".to_string())]), at("2026-12-13T23:56:00Z")), expected);
 }
 
 #[test]

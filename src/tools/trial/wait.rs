@@ -4,7 +4,7 @@ use k8s_openapi::api::core::v1::{ContainerState, ContainerStatus, Pod, PodSpec};
 
 use super::look::image;
 use super::pod::containers;
-use super::status::{PULLING, STUCK, seconds, statuses};
+use super::status::{Clock, PULLING, STUCK, seconds, statuses};
 use super::{copies, helps, seal};
 
 const DEADLINE_MARGIN: u32 = 420;
@@ -75,6 +75,19 @@ pub fn waiting(pod: &Pod, changed: &BTreeSet<String>, timeout_seconds: u32) -> O
 pub fn changed_images(control: &PodSpec, candidate: &PodSpec) -> BTreeSet<String> {
     let before: BTreeMap<&str, Option<&String>> = containers(control).map(|container| (container.name.as_str(), container.image.as_ref())).collect();
     containers(candidate).filter(|container| before.get(container.name.as_str()) != Some(&container.image.as_ref())).map(|container| container.name.clone()).collect()
+}
+
+pub fn outlived(control: &Pod, candidate: &Pod, clock: &Clock) -> bool {
+    let running = |name: &str| {
+        let status = control.status.as_ref()?.container_statuses.iter().flatten().find(|status| status.name == name)?;
+        status.state.as_ref()?.running.as_ref()?.started_at.as_ref().map(seconds)
+    };
+    let lived = |status: &ContainerStatus| {
+        let ended = status.state.as_ref()?.terminated.as_ref()?;
+        Some(seconds(ended.finished_at.as_ref()?) - seconds(ended.started_at.as_ref()?))
+    };
+    let ended = candidate.status.iter().flat_map(|status| status.container_statuses.iter().flatten()).filter_map(|status| Some((status.name.as_str(), lived(status)?)));
+    ended.filter_map(|(name, lived)| Some((running(name)?, lived))).all(|(started, lived)| clock.now - started >= lived + i64::from(clock.ready_seconds))
 }
 
 pub fn launched(pod: &Pod) -> Option<i64> {

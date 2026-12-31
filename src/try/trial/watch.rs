@@ -17,6 +17,7 @@ use crate::base;
 use crate::context::Context;
 use crate::decide::evidence::runtime;
 use crate::tools::posture::ContainerEvidence;
+use crate::tools::probes;
 use crate::tools::text::clip;
 use crate::tools::trial::copies::{Copied, Refusal, Subject};
 use crate::tools::trial::look::image;
@@ -24,7 +25,7 @@ use crate::tools::trial::network::Isolation;
 use crate::tools::trial::root::Judgement;
 use crate::tools::trial::starts::{self, Starts};
 use crate::tools::trial::volumes::{self, Exposure};
-use crate::tools::trial::{self, Clock, Role, root, seal};
+use crate::tools::trial::{self, Clock, Known, Role, root, seal};
 use crate::tools::work;
 use crate::tools::workload::ends;
 
@@ -80,12 +81,12 @@ pub async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<
         return give_up(ctx, trial, status, reason, seconds).await;
     }
     let [control, candidate] = &sides;
-    let (control_seen, control_settled) = observed(control, status.control.as_ref());
-    let (candidate_seen, candidate_settled) = observed(candidate, status.candidate.as_ref());
+    let (control_seen, control_settled) = observed(ctx, trial, control, status.control.as_ref()).await?;
+    let (candidate_seen, candidate_settled) = observed(ctx, trial, candidate, status.candidate.as_ref()).await?;
     let stopped = control_settled && !matches!(control_seen.outcome, PodOutcome::Healthy | PodOutcome::Running | PodOutcome::Completed);
     let settled = match comparable(trial, templates.as_ref(), Some(&control_seen)) {
         Some(_) => candidate_settled && sides.iter().all(|side| starts::finished(side.pod.as_ref(), &side.clock)),
-        None => stopped || (control_settled && candidate_settled),
+        None => stopped || (control_settled && candidate_settled && outlived(control, candidate)),
     };
     if !settled {
         let reason = copying(&sides);
@@ -180,9 +181,19 @@ fn overdue(side: &Side, timeout_seconds: u32, now: i64) -> Option<String> {
     Some(format!("{} still waited for {what} {waited} after its pod started", side.who))
 }
 
-fn observed(side: &Side, before: Option<&TrialPod>) -> (TrialPod, bool) {
-    let ports = before.map(|pod| pod.ports.clone()).unwrap_or_default();
-    trial::observe(&side.name, side.pod.as_ref(), &side.clock, &ports)
+async fn observed(ctx: &Context, trial: &Trial, side: &Side, before: Option<&TrialPod>) -> Result<(TrialPod, bool)> {
+    let ports = before.map(|pod| pod.ports.as_slice()).unwrap_or_default();
+    let ends = ends(&trial.spec.workload.kind);
+    let (seen, settled) = trial::observe(&side.name, side.pod.as_ref(), &side.clock, &Known { ports, ends, ..Known::default() });
+    let failed = seen.restarts > 0 || matches!(seen.outcome, PodOutcome::Crashed | PodOutcome::NotReady | PodOutcome::Completed);
+    Ok(match side.pod.as_ref().filter(|pod| settled && failed && pod.spec.as_ref().is_some_and(probes::declared)) {
+        Some(pod) => trial::observe(&side.name, Some(pod), &side.clock, &Known { ports, ends, failed: &data::failed_probes(ctx, pod).await? }),
+        None => (seen, settled),
+    })
+}
+
+fn outlived(control: &Side, candidate: &Side) -> bool {
+    control.pod.as_ref().zip(candidate.pod.as_ref()).is_none_or(|(before, after)| trial::outlived(before, after, &control.clock))
 }
 
 fn copying(sides: &[Side; 2]) -> Option<String> {
@@ -204,7 +215,8 @@ async fn compare(
     (recorded, hidden): (&BTreeMap<String, ContainerEvidence>, Judgement),
     status: TrialStatus,
 ) -> (TrialPhase, String, TrialStatus) {
-    let starts = comparable(trial, templates, status.control.as_ref()).map(|templates| Starts::of(templates, control.pod.as_ref(), candidate.pod.as_ref()));
+    let sides = [(control.pod.as_ref(), status.control.as_ref()), (candidate.pod.as_ref(), status.candidate.as_ref())];
+    let starts = comparable(trial, templates, status.control.as_ref()).map(|templates| Starts::of(templates, sides[0], sides[1], ends(&trial.spec.workload.kind)));
     let compared = starts.as_ref().map(Starts::changed).unwrap_or_default();
     let before = read(pods, control.pod.as_ref(), &compared).await;
     let after = read(pods, candidate.pod.as_ref(), &compared).await;
@@ -216,7 +228,7 @@ async fn compare(
         None => Exposure::default(),
     };
     let root = hidden.and(match templates {
-        Some((before, after)) if trial.spec.prove_root => root::judge(before, after, &seen_control, &seen_candidate, recorded, ends(&trial.spec.workload.kind)),
+        Some((before, after)) if trial.spec.prove_root => root::judge(before, after, &seen_control, &seen_candidate, recorded),
         _ => Judgement::default(),
     });
     let wanting = root.blocked.or_else(|| root::wanting(&root.directories));
@@ -224,9 +236,11 @@ async fn compare(
         Some(starts) => (starts.verdict((&seen_control, &before.lines), (&seen_candidate, &after.lines), new.len()), starts.start_only()),
         None => (trial::verdict(&seen_control, &seen_candidate, new.len()), trial::start_only(&seen_control)),
     };
+    let late = starts.is_none() && new.is_empty() && trial::late(candidate.pod.as_ref(), &seen_candidate);
     let (phase, reason) = match (verdict, wanting, exposure.problem.or(root.unproven)) {
         ((TrialPhase::Passed, _), Some(wanting), _) => (TrialPhase::Failed, wanting),
         ((TrialPhase::Failed, reason), Some(wanting), _) => (TrialPhase::Failed, clip(&format!("{reason}; {wanting}"), REASON_LIMIT)),
+        ((TrialPhase::Failed, reason), None, _) if late => (TrialPhase::Inconclusive, format!("{reason}, which a busy node can cause too")),
         ((TrialPhase::Passed, _), None, Some(problem)) => (TrialPhase::Untested, problem),
         (verdict, ..) => verdict,
     };
