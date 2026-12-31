@@ -14,6 +14,7 @@ use crate::decide::plan::Cause;
 use crate::find::known::Round;
 use crate::tools::engine;
 use crate::tools::image::ImageRef;
+use crate::tools::repo;
 use crate::tools::text::list;
 use crate::tools::unavailable::unavailable;
 
@@ -152,7 +153,7 @@ impl Orchestrator<'_> {
         match status.phase {
             StepPhase::Completed if status.clean => {
                 self.status.decision = None;
-                let message = if self.runs_patched() { format!("No serious findings remain; {PATCHED}") } else { "No serious findings remain".into() };
+                let message = self.with_patched("No serious findings remain").await?;
                 self.settle(Reason::Clean, message);
             }
             StepPhase::Completed if status.locations.is_empty() => {
@@ -293,9 +294,11 @@ impl Orchestrator<'_> {
         });
         if matches!(action, ActionKind::Wait | ActionKind::NoAction) {
             let reason = if decision.is_some() { Reason::Deferred } else { Reason::NoFix };
-            let message = decision.map(|decision| decision.summary).filter(|summary| !summary.is_empty()).or(why);
-            let waiting = if self.runs_patched() { format!("Waiting for an upstream fix; {PATCHED}") } else { "Waiting for an upstream fix".into() };
-            self.settle(reason, message.unwrap_or(waiting));
+            let message = match decision.map(|decision| decision.summary).filter(|summary| !summary.is_empty()).or(why) {
+                Some(message) => message,
+                None => self.with_patched("Waiting for an upstream fix").await?,
+            };
+            self.settle(reason, message);
             return Ok(());
         }
         let mode = self.policy.spec.mode(action);
@@ -315,10 +318,19 @@ impl Orchestrator<'_> {
         }
     }
 
-    fn runs_patched(&self) -> bool {
-        let images = self.findings.iter().filter_map(|finding| ImageRef::parse(&finding.image.as_ref()?.to_string()));
+    async fn with_patched(&self, message: &str) -> Result<String> {
+        Ok(if self.keeps_patched().await? { format!("{message}; {PATCHED}") } else { message.into() })
+    }
+
+    async fn keeps_patched(&self) -> Result<bool> {
         let prefix = self.policy.spec.patched_prefix();
-        images.into_iter().any(|image| engine::patched(prefix, &image))
+        let images = self.findings.iter().filter_map(|finding| ImageRef::parse(&finding.image.as_ref()?.to_string()));
+        let patched: Vec<ImageRef> = images.filter(|image| engine::patched(prefix, image)).collect();
+        if patched.is_empty() {
+            return Ok(false);
+        }
+        let snapshot = self.ctx.snapshot(self.policy).await?;
+        Ok(patched.iter().any(|image| !repo::locate(&snapshot.files, image).is_empty()))
     }
 
     async fn apply_in_cluster(&mut self, module: &dyn ActionModule, research: &Research, option: &RemediationOption, decision: Option<&Decision>) -> Result<()> {
