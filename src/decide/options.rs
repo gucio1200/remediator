@@ -100,7 +100,7 @@ mod tests {
         let findings = vec![Finding { name: "catalog".into(), source: "kubescape".into(), image: Some(image), ..Finding::default() }];
         let evidence = Evidence::default();
         let pinned = snapshot(format!("image: ghcr.io/example/catalog:3.1.0.5799@{DIGEST}\n"));
-        let input = Input { ctx: &ctx, policy: &policy, name: "catalog-0a1b2c3d4e", target: &target, findings: &findings, snapshot: &pinned, locations: &[], evidence: &evidence, rejected: &[] };
+        let input = Input { ctx: &ctx, policy: &policy, name: "catalog-0a1b2c3d4e", target: &target, findings: &findings, snapshot: &pinned, locations: &[], evidence: &evidence, rejected: &[], patch: None };
         let mut notes = Vec::new();
         let error = collect(&input, &mut notes).await.unwrap_err();
         assert!(unavailable(&error).is_some(), "{error:#}");
@@ -126,7 +126,7 @@ mod tests {
         let values = "spec:\n  values:\n    gateway:\n      image:\n        registry: ghcr.io\n        repository: nginxinc/nginx-unprivileged\n        tag: 1.27.4-alpine\n";
         let snapshot = Snapshot { sha: "abc".into(), files: [("k8s/apps/monitoring/logstore/app/helmrelease.yaml".to_string(), values.to_string())].into() };
         let evidence = Evidence::default();
-        let input = Input { ctx: &ctx, policy: &policy, name: "nginx-unprivileged-307c1cee1e", target: &target, findings: &findings, snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[] };
+        let input = Input { ctx: &ctx, policy: &policy, name: "nginx-unprivileged-307c1cee1e", target: &target, findings: &findings, snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[], patch: None };
         let mut notes = Vec::new();
         let options = collect(&input, &mut notes).await.unwrap();
         assert_eq!(ids(&options), vec!["wait"]);

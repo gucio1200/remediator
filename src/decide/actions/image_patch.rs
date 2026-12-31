@@ -6,12 +6,15 @@ use sha2::{Digest, Sha256};
 
 use super::image_bump::{disabled, image_of, pinned_current, public_fields, replacements, tagged};
 use super::{ActionModule, Input, Rendered};
-use crate::api::{ActionKind, Decision, ImageTarget, RemediationOption, narrowed, rejected};
+use crate::api::{ActionKind, ClosedFindings, Decision, ImageTarget, PackageUpdate, PackageUpdates, PatchStatus, PullRequestsSpec, RemediationOption, narrowed, rejected};
 use crate::tools::engine::{self, Current};
 use crate::tools::image::ImageRef;
 use crate::tools::registry::Registry;
 use crate::tools::scan::{Report, gone};
+use crate::tools::text::enumerated;
 use crate::tools::{plan, version};
+
+const TITLE_NAMES: usize = 3;
 
 pub struct ImagePatch;
 
@@ -46,8 +49,9 @@ impl ActionModule for ImagePatch {
         let planned = option.replaces.as_ref().map_or(Some(base.clone()), |image| image_of(Some(image))).context("the option names no running image")?;
         ensure!(unmoved(&planned, &current.image), "the repository pins {} by now, not {planned}", current.image);
         let replacements = replacements(&input.snapshot.files, &occurrences, &current.image, &target)?;
-        let (title, body) = patch_text(&current, &base, &target)?;
-        Ok(Rendered { title, body, replacements, ..Rendered::default() })
+        let (packages, findings) = input.patch.map(|patch| shown(&input.policy.spec.pull_requests, patch)).unwrap_or_default();
+        let (title, body) = patch_text(&current, &base, &target, packages.as_ref())?;
+        Ok(Rendered { title, body, packages, findings, replacements, ..Rendered::default() })
     }
 }
 
@@ -126,20 +130,56 @@ fn patch_option(prefix: &str, current: &Current, base: &ImageRef, report: &Repor
     })
 }
 
-fn patch_text(current: &Current, base: &ImageRef, target: &ImageRef) -> Result<(String, String)> {
+fn shown(settings: &PullRequestsSpec, patch: &PatchStatus) -> (Option<PackageUpdates>, Option<ClosedFindings>) {
+    let packages = patch.packages.clone().filter(|_| settings.packages).map(|packages| {
+        let shown = |update: PackageUpdate| PackageUpdate { closes: update.closes.filter(|_| settings.vulnerabilities), ..update };
+        PackageUpdates { updates: packages.updates.into_iter().map(shown).collect(), closes: None, ..packages }
+    });
+    let closes = patch.packages.as_ref().and_then(|packages| packages.closes.clone()).filter(|_| packages.is_none());
+    let counts = patch.scan_before.as_ref().zip(patch.scan.as_ref()).filter(|_| settings.vulnerabilities);
+    (packages, counts.map(|(before, after)| ClosedFindings { before: before.serious, after: after.serious, closes }))
+}
+
+fn patch_text(current: &Current, base: &ImageRef, target: &ImageRef, packages: Option<&PackageUpdates>) -> Result<(String, String)> {
     let tag = base.tag.as_deref().unwrap_or_default();
     let short = base.short();
     let (from, source) = (current.image.name(), base.name());
     public_fields(&[&from, &target.name(), &source], &[tag, target.tag.as_deref().unwrap_or_default()])?;
+    let same = !current.patched || current.upstream.tag == base.tag;
+    let app = tagged(&short, tag);
+    let title = format!("Update {app} OS packages");
+    if let Some(packages) = packages.filter(|_| same) {
+        return Ok((needed(packages).map_or(title, |names| format!("Update {names} in {app}")), package_text(current.patched, &app, packages)));
+    }
     let issue = if !current.patched {
-        format!("The OS packages in {short} {tag} are out of date")
-    } else if current.upstream.tag == base.tag {
-        format!("The OS packages in the patched build of {short} {tag} are out of date")
+        format!("The OS packages in {app} are out of date")
+    } else if same {
+        format!("The OS packages in the patched build of {app} are out of date")
     } else {
         format!("{short} runs a patched build and upstream has released {tag}")
     };
-    let body = format!("Issue:\n- {issue}\n\nSolution:\n- Move {from} to {}, a build of {source}:{tag} with updated OS packages", pinned_name(target));
-    Ok((format!("Update {short} {tag} OS packages"), body))
+    Ok((title, format!("Issue:\n- {issue}\n\nSolution:\n- Move {from} to {}, a build of {source}:{tag} with updated OS packages", pinned_name(target))))
+}
+
+fn needed(packages: &PackageUpdates) -> Option<String> {
+    let mut names: Vec<&str> = Vec::new();
+    for update in packages.updates.iter().filter(|update| update.needed) {
+        if !names.contains(&update.name.as_str()) {
+            names.push(&update.name);
+        }
+    }
+    let shown = names.len().min(TITLE_NAMES);
+    (shown > 0).then(|| enumerated(&names[..shown], names.len() - shown))
+}
+
+fn package_text(patched: bool, app: &str, packages: &PackageUpdates) -> String {
+    let PackageUpdates { system, updated, installed, .. } = packages;
+    let issue = match &packages.built {
+        _ if patched => format!("The patched build is out of date, {system} has newer builds of {updated} of its {installed} system packages"),
+        Some(day) => format!("The image was built on {day}, {system} has newer builds of {updated} of its {installed} system packages"),
+        None => format!("{system} has newer builds of {updated} of the {installed} system packages in {app}"),
+    };
+    format!("Issue:\n- {issue}\n\nSolution:\n- Same {app}, only system packages replaced")
 }
 
 fn pinned_name(target: &ImageRef) -> String {
@@ -154,6 +194,8 @@ mod tests {
     use super::*;
     use crate::api::{Finding, Target};
     use crate::decide::actions::image_bump::tests::{NEW, OLD, PREFIX, assert_public, files, finding};
+    use crate::api::ScanSummary;
+    use crate::tools::packages::{self, tests::images};
     use crate::tools::plan::tests::report;
     use crate::tools::repo::{self, Files};
 
@@ -210,11 +252,81 @@ mod tests {
         let option = patch_option(PREFIX, &patched(), &base, &report(&[("A", "apk", true)])).unwrap();
         assert_eq!(option.target.as_ref().unwrap().to_string(), format!("{PREFIX}/ghcr.io/example/catalog:3.2.0.5840-patched"));
         assert_eq!(option.notes, ["updates the OS packages of the image; the scan shows the image before that"]);
-        let (title, body) = patch_text(&patched(), &base, &image_of(option.target.as_ref()).unwrap()).unwrap();
+        let (title, body) = patch_text(&patched(), &base, &image_of(option.target.as_ref()).unwrap(), None).unwrap();
         assert_eq!(title, "Update catalog 3.2.0.5840 OS packages");
         assert!(body.starts_with("Issue:\n- The OS packages in the patched build of catalog 3.2.0.5840 are out of date\n"), "{body}");
         assert_public(&title);
         assert_public(&body);
+    }
+
+    fn built(day: Option<&str>) -> PackageUpdates {
+        let (before, after) = images();
+        PackageUpdates { built: day.map(Into::into), ..packages::updates(&before, &after).unwrap() }
+    }
+
+    fn texts(current: &Current, tag: &str, packages: &PackageUpdates) -> (String, String) {
+        let base = image(&format!("ghcr.io/example/catalog:{tag}@{NEW}"));
+        let target = engine::patched_target(PREFIX, &base).unwrap();
+        let (title, body) = patch_text(current, &base, &target, Some(packages)).unwrap();
+        assert_public(&title);
+        assert_public(&body);
+        (title, body)
+    }
+
+    #[test]
+    fn the_text_names_the_packages_an_update_was_needed_for() {
+        let (title, body) = texts(&upstream(), "3.2.0.5840", &built(Some("2026-11-17")));
+        assert_eq!(title, "Update openssl and busybox in catalog 3.2.0.5840");
+        assert_eq!(
+            body,
+            "Issue:\n- The image was built on 2026-11-17, Alpine 3.24 has newer builds of 5 of its 6 system packages\n\nSolution:\n- Same catalog 3.2.0.5840, only system packages replaced"
+        );
+        let (_, undated) = texts(&upstream(), "3.2.0.5840", &built(None));
+        assert!(undated.starts_with("Issue:\n- Alpine 3.24 has newer builds of 5 of the 6 system packages in catalog 3.2.0.5840\n"), "{undated}");
+        let (title, again) = texts(&patched(), "3.2.0.5840", &built(Some("2026-11-17")));
+        assert_eq!(title, "Update openssl and busybox in catalog 3.2.0.5840");
+        assert!(again.starts_with("Issue:\n- The patched build is out of date, Alpine 3.24 has newer builds of 5 of its 6 system packages\n"), "{again}");
+    }
+
+    #[test]
+    fn a_patch_of_a_newer_version_is_named_after_the_version() {
+        let (title, body) = texts(&patched(), "3.3.0.6000", &built(Some("2026-11-17")));
+        assert_eq!(title, "Update catalog 3.3.0.6000 OS packages");
+        assert!(body.starts_with("Issue:\n- catalog runs a patched build and upstream has released 3.3.0.6000\n"), "{body}");
+    }
+
+    #[test]
+    fn a_title_names_at_most_three_packages_and_each_once() {
+        let named = |names: &[&str]| {
+            let updates = names.iter().map(|name| PackageUpdate { name: name.to_string(), needed: *name != "musl", ..PackageUpdate::default() });
+            texts(&upstream(), "3.2.0.5840", &PackageUpdates { system: "Debian 13.5".into(), updates: updates.collect(), ..PackageUpdates::default() }).0
+        };
+        assert_eq!(named(&["musl"]), "Update catalog 3.2.0.5840 OS packages");
+        assert_eq!(named(&["curl", "musl", "curl"]), "Update curl in catalog 3.2.0.5840");
+        assert_eq!(named(&["curl", "glibc", "zlib"]), "Update curl, glibc and zlib in catalog 3.2.0.5840");
+        assert_eq!(named(&["curl", "glibc", "zlib", "gcc-14", "krb5"]), "Update curl, glibc, zlib and 2 more in catalog 3.2.0.5840");
+    }
+
+    #[test]
+    fn the_policy_chooses_what_a_pull_request_shows() {
+        let summary = |serious: u32| Some(ScanSummary { serious, ..ScanSummary::default() });
+        let patch = PatchStatus { scan_before: summary(5), scan: summary(1), packages: Some(built(None)), ..PatchStatus::default() };
+        let chosen = |packages: bool, vulnerabilities: bool| shown(&PullRequestsSpec { packages, vulnerabilities }, &patch);
+        assert_eq!(chosen(false, false), (None, None));
+
+        let (packages, findings) = chosen(true, false);
+        let packages = packages.unwrap();
+        assert!(findings.is_none() && packages.closes.is_none() && packages.updates.iter().all(|update| update.closes.is_none()), "{packages:?}");
+        assert_eq!(packages.updates.iter().filter(|update| update.needed).count(), 2);
+
+        let (packages, findings) = chosen(true, true);
+        assert_eq!(findings, Some(ClosedFindings { before: 5, after: 1, closes: None }));
+        assert_eq!(packages.unwrap().updates[0].closes.as_ref().unwrap().ids, ["VULN-2", "VULN-1"]);
+
+        let (packages, findings) = chosen(false, true);
+        assert_eq!(packages, None);
+        assert_eq!(findings.unwrap().closes.unwrap().ids, ["VULN-2", "VULN-3", "VULN-1"]);
+        assert_eq!(shown(&PullRequestsSpec::default(), &PatchStatus::default()), (None, None));
     }
 
     #[test]
@@ -258,7 +370,7 @@ mod tests {
             assert_eq!(text.matches(replacement.find.as_str()).count(), replacement.count as usize);
             *text = text.replace(replacement.find.as_str(), &replacement.replace);
         }
-        let (title, body) = patch_text(&current, &image_of(option.base.as_ref()).unwrap(), &patched).unwrap();
+        let (title, body) = patch_text(&current, &image_of(option.base.as_ref()).unwrap(), &patched, None).unwrap();
         (changed, title, body)
     }
 

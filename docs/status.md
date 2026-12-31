@@ -99,7 +99,7 @@ The `reason` of `research.requested` is `new`, `retry`, `research-missing`, `re-
 
 `dashboard.enabled=true` adds two Grafana dashboards in one ConfigMap labelled `grafana_dashboard: "1"`:
 
-- **Remediator** has ten panels: what waits for you, what failed, where every target is, why targets wait, the pull requests of each day and the latest news.
+- **Remediator** has eleven panels: what waits for you, what failed, where every target is, why targets wait, the pull requests of each day, the latest news, and the patched images with their updated packages and the findings before and after.
 - **Remediator debug** shows every step: triggers, questions and answers, proposals, trials, checks, LLM usage and health.
 
 They read the metrics from Prometheus and the log lines from Loki. The panels on LLM usage and budget read the metrics of LiteLLM for the key aliases in `key_alias` and stay empty with another gateway.

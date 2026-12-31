@@ -1,5 +1,6 @@
 mod attempt;
 mod candidates;
+mod describe;
 mod diff;
 mod follow;
 mod furnish;

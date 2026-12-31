@@ -45,6 +45,9 @@ spec:
       memory: 4Gi
       storage: 20Gi
     ttlSecondsAfterFinished: 86400
+  pullRequests:
+    packages: true
+    vulnerabilities: false
   analysts:
     - name: gateway
       type: OpenAI

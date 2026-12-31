@@ -28,6 +28,15 @@ pub fn list<S: AsRef<str>>(items: impl IntoIterator<Item = S>) -> String {
     clean(&shown.join("; "), TEXT_LIMIT)
 }
 
+pub fn enumerated<S: AsRef<str>>(items: &[S], more: usize) -> String {
+    let items: Vec<&str> = items.iter().map(AsRef::as_ref).collect();
+    match (items.as_slice(), more) {
+        ([rest @ .., last], 0) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        (items, 0) => items.concat(),
+        (items, more) => format!("{} and {more} more", items.join(", ")),
+    }
+}
+
 pub fn fingerprint(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes())).chars().take(HASH_LENGTH).collect()
 }
@@ -44,5 +53,12 @@ mod tests {
         assert_eq!(list(["", " ", "kept"]), "kept");
         assert_eq!(clean(&"y".repeat(TEXT_LIMIT * 2), TEXT_LIMIT).chars().count(), TEXT_LIMIT);
         assert_eq!(clean("password=hunter2hunter2", TEXT_LIMIT), "password=[redacted]");
+    }
+
+    #[test]
+    fn names_are_enumerated_like_in_a_sentence() {
+        let names = |count: usize, more: usize| enumerated(&["a", "b", "c"][..count], more);
+        assert_eq!([names(0, 0), names(1, 0), names(2, 0), names(3, 0)], ["", "a", "a and b", "a, b and c"]);
+        assert_eq!([names(1, 2), names(3, 1)], ["a and 2 more", "a, b, c and 1 more"]);
     }
 }

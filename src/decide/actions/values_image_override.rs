@@ -528,7 +528,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (ctx, policy, target) = (context(root.path(), OFFLINE), policy(false), Target::image("ghcr.io/broker/broker-operator"));
         let (snapshot, evidence) = (Snapshot { sha: "abc".into(), files: Files::new() }, Evidence::default());
-        let input = Input { ctx: &ctx, policy: &policy, name: "web-0a1b2c3d4e", target: &target, findings: &[], snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[] };
+        let input = Input { ctx: &ctx, policy: &policy, name: "web-0a1b2c3d4e", target: &target, findings: &[], snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[], patch: None };
         let site = chart_default(&[location(LocationForm::ChartDefault, "HelmRelease", Some("image"))], &Files::new()).unwrap();
         let written = override_options(&site, &current(), vec![scanned("2.2.30", Jump::Patch, report(&[]))], &tag_only()).remove(0);
         let mut plain = written.clone();

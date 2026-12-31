@@ -41,7 +41,7 @@ impl Orchestrator<'_> {
         }
     }
 
-    pub async fn propose(&mut self, research: &Research, option: RemediationOption, decision: Option<Decision>, dry_run: bool) -> Result<()> {
+    pub async fn propose(&mut self, research: &Research, option: RemediationOption, decision: Option<Decision>, patch: Option<&PatchStatus>, dry_run: bool) -> Result<()> {
         let Some(module) = actions::find(option.action) else {
             self.settle(Reason::ProposalFailed, format!("No module handles {:?}", option.action));
             return Ok(());
@@ -52,8 +52,8 @@ impl Orchestrator<'_> {
         };
         let snapshot = self.ctx.snapshot(self.policy).await?;
         let status = research.status.clone().unwrap_or_default();
-        let rendered = module.render(&self.input(&snapshot, &status), &option, decision.as_ref()).await;
-        let rendered = match rendered {
+        let input = Input { patch, ..self.input(&snapshot, &status) };
+        let rendered = match module.render(&input, &option, decision.as_ref()).await {
             Ok(rendered) => rendered,
             Err(error) => {
                 self.setback(&self.attempt(), format!("Option {} could not be rendered: {error:#}", option.id));
@@ -90,6 +90,7 @@ impl Orchestrator<'_> {
             locations: &research.locations,
             evidence: &research.evidence,
             rejected: &self.status.rejected,
+            patch: None,
         }
     }
 
@@ -102,6 +103,8 @@ impl Orchestrator<'_> {
                 title: rendered.title,
                 body: rendered.body,
                 branch: self.branch(),
+                packages: rendered.packages,
+                findings: rendered.findings,
                 replacements: rendered.replacements,
                 changes: rendered.changes,
                 names: actions::names(option),
@@ -136,7 +139,7 @@ impl Orchestrator<'_> {
                 self.status.seed = None;
                 Ok(None)
             }
-            PatchPhase::Succeeded => self.patched(&research, status.patched).await,
+            PatchPhase::Succeeded => self.patched(&research, &status).await,
             PatchPhase::NothingToPatch | PatchPhase::Unsupported | PatchPhase::Failed => {
                 let reason = status.message.unwrap_or_else(|| format!("{:?}", status.phase));
                 let option = if status.phase == PatchPhase::Unsupported { whole(&self.chosen()).to_string() } else { self.attempt() };
@@ -174,18 +177,18 @@ impl Orchestrator<'_> {
         Ok(())
     }
 
-    async fn patched(&mut self, research: &Research, image: Option<ImageTarget>) -> Result<Option<Duration>> {
+    async fn patched(&mut self, research: &Research, patch: &PatchStatus) -> Result<Option<Duration>> {
         let chosen = self.chosen();
         let option = research.status.clone().and_then(|status| status.options.into_iter().find(|option| option.id == chosen));
         let decision = self.ctx.api::<Analysis>().get_opt(&self.name).await?.and_then(|analysis| analysis.status).and_then(|status| status.decision);
-        let (Some(option), Some(image)) = (option, image) else {
+        let (Some(option), Some(image)) = (option, patch.patched.clone()) else {
             self.setback(&self.attempt(), "The patched image is missing, trying another option".into());
             return Ok(Some(SOON));
         };
         let option = RemediationOption { target: Some(image), ..option };
         match self.policy.spec.mode(ActionKind::ImagePatch) {
             Mode::Disabled => self.held(Reason::Disabled, disabled(ActionKind::ImagePatch)),
-            mode => self.propose(research, option, decision, mode == Mode::DryRun).await?,
+            mode => self.propose(research, option, decision, Some(patch), mode == Mode::DryRun).await?,
         }
         Ok(None)
     }

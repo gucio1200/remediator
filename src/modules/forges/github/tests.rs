@@ -87,7 +87,7 @@ fn reached(address: std::net::SocketAddr) -> GitHub {
 }
 
 fn draft() -> Draft {
-    Draft { branch: "remediation/app".into(), base_sha: "abc".into(), title: "Bump app".into(), body: "Body".into(), ..Draft::default() }
+    Draft { branch: "remediation/app".into(), base_sha: "abc".into(), title: "Bump app".into(), commit: "Body".into(), body: "Body".into(), ..Draft::default() }
 }
 
 #[tokio::test]
@@ -312,6 +312,20 @@ async fn a_change_the_pull_request_already_has_makes_no_commit() {
 }
 
 #[tokio::test]
+async fn a_commit_message_has_its_own_text() {
+    use crate::tools::endpoint::tests::{body, exchanged, reply};
+    let ok = |answer: Value| reply("200 OK", &[("content-type", "application/json")], &answer.to_string());
+    let commit = json!({"type": "commit", "sha": "c5", "url": "https://api.github.com/repos/o/n/git/commits/c5"});
+    let reference = json!({"ref": "refs/heads/remediation/app", "node_id": "r1", "url": "https://api.github.com/repos/o/n/git/refs/heads/remediation/app", "object": commit});
+    let answers = vec![ok(json!({"sha": "abc", "tree": {"sha": "t1"}, "parents": []})), ok(json!({"sha": "t2"})), ok(json!({"sha": "c5"})), ok(json!([reference])), ok(reference)];
+    let (address, bodies) = exchanged(answers, body).await;
+    let draft = Draft { commit: "Solution:\n- Updated along: musl".into(), body: "| Package |".into(), ..draft() };
+    assert_eq!(reached(address).push(&draft, None).await.unwrap(), "c5");
+    let sent: Value = serde_json::from_str(&bodies.lock().unwrap()[2]).unwrap();
+    assert_eq!(sent["message"], "Bump app\n\nSolution:\n- Updated along: musl\n");
+}
+
+#[tokio::test]
 async fn a_branch_someone_else_committed_to_is_not_overwritten() {
     use crate::tools::endpoint::tests::reply;
     let json = [("content-type", "application/json")];
@@ -494,6 +508,8 @@ fn only_commits_the_operator_wrote_count_as_its_own() {
     assert!(!commit(OPERATOR, "owner", message).written_for(&app));
     let user = pull(Some(account("owner", "User")));
     assert!(commit("owner", "owner", message).written_for(&user));
+    assert!(commit("owner", "owner", &format!("{message}\nSolution:\n- Set 1000\n")).written_for(&user));
+    assert!(!commit("owner", "owner", "Set runAsGroup\n\nSolution:\n- Set 1000\n").written_for(&user));
     assert!(!commit("owner", "owner", "Fix the group by hand").written_for(&user));
     assert!(!commit(OPERATOR, WEB_FLOW, message).written_for(&pull(None)));
     let unknown: Commit = serde_json::from_value(json!({"sha": "c1", "commit": {"message": message}, "author": null, "committer": null})).unwrap();

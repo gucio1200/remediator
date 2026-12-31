@@ -3,6 +3,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::common::{ActionKind, GateCheck, Replacement, ValueChange};
+use super::packages::{ClosedFindings, PackageUpdates};
 use super::trial::{TrialPhase, UntestedChange, WritableDirectory};
 
 #[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
@@ -30,6 +31,10 @@ pub struct ProposalSpec {
     pub title: String,
     pub body: String,
     pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packages: Option<PackageUpdates>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings: Option<ClosedFindings>,
     #[serde(default)]
     pub replacements: Vec<Replacement>,
     #[serde(default)]

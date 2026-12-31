@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use anyhow::Result;
 use serde_json::Value;
 
+use super::describe;
 use super::diff::{added_lines, diff};
 use super::kustomize::{Render, render_check};
 use super::short;
@@ -38,7 +39,8 @@ impl Gate {
             branch: spec.branch.clone(),
             base_sha: base.to_string(),
             title: spec.title.clone(),
-            body: self.notes.iter().fold(spec.body.clone(), |body, note| noted(&body, note)),
+            commit: describe::commit(spec, &self.notes),
+            body: describe::pull(spec, &self.notes),
             files: self.changed.iter().map(|(path, content)| (path.clone(), Some(content.clone()))).collect(),
             labels: spec.labels.clone(),
         }
@@ -105,6 +107,7 @@ pub fn screen(spec: &ProposalSpec, hosts: &Hosts) -> GateCheck {
             let found = sanitize::public_text(text, hosts);
             (!found.is_empty()).then(|| format!("the {field} has {}", found.join(", ")))
         })
+        .chain(describe::problems(spec, hosts))
         .collect();
     verdict("public-text", problems, "the title, body and branch are safe to publish".into())
 }

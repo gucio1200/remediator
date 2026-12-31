@@ -290,6 +290,18 @@ spec:
                 - Flux
                 - ArgoCD
                 type: string
+              pullRequests:
+                default:
+                  packages: true
+                  vulnerabilities: false
+                properties:
+                  packages:
+                    default: true
+                    type: boolean
+                  vulnerabilities:
+                    default: false
+                    type: boolean
+                type: object
               repository:
                 properties:
                   baseBranch:
@@ -1863,6 +1875,76 @@ spec:
                 format: int64
                 nullable: true
                 type: integer
+              packages:
+                nullable: true
+                properties:
+                  built:
+                    nullable: true
+                    type: string
+                  closes:
+                    nullable: true
+                    properties:
+                      ids:
+                        items:
+                          type: string
+                        type: array
+                      more:
+                        default: 0
+                        minimum: 0.0
+                        type: integer
+                    required:
+                    - ids
+                    type: object
+                  installed:
+                    minimum: 0.0
+                    type: integer
+                  more:
+                    default: 0
+                    minimum: 0.0
+                    type: integer
+                  system:
+                    type: string
+                  updated:
+                    minimum: 0.0
+                    type: integer
+                  updates:
+                    items:
+                      properties:
+                        after:
+                          nullable: true
+                          type: string
+                        before:
+                          nullable: true
+                          type: string
+                        closes:
+                          nullable: true
+                          properties:
+                            ids:
+                              items:
+                                type: string
+                              type: array
+                            more:
+                              default: 0
+                              minimum: 0.0
+                              type: integer
+                          required:
+                          - ids
+                          type: object
+                        name:
+                          type: string
+                        needed:
+                          type: boolean
+                      required:
+                      - name
+                      - needed
+                      type: object
+                    type: array
+                required:
+                - installed
+                - system
+                - updated
+                - updates
+                type: object
               patched:
                 nullable: true
                 properties:
@@ -1907,6 +1989,34 @@ spec:
                 nullable: true
                 type: string
               scan:
+                nullable: true
+                properties:
+                  fixable:
+                    default: 0
+                    minimum: 0.0
+                    type: integer
+                  kev:
+                    default: 0
+                    minimum: 0.0
+                    type: integer
+                  maxEpss:
+                    format: double
+                    nullable: true
+                    type: number
+                  maxRisk:
+                    format: double
+                    nullable: true
+                    type: number
+                  osFixable:
+                    default: 0
+                    minimum: 0.0
+                    type: integer
+                  serious:
+                    default: 0
+                    minimum: 0.0
+                    type: integer
+                type: object
+              scanBefore:
                 nullable: true
                 properties:
                   fixable:
@@ -2109,6 +2219,33 @@ spec:
                   - name
                   type: object
                 type: array
+              findings:
+                nullable: true
+                properties:
+                  after:
+                    minimum: 0.0
+                    type: integer
+                  before:
+                    minimum: 0.0
+                    type: integer
+                  closes:
+                    nullable: true
+                    properties:
+                      ids:
+                        items:
+                          type: string
+                        type: array
+                      more:
+                        default: 0
+                        minimum: 0.0
+                        type: integer
+                    required:
+                    - ids
+                    type: object
+                required:
+                - after
+                - before
+                type: object
               labels:
                 default: []
                 items:
@@ -2118,6 +2255,76 @@ spec:
                 items:
                   type: string
                 type: array
+              packages:
+                nullable: true
+                properties:
+                  built:
+                    nullable: true
+                    type: string
+                  closes:
+                    nullable: true
+                    properties:
+                      ids:
+                        items:
+                          type: string
+                        type: array
+                      more:
+                        default: 0
+                        minimum: 0.0
+                        type: integer
+                    required:
+                    - ids
+                    type: object
+                  installed:
+                    minimum: 0.0
+                    type: integer
+                  more:
+                    default: 0
+                    minimum: 0.0
+                    type: integer
+                  system:
+                    type: string
+                  updated:
+                    minimum: 0.0
+                    type: integer
+                  updates:
+                    items:
+                      properties:
+                        after:
+                          nullable: true
+                          type: string
+                        before:
+                          nullable: true
+                          type: string
+                        closes:
+                          nullable: true
+                          properties:
+                            ids:
+                              items:
+                                type: string
+                              type: array
+                            more:
+                              default: 0
+                              minimum: 0.0
+                              type: integer
+                          required:
+                          - ids
+                          type: object
+                        name:
+                          type: string
+                        needed:
+                          type: boolean
+                      required:
+                      - name
+                      - needed
+                      type: object
+                    type: array
+                required:
+                - installed
+                - system
+                - updated
+                - updates
+                type: object
               remediation:
                 type: string
               replacements:

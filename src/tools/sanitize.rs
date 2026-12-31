@@ -122,6 +122,9 @@ static IMAGE: LazyLock<Regex> = LazyLock::new(|| {
 static URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?:/[A-Za-z0-9._~+-]+)*/?$").unwrap()
 });
+static PACKAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9.][A-Za-z0-9._+-]*$").unwrap());
+static PACKAGE_VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._+~^:-]*$").unwrap());
+static ADVISORY_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$").unwrap());
 static KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+|\[[0-9]+\]|\[[A-Za-z0-9_-]+=[A-Za-z0-9_-]+\])*(?:\[\+\])?$").unwrap()
 });
@@ -221,6 +224,18 @@ pub fn name(text: &str) -> bool {
 
 pub fn version(text: &str) -> bool {
     text.len() <= VERSION_LIMIT && VERSION.is_match(text)
+}
+
+pub fn package(text: &str) -> bool {
+    text.len() <= VERSION_LIMIT && PACKAGE.is_match(text) && public_text(text, &Hosts::default()).is_empty()
+}
+
+pub fn package_version(text: &str) -> bool {
+    text.len() <= VERSION_LIMIT && PACKAGE_VERSION.is_match(text)
+}
+
+pub fn advisory(text: &str) -> bool {
+    text.len() <= VERSION_LIMIT && ADVISORY_ID.is_match(text)
 }
 
 pub fn image(text: &str) -> bool {

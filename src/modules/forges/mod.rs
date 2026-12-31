@@ -52,6 +52,7 @@ pub struct Draft {
     pub branch: String,
     pub base_sha: String,
     pub title: String,
+    pub commit: String,
     pub body: String,
     pub files: BTreeMap<String, Option<String>>,
     pub labels: Vec<String>,

@@ -62,8 +62,12 @@ impl Commit {
         let committed = self.committer.as_ref().is_some_and(|account| [operator.login.as_str(), WEB_FLOW].contains(&account.login.as_str()));
         let signed = committed && self.authored_for(pull);
         let message = commit_message(pull.title.as_deref().unwrap_or_default(), pull.body.as_deref().unwrap_or_default());
-        signed && (operator.r#type == BOT || self.commit.message.trim() == message.trim())
+        signed && (operator.r#type == BOT || opening(&self.commit.message) == opening(&message))
     }
+}
+
+fn opening(message: &str) -> Vec<&str> {
+    message.trim().split("\n\n").take(2).collect()
 }
 
 #[derive(Deserialize)]

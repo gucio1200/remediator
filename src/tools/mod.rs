@@ -1,9 +1,11 @@
 pub mod body;
+pub mod bom;
 pub mod chart;
 pub mod dependents;
 pub mod endpoint;
 pub mod engine;
 pub mod image;
+pub mod packages;
 pub mod page;
 pub mod paths;
 pub mod plan;

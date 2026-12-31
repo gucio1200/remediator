@@ -50,6 +50,8 @@ A screen then looks at titles, bodies, branch names and added lines for:
 - IP addresses and internal hostnames;
 - invisible characters and look-alikes.
 
+The one exception is yours to make: with `pullRequests.vulnerabilities` the pull request of a patched image shows the advisory ids it closes and its two counts. They come from the scans, are checked against a grammar of their own and never go into the commit message.
+
 A hostname is internal when it ends like the usual private names (`.local`, `.lan`, `.internal`, `.svc` and the like), or when the cluster itself has it: `<service>.<namespace>` of every Service and the hosts of Ingresses and HTTPRoutes, read every five minutes. Nothing is proposed before these names were read once.
 
 A name that a changed file already contains is no news and passes. So do the names a change is about: the image it starts from and moves to, API groups and the prefixes of label and annotation keys. The operator takes them from the structure of the YAML, never from text.

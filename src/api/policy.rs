@@ -49,6 +49,8 @@ pub struct RemediationPolicySpec {
     #[serde(default)]
     pub trial: TrialSettings,
     #[serde(default)]
+    pub pull_requests: PullRequestsSpec,
+    #[serde(default)]
     pub notifications: Vec<NotificationSpec>,
 }
 
@@ -458,6 +460,21 @@ impl Default for TrialSettings {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestsSpec {
+    #[serde(default = "yes")]
+    pub packages: bool,
+    #[serde(default)]
+    pub vulnerabilities: bool,
+}
+
+impl Default for PullRequestsSpec {
+    fn default() -> Self {
+        PullRequestsSpec { packages: yes(), vulnerabilities: false }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 pub enum NotificationType {
     #[default]
@@ -596,6 +613,16 @@ mod tests {
         assert_eq!(parsed, TrialSettings::default());
         let spec: RemediationPolicySpec = serde_json::from_value(serde_json::json!({"repository": {"owner": "example", "name": "gitops"}, "trial": {"enabled": false, "maxConcurrent": 2}})).unwrap();
         assert_eq!((spec.trial.enabled, spec.trial.max_concurrent, spec.trial.timeout_seconds), (false, 2, 300));
+    }
+
+    #[test]
+    fn pull_requests_name_packages_but_no_vulnerabilities_by_default() {
+        let read = |settings: serde_json::Value| serde_json::from_value::<PullRequestsSpec>(settings).unwrap();
+        let both = |packages: bool, vulnerabilities: bool| PullRequestsSpec { packages, vulnerabilities };
+        assert_eq!(read(serde_json::json!({})), both(true, false));
+        assert_eq!(read(serde_json::json!({"packages": false, "vulnerabilities": true})), both(false, true));
+        let spec: RemediationPolicySpec = serde_json::from_value(serde_json::json!({"repository": {"owner": "example", "name": "gitops"}})).unwrap();
+        assert_eq!((&spec.pull_requests, RemediationPolicySpec::default().pull_requests), (&both(true, false), both(true, false)));
     }
 
     #[test]

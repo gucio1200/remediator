@@ -295,7 +295,7 @@ async fn a_release_without_a_render_gets_the_reason_instead_of_an_option() {
         for (target, audited, controls, expected) in [(&whole, true, &open, Some(reason)), (&one, false, &open, Some(reason)), (&one, true, &open, None), (&whole, true, &clean, None)] {
             let mut policy = crate::api::RemediationPolicy::new("default", Default::default());
             policy.spec.sources.values_audit.enabled = audited;
-            let input = Input { ctx: &ctx, policy: &policy, name, target, findings: controls, snapshot: &snapshot, locations: &locations, evidence: &evidence, rejected: &[] };
+            let input = Input { ctx: &ctx, policy: &policy, name, target, findings: controls, snapshot: &snapshot, locations: &locations, evidence: &evidence, rejected: &[], patch: None };
             let (found, logs) = crate::base::log::tests::captured(Hardening.options(&input)).await;
             let said = found.as_ref().err().map(|error| format!("{error:#}"));
             let lines: Vec<&str> = logs.iter().filter_map(|line| line["fields"]["message"].as_str()?.strip_prefix("no hardening option: ")).collect();

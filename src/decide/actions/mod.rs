@@ -13,7 +13,9 @@ use async_trait::async_trait;
 
 pub use exception::withdraw as withdraw_exception;
 
-use crate::api::{ActionKind, Candidate, Decision, Evidence, Finding, Location, RemediationOption, RemediationPolicy, Replacement, Target, ValueChange};
+use crate::api::{
+    ActionKind, Candidate, ClosedFindings, Decision, Evidence, Finding, Location, PackageUpdates, PatchStatus, RemediationOption, RemediationPolicy, Replacement, Target, ValueChange,
+};
 use crate::context::Context;
 use crate::decide::evidence::baseline;
 use crate::decide::log;
@@ -32,6 +34,7 @@ pub struct Input<'a> {
     pub locations: &'a [Location],
     pub evidence: &'a Evidence,
     pub rejected: &'a [String],
+    pub patch: Option<&'a PatchStatus>,
 }
 
 impl Input<'_> {
@@ -48,6 +51,8 @@ impl Input<'_> {
 pub struct Rendered {
     pub title: String,
     pub body: String,
+    pub packages: Option<PackageUpdates>,
+    pub findings: Option<ClosedFindings>,
     pub replacements: Vec<Replacement>,
     pub changes: Vec<ValueChange>,
     pub candidate: String,

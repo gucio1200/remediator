@@ -50,6 +50,7 @@ pub async fn investigate(ctx: &Context, research: &Research) -> Result<ResearchS
         locations: &locations,
         evidence: &evidence,
         rejected: &research.spec.rejected,
+        patch: None,
     };
     let harmless = case.clean(&evidence);
     let options = if !harmless {

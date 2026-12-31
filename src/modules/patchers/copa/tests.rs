@@ -117,6 +117,12 @@ impl Images for FakeImages {
         anyhow::ensure!(!self.unreachable, "the registry is unreachable");
         Ok(self.public)
     }
+
+    async fn built(&self, image: &ImageRef) -> anyhow::Result<Option<String>> {
+        assert_eq!(image.to_string(), format!("ghcr.io/example/catalog:3.2.0@{BASE}"));
+        anyhow::ensure!(!self.unreachable, "the registry is unreachable");
+        Ok(Some("2026-11-17".into()))
+    }
 }
 
 struct FakeForge {
@@ -516,6 +522,20 @@ async fn completed_jobs_record_the_pushed_digest_and_verify_it() {
     assert_eq!(status.scan.clone().unwrap().serious, 1);
     assert_eq!(status.built_at.as_deref(), Some("2026-12-10T10:12:00Z"));
     assert!(message(&status).contains("is ready, signed: 2 serious findings before, 1 after"), "{}", message(&status));
+}
+
+#[tokio::test]
+async fn a_finished_patch_names_the_updated_packages_and_the_day_of_the_image() {
+    let (before, after) = crate::tools::packages::tests::images();
+    let reports = BTreeMap::from([(format!("ghcr.io/example/catalog@{BASE}"), before), (format!("ghcr.io/gucio1200/patched/ghcr.io/example/catalog@{PATCHED}"), after)]);
+    let status = advance(&FakeJobs::default(), &FakeImages { reports: reports.clone(), ..FakeImages::default() }, &patch(scanning()), 12).await;
+    assert_eq!((status.scan_before.as_ref().unwrap().serious, status.scan.as_ref().unwrap().serious), (5, 1));
+    let packages = status.packages.unwrap();
+    assert_eq!((packages.system.as_str(), packages.built.as_deref(), packages.updated, packages.installed), ("Alpine 3.24", Some("2026-11-17"), 5, 6));
+    let undated = advance(&FakeJobs::default(), &FakeImages { reports, unreachable: true, ..FakeImages::default() }, &patch(scanning()), 12).await;
+    assert_eq!((undated.phase, undated.packages.unwrap().built), (PatchPhase::Succeeded, None));
+    let unlisted = advance(&FakeJobs::default(), &images(&["A"]), &patch(scanning()), 12).await;
+    assert_eq!((unlisted.phase, unlisted.packages), (PatchPhase::Succeeded, None));
 }
 
 #[tokio::test]
