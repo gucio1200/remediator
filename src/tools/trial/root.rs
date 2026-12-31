@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use k8s_openapi::api::core::v1::{Container, PodSpec};
+use k8s_openapi::api::core::v1::{Container, PodSpec, Volume};
 
-use super::pod::containers;
+use super::pod::{containers, containers_mut};
 use super::volumes::listed;
 use crate::api::{PageKind, PodOutcome, TrialLook, TrialPod, WritableDirectory};
 use crate::tools::page;
@@ -34,6 +34,28 @@ fn read_only(container: &Container) -> bool {
 pub fn turned<'a>(control: &PodSpec, candidate: &'a PodSpec) -> Vec<&'a Container> {
     let before = |name: &str| containers(control).any(|container| container.name == name && read_only(container));
     containers(candidate).filter(|container| read_only(container) && !before(&container.name)).collect()
+}
+
+pub fn only_adds_room(control: &PodSpec, candidate: &PodSpec) -> bool {
+    let known: BTreeSet<&str> = control.volumes.iter().flatten().map(|volume| volume.name.as_str()).collect();
+    let (kept, added): (Vec<&Volume>, Vec<&Volume>) = candidate.volumes.iter().flatten().partition(|volume| known.contains(volume.name.as_str()));
+    if added.is_empty() || added.iter().any(|volume| volume.empty_dir.is_none()) {
+        return false;
+    }
+    let added: BTreeSet<&str> = added.iter().map(|volume| volume.name.as_str()).collect();
+    let mut rest = PodSpec { volumes: Some(kept.into_iter().cloned().collect()), ..candidate.clone() };
+    for mounts in containers_mut(&mut rest).filter(|container| read_only(container)).filter_map(|container| container.volume_mounts.as_mut()) {
+        mounts.retain(|mount| !added.contains(mount.name.as_str()));
+    }
+    without_empty_lists(rest) == without_empty_lists(control.clone())
+}
+
+fn without_empty_lists(mut spec: PodSpec) -> PodSpec {
+    spec.volumes = spec.volumes.filter(|volumes| !volumes.is_empty());
+    for container in containers_mut(&mut spec) {
+        container.volume_mounts = container.volume_mounts.take().filter(|mounts| !mounts.is_empty());
+    }
+    spec
 }
 
 fn writable(spec: &PodSpec, container: &Container) -> Vec<String> {
@@ -144,6 +166,26 @@ mod tests {
     fn verdict(volumes: &[(&str, &str)], control: &TrialPod, records: &BTreeMap<String, ContainerEvidence>) -> (Vec<String>, Option<String>, Option<String>) {
         let found = judge(&pod(mounts(volumes), false), &pod(mounts(volumes), true), control, control, records, false);
         (found.directories.into_iter().map(|directory| directory.path).collect(), found.blocked, found.unproven)
+    }
+
+    #[test]
+    fn only_an_empty_volume_for_a_root_that_is_read_only_already_counts_as_more_room() {
+        let spec = |volumes: Value, mounts: Value, image: &str, locked: bool| {
+            let app = json!({"name": "app", "image": image, "securityContext": {"readOnlyRootFilesystem": locked}, "volumeMounts": mounts});
+            pod_spec(&json!({"volumes": volumes, "containers": [app, {"name": "helper", "image": "helper:1"}]})).unwrap()
+        };
+        let (none, room) = (json!([]), json!([{"name": "room", "mountPath": "/tmp"}]));
+        let before = |locked: bool| spec(none.clone(), none.clone(), "app:1", locked);
+        let after = |volume: Value, image: &str, locked: bool| spec(json!([volume]), room.clone(), image, locked);
+        let empty = json!({"name": "room", "emptyDir": {}});
+        let bare = pod_spec(&json!({"containers": [{"name": "app", "image": "app:1", "securityContext": {"readOnlyRootFilesystem": true}}, {"name": "helper", "image": "helper:1"}]})).unwrap();
+        assert!(only_adds_room(&before(true), &after(empty.clone(), "app:1", true)));
+        assert!(only_adds_room(&bare, &after(empty.clone(), "app:1", true)));
+        assert!(!only_adds_room(&before(true), &before(true)), "nothing is added");
+        assert!(!only_adds_room(&before(false), &after(empty.clone(), "app:1", false)), "the volume could hide files the app wrote to its root");
+        assert!(!only_adds_room(&before(false), &after(empty.clone(), "app:1", true)), "the root becomes read-only");
+        assert!(!only_adds_room(&before(true), &after(empty, "app:2", true)), "the image changes too");
+        assert!(!only_adds_room(&before(true), &after(json!({"name": "room", "persistentVolumeClaim": {"claimName": "room"}}), "app:1", true)), "the volume is not empty");
     }
 
     const TMP_ONLY: [(&str, &str); 1] = [("tmp", "/tmp")];
