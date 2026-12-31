@@ -2,6 +2,7 @@ use serde_json::Value;
 
 use crate::modules::platforms::release::{Place, Source, normalize, text};
 use crate::tools::repo::Files;
+use crate::tools::yaml;
 
 const KUSTOMIZATION_FILES: [&str; 2] = ["kustomization.yaml", "kustomization.yml"];
 
@@ -15,7 +16,7 @@ pub fn values_from(files: &Files, path: &str, document: &Value) -> Vec<Source> {
         .filter_map(|entry| {
             let key = text(entry, "/valuesKey").unwrap_or("values.yaml");
             let values_path = generated_values(files, parent(path), text(entry, "/name")?, key)?;
-            let values = serde_saphyr::from_str::<Value>(files.get(&values_path)?).ok().filter(Value::is_object)?;
+            let values = yaml::value(files.get(&values_path)?).filter(Value::is_object)?;
             Some(Source { place: Place::whole(&values_path), values })
         })
         .collect()
@@ -40,7 +41,7 @@ pub fn generated_values(files: &Files, directory: &str, name: &str, key: &str) -
 }
 
 fn generator_file(content: &str, directory: &str, name: &str, key: &str) -> Option<String> {
-    let kustomization: Value = serde_saphyr::from_str(content).ok()?;
+    let kustomization = yaml::value(content)?;
     kustomization
         .get("configMapGenerator")?
         .as_array()?

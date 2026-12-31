@@ -17,12 +17,12 @@ use crate::context::Context;
 use crate::r#try::trial::FINALIZER;
 use crate::decide::actions::hardening::audit::{self, Chart, HelmChart};
 use crate::modules::platforms::{self, release::{Release, charted, unreadable}};
-use crate::tools::posture::{self, Workload};
+use crate::tools::posture::Workload;
 use crate::tools::repo::Files;
 use crate::tools::sanitize::{self, Hosts};
 use crate::tools::trial::{self, HASH_LENGTH, root, volumes};
 use crate::tools::workload::View;
-use crate::tools::{render, schema, work};
+use crate::tools::{render, schema, work, yaml};
 
 pub const MAX_WORKLOADS: usize = 10;
 pub const LABELS: &str = "labels";
@@ -88,7 +88,7 @@ pub struct Comparison {
 pub fn compare(renderings: &[Rendering]) -> Comparison {
     let mut found = Comparison { renders: renderings.len(), ..Comparison::default() };
     for rendering in renderings {
-        let (control, candidate) = (posture::documents(&rendering.control), posture::documents(&rendering.candidate));
+        let (control, candidate) = (yaml::objects(&rendering.control), yaml::objects(&rendering.candidate));
         let known = schema::problems_in(&control);
         for problem in schema::problems_in(&candidate).into_iter().filter(|problem| !known.contains(problem)) {
             let problem = format!("{}: {problem}", rendering.source);

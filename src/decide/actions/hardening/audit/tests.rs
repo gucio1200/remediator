@@ -10,8 +10,8 @@ use crate::api::{KeyScope, ObjectRef, RemediationOption, WritableDirectory};
 use crate::decide::keys::tests as keys;
 use crate::modules::forges::{Merged, MergedFile};
 use crate::modules::platforms::{Patching, Place, flux};
-use crate::tools::posture::{self, Posture, RUNTIME_DEFAULT, Workload};
-use crate::tools::{schema, trial, yamledit};
+use crate::tools::posture::{Posture, RUNTIME_DEFAULT, Workload};
+use crate::tools::{schema, trial, yaml, yamledit};
 
 type Template = dyn Fn(&Value) -> Result<Vec<Value>> + Send + Sync;
 
@@ -36,7 +36,7 @@ impl Chart for Fake {
     }
 
     async fn post_render(&self, manifests: String, renderers: &[Value]) -> Result<String> {
-        let mut documents = posture::documents(&manifests);
+        let mut documents = yaml::objects(&manifests);
         for patch in renderers.iter().filter_map(|renderer| renderer.pointer("/kustomize/patches").and_then(Value::as_array)).flatten() {
             let kind = patch.pointer("/target/kind").and_then(Value::as_str).context("the patch names no kind")?;
             let name = patch.pointer("/target/name").and_then(Value::as_str).context("the patch names no workload")?;
@@ -434,7 +434,7 @@ async fn container_only_fields_of_sensor_go_to_its_container_security_context() 
     );
     let defaults = sensor().render(&json!({"replicas": 1})).await.expect("the chart renders");
     assert!(schema::problems(&defaults).is_empty());
-    let template = |manifests: &str| posture::documents(manifests)[0].pointer("/spec/template/spec").cloned().expect("a pod template");
+    let template = |manifests: &str| yaml::objects(manifests)[0].pointer("/spec/template/spec").cloned().expect("a pod template");
     let pod = template(&manifests);
     assert!(trial::pod_spec(&pod).is_ok());
     assert_eq!(

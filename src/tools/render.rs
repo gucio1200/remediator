@@ -10,7 +10,7 @@ use tokio::process::Command;
 
 use crate::api::ChartRef;
 use crate::tools::image::ImageRef;
-use crate::tools::{endpoint, process, yamledit};
+use crate::tools::{endpoint, process, yaml};
 
 const HELM_TIMEOUT: Duration = Duration::from_secs(180);
 const KUSTOMIZE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -114,10 +114,7 @@ pub async fn kustomize_build(binary: &Path, root: &Path, path: &str) -> Result<S
 }
 
 pub fn images(manifests: &str) -> Vec<String> {
-    let documents: Vec<Value> = match serde_saphyr::from_multiple::<Value>(manifests) {
-        Ok(documents) => documents,
-        Err(_) => yamledit::documents(manifests).into_iter().filter_map(|document| serde_saphyr::from_str(document).ok()).collect(),
-    };
+    let documents = yaml::objects(manifests);
     let mut found = BTreeSet::new();
     let mut pending: Vec<&Value> = documents.iter().collect();
     while let Some(value) = pending.pop() {

@@ -424,6 +424,7 @@ fn a_chart_is_rendered_with_the_inputs_its_release_declares() {
     let cases = [
         (web("  interval: 1h\n"), Some(("web", "shop", "{}\n"))),
         (web("  values:\n    replicas: 1\n").replace("name: web", "name: web\n  namespace: store"), Some(("web", "store", "replicas: 1\n"))),
+        (web("  values:\n    mode: 0775\n    label: '0775'\n"), Some(("web", "shop", "label: \"0775\"\nmode: 509\n"))),
         (web("  targetNamespace: store\n"), Some(("store-web", "store", "{}\n"))),
         (web("  releaseName: edge\n  targetNamespace: store\n"), Some(("edge", "store", "{}\n"))),
         (format!("{worker}---\n{}", web("  releaseName: edge\n")), Some(("edge", "shop", "{}\n"))),

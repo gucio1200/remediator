@@ -46,6 +46,7 @@ fn template() -> Value {
             "ports": [{"containerPort": 8080, "hostPort": 8080, "hostIP": "0.0.0.0"}],
             "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"memory": "256Mi"}},
             "securityContext": {"allowPrivilegeEscalation": false},
+            "lifecycle": {"postStart": {"exec": {"command": ["warm-up"]}}, "preStop": {"sleep": {"seconds": 10}}},
             "volumeMounts": [{"name": "data", "mountPath": "/data"}, {"name": "config", "mountPath": "/config"}, {"name": "token", "mountPath": "/token"}, {"name": "cache", "mountPath": "/cache"}, {"name": "claimed", "mountPath": "/claimed"}, {"name": "nfs", "mountPath": "/store"}, {"name": "tmp", "mountPath": "/tmp"}]
         }],
         "volumes": [
@@ -82,6 +83,7 @@ fn trial_pods_keep_the_workload_shape_but_nothing_that_reaches_outside() {
     assert_eq!(container["ports"], json!([{"containerPort": 8080}]));
     assert_eq!(container["resources"]["requests"]["memory"], "128Mi");
     assert_eq!(container["securityContext"]["allowPrivilegeEscalation"], false);
+    assert_eq!(container["lifecycle"], json!({"postStart": {"exec": {"command": ["warm-up"]}}}));
     let volumes: BTreeMap<&str, &Value> = spec["volumes"].as_array().unwrap().iter().map(|volume| (volume["name"].as_str().unwrap(), volume)).collect();
     let scratch = json!({"sizeLimit": "1Gi"});
     assert_eq!(volumes["data"]["emptyDir"], scratch);

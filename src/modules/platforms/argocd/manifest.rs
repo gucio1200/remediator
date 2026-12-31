@@ -3,9 +3,10 @@ use serde_json::Value;
 use super::api::APPLICATION;
 use super::sources::{elsewhere, sources};
 use crate::api::RepositorySpec;
-use crate::modules::platforms::release::{alike, documents_with_octals, is_object, normalize, same_repository, text};
+use crate::modules::platforms::release::{alike, is_object, normalize, same_repository, text};
 use crate::modules::platforms::shared::Key;
 use crate::tools::repo::Files;
+use crate::tools::yaml;
 
 const APPLICATION_SET: &str = "ApplicationSet";
 
@@ -56,7 +57,7 @@ pub(super) struct Manifest {
 fn declared(files: &Files, kind: &str, name: &str, namespace: Option<&str>) -> Vec<Declared> {
     let mut found: Vec<Declared> = Vec::new();
     for (file, content) in files.iter().filter(|(_, content)| content.contains(kind) && content.contains(name)) {
-        let named = documents_with_octals(content).into_iter().enumerate().filter(|(_, document)| is_object(document, kind, name));
+        let named = yaml::objects(content).into_iter().enumerate().filter(|(_, document)| is_object(document, kind, name));
         found.extend(named.map(|(index, document)| Declared { file: file.clone(), index, document }));
     }
     let exact = |declared: &Declared| namespace.is_some() && text(&declared.document, "/metadata/namespace") == namespace;
@@ -72,7 +73,7 @@ pub(super) fn offline(files: &Files, key: &Key) -> Option<Value> {
 }
 
 fn crowded(files: &Files, file: &str, name: &str) -> bool {
-    files.get(file).is_some_and(|content| documents_with_octals(content).iter().filter(|document| is_object(document, APPLICATION, name)).count() > 1)
+    files.get(file).is_some_and(|content| yaml::objects(content).iter().filter(|document| is_object(document, APPLICATION, name)).count() > 1)
 }
 
 fn generator(application: &Value) -> Option<&str> {
@@ -155,6 +156,6 @@ impl Manifest {
 
     pub fn again(&self, files: &Files) -> Option<Value> {
         let shown = self.shown.as_ref()?;
-        documents_with_octals(files.get(&shown.file)?).into_iter().nth(shown.index).filter(|document| text(document, "/metadata/name") == text(&shown.document, "/metadata/name"))
+        yaml::objects(files.get(&shown.file)?).into_iter().nth(shown.index).filter(|document| text(document, "/metadata/name") == text(&shown.document, "/metadata/name"))
     }
 }

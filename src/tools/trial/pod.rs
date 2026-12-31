@@ -147,6 +147,9 @@ fn restrict(spec: &mut PodSpec, volumes: &[Volume]) {
             port.host_port = None;
             port.host_ip = None;
         }
+        if let Some(lifecycle) = container.lifecycle.as_mut() {
+            lifecycle.pre_stop = None;
+        }
     }
 }
 

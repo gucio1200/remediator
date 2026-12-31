@@ -9,7 +9,7 @@ use super::diff::tail;
 use crate::api::GateCheck;
 use crate::context::Context;
 use crate::tools::repo::Files;
-use crate::tools::{render, work};
+use crate::tools::{render, work, yaml};
 
 pub const RENDER_TAIL: usize = 400;
 const KUSTOMIZATIONS: [&str; 2] = ["kustomization.yaml", "kustomization.yml"];
@@ -156,7 +156,7 @@ pub fn placeholders(files: &Files) -> Vec<String> {
 
 fn generator_inputs(path: &str, content: &str) -> Vec<String> {
     let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
-    let Ok(document) = serde_saphyr::from_str::<Value>(content) else {
+    let Some(document) = yaml::value(content) else {
         return Vec::new();
     };
     let generators = ["configMapGenerator", "secretGenerator"].into_iter().flat_map(|key| document.get(key).and_then(Value::as_array)).flatten();

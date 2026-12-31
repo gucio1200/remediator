@@ -10,7 +10,7 @@ use tracing::debug;
 use crate::api::ChartRef;
 use crate::tools::image::ImageRef;
 use crate::tools::render::{self, LocalChart, ValuesPath};
-use crate::tools::work;
+use crate::tools::{work, yaml};
 
 const PROBE_TAG: &str = "0.0.0-remediator-probe";
 const PROBE_DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
@@ -150,7 +150,7 @@ fn moved(before: &[String], after: &[String], image: &ImageRef) -> bool {
 fn defaults_of(chart: &ChartFiles, depth: usize) -> Option<Value> {
     let mut values = match chart.text("values.yaml").map(str::trim) {
         None | Some("") => Value::Object(Map::new()),
-        Some(text) => serde_saphyr::from_str::<Value>(text).ok().filter(|values| values.is_object() || values.is_null())?,
+        Some(text) => yaml::value(text).filter(|values| values.is_object() || values.is_null())?,
     };
     if values.is_null() {
         values = Value::Object(Map::new());
@@ -243,7 +243,7 @@ impl ChartFiles {
     }
 
     fn meta(&self) -> Option<Value> {
-        serde_saphyr::from_str(self.text("Chart.yaml")?).ok()
+        yaml::value(self.text("Chart.yaml")?)
     }
 
     fn name(&self) -> Option<String> {

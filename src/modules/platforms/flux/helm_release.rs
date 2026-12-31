@@ -15,6 +15,7 @@ use crate::modules::platforms::release::{Defaults, Deployed, Patching, Place, Re
 use crate::modules::platforms::shared::{Key, fetch_with, labels_of};
 use crate::tools::image::ImageRef;
 use crate::tools::repo::{Files, Snapshot};
+use crate::tools::yaml;
 
 pub const VALUES: &str = "spec.values";
 const POST_RENDERERS: &str = "spec.postRenderers[+]";
@@ -147,5 +148,5 @@ pub fn helm_release_of(location: &Location) -> Option<&ObjectRef> {
 }
 
 pub fn intact_documents(files: &Files, path: &str) -> Vec<Value> {
-    files.get(path).and_then(|text| serde_saphyr::from_multiple(text).ok()).unwrap_or_default()
+    files.get(path).and_then(|text| yaml::intact(text)).unwrap_or_default()
 }

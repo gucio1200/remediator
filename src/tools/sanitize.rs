@@ -6,6 +6,8 @@ use regex::{Match, Regex};
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::tools::yaml;
+
 const SEVERITIES: &str = "critical|high|medium|moderate|low|negligible|serious|important|severe";
 const COUNTED: &str = "CVEs?|vulnerabilit(?:y|ies)|vulns?|advisor(?:y|ies)";
 const NUMBER_WORDS: &str = "one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty";
@@ -162,7 +164,7 @@ fn endings(host: &str) -> impl Iterator<Item = &str> {
 
 pub fn qualifiers(text: &str) -> Vec<String> {
     let mut found = Vec::new();
-    for document in serde_saphyr::from_multiple::<Value>(text).unwrap_or_default() {
+    for document in yaml::intact(text).unwrap_or_default() {
         collect_qualifiers(&document, &mut found);
     }
     unique(found)

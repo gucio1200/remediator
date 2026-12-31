@@ -14,7 +14,7 @@ use crate::tools::plan::{self, Scanned};
 use crate::tools::repo::Files;
 use crate::tools::sanitize::Hosts;
 use crate::tools::version::Jump;
-use crate::tools::yamledit;
+use crate::tools::{yaml, yamledit};
 
 pub struct ValuesImageOverride;
 
@@ -122,7 +122,7 @@ async fn shape_for(templates: &dyn ImageTemplates, defaults: &Value, site: &Site
 }
 
 fn values_of(release: &RenderInputs) -> Option<Value> {
-    serde_saphyr::from_str::<Value>(&release.values).ok().filter(Value::is_object)
+    yaml::value(&release.values).filter(Value::is_object)
 }
 
 fn name_layouts(settings: &Value, current: &ImageRef, name: &str) -> Vec<Vec<(String, String)>> {

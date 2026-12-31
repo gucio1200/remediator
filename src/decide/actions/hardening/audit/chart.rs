@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use crate::api::ChartRef;
 use crate::tools::render::{self, LocalChart};
-use crate::tools::work;
+use crate::tools::{work, yaml};
 
 #[async_trait]
 pub trait Chart: Send + Sync {
@@ -27,7 +27,7 @@ impl HelmChart {
     pub async fn pull(chart: &ChartRef, release: &str, namespace: &str) -> Result<HelmChart> {
         let local = render::helm_pull(chart).await?;
         let read = work::heavy(move || {
-            let defaults = local.file("values.yaml").and_then(|text| serde_saphyr::from_str::<Value>(&text).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+            let defaults = local.file("values.yaml").and_then(|text| yaml::value(&text)).filter(Value::is_object).unwrap_or_else(|| json!({}));
             let schema = local.file("values.schema.json").and_then(|text| serde_json::from_str::<Value>(&text).ok()).filter(Value::is_object);
             (local, defaults, schema)
         });
