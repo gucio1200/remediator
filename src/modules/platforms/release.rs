@@ -1,7 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Map, Value};
-use serde_saphyr::Options;
 use tracing::warn;
 
 use crate::api::{ChartRef, Location, LocationForm, ObjectRef, RepositorySpec, WorkloadRef};
@@ -10,7 +9,7 @@ use crate::tools::image::ImageRef;
 use crate::tools::render::{self, ValuesPath};
 use crate::tools::repo::Files;
 use crate::tools::workload::Builtin;
-use crate::tools::yamledit;
+use crate::tools::{yaml, yamledit};
 
 const IMAGE_FIELDS: [&str; 4] = ["/digest", "/tag", "/repository", ""];
 const BRANCHES: &str = "refs/heads/";
@@ -44,9 +43,9 @@ impl Place {
 
     pub fn read(&self, text: &str) -> Option<Value> {
         let Some((kind, name)) = self.object.as_deref().and_then(|object| object.split_once('/')) else {
-            return serde_saphyr::from_str(text).ok();
+            return yaml::value(text);
         };
-        let document = documents(text).into_iter().find(|document| is_object(document, kind, name))?;
+        let document = yaml::objects(text).into_iter().find(|document| is_object(document, kind, name))?;
         yamledit::lookup(&document, &self.root).cloned()
     }
 }
@@ -321,36 +320,12 @@ pub fn normalize(path: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-pub fn documents(text: &str) -> Vec<Value> {
-    objects(text, Options::default())
-}
-
-pub fn documents_with_octals(text: &str) -> Vec<Value> {
-    objects(text, octals())
-}
-
-pub fn value_with_octals(text: &str) -> Option<Value> {
-    serde_saphyr::from_str_with_options(text, octals()).ok()
-}
-
-fn octals() -> Options {
-    serde_saphyr::options! { legacy_octal_numbers: true }
-}
-
-fn objects(text: &str, options: Options) -> Vec<Value> {
-    serde_saphyr::from_multiple_with_options::<Value>(text, options.clone())
-        .unwrap_or_else(|_| yamledit::documents(text).into_iter().filter_map(|document| serde_saphyr::from_str_with_options(document, options.clone()).ok()).collect())
-        .into_iter()
-        .filter(Value::is_object)
-        .collect()
-}
-
 pub fn find_document(files: &Files, directory: Option<&str>, kind: &str, name: &str, namespace: Option<&str>) -> Option<(String, Value)> {
     let matching = |path: &String, content: &String| -> Vec<(String, Value)> {
         if !content.contains(name) {
             return Vec::new();
         }
-        documents(content)
+        yaml::objects(content)
             .into_iter()
             .filter(|document| is_object(document, kind, name) && text(document, "/metadata/namespace").is_none_or(|found| namespace.is_none_or(|wanted| found == wanted)))
             .map(|document| (path.clone(), document))

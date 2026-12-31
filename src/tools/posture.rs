@@ -4,7 +4,6 @@ use serde_json::Value;
 
 use crate::tools::paths::{TMP, on_volume};
 use crate::tools::workload::{Builtin, PodPath, View};
-use crate::tools::yamledit;
 
 pub const RUNTIME_DEFAULT: &str = "RuntimeDefault";
 const CONTAINER_LISTS: [&str; 2] = ["initContainers", "containers"];
@@ -164,12 +163,6 @@ impl Check {
     pub fn pod_capable(self) -> bool {
         matches!(self, Check::Seccomp | Check::RunAsNonRoot | Check::RootUser | Check::RootGroup)
     }
-}
-
-pub fn documents(manifests: &str) -> Vec<Value> {
-    let parsed = serde_saphyr::from_multiple::<Value>(manifests)
-        .unwrap_or_else(|_| yamledit::documents(manifests).into_iter().filter_map(|document| serde_saphyr::from_str(document).ok()).collect());
-    parsed.into_iter().filter(Value::is_object).collect()
 }
 
 pub fn workloads(documents: &[Value]) -> Vec<Workload> {
@@ -444,6 +437,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::tools::yaml;
 
     const RENDERED: &str = r#"---
 apiVersion: v1
@@ -515,7 +509,7 @@ spec:
 "#;
 
     fn parsed() -> (Vec<Workload>, BTreeMap<String, bool>) {
-        let documents = documents(RENDERED);
+        let documents = yaml::objects(RENDERED);
         (workloads(&documents), service_accounts(&documents))
     }
 

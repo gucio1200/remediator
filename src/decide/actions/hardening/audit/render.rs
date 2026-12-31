@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::chart::Chart;
 use crate::modules::platforms::Deployed;
 use crate::tools::posture::{self, Workload};
-use crate::tools::{schema, work};
+use crate::tools::{schema, work, yaml};
 
 pub const MAX_PROBES: usize = 60;
 
@@ -19,7 +19,7 @@ pub struct Rendered {
 
 impl Rendered {
     fn parse(manifests: &str) -> Rendered {
-        let documents = posture::documents(manifests);
+        let documents = yaml::objects(manifests);
         let mut workloads = posture::workloads(&documents);
         workloads.sort_by_key(Workload::key);
         let text = |document: &Value, pointer: &str| document.pointer(pointer).and_then(Value::as_str).unwrap_or_default().to_string();

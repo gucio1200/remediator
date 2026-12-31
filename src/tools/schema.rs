@@ -41,7 +41,7 @@ const CHECKS: [Check; 19] = [
 
 #[cfg(test)]
 pub fn problems(manifests: &str) -> Vec<String> {
-    problems_in(&crate::tools::posture::documents(manifests))
+    problems_in(&crate::tools::yaml::objects(manifests))
 }
 
 pub fn problems_in(documents: &[Value]) -> Vec<String> {

@@ -11,6 +11,7 @@ use crate::context::Context;
 use crate::modules::forges::{Forge, MergedFile, Refused};
 use crate::modules::platforms::release;
 use crate::tools::repo::Files;
+use crate::tools::yaml;
 
 pub const REFRESHED: &str = "The operator checked this change again and has nothing left to propose here, so it closes this pull request.";
 pub const WITHDRAWN: &str = "The operator tried this change in the cluster next to the current version and could not confirm that the workload keeps running with it, so it withdraws this pull request.";
@@ -134,7 +135,7 @@ fn blank(value: &str) -> bool {
 }
 
 fn settings(text: &str) -> Settings {
-    let documents = release::documents(text);
+    let documents = yaml::objects(text);
     let alone = documents.len() == 1;
     let mut found = Settings::new();
     for (index, document) in documents.iter().enumerate() {
@@ -199,7 +200,7 @@ fn patch(key: &str, text: &str) -> Option<Value> {
     if key != "patch" && !key.ends_with(".patch") {
         return None;
     }
-    serde_saphyr::from_str::<Value>(text).ok().filter(|patch| patch.is_object() || patch.is_array())
+    yaml::value(text).filter(|patch| patch.is_object() || patch.is_array())
 }
 
 #[cfg(test)]

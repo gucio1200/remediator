@@ -5,6 +5,7 @@ use serde_json::{Map, Value, json};
 use crate::api::ValueChange;
 use crate::tools::posture::Workload;
 use crate::tools::workload::{self, PodPath};
+use crate::tools::yaml;
 
 pub const PATCH_LIMIT: usize = 500;
 
@@ -49,7 +50,7 @@ pub fn merge_pod(pod: &mut Map<String, Value>, piece: &Map<String, Value>) {
 }
 
 pub fn rewrite_patch(value: &str, edit: impl FnOnce(&mut Map<String, Value>) -> bool) -> Option<String> {
-    let renderer: Value = serde_saphyr::from_str(value).ok()?;
+    let renderer = yaml::value(value)?;
     let patch = renderer.pointer("/kustomize/patches/0")?;
     let target = patch.get("target")?;
     let mut body: Value = serde_json::from_str(patch.get("patch")?.as_str()?).ok()?;
@@ -68,7 +69,7 @@ pub fn is_patch(change: &ValueChange) -> bool {
 }
 
 pub fn describe_patch(value: &str) -> Option<(String, String, Vec<String>)> {
-    let renderer: Value = serde_saphyr::from_str(value).ok()?;
+    let renderer = yaml::value(value)?;
     let patch = renderer.pointer("/kustomize/patches/0")?;
     let kind = patch.pointer("/target/kind")?.as_str()?.to_string();
     let name = patch.pointer("/target/name")?.as_str()?.to_string();

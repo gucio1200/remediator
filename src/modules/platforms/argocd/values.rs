@@ -6,8 +6,9 @@ use super::application::Application;
 use super::manifest::Manifest;
 use super::sources::{OCI, elsewhere};
 use crate::api::RepositorySpec;
-use crate::modules::platforms::release::{Place, Source, defining, layered, leaves, normalize, same_repository, text, value_with_octals};
+use crate::modules::platforms::release::{Place, Source, defining, layered, leaves, normalize, same_repository, text};
 use crate::tools::repo::{Files, relevant};
+use crate::tools::yaml;
 
 const PATTERN: [char; 3] = ['*', '?', '['];
 
@@ -162,7 +163,7 @@ impl Application<'_> {
         paths.splice(0..0, own);
         let mut read: BTreeMap<&String, Source> = BTreeMap::new();
         for path in paths.iter().collect::<BTreeSet<_>>() {
-            match self.files.get(path).and_then(|content| value_with_octals(content)) {
+            match self.files.get(path).and_then(|content| yaml::value(content)) {
                 Some(values) if values.is_object() => {
                     read.insert(path, Source { place: Place::whole(path), values });
                 }

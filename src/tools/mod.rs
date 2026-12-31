@@ -26,4 +26,5 @@ pub mod unavailable;
 pub mod version;
 pub mod work;
 pub mod workload;
+pub mod yaml;
 pub mod yamledit;

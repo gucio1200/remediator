@@ -8,6 +8,7 @@ use crate::api::{Decision, RemediationOption, RemediationPolicy, Research, Value
 use crate::decide::keys::{NAME_LIMIT, check_change};
 use crate::tools::sanitize::Hosts;
 use crate::tools::text::clip;
+use crate::tools::yaml;
 
 const SUMMARY_LIMIT: usize = 200;
 
@@ -82,7 +83,7 @@ fn decision(text: &str) -> serde_json::Result<Decision> {
 fn flow_list(value: &Value) -> Option<String> {
     let list = match value {
         Value::Array(_) => value.clone(),
-        Value::String(text) if text.trim_start().starts_with(['-', '[']) => serde_saphyr::from_str(text.trim()).ok()?,
+        Value::String(text) if text.trim_start().starts_with(['-', '[']) => yaml::value(text.trim())?,
         _ => return None,
     };
     let names = list.as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
