@@ -19,10 +19,11 @@ use serde_json::{Value, json};
 use super::*;
 use super::cleanup::sweep;
 use super::watch::PATIENCE_SECONDS;
-use crate::api::{LABEL_TRIAL_ROLE, PodOutcome, RemediationPolicy, TrialPort, TrialSpec, VolumeData, WorkloadRef};
+use crate::api::{LABEL_TRIAL_ROLE, PodOutcome, ProbeKind, RemediationPolicy, TrialPort, TrialProbe, TrialSpec, VolumeData, WorkloadRef};
 use crate::base::settings::Settings;
 use crate::context::tests::context;
 use crate::r#try::proposal::trials::{Outcome, combine, notes, result_of};
+use crate::tools::probes::tests::unhealthy;
 use crate::tools::trial::ports::tests::service;
 use crate::tools::trial::seal::{self, Seal};
 use crate::tools::trial::volumes::tests::{claim, library_server, without_capabilities};
@@ -344,6 +345,20 @@ impl Case {
         self.cluster.objects.lock().unwrap().get_mut(&self.pod(role)).unwrap()["status"] = status;
     }
 
+    fn end(&self, role: Role, code: i32, begun: i64, ended: i64) {
+        self.run(role, false);
+        let (phase, reason) = if code == 0 { ("Succeeded", "Completed") } else { ("Failed", "Error") };
+        let mut objects = self.cluster.objects.lock().unwrap();
+        let status = &mut objects.get_mut(&self.pod(role)).unwrap()["status"];
+        status["phase"] = json!(phase);
+        status["containerStatuses"][0]["state"] = json!({"terminated": {"exitCode": code, "reason": reason, "startedAt": ago(begun), "finishedAt": ago(ended)}});
+    }
+
+    fn fail_probe(&self, role: Role, note: &str, last: i64) {
+        let pod = trial::pod_name(TRIAL, role);
+        self.cluster.put(path::<Event>("store", &format!("{pod}-unhealthy")), &unhealthy(&pod, "app", note, 3, &ago(last)));
+    }
+
     fn started(&self, role: Role, seconds: i64) {
         self.cluster.objects.lock().unwrap().get_mut(&self.pod(role)).unwrap()["status"]["startTime"] = json!(ago(seconds));
     }
@@ -503,6 +518,97 @@ async fn a_failing_probe_of_the_workload_itself_stays_inconclusive() {
     case.expire();
     let status = case.step().await.status.unwrap();
     assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Inconclusive, Some("the current version never became ready in a trial pod, so the trial proves nothing")));
+}
+
+const REFUSED: &str = "Liveness probe failed: Get \"http://10.0.0.7:8095/health\": dial tcp 10.0.0.7:8095: connect: connection refused";
+const SHOWN: &str = "Get \"http://<pod>:8095/health\": dial tcp <pod>:8095: connect: connection refused";
+const LATE: &str = "Liveness probe failed: Get \"http://10.0.0.7:8095/health\": context deadline exceeded";
+
+async fn alive(period: i32, mut candidate: Value) -> Case {
+    let probe = json!({"httpGet": {"path": "/health", "port": 8095}, "periodSeconds": period});
+    let mut control = library_server();
+    for pod in [&mut control, &mut candidate] {
+        pod["containers"][0]["livenessProbe"] = probe.clone();
+    }
+    let case = Case::new(DRIVER, candidate).await;
+    case.change("controlPod", control);
+    case.step().await;
+    for role in [Role::Control, Role::Candidate] {
+        case.report(role, true);
+    }
+    case
+}
+
+#[tokio::test]
+async fn a_trial_lasts_until_the_liveness_probes_could_have_stopped_both_pods() {
+    let case = alive(30, strict()).await;
+    assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+    case.expire();
+    let status = case.step().await.status.unwrap();
+    assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Passed, Some("the candidate became ready after 30 s and passed its health checks like the current version")));
+    let checks = [TrialProbe { container: "app".into(), probe: ProbeKind::Liveness, ..TrialProbe::default() }];
+    assert_eq!([status.control, status.candidate].map(|pod| pod.unwrap().probes), [checks.clone(), checks]);
+}
+
+#[tokio::test]
+async fn a_candidate_that_its_own_health_check_stops_fails_and_the_probe_is_named() {
+    let stopped = "the candidate stopped with exit code 137 (Error) while the current version became ready after 20 s and passed its health checks";
+    let cases = [
+        (REFUSED, TrialPhase::Failed, format!("{stopped}; the liveness probe of app failed: {SHOWN}")),
+        (LATE, TrialPhase::Inconclusive, format!("{stopped}; the liveness probe of app failed: Get \"http://<pod>:8095/health\": context deadline exceeded, which a busy node can cause too")),
+    ];
+    for (note, phase, reason) in cases {
+        let case = alive(20, strict()).await;
+        case.end(Role::Candidate, 137, 70, 35);
+        case.fail_probe(Role::Candidate, note, 37);
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.reason), (phase, Some(reason)));
+        assert!(status.candidate.unwrap().probes[0].stopped);
+        assert_eq!(case.left(), source());
+    }
+    let blind = alive(20, strict()).await;
+    blind.end(Role::Candidate, 137, 70, 35);
+    blind.cluster.put(Event::url_path(&(), Some("store")), &json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "Forbidden", "message": "not allowed", "code": 403}));
+    let status = blind.step().await.status.unwrap();
+    assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Failed, Some(stopped)));
+}
+
+#[tokio::test]
+async fn the_current_version_has_to_run_longer_than_a_candidate_that_stopped() {
+    let case = alive(20, strict()).await;
+    case.end(Role::Candidate, 1, 70, 29);
+    assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+    case.end(Role::Candidate, 1, 70, 31);
+    assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Failed);
+}
+
+#[tokio::test]
+async fn a_server_that_its_health_check_stops_with_exit_code_0_proves_only_its_start() {
+    let both = async |case: &Case, notes: [&str; 2]| {
+        for (role, note) in [Role::Control, Role::Candidate].into_iter().zip(notes) {
+            case.end(role, 0, 70, 35);
+            case.fail_probe(role, note, 37);
+            case.log(role, UNREACHED);
+        }
+        case.step().await
+    };
+    let strict = both(&alive(20, strict()).await, [REFUSED, REFUSED]).await.status.unwrap();
+    let nothing = format!("the current version stopped with exit code 0 (Completed) in a trial pod, so the trial proves nothing; the liveness probe of app failed: {SHOWN}");
+    assert_eq!((strict.phase, strict.reason), (TrialPhase::Inconclusive, Some(nothing)));
+    let patched = async || {
+        let mut candidate = library_server();
+        candidate["containers"][0]["image"] = json!("ghcr.io/example/library:1.0.0-1");
+        let case = alive(20, candidate).await;
+        case.change("proveRoot", json!(false));
+        case.change("compareStarts", json!(true));
+        case
+    };
+    let alike = both(&patched().await, [REFUSED, REFUSED]).await.status.unwrap();
+    assert_eq!((alike.phase, alike.reason.as_deref()), (TrialPhase::Passed, Some("like the current version, the candidate stopped with exit code 0 (Completed) and logged nothing new")));
+    assert_eq!(alike.start_only, Some(vec!["app".to_string()]));
+    let other = both(&patched().await, [REFUSED, "Liveness probe failed: HTTP probe failed with statuscode: 500"]).await.status.unwrap();
+    let apart = format!("the liveness probe of app failed with \"HTTP probe failed with statuscode: 500\" in the candidate but with \"{SHOWN}\" in the current version, so the trial proves nothing");
+    assert_eq!((other.phase, other.reason), (TrialPhase::Inconclusive, Some(apart)));
 }
 
 fn ended(code: i32) -> Value {
@@ -1253,7 +1359,7 @@ async fn a_read_only_root_that_nothing_proves_stays_untested() {
 
 #[tokio::test]
 async fn a_server_that_only_stops_in_a_trial_proves_nothing_but_a_job_that_finishes_does() {
-    for (kind, phase) in [("Deployment", TrialPhase::Untested), ("CronJob", TrialPhase::Passed)] {
+    for (kind, phase) in [("Deployment", TrialPhase::Inconclusive), ("CronJob", TrialPhase::Passed)] {
         let case = looking(locked(&["/tmp"])).await;
         case.cluster.objects.lock().unwrap().get_mut(&path::<Trial>("remediator", TRIAL)).unwrap()["spec"]["workload"]["kind"] = json!(kind);
         for role in [Role::Control, Role::Candidate] {

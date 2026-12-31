@@ -79,7 +79,7 @@ Without analysts the best-ranked option that needs no judgment is used.
 |-------|---------|---------|
 | `trial.enabled` | `true` | Try every change in the cluster before its pull request opens. With `false` the checks alone decide, no root is made read-only, and containers that run as root and write to persistent volumes keep `CHOWN`, `DAC_OVERRIDE` and `FOWNER`. |
 | `trial.timeoutSeconds` | `300` | Longest wait for both trial pods to settle, without the time for copies, images and volumes. |
-| `trial.readySeconds` | `30` | How long a pod must stay ready to count as healthy. |
+| `trial.readySeconds` | `30` | How long a pod must stay ready to count as healthy. A liveness probe that needs longer to fail makes it longer. |
 | `trial.maxConcurrent` | `1` | Trials running at once; the others wait for a free slot. |
 | `trial.copyLimitGi` | `10` | Largest claim a trial copies, in GiB, whatever its storage class; `0` copies none. |
 | `trial.storageClassCopyLimitsGi` | `{}` | Exceptions from `trial.copyLimitGi` by storage class, for example `{block: 200}` for a class whose clones are copy-on-write and cost nothing, or `0` for one that must not be copied. |

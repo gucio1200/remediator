@@ -1,18 +1,19 @@
 use super::volumes;
-use crate::api::{Page, PodOutcome, TrialPhase, TrialPod};
+use crate::api::{Page, PodOutcome, TrialPhase, TrialPod, TrialProbe};
 use crate::tools::page;
+use crate::tools::probes::timed_out;
 
 pub fn verdict(control: &TrialPod, candidate: &TrialPod, new_errors: usize) -> (TrialPhase, String) {
     let kept_running = control.outcome == PodOutcome::Running && control.restarts == 0;
     if !kept_running && !matches!(control.outcome, PodOutcome::Healthy | PodOutcome::Completed) {
-        return (TrialPhase::Inconclusive, format!("the current version {} in a trial pod, so the trial proves nothing", describe(control)));
+        return (TrialPhase::Inconclusive, format!("the current version {} in a trial pod, so the trial proves nothing{}", describe(control), blamed(control)));
     }
     if candidate.outcome == PodOutcome::Unscheduled {
         return (TrialPhase::Inconclusive, format!("the candidate {}", describe(candidate)));
     }
     let alike = candidate.outcome == control.outcome;
     let worse = if !alike && !(kept_running && candidate.outcome == PodOutcome::Healthy) {
-        Some(format!("the candidate {} while the current version {}", describe(candidate), describe(control)))
+        Some(format!("the candidate {} while the current version {}{}", describe(candidate), describe(control), blamed(candidate)))
     } else if candidate.restarts > control.restarts {
         Some(format!("the candidate restarted {} times, the current version {}", candidate.restarts, control.restarts))
     } else {
@@ -23,12 +24,25 @@ pub fn verdict(control: &TrialPod, candidate: &TrialPod, new_errors: usize) -> (
             let times = if control.restarts == 1 { "once".to_string() } else { format!("{} times", control.restarts) };
             (TrialPhase::Inconclusive, format!("the current version restarted {times} by itself, so the trial proves nothing"))
         }
+        Some(problem) if !alike && check(candidate).is_some_and(|check| check.stopped && check.problem.as_deref().is_some_and(timed_out)) => {
+            (TrialPhase::Inconclusive, format!("{problem}, which a busy node can cause too"))
+        }
         Some(problem) => (TrialPhase::Failed, problem),
         None => {
             let compared = if alike { "like the current version".into() } else { format!("while the current version {}", describe(control)) };
             (TrialPhase::Passed, format!("the candidate {} {compared}", describe(candidate)))
         }
     }
+}
+
+fn check(pod: &TrialPod) -> Option<&TrialProbe> {
+    let failed = || pod.probes.iter().filter(|check| check.problem.is_some());
+    failed().find(|check| check.stopped).or_else(|| failed().next())
+}
+
+fn blamed(pod: &TrialPod) -> String {
+    let named = |check: &TrialProbe| format!("; the {} probe of {} failed: {}", check.probe, check.container, check.problem.as_deref().unwrap_or_default());
+    check(pod).map(named).unwrap_or_default()
 }
 
 pub(super) fn denials(new_errors: usize) -> Option<String> {
@@ -57,10 +71,10 @@ pub fn start_only(control: &TrialPod) -> Vec<String> {
 
 pub(super) fn describe(pod: &TrialPod) -> String {
     match pod.outcome {
-        PodOutcome::Healthy => match pod.seconds_to_ready {
-            Some(seconds) => format!("became ready after {seconds} s"),
-            None => "became ready".into(),
-        },
+        PodOutcome::Healthy => {
+            let ready = pod.seconds_to_ready.map(|seconds| format!(" after {seconds} s")).unwrap_or_default();
+            format!("became ready{ready}{}", if pod.probes.is_empty() { "" } else { " and passed its health checks" })
+        }
         PodOutcome::Running => {
             let closed: Vec<String> = pod.ports.iter().filter(|port| !port.opened).map(|port| port.port.to_string()).collect();
             let ports = format!("{} {}", if closed.len() == 1 { "port" } else { "ports" }, volumes::listed(&closed));

@@ -6,6 +6,7 @@ use super::signals::events::FailedCalls;
 use super::signals::jobs::JobState;
 use crate::modules::platforms::Rollout;
 use crate::tools::dependents::Dependent;
+use crate::tools::probes::FailedProbe;
 
 #[derive(Debug, Default)]
 pub struct Facts {
@@ -60,6 +61,8 @@ pub struct PodFacts {
     pub resumed: Option<DateTime<Utc>>,
     pub crashed_again: Option<DateTime<Utc>>,
     pub errors: Vec<String>,
+    pub probed: bool,
+    pub failed_probes: Vec<FailedProbe>,
 }
 
 impl PodFacts {

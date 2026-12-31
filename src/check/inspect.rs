@@ -13,14 +13,16 @@ use super::live::{
     rolls_out, waiting,
 };
 use super::pages::Visit;
-use super::signals::events::{Seen, failures, replica_set};
+use super::signals::events::{failures, replica_set};
 use super::signals::hooks::Consumer;
 use super::signals::jobs::{Cron, JobState, job_state};
 use super::signals::{parse_time, template};
 use super::{LAG, deadline_of, label};
 use crate::api::{Baseline, ExpectedField, ImageTarget, VerificationSpec, VerificationStatus, WorkloadRef};
 use crate::context::Context;
+use crate::tools::events::Seen;
 use crate::tools::image::ImageRef;
+use crate::tools::probes::{self, FailedProbe};
 use crate::tools::text::fingerprint;
 use crate::tools::trial;
 use crate::tools::workload::Schedule;
@@ -63,7 +65,9 @@ pub async fn inspect(
         facts.job = Some(job_facts(&job));
     } else {
         facts.progress = Some(state.progress.verdict());
-        facts.pods = pods.iter().map(|pod| pod_facts(pod, change.carried_by(pod), &own_images)).collect();
+        let failed = probes::failed(&seen);
+        let failed_probes = |pod: &Pod| -> Vec<FailedProbe> { failed.iter().filter(|probe| pod.metadata.uid.as_ref() == Some(&probe.pod)).cloned().collect() };
+        facts.pods = pods.iter().map(|pod| PodFacts { failed_probes: failed_probes(pod), ..pod_facts(pod, change.carried_by(pod), &own_images) }).collect();
         facts.pages = if previous.live_since.is_some() { broken_pages(ctx, &change, &pods).await } else { None };
     }
     let objects = own_objects(workload, &facts, &seen);
@@ -197,5 +201,7 @@ pub fn pod_facts(pod: &Pod, carries: bool, own_images: &BTreeSet<String>) -> Pod
         resumed: resumed(pod),
         crashed_again: crashed_again(pod),
         errors: container_errors(pod),
+        probed: pod.spec.as_ref().is_some_and(probes::declared),
+        failed_probes: Vec::new(),
     }
 }

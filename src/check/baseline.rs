@@ -21,6 +21,7 @@ use crate::context::Context;
 use crate::modules::forges::PullState;
 use crate::modules::platforms;
 use crate::tools::dependents::{self, Dependent, Look, Operator};
+use crate::tools::probes::{self, REPEATED};
 use crate::tools::text::fingerprint;
 use crate::tools::workload::Schedule;
 use crate::tools::{trial, work};
@@ -72,6 +73,7 @@ struct Recorder<'a> {
     consumers: Vec<Consumer>,
     logs: Vec<LogSource>,
     visits: Vec<Visit>,
+    events: Events,
 }
 
 struct LogSource {
@@ -84,8 +86,10 @@ impl<'a> Recorder<'a> {
     async fn start(ctx: &'a Context, policy: &'a RemediationPolicy, spec: &'a VerificationSpec, earlier: Option<&'a Baseline>, now: DateTime<Utc>) -> Recorder<'a> {
         let (change, expected) = expect(ctx, policy, spec, earlier).await;
         let Expected { fields, workloads, known, summary, complete } = expected;
-        let baseline = Baseline { at: stamp(now), pull_request: spec.pull_request, change, fields, workloads, rendered: summary, complete, ..Baseline::default() };
-        Recorder { ctx, policy, spec, earlier, now, baseline, known, comparable: false, carried: false, operators: Vec::new(), consumers: Vec::new(), logs: Vec::new(), visits: Vec::new() }
+        let failed_probes = earlier.map(|earlier| earlier.failed_probes.clone()).unwrap_or_default();
+        let baseline = Baseline { at: stamp(now), pull_request: spec.pull_request, change, fields, workloads, rendered: summary, complete, failed_probes, ..Baseline::default() };
+        let events = Events::default();
+        Recorder { ctx, policy, spec, earlier, now, baseline, known, comparable: false, carried: false, operators: Vec::new(), consumers: Vec::new(), logs: Vec::new(), visits: Vec::new(), events }
     }
 
     async fn record_workload(&mut self, workload: &WorkloadRef) {
@@ -111,6 +115,17 @@ impl<'a> Recorder<'a> {
         self.baseline.problems.extend(examine(workload, &state, &pods, self.now));
         self.logs.push(LogSource::of(workload, &pods));
         self.visits.extend(Visit::of(workload, &pods));
+        self.record_failed_probes(workload, &label, &pods).await;
+    }
+
+    async fn record_failed_probes(&mut self, workload: &WorkloadRef, label: &str, pods: &[Pod]) {
+        let failed = probes::failed(&self.events.namespace(self.ctx, &workload.namespace).await);
+        let own = |uid: &String| pods.iter().any(|pod| pod.metadata.uid.as_ref() == Some(uid));
+        for probe in failed.iter().filter(|probe| probe.count >= REPEATED && own(&probe.pod)).map(|probe| probe.of(label)) {
+            if !self.baseline.failed_probes.contains(&probe) {
+                self.baseline.failed_probes.push(probe);
+            }
+        }
     }
 
     fn leaves(&self, label: &str, state: &Workload, pods: &[Pod]) -> TemplateLeaves {
@@ -150,9 +165,8 @@ impl<'a> Recorder<'a> {
     }
 
     async fn record_webhooks(&mut self) {
-        let mut events = Events::default();
         for hook in hooks(self.ctx, &self.consumers).await {
-            let calls = webhook_failures(&events.everywhere(self.ctx).await, &hook.name);
+            let calls = webhook_failures(&self.events.everywhere(self.ctx).await, &hook.name);
             if calls.last.is_none_or(|last| self.now - last >= SETTLED) && hook_problems(self.ctx, &hook).await.is_empty() {
                 self.baseline.webhooks.push(hook.name);
             }
@@ -215,8 +229,8 @@ async fn still_open(ctx: &Context, policy: &RemediationPolicy, spec: &Verificati
 }
 
 pub fn unproven(baseline: Baseline) -> Baseline {
-    let Baseline { owners, problems, whole_logs, phrases, permission_errors, excerpts, pages, .. } = Baseline::default();
-    Baseline { owners, problems, whole_logs, phrases, permission_errors, excerpts, pages, ..baseline }
+    let Baseline { owners, problems, whole_logs, phrases, permission_errors, excerpts, failed_probes, pages, .. } = Baseline::default();
+    Baseline { owners, problems, whole_logs, phrases, permission_errors, excerpts, failed_probes, pages, ..baseline }
 }
 
 async fn survey(ctx: &Context, earlier: Option<&Baseline>, operators: &[Operator], now: DateTime<Utc>) -> Option<Survey> {

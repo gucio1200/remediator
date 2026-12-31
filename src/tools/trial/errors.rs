@@ -25,7 +25,7 @@ const LINE_LIMIT: usize = 400;
 const EXCERPT_LIMIT: usize = 200;
 const EXCERPTS: usize = 3;
 const HOSTNAME_LIMIT: usize = 63;
-const POD: &str = "<pod>";
+pub const POD: &str = "<pod>";
 
 static VOLATILE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [r"\b0x[0-9a-f]+\b", r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", r"\b[0-9a-f]*[0-9][0-9a-f]*[a-f][0-9a-f]*\b"]

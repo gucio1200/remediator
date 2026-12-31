@@ -5,9 +5,10 @@ use crate::check::facts::{Fresh, JobFacts, PodFacts, WorkloadFacts};
 use crate::check::signals::jobs::JobState;
 use crate::check::signals::{SETTLED, parse_time};
 use crate::check::{POLL, blame, plural, stamp};
+use crate::tools::probes::{FailedProbe, REPEATED};
 
-const REPEATED_CALLS: i32 = 3;
 const CONTAINERS: &str = " containers";
+const STILL_READY: &str = "Kubernetes kept the pods ready";
 const DEPENDENTS_CHECK: &str = "dependents";
 
 struct Trouble<'a> {
@@ -20,11 +21,15 @@ struct Trouble<'a> {
 
 impl<'a> Case<'a> {
     pub fn check_troubles(&mut self) {
-        self.count_restarts();
+        if self.live().is_some() {
+            self.count_restarts();
+            self.count_failed_probes();
+        }
         let mut troubles = Vec::new();
         for workload in self.checked() {
             troubles.push(self.broken_containers(workload));
             troubles.extend(self.new_restarts(workload));
+            troubles.extend(self.failed_probes(workload));
             troubles.extend(self.broken_pages(workload));
             self.signals.extend(self.failed_job(workload));
         }
@@ -41,9 +46,6 @@ impl<'a> Case<'a> {
     }
 
     fn count_restarts(&mut self) {
-        if self.live().is_none() {
-            return;
-        }
         let recount = self.recount();
         let current: Vec<&PodFacts> = self.without_job().flat_map(carriers).collect();
         self.status.restarts.retain(|uid, _| current.iter().any(|pod| pod.uid == *uid));
@@ -53,6 +55,19 @@ impl<'a> Case<'a> {
             }
             if let Some(known) = self.status.restarts.get_mut(&pod.uid).filter(|_| recount || pod.resumed.is_none()) {
                 *known = pod.restarts;
+            }
+        }
+    }
+
+    fn count_failed_probes(&mut self) {
+        let earlier = std::mem::take(&mut self.status.failed_probes);
+        let recount = self.recount();
+        for pod in self.without_job().flat_map(carriers) {
+            let counting = pod.ready && !recount && self.previous.restarts.contains_key(&pod.uid);
+            for probe in &pod.failed_probes {
+                let key = probe.of(&pod.uid);
+                let known = if counting { earlier.get(&key).copied().unwrap_or_default().min(probe.count) } else { probe.count };
+                self.status.failed_probes.insert(key, known);
             }
         }
     }
@@ -81,6 +96,22 @@ impl<'a> Case<'a> {
         let problem = climbing.iter().map(|(pod, count)| format!("{} restarted {}", pod.name, plural(usize::try_from(*count).unwrap_or_default(), "time", "times"))).collect::<Vec<_>>().join("; ");
         let last = climbing.iter().filter_map(|(pod, _)| pod.resumed).max().unwrap_or(self.now);
         Some(Trouble { name: format!("{} restarts", workload.label), problem, last, workload: Some(workload), lead: None })
+    }
+
+    fn failed_probes(&self, workload: &'a WorkloadFacts) -> Option<Trouble<'a>> {
+        if !self.soaking(workload) || !carriers(workload).any(|pod| pod.probed) {
+            return None;
+        }
+        let repeated = |pod: &'a PodFacts, probe: &'a FailedProbe| {
+            let failed = probe.count - self.status.failed_probes.get(&probe.of(&pod.uid))?;
+            (failed >= REPEATED && !self.baseline.failed_probes.contains(&probe.of(&workload.label))).then_some((pod, probe, failed))
+        };
+        let failing: Vec<_> = carriers(workload).flat_map(|pod| pod.failed_probes.iter().filter_map(move |probe| repeated(pod, probe))).collect();
+        let problems: Vec<String> = failing.iter().map(|(pod, probe, failed)| format!("the {} probe of {} in {} failed {failed} times", probe.probe, probe.container, pod.name)).collect();
+        let last = failing.iter().filter_map(|(_, probe, _)| probe.last).max().unwrap_or(self.now);
+        let name = format!("{} health checks", workload.label);
+        let lead = Some((self.began(&name, last), Some(STILL_READY.to_string())));
+        Some(Trouble { name, problem: named(&problems), last, workload: Some(workload), lead })
     }
 
     fn broken_pages(&self, workload: &'a WorkloadFacts) -> Option<Trouble<'a>> {
@@ -118,7 +149,7 @@ impl<'a> Case<'a> {
             let failed = calls.count - *known;
             let line = format!("{} of webhook {webhook} failed, the last one: {}", plural(usize::try_from(failed).unwrap_or_default(), "call", "calls"), calls.line);
             match failed {
-                REPEATED_CALLS.. => {
+                REPEATED.. => {
                     problems.push(line);
                     last = last.max(calls.last);
                 }
@@ -148,11 +179,11 @@ impl<'a> Case<'a> {
         }
         let detail = explained(&problem, workload.map_or(&[], |workload| &workload.events));
         if last - since.max(self.soaked_at()) >= SETTLED {
-            let doubt = workload.map_or_else(|| self.no_baseline().or(self.mixed()).or(own), |workload| self.doubt(workload, since));
+            let doubt = workload.map_or_else(|| self.no_baseline().or(self.mixed()), |workload| self.doubt(workload, since)).or(own);
             self.signals.push(Signal { name, detail, doubt });
         } else if !self.settled(last) {
             self.unsettled.push(format!("{name}: {problem}"));
-        } else if workload.is_some_and(|workload| workload.touches || !self.touched()) {
+        } else if own.is_none() && workload.is_some_and(|workload| workload.touches || !self.touched()) {
             self.signals.push(Signal { name, detail, doubt: Some(format!("it is stable since {}", stamp(last))) });
         } else {
             self.notes.push(format!("{name}: {problem}"));

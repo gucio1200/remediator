@@ -9,9 +9,12 @@ use kube::ResourceExt;
 use kube::api::{Api, ListParams};
 use kube::core::request;
 use serde::de::DeserializeOwned;
+use tracing::warn;
 
 use crate::api::{TrialSpec, TrialVolume, VolumeData};
 use crate::context::Context;
+use crate::tools::events::seen;
+use crate::tools::probes::{self, FailedProbe};
 use crate::tools::trial::copies::{self, Copied, Refusal, Scope, State, Watch};
 use crate::tools::trial::volumes::{self, Plan, Source};
 use crate::tools::trial::{self, Wait, seal};
@@ -157,6 +160,16 @@ async fn state(ctx: &Context, pod: &Pod, copied: &Copied, watch: Watch) -> Resul
         (Ok(made), Some(mounted)) => State::Ready(made.max(mounted)),
         (Ok(made), None) => copies::mounting(copied, &claim, made, &events(ctx, pod).await?, watch),
     })
+}
+
+pub async fn failed_probes(ctx: &Context, pod: &Pod) -> Vec<FailedProbe> {
+    match events(ctx, pod).await {
+        Ok(events) => probes::failed(&events.iter().filter_map(seen).collect::<Vec<_>>()),
+        Err(error) => {
+            warn!(pod = %pod.name_any(), "judging the pod without its events: {error:#}");
+            Vec::new()
+        }
+    }
 }
 
 async fn events(ctx: &Context, about: &impl ResourceExt) -> Result<Vec<Event>> {

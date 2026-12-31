@@ -1,15 +1,23 @@
 use k8s_openapi::api::core::v1::{ContainerStateTerminated, ContainerStatus, Pod, PodCondition, PodStatus};
 
-use super::status::{Clock, PULLING, STUCK, seconds};
-use super::{helps, ports};
+use super::status::{Clock, PULLING, STUCK, ready_since, seconds};
+use super::{helps, ports, probes};
 use crate::api::{PodOutcome, TrialPod, TrialPort};
+use crate::tools::probes::FailedProbe;
 use crate::tools::text::clip;
 
 const SCHEDULING_LIMIT: usize = 120;
 
-pub fn observe(name: &str, pod: Option<&Pod>, clock: &Clock, checks: &[TrialPort]) -> (TrialPod, bool) {
+#[derive(Default)]
+pub struct Known<'a> {
+    pub ports: &'a [TrialPort],
+    pub failed: &'a [FailedProbe],
+    pub ends: bool,
+}
+
+pub fn observe(name: &str, pod: Option<&Pod>, clock: &Clock, known: &Known) -> (TrialPod, bool) {
     let Some(pod) = pod else {
-        return (TrialPod { name: name.to_string(), ports: checks.to_vec(), outcome: PodOutcome::Missing, ..TrialPod::default() }, true);
+        return (TrialPod { name: name.to_string(), ports: known.ports.to_vec(), outcome: PodOutcome::Missing, ..TrialPod::default() }, true);
     };
     let status = pod.status.clone().unwrap_or_default();
     let facts = Facts::of(pod, &status);
@@ -19,14 +27,18 @@ pub fn observe(name: &str, pod: Option<&Pod>, clock: &Clock, checks: &[TrialPort
         scheduled: facts.condition("PodScheduled").is_some(),
         ready: facts.condition("Ready").is_some(),
         seconds_to_ready: facts.seconds_to_ready(clock),
-        ports: ports::opened(checks, &facts.containers),
+        ports: ports::opened(known.ports, &facts.containers),
         restarts: facts.restarts(),
         terminated: ended.and_then(|state| state.reason.clone()),
         exit_code: ended.map(|state| state.exit_code),
         ..TrialPod::default()
     };
     let (outcome, settled) = facts.outcome(&mut seen, clock);
-    seen.outcome = outcome;
+    if settled {
+        seen.probes = probes::checks(pod, known, clock.now);
+    }
+    let proven = known.ends && !seen.probes.iter().any(|check| check.stopped);
+    seen.outcome = if outcome == PodOutcome::Completed && !proven { PodOutcome::Crashed } else { outcome };
     (seen, settled)
 }
 
@@ -49,14 +61,15 @@ impl<'a> Facts<'a> {
         self.status.conditions.iter().flatten().find(|condition| condition.type_ == kind && condition.status == "True")
     }
 
-    fn ready_since(&self) -> Option<i64> {
-        self.condition("Ready").and_then(|condition| condition.last_transition_time.as_ref()).map(seconds)
-    }
-
     fn seconds_to_ready(&self, clock: &Clock) -> Option<u32> {
         let created = self.pod.metadata.creation_timestamp.as_ref().or(self.status.start_time.as_ref()).map(seconds);
         let begun = created.max(clock.copied)?;
-        u32::try_from(self.ready_since()? - begun).ok()
+        u32::try_from(ready_since(self.pod)? - begun).ok()
+    }
+
+    fn stays_ready(&self, clock: &Clock) -> bool {
+        let long = ready_since(self.pod).is_some_and(|since| clock.now - since >= i64::from(clock.ready_seconds));
+        long && self.containers.iter().filter_map(|container| probes::due(self.pod, container)).all(|due| clock.now >= due)
     }
 
     fn restarts(&self) -> u32 {
@@ -96,7 +109,7 @@ impl<'a> Facts<'a> {
                 seen.terminated = self.waiting_for(&STUCK);
                 (PodOutcome::Blocked, true)
             }
-            _ if seen.ready && self.ready_since().is_some_and(|since| clock.now - since >= i64::from(clock.ready_seconds)) => (PodOutcome::Healthy, true),
+            _ if seen.ready && self.stays_ready(clock) => (PodOutcome::Healthy, true),
             _ if clock.now < clock.deadline => (PodOutcome::Waiting, false),
             _ if !seen.scheduled => {
                 seen.terminated = self.unscheduled();

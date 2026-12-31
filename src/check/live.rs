@@ -12,12 +12,12 @@ use kube::core::Selector;
 use serde_json::Value;
 use tracing::warn;
 
-use super::signals::events::{Seen, seen};
 use super::signals::jobs::{JobState, job_state};
 use super::signals::template;
 use super::{label, stamp};
 use crate::api::{ImageTarget, WorkloadRef};
 use crate::context::Context;
+use crate::tools::events::{Seen, seen};
 use crate::tools::image::ImageRef;
 use crate::tools::trial;
 use crate::tools::workload::{self, Live, Progress, Schedule, View};

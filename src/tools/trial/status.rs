@@ -29,3 +29,8 @@ pub fn identity(pod: &Pod, container: &str) -> Option<Identity> {
 pub fn seconds(time: &Time) -> i64 {
     time.0.as_second()
 }
+
+pub fn ready_since(pod: &Pod) -> Option<i64> {
+    let ready = pod.status.as_ref()?.conditions.iter().flatten().find(|condition| condition.type_ == "Ready" && condition.status == "True")?;
+    ready.last_transition_time.as_ref().map(seconds)
+}

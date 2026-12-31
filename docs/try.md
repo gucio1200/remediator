@@ -26,13 +26,14 @@ With `trial.enabled` and `dryRun: false`, every proposal except a revert runs in
 2. **Cut off.** Both pods lose what ties them to the real workload: its labels, service account tokens, service links, host ports, priority and spread rules. They reach no network, not even DNS, so they cannot write to the databases or APIs of the real workload.
 3. **On copies of the data.** A change that takes rights away often breaks only on real files. Every claim a container writes to is cloned by its CSI driver, and the clone goes with the pod. The claim itself is never mounted.
 4. **Opened like a user would.** In both pods the operator opens the pages of the app: those of its probes, Services, Ingresses and HTTPRoutes. See [Pages and written files](#pages-and-written-files).
-5. **Verdict.** The changed pod has to run at least as well as the current one.
+5. **Checked like in production.** Both pods keep the startup, readiness and liveness probes of the app, and they have to pass them. See [Health checks](#health-checks).
+6. **Verdict.** The changed pod has to run at least as well as the current one.
 
 | Verdict | When | Then |
 |---------|------|------|
 | `Passed` | The candidate ends like the current version, restarts no more often, logs no new permission error and answers its pages as before. | The pull request opens. |
-| `Failed` | The current version is healthy and the candidate is not, a page that worked fails, or the app writes to a root that becomes read-only. | The same candidate is tried again when an empty volume can help, otherwise the next weaker one. |
-| `Inconclusive` | The current version does not run in a trial pod either, or the pod cannot be tried safely. A patched image or a new empty volume can still pass, see [Apps that stop without their network](#apps-that-stop-without-their-network). | No pull request; the target waits. |
+| `Failed` | The current version is healthy and the candidate is not, for example because its own health check stops it, a page that worked fails, or the app writes to a root that becomes read-only. | The same candidate is tried again when an empty volume can help, otherwise the next weaker one. |
+| `Inconclusive` | The current version does not run in a trial pod either, a health check that only ran out of time stopped the candidate, or the pod cannot be tried safely. A patched image or a new empty volume can still pass, see [Apps that stop without their network](#apps-that-stop-without-their-network). | No pull request; the target waits. |
 | `Untested` | The candidate passed, but a container that runs as root would lose a right it may need for data the trial could not copy, or a look into its pod or its image did not work or did not get through all files. | The next weaker candidate is tried. |
 
 ### Candidates
@@ -81,9 +82,21 @@ A pod cannot be tried safely with host namespaces, host paths, privileged contai
 
 Copying may take up to an hour and does not count against `timeoutSeconds`. Neither does the time a pod waits for an image or a volume while nothing has failed: the time of a pod starts when its last container starts. A pod that still waits near its deadline ends the trial `Inconclusive`, because a slow registry or node says nothing about the change. A pod fails on its own start errors: a container that cannot be created, a crash, a refusal by the node, or a pull error of an image the candidate changed.
 
+### Health checks
+
+The kubelet runs the probes of the app in both trial pods as it does in the real one, and it needs no network for that. A pod is healthy when:
+
+- it stayed ready for `trial.readySeconds` without a break, which its startup and readiness probes decide;
+- every liveness probe had the time it needs to stop its container, so a change that breaks one is found in the trial and not after the merge. `trial.timeoutSeconds` stays the limit;
+- it still runs. An app that should keep running is not healthy when it ends, even with exit code 0, because many servers end like that when a liveness probe stops them. Only Jobs and CronJobs may finish.
+
+A candidate that ends is compared with a current version that has run longer, so a crash after a minute is not missed.
+
+`status.control.probes` and `status.candidate.probes` of the Trial list the probes that had time to fail. When a probe stopped a container or kept it from becoming ready, they hold its last message, and the reason of the trial names it, such as `the liveness probe of app failed: HTTP probe failed with statuscode: 500`. A probe that stopped the candidate because the answer took too long leaves the trial `Inconclusive`, because a busy node can cause that too.
+
 ### Readiness
 
-A container without a probe counts as ready as soon as its process runs, long before a slow application has started. When a Service selects the workload, the trial therefore adds a TCP readiness probe on the target port to both pods. The kubelet runs it, so it works without any network.
+A container without a probe counts as ready as soon as its process runs, long before a slow application has started. When a Service selects the workload, the trial therefore adds a TCP readiness probe on the target port to both pods.
 
 Many applications open their port only with their database or network. When the current version keeps running until `timeoutSeconds` and only that port stays closed, the trial judges the start alone, and the pull request body says so.
 
@@ -91,9 +104,9 @@ Many applications open their port only with their database or network. When the 
 
 Some applications stop or never become ready without their database or API, in both pods. The trial can then only tell whether the candidate gets as far as the current version. That is enough for `ImagePatch`, which keeps the version of the app, and for a change that only gives containers with a read-only root an empty volume. Such a trial passes when:
 
-- every container becomes ready, stays unready or stops with the same exit code in both pods;
+- every container becomes ready, stays unready, stops with the same exit code or is stopped by its health check in both pods, and a probe that fails in both gives the same message;
 - the image of every changed container ran in the candidate;
-- no changed container logs a line that the current version did not, numbers and ids aside, and each one that neither became ready nor finished gets to the same last line.
+- no changed container logs a line that the current version did not, numbers and ids aside, and each one that neither became ready nor finished gets to the same last line. A container that should keep running has not finished, even with exit code 0.
 
 The pull request body names the containers that were tried only up to the start. What they do with their network shows after the merge, when the operator [checks the change](check.md) and opens a revert pull request if it broke something.
 

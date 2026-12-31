@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt::{Display, Formatter};
 
 use kube::CustomResource;
 use schemars::JsonSchema;
@@ -91,6 +92,35 @@ pub struct TrialPort {
     pub opened: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProbeKind {
+    Startup,
+    #[default]
+    Readiness,
+    Liveness,
+}
+
+impl Display for ProbeKind {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            ProbeKind::Startup => "startup",
+            ProbeKind::Readiness => "readiness",
+            ProbeKind::Liveness => "liveness",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialProbe {
+    pub container: String,
+    pub probe: ProbeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TrialPod {
@@ -105,6 +135,8 @@ pub struct TrialPod {
     pub seconds_to_ready: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<TrialPort>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probes: Vec<TrialProbe>,
     #[serde(default)]
     pub restarts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
