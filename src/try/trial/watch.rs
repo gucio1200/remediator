@@ -22,13 +22,14 @@ use crate::tools::trial::copies::{Copied, Refusal, Subject};
 use crate::tools::trial::look::image;
 use crate::tools::trial::network::Isolation;
 use crate::tools::trial::root::Judgement;
+use crate::tools::trial::starts::{self, Starts};
 use crate::tools::trial::volumes::{self, Exposure};
 use crate::tools::trial::{self, Clock, Role, root, seal};
 use crate::tools::work;
 use crate::tools::workload::ends;
 
-const LOG_BYTES: i64 = 256 * 1024;
-const LOG_LINES: i64 = 2_000;
+const LOG_BYTES: usize = 256 * 1024;
+const LOG_LINES: usize = 2_000;
 pub const PATIENCE_SECONDS: i64 = 120;
 
 fn epoch(at: Option<&str>) -> Option<i64> {
@@ -81,8 +82,12 @@ pub async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<
     let [control, candidate] = &sides;
     let (control_seen, control_settled) = observed(control, status.control.as_ref());
     let (candidate_seen, candidate_settled) = observed(candidate, status.candidate.as_ref());
-    let hopeless = control_settled && !matches!(control_seen.outcome, PodOutcome::Healthy | PodOutcome::Running | PodOutcome::Completed);
-    if !(control_settled && candidate_settled) && !hopeless {
+    let stopped = control_settled && !matches!(control_seen.outcome, PodOutcome::Healthy | PodOutcome::Running | PodOutcome::Completed);
+    let settled = match comparable(trial, templates.as_ref(), Some(&control_seen)) {
+        Some(_) => candidate_settled && sides.iter().all(|side| starts::finished(side.pod.as_ref(), &side.clock)),
+        None => stopped || (control_settled && candidate_settled),
+    };
+    if !settled {
         let reason = copying(&sides);
         let latest = TrialStatus { reason, control: Some(control_seen), candidate: Some(candidate_seen), ..status.clone() };
         if latest != status {
@@ -92,7 +97,7 @@ pub async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<
     }
     let mut latest = TrialStatus { control: Some(control_seen), candidate: Some(candidate_seen), ..status.clone() };
     let rooted = templates.as_ref().filter(|_| trial.spec.prove_root);
-    if !hopeless && !looked(ctx, trial, &pods, &sides, rooted, &mut latest, current).await? {
+    if !stopped && !looked(ctx, trial, &pods, &sides, rooted, &mut latest, current).await? {
         if latest != status {
             ctx.apply_status::<Trial, _>(&trial.name_any(), &latest).await?;
         }
@@ -181,6 +186,11 @@ fn copying(sides: &[Side; 2]) -> Option<String> {
     (!copying.is_empty()).then(|| clip(&format!("Copying {}", volumes::listed(&copying)), REASON_LIMIT))
 }
 
+fn comparable<'a>(trial: &Trial, templates: Option<&'a (PodSpec, PodSpec)>, control: Option<&TrialPod>) -> Option<&'a (PodSpec, PodSpec)> {
+    let ended = control.is_some_and(|control| matches!(control.outcome, PodOutcome::Crashed | PodOutcome::NotReady));
+    templates.filter(|_| trial.spec.compare_starts && ended)
+}
+
 async fn compare(
     pods: &Api<Pod>,
     trial: &Trial,
@@ -189,11 +199,13 @@ async fn compare(
     (recorded, hidden): (&BTreeMap<String, ContainerEvidence>, Judgement),
     status: TrialStatus,
 ) -> (TrialPhase, String, TrialStatus) {
-    let control_lines = permission_lines(pods, control.pod.as_ref()).await;
-    let candidate_lines = permission_lines(pods, candidate.pod.as_ref()).await;
-    let new = trial::new_lines(&control_lines, &candidate_lines);
-    let seen_control = TrialPod { permission_errors: count(control_lines.len()), excerpts: trial::excerpts(&control_lines), ..status.control.unwrap_or_default() };
-    let seen_candidate = TrialPod { permission_errors: count(candidate_lines.len()), excerpts: trial::excerpts(new.iter().copied()), ..status.candidate.unwrap_or_default() };
+    let starts = comparable(trial, templates, status.control.as_ref()).map(|templates| Starts::of(templates, control.pod.as_ref(), candidate.pod.as_ref()));
+    let compared = starts.as_ref().map(Starts::changed).unwrap_or_default();
+    let before = read(pods, control.pod.as_ref(), &compared).await;
+    let after = read(pods, candidate.pod.as_ref(), &compared).await;
+    let new = trial::new_lines(&before.denied, &after.denied);
+    let seen_control = TrialPod { permission_errors: count(before.denied.len()), excerpts: trial::excerpts(&before.denied), ..status.control.unwrap_or_default() };
+    let seen_candidate = TrialPod { permission_errors: count(after.denied.len()), excerpts: trial::excerpts(new.iter().copied()), ..status.candidate.unwrap_or_default() };
     let exposure = match templates {
         Some((before, after)) => volumes::exposure(before, after, &trial.spec.workload, &status.volumes, &volumes::users(candidate.pod.as_ref())),
         None => Exposure::default(),
@@ -203,15 +215,18 @@ async fn compare(
         _ => Judgement::default(),
     });
     let wanting = root.blocked.or_else(|| root::wanting(&root.directories));
-    let (phase, reason) = match (trial::verdict(&seen_control, &seen_candidate, new.len()), wanting, exposure.problem.or(root.unproven)) {
+    let (verdict, start_only) = match &starts {
+        Some(starts) => (starts.verdict((&seen_control, &before.lines), (&seen_candidate, &after.lines), new.len()), starts.start_only()),
+        None => (trial::verdict(&seen_control, &seen_candidate, new.len()), trial::start_only(&seen_control)),
+    };
+    let (phase, reason) = match (verdict, wanting, exposure.problem.or(root.unproven)) {
         ((TrialPhase::Passed, _), Some(wanting), _) => (TrialPhase::Failed, wanting),
         ((TrialPhase::Failed, reason), Some(wanting), _) => (TrialPhase::Failed, clip(&format!("{reason}; {wanting}"), REASON_LIMIT)),
         ((TrialPhase::Passed, _), None, Some(problem)) => (TrialPhase::Untested, problem),
         (verdict, ..) => verdict,
     };
     let directories = if phase == TrialPhase::Failed { root.directories } else { Vec::new() };
-    let start_only = Some(trial::start_only(&seen_control));
-    let finished = TrialStatus { control: Some(seen_control), candidate: Some(seen_candidate), untested: Some(exposure.untested), start_only, directories, ..status };
+    let finished = TrialStatus { control: Some(seen_control), candidate: Some(seen_candidate), untested: Some(exposure.untested), start_only: Some(start_only), directories, ..status };
     (phase, reason, finished)
 }
 
@@ -251,21 +266,28 @@ fn count(lines: usize) -> u32 {
     u32::try_from(lines).unwrap_or(u32::MAX)
 }
 
-async fn permission_lines(pods: &Api<Pod>, pod: Option<&Pod>) -> Vec<String> {
-    let Some(pod) = pod else {
-        return Vec::new();
+#[derive(Default)]
+struct Said {
+    denied: Vec<String>,
+    lines: starts::Logs,
+}
+
+async fn read(pods: &Api<Pod>, pod: Option<&Pod>, compared: &BTreeSet<String>) -> Said {
+    let mut said = Said::default();
+    let Some((pod, spec)) = pod.and_then(|pod| Some((pod, pod.spec.as_ref()?))) else {
+        return said;
     };
-    let Some(spec) = pod.spec.as_ref() else {
-        return Vec::new();
-    };
-    let mut lines = Vec::new();
     for container in spec.init_containers.iter().flatten().chain(spec.containers.iter()) {
-        let params = LogParams { container: Some(container.name.clone()), limit_bytes: Some(LOG_BYTES), tail_lines: Some(LOG_LINES), ..LogParams::default() };
+        let params = LogParams { container: Some(container.name.clone()), limit_bytes: i64::try_from(LOG_BYTES).ok(), tail_lines: i64::try_from(LOG_LINES).ok(), ..LogParams::default() };
         let name = pod.name_any();
-        if let Ok(log) = pods.logs(&name, &params).await {
-            let found = work::heavy(move || trial::permission_lines(&log, &name)).await.unwrap_or_default();
-            lines.extend(volumes::own_errors(spec, container, found));
-        }
+        let Ok(log) = pods.logs(&name, &params).await else {
+            continue;
+        };
+        let whole = compared.contains(&container.name) && log.len() < LOG_BYTES && log.lines().count() < LOG_LINES;
+        let found = work::heavy(move || (trial::permission_lines(&log, &name), whole.then(|| starts::lines(&log, &name)))).await;
+        let (denied, lines) = found.unwrap_or_default();
+        said.denied.extend(volumes::own_errors(spec, container, denied));
+        said.lines.extend(lines.map(|lines| (container.name.clone(), lines)));
     }
-    lines
+    said
 }

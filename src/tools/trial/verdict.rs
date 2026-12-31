@@ -15,11 +15,8 @@ pub fn verdict(control: &TrialPod, candidate: &TrialPod, new_errors: usize) -> (
         Some(format!("the candidate {} while the current version {}", describe(candidate), describe(control)))
     } else if candidate.restarts > control.restarts {
         Some(format!("the candidate restarted {} times, the current version {}", candidate.restarts, control.restarts))
-    } else if new_errors > 0 {
-        let lines = if new_errors == 1 { "1 new permission error line".to_string() } else { format!("{new_errors} new permission error lines") };
-        Some(format!("the candidate logged {lines} that the current version did not"))
     } else {
-        worse_page(control, candidate)
+        denials(new_errors).or_else(|| worse_page(control, candidate))
     };
     match worse {
         Some(_) if control.restarts > 0 => {
@@ -32,6 +29,15 @@ pub fn verdict(control: &TrialPod, candidate: &TrialPod, new_errors: usize) -> (
             (TrialPhase::Passed, format!("the candidate {} {compared}", describe(candidate)))
         }
     }
+}
+
+pub(super) fn denials(new_errors: usize) -> Option<String> {
+    let lines = match new_errors {
+        0 => return None,
+        1 => "1 new permission error line".to_string(),
+        count => format!("{count} new permission error lines"),
+    };
+    Some(format!("the candidate logged {lines} that the current version did not"))
 }
 
 fn worse_page(control: &TrialPod, candidate: &TrialPod) -> Option<String> {
@@ -49,7 +55,7 @@ pub fn start_only(control: &TrialPod) -> Vec<String> {
     closed.map(|port| port.container.clone()).collect()
 }
 
-fn describe(pod: &TrialPod) -> String {
+pub(super) fn describe(pod: &TrialPod) -> String {
     match pod.outcome {
         PodOutcome::Healthy => match pod.seconds_to_ready {
             Some(seconds) => format!("became ready after {seconds} s"),

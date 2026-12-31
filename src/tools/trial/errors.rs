@@ -24,6 +24,7 @@ const CAPABILITY_TROUBLE: [&str; 8] = ["fail", "unable", "cannot", "can't", "den
 const LINE_LIMIT: usize = 400;
 const EXCERPT_LIMIT: usize = 200;
 const EXCERPTS: usize = 3;
+const HOSTNAME_LIMIT: usize = 63;
 const POD: &str = "<pod>";
 
 static VOLATILE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -48,7 +49,8 @@ pub fn phrases() -> Vec<String> {
 }
 
 pub fn anonymous(line: &str, pod: &str) -> String {
-    clip(&line.trim().replace(pod, POD), LINE_LIMIT)
+    let hostname = pod.get(..HOSTNAME_LIMIT).unwrap_or(pod).trim_end_matches(['-', '.']);
+    clip(&line.trim().replace(pod, POD).replace(hostname, POD), LINE_LIMIT)
 }
 
 pub fn new_lines<'a>(control: &[String], candidate: &'a [String]) -> Vec<&'a String> {
