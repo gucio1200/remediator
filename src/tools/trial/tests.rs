@@ -98,6 +98,25 @@ fn trial_pods_keep_the_workload_shape_but_nothing_that_reaches_outside() {
 }
 
 #[test]
+fn trial_pods_reserve_little_cpu_and_all_their_memory() {
+    let cases = [
+        (json!({"requests": {"cpu": "1", "memory": "2Gi"}}), json!({"requests": {"cpu": "100m", "memory": "2Gi"}})),
+        (json!({"requests": {"cpu": "1500m"}, "limits": {"cpu": "2"}}), json!({"requests": {"cpu": "100m"}, "limits": {"cpu": "2"}})),
+        (json!({"limits": {"cpu": "0.5", "memory": "1Gi"}}), json!({"requests": {"cpu": "100m"}, "limits": {"cpu": "0.5", "memory": "1Gi"}})),
+        (json!({"requests": {"cpu": "5m"}, "limits": {"cpu": "2"}}), json!({"requests": {"cpu": "5m"}, "limits": {"cpu": "2"}})),
+        (json!({"limits": {"cpu": "50m"}}), json!({"limits": {"cpu": "50m"}})),
+        (json!({"requests": {"memory": "64Mi"}}), json!({"requests": {"memory": "64Mi"}})),
+    ];
+    for (resources, expected) in cases {
+        let template = json!({"initContainers": [{"name": "init", "resources": resources}], "containers": [{"name": "app", "resources": resources}]});
+        let pod = serde_json::to_value(trial_pod(spec(template), "app-strict-0a1b2c3d4e", Role::Control, "store", 420, &BTreeMap::new())).unwrap();
+        for container in ["/spec/initContainers/0/resources", "/spec/containers/0/resources"] {
+            assert_eq!(pod.pointer(container), Some(&expected), "{container}");
+        }
+    }
+}
+
+#[test]
 fn pods_that_reach_the_host_are_not_tried() {
     assert_eq!(untrialable(&spec(template())), None);
     let cases = [

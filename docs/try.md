@@ -65,7 +65,7 @@ Containers of a pod that shares its process namespace are not looked into, and o
 
 ### What the pods keep and lose
 
-They keep containers, images, commands, environment, resources, node selector, node affinity, tolerations, and ConfigMap, Secret, projected and downward API volumes. They run with `restartPolicy: Never` and a deadline of `timeoutSeconds` plus 22 minutes, or an hour more with copies, at most two hours. They are deleted once the verdict is in, when the Trial goes away and when the operator starts.
+They keep containers, images, commands, environment, resources, node selector, node affinity, tolerations, and ConfigMap, Secret, projected and downward API volumes. The CPU they reserve is cut to `100m` per container, because two full copies of a big application often find no node beside the running one. They still use all CPU that is free. They run with `restartPolicy: Never` and a deadline of `timeoutSeconds` plus 22 minutes, or an hour more with copies, at most two hours. They are deleted once the verdict is in, when the Trial goes away and when the operator starts.
 
 A pod cannot be tried safely with host namespaces, host paths, privileged containers, capabilities a container does not have by default, devices, or extended resources such as GPUs.
 

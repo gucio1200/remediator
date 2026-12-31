@@ -1,17 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result};
-use k8s_openapi::api::core::v1::{Container, EmptyDirVolumeSource, Pod, PodSpec, Volume};
+use k8s_openapi::api::core::v1::{Container, EmptyDirVolumeSource, Pod, PodSpec, ResourceRequirements, Volume};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde_json::Value;
 
 use crate::api::{LABEL_TRIAL, LABEL_TRIAL_ROLE};
+use crate::tools::quantity;
 
 pub const HASH_LENGTH: usize = 10;
 
 const GRACE_SECONDS: i64 = 5;
 const SCRATCH_LIMIT: &str = "1Gi";
+const CPU: &str = "cpu";
+const CPU_REQUEST: &str = "100m";
 const KEPT_VOLUMES: [&str; 6] = ["configMap", "secret", "projected", "downwardAPI", "emptyDir", "image"];
 const CREDENTIAL_PROJECTIONS: [&str; 2] = ["serviceAccountToken", "podCertificate"];
 
@@ -150,6 +153,16 @@ fn restrict(spec: &mut PodSpec, volumes: &[Volume]) {
         if let Some(lifecycle) = container.lifecycle.as_mut() {
             lifecycle.pre_stop = None;
         }
+        if let Some(resources) = container.resources.as_mut() {
+            reserve_little_cpu(resources);
+        }
+    }
+}
+
+fn reserve_little_cpu(resources: &mut ResourceRequirements) {
+    let reserved = [&resources.requests, &resources.limits].into_iter().flatten().find_map(|amounts| quantity::parse(&amounts.get(CPU)?.0));
+    if reserved > quantity::parse(CPU_REQUEST) {
+        resources.requests.get_or_insert_default().insert(CPU.into(), Quantity(CPU_REQUEST.into()));
     }
 }
 
