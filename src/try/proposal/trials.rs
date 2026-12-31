@@ -41,6 +41,13 @@ pub struct Pair {
     pub candidate: Value,
 }
 
+impl Pair {
+    fn only_adds_room(&self) -> bool {
+        let templates = trial::pod_spec(&self.control).and_then(|control| Ok((control, trial::pod_spec(&self.candidate)?)));
+        templates.is_ok_and(|(control, candidate)| root::only_adds_room(&control, &candidate))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rendering {
     pub source: String,
@@ -230,6 +237,7 @@ pub fn trial_name(proposal: &Proposal, spec: &TrialSpec) -> String {
 }
 
 pub fn trial_object(proposal: &Proposal, settings: &TrialSettings, copies: bool, candidate: &str, pair: Pair) -> Trial {
+    let compare_starts = proposal.spec.action == ActionKind::ImagePatch || pair.only_adds_room();
     let spec = TrialSpec {
         remediation: proposal.spec.remediation.clone(),
         proposal: proposal.name_any(),
@@ -243,7 +251,7 @@ pub fn trial_object(proposal: &Proposal, settings: &TrialSettings, copies: bool,
         copy_limit_gi: settings.copy_limit_gi,
         storage_class_copy_limits_gi: settings.storage_class_copy_limits_gi.clone(),
         prove_root: proposal.spec.action == ActionKind::Hardening,
-        compare_starts: proposal.spec.action == ActionKind::ImagePatch,
+        compare_starts,
     };
     let mut metadata = child_meta(proposal, &trial_name(proposal, &spec));
     metadata.finalizers = Some(vec![FINALIZER.to_string()]);
@@ -614,6 +622,19 @@ mod tests {
         let locked = pair(locked);
         assert_eq!(unproven(std::slice::from_ref(&locked), true).unwrap(), "Deployment store/library: only a trial shows what a read-only root breaks, and trials are off");
         assert_eq!(unproven(&[locked], false), None);
+    }
+
+    #[test]
+    fn a_change_that_only_adds_empty_volumes_is_tried_by_its_start() {
+        let app = |image: &str, mounts: Value| json!([{"name": "app", "image": image, "securityContext": {"readOnlyRootFilesystem": true}, "volumeMounts": mounts}]);
+        let furnished = |image: &str| json!({"volumes": [{"name": "tmp", "emptyDir": {}}], "containers": app(image, json!([{"name": "tmp", "mountPath": "/tmp"}]))});
+        let proposal = Proposal::new("shop", ProposalSpec { action: ActionKind::Hardening, ..ProposalSpec::default() });
+        let compared = |candidate: Value| {
+            let pair = Pair { workload: WorkloadRef::default(), release: None, control: json!({"containers": app("app:1", json!([]))}), candidate };
+            trial_object(&proposal, &TrialSettings::default(), true, "strict", pair).spec.compare_starts
+        };
+        assert!(compared(furnished("app:1")));
+        assert!(!compared(furnished("app:2")) && !compared(json!({"containers": app("app:1", json!([]))})));
     }
 
     #[test]
