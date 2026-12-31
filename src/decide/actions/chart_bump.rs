@@ -231,6 +231,7 @@ fn chart_options(site: &ChartSite, current: &ImageRef, mut candidates: Vec<Chart
             notes: vec![format!("chart {}", candidate.jump.describe()), format!("renders {}", candidate.image)],
             rank: plan::rank(ActionKind::ChartBump, position),
             allowed_keys: Vec::new(),
+            corrects: Vec::new(),
         })
         .collect()
 }

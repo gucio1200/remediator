@@ -6,13 +6,13 @@ use super::*;
 use super::audit::Correction;
 use super::controls::{PLACEHOLDER, Setting, classify, needs_containers, relevant_controls};
 use super::observed::setuid_tool;
-use super::release::option_ids;
+use super::release::correction_ids;
 use super::review::EVIDENCE_LIMIT;
 use super::site::flag;
 use super::text::{preview, short_key};
 use super::yaml::{Node, Segment, parse_documents, segments};
 use crate::api::{Evidence, FailedControl, Finding, FindingType, FixPath, ObjectRef, RuntimeFacts, WorkloadFacts, WorkloadRef};
-use crate::tools::posture::{Check, ContainerEvidence, RUNTIME_DEFAULT};
+use crate::tools::posture::{ContainerEvidence, RUNTIME_DEFAULT};
 use crate::tools::sanitize::{self, Hosts};
 use crate::tools::yamledit;
 
@@ -641,11 +641,9 @@ fn corrections_are_labelled_only_when_the_option_offers_them() {
     assert_eq!(title, "Harden the Helm values of issuer");
     let id = Correction::Id { pull: 5077, file: RELEASE_PATH.into(), key: "spec.values.runAsGroup".into(), from: "1000".into(), to: 65532 };
     let temporary = Correction::Temporary { pull: 5101, workload: "Deployment/web".into(), containers: vec!["app".into()] };
-    assert_eq!(option_ids([Check::ReadOnlyRoot], std::slice::from_ref(&id)), "read-only-root+corrected-ids");
-    assert_eq!(option_ids([], std::slice::from_ref(&id)), "corrected-ids");
-    assert_eq!(option_ids([], std::slice::from_ref(&temporary)), "writable-tmp");
-    assert_eq!(option_ids([Check::Seccomp], &[temporary, id]), "seccomp+corrected-ids+writable-tmp");
-    assert_eq!(option_ids([Check::ReadOnlyRoot], &[]), "read-only-root");
+    assert_eq!(correction_ids(std::slice::from_ref(&id)), "corrected-ids");
+    assert_eq!(correction_ids(std::slice::from_ref(&temporary)), "writable-tmp");
+    assert_eq!(correction_ids(&[temporary, id]), "corrected-ids+writable-tmp");
 }
 
 #[test]

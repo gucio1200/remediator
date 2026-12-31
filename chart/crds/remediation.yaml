@@ -1478,6 +1478,11 @@ spec:
                     chartVersion:
                       nullable: true
                       type: string
+                    corrects:
+                      items:
+                        minimum: 0.0
+                        type: integer
+                      type: array
                     id:
                       type: string
                     notes:

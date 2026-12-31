@@ -57,12 +57,11 @@ impl Proof<'_> {
         }
     }
 
-    pub fn finish(self) {
-        let Bundle { changes, mut fixed } = self.accepted;
-        fixed.sort();
-        fixed.dedup();
-        self.audit.changes = changes;
-        self.audit.fixed = fixed;
+    pub fn finish(self) -> Bundle {
+        let mut accepted = self.accepted;
+        accepted.fixed.sort();
+        accepted.fixed.dedup();
+        accepted
     }
 
     fn targets(&self) -> BTreeMap<Check, BTreeSet<Slot>> {

@@ -689,7 +689,7 @@ async fn own_run_as_groups_are_corrected_to_the_id_of_the_image_user() {
         assert!(found.corrections.contains(correction), "{correction:?}: {:?}", found.corrections);
     }
     assert!(found.concerns.is_empty(), "{:?}", found.concerns);
-    let labels: BTreeSet<(String, String, String)> = found.changes.iter().map(|change| (change.key.clone(), change.value.clone(), change.reason.clone())).collect();
+    let labels: BTreeSet<(String, String, String)> = found.repairs.iter().map(|change| (change.key.clone(), change.value.clone(), change.reason.clone())).collect();
     let wanted: BTreeSet<(String, String, String)> = ISSUER_KEYS.iter().map(|key| (format!("spec.values.{key}"), "65532".to_string(), "correction of PR #5077".to_string())).collect();
     assert_eq!(labels, wanted);
     let option = super::super::release::audit_options("issuer", &found).into_iter().find(|option| !option.requires_analyst).expect("a deterministic option");
@@ -703,7 +703,7 @@ async fn own_run_as_groups_are_corrected_to_the_id_of_the_image_user() {
         assert!(body.contains(&format!("`{key}`")), "{key}: {body}");
     }
     let mut written = files.clone();
-    for change in &found.changes {
+    for change in &found.repairs {
         let content = yamledit::set(&written[&change.file], change.document.as_deref(), &change.key, &change.value).expect("the correction is written");
         written.insert(change.file.clone(), content);
     }
@@ -736,7 +736,8 @@ async fn a_rendered_run_as_user_corrects_the_own_group_of_tools_operator() {
     let users = Users::of(&[("ghcr.io/example/tools/operator:v0.80.0", "65532")]);
     let found = corrected(&chart, &files, "tools-operator", &users, &owned).await;
     assert_eq!(found.corrections, vec![Correction::Id { pull: 5076, file: RELEASE_FILE.into(), key: "spec.values.operator.containerSecurityContext.runAsGroup".into(), from: "65532".into(), to: 1000 }]);
-    assert_eq!(changes(&found), [("spec.values.operator.containerSecurityContext.runAsGroup".to_string(), "1000".to_string())].into());
+    assert_eq!(found.repairs.iter().map(|change| (change.key.as_str(), change.value.as_str())).collect::<Vec<_>>(), [("spec.values.operator.containerSecurityContext.runAsGroup", "1000")]);
+    assert!(found.changes.is_empty(), "{:?}", found.changes);
     assert!(users.asked().is_empty(), "{:?}", users.asked());
 }
 
@@ -789,7 +790,7 @@ async fn a_root_an_own_pull_request_made_read_only_gets_a_place_for_temporary_fi
     let found = furnished(&files, patches(), &owned_by(5101, &FLOWS_KEYS, json!(true))).await;
     assert_eq!(found.corrections, [Correction::Temporary { pull: 5101, workload: "Deployment/flows".into(), containers: vec!["init".into(), "app".into()] }], "{:?} {:?}", found.notes, found.concerns);
     assert!(found.fixed.is_empty() && found.concerns.is_empty(), "{:?} {:?}", found.fixed, found.concerns);
-    let [change] = found.changes.as_slice() else { panic!("{:?}", found.changes) };
+    let [change] = found.repairs.as_slice() else { panic!("{:?}", found.repairs) };
     assert_eq!((change.key.as_str(), change.reason.as_str()), ("spec.postRenderers[+]", "writable temporary directory after PR #5101"));
     let written = yamledit::set(&files[RELEASE_FILE], change.document.as_deref(), &change.key, &change.value).expect("the correction is written");
     let pod = patched_pod(&written, "/spec/template/spec");
@@ -807,10 +808,28 @@ async fn a_root_an_own_pull_request_made_read_only_gets_a_place_for_temporary_fi
     let found = furnished(&files, patches(), &[owned_by(5101, &FLOWS_KEYS[..1], json!(true)), owned_by(5140, &FLOWS_KEYS[1..], json!(true))].concat()).await;
     let one = |pull: u64, container: &str| Correction::Temporary { pull, workload: "Deployment/flows".into(), containers: vec![container.into()] };
     assert_eq!(found.corrections, [one(5101, "app"), one(5140, "init")]);
-    assert_eq!(found.changes.len(), 2, "{:?}", found.changes);
+    assert_eq!(found.repairs.len(), 2, "{:?}", found.repairs);
     let option = super::super::release::audit_options("flows", &found).into_iter().find(|option| !option.requires_analyst).expect("a deterministic option");
     let (_, body) = super::super::text::preview("flows", &option, &Default::default()).expect("the correction renders");
     assert!(body.ends_with("- Mount an empty volume on `/tmp` as a correction of PR #5101 and PR #5140"), "{body}");
+}
+
+#[tokio::test]
+async fn a_correction_comes_apart_from_the_other_settings() {
+    let mut chart = flows();
+    chart.defaults["proxy"]["securityContext"] = json!({"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "runAsNonRoot": true, "runAsUser": 1000, "runAsGroup": 1000, "seccompProfile": {"type": RUNTIME_DEFAULT}});
+    let runtime = evidence(vec![("Deployment/flows", "proxy", profile())]);
+    let patching = Patching::Allowed(Place { file: RELEASE_FILE.into(), object: Some("HelmRelease/flows".into()), root: "spec.postRenderers[+]".into() });
+    let owned = owned_by(5101, &FLOWS_KEYS, json!(true));
+    let setup = Setup { evidence: &runtime, provable: Some(BTreeSet::new()), patching, seccomp_default: false, images: &Users::default(), owned: &owned };
+    let found = set_up(&chart, &release_file("flows", FLOWS_VALUES), "flows", setup).await;
+    let options = super::super::release::audit_options("flows", &found);
+    let offered: Vec<(&str, &[u64], bool)> = options.iter().map(|option| (option.id.as_str(), option.corrects.as_slice(), option.requires_analyst)).collect();
+    assert_eq!(offered, [("harden:writable-tmp", &[5101][..], false), ("harden:drop-capabilities", &[][..], false), ("harden-review:drop-capabilities+root-group", &[][..], true)]);
+    assert!(options.is_sorted_by_key(|option| option.rank));
+    for option in &options {
+        assert!(!option.changes.is_empty() && option.changes.iter().all(|change| change.value.contains("emptyDir") != option.corrects.is_empty()), "{option:?}");
+    }
 }
 
 fn patched_pod(text: &str, at: &str) -> Value {
@@ -942,7 +961,7 @@ async fn a_read_only_root_of_the_owner_or_with_a_writable_tmp_stays_as_it_is() {
     for (files, owned) in [(&files, &[][..]), (&files, &owned_by(5101, &["proxy.securityContext.readOnlyRootFilesystem", "app.securityContext.runAsNonRoot"], json!(true))), (&open, &own), (&released, &own)] {
         let found = furnished(files, patches(), owned).await;
         assert!(found.corrections.is_empty() && found.notes.iter().all(|note| !note.contains("/tmp")), "{:?} {:?}", found.corrections, found.notes);
-        assert!(found.changes.iter().all(|change| !change.value.contains("emptyDir")), "{:?}", found.changes);
+        assert!(found.repairs.is_empty() && found.changes.iter().all(|change| !change.value.contains("emptyDir")), "{:?}", found.changes);
     }
     let found = furnished(&files, Patching::Refused("patches are off".into()), &own).await;
     assert!(found.corrections.is_empty() && found.changes.is_empty(), "{:?}", found.changes);

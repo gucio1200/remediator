@@ -148,7 +148,7 @@ fn print(found: &Audit) {
     for fixed in &found.fixed {
         println!("fixed     {} {} {:?}", fixed.workload, fixed.container.as_deref().unwrap_or("-"), fixed.check);
     }
-    for change in &found.changes {
+    for change in found.repairs.iter().chain(&found.changes) {
         println!("change    {} [{}] {} = {}", change.file, change.document.as_deref().unwrap_or("-"), change.key, change.value);
     }
     for correction in &found.corrections {

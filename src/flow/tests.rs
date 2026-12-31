@@ -2250,6 +2250,29 @@ async fn a_check_that_fails_or_meets_a_merged_pull_request_keeps_following_it() 
 }
 
 #[tokio::test]
+async fn a_correction_of_an_own_change_needs_no_analyst() {
+    let changes = vec![change("runAsNonRoot", "true")];
+    for (ended, build, corrected) in [(Reason::Deferred, "b1", true), (Reason::Inconclusive, "b1", false), (Reason::Inconclusive, "b2", true)] {
+        let mut case = Case::hardening();
+        case.build = Some(build.into());
+        let correction = RemediationOption { id: "harden:writable-tmp".into(), action: ActionKind::Hardening, changes: changes.clone(), corrects: vec![5101], rank: 5, ..RemediationOption::default() };
+        case.researched(completed(false, vec![correction, case.option()], EVIDENCE));
+        case.settle(ended, "The last round ended");
+        case.change_status(|status| (status.phase, status.reason, status.build) = (Some(Phase::Deciding), Some(Reason::Researching), Some("b1".into())));
+        let ((status, _), logs) = captured(case.reconcile(&analysed())).await;
+        if !corrected {
+            assert_eq!(status.reason, Some(Reason::Analyzing), "{ended:?} {build}: {:?}", status.message);
+            assert!(named(&logs, "remediation.decision").is_empty());
+            continue;
+        }
+        let decided = status.decision.unwrap_or_default();
+        assert_eq!((status.reason, decided.option.as_str(), decided.analyst), (Some(Reason::Testing), "harden:writable-tmp", None), "{ended:?} {build}: {:?}", status.message);
+        assert_eq!(case.proposal().spec.changes, changes);
+        assert_eq!(named(&logs, "remediation.decision")[0]["fields"]["detail"], "It corrects PR #5101");
+    }
+}
+
+#[tokio::test]
 async fn a_dry_run_the_policy_forced_is_proposed_again_once_the_policy_allows_it() {
     let case = Case::hardening();
     case.settle(Reason::DryRun, "Would open: Set the security context of shop");
