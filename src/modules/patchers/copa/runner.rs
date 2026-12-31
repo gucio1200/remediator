@@ -15,7 +15,7 @@ use tracing::{info, warn};
 
 use super::handover::{self, STORE};
 use crate::tools::image::ImageRef;
-use crate::tools::registry::Registry;
+use crate::tools::registry::{self, Registry};
 
 pub const COMMAND: &str = "patch-image";
 pub const SOURCE_LABEL: &str = "org.opencontainers.image.source";
@@ -313,8 +313,9 @@ pub async fn patch(request: &Request, tools: &dyn Tools) -> Result<Outcome> {
     };
     let tag = place.to_string();
     info!(image = %request.image, platform = %request.platform, "resolving the platform image");
-    let resolved = tools.run("crane", &strings(&["digest", "--platform", &request.platform, &request.image])).await?;
-    let manifest = format!("{}@{}", base.name(), digest_of(&resolved.stdout)?);
+    let index = tools.run("crane", &strings(&["manifest", &request.image])).await?.stdout;
+    let resolved = registry::platform_image(&index, &request.platform).with_context(|| format!("{} cannot be patched", request.image))?;
+    let manifest = ImageRef { tag: None, digest: resolved.or(base.digest.clone()), ..base.clone() }.to_string();
     let config = tools.run("crane", &strings(&["config", &manifest])).await?;
     let config: Value = serde_json::from_str(&config.stdout).with_context(|| format!("the config of {manifest} is not JSON"))?;
     check_platform(&config, &request.platform).with_context(|| format!("{manifest} cannot be patched"))?;
@@ -461,6 +462,7 @@ mod tests {
     const REPOSITORY: &str = "registry.example/patched/docker.io/speed/latest";
 
     struct FakeTools {
+        index: String,
         architecture: &'static str,
         previous: Option<&'static str>,
         up_to_date: bool,
@@ -475,6 +477,12 @@ mod tests {
     impl FakeTools {
         fn new() -> FakeTools {
             FakeTools {
+                index: format!(
+                    r#"{{"manifests":[
+                        {{"digest":"{OLD}","platform":{{"os":"linux","architecture":"amd64","variant":"v3"}}}},
+                        {{"digest":"{AMD64}","platform":{{"os":"linux","architecture":"amd64"}}}}
+                    ]}}"#
+                ),
                 architecture: "amd64",
                 previous: None,
                 up_to_date: false,
@@ -505,8 +513,8 @@ mod tests {
             let output = |stdout: &str| Ok(Output { stdout: stdout.to_string(), log: String::new() });
             match (program, args.first().map(String::as_str)) {
                 ("crane", Some("auth")) => output("a-token"),
+                ("crane", Some("manifest")) if args[1].ends_with(INDEX) => output(&self.index),
                 ("crane", Some("manifest")) => output(r#"{"layers":[]}"#),
-                ("crane", Some("digest")) if args.contains(&"--platform".to_string()) => output(&format!("{AMD64}\n")),
                 ("crane", Some("config")) => output(&format!(r#"{{"architecture":"{}","os":"linux","config":{{}}}}"#, self.architecture)),
                 ("crane", Some("digest")) if *self.labelled.lock().unwrap() => output(LABELLED),
                 ("crane", Some("digest")) if *self.patched.lock().unwrap() => output(COPA),
@@ -645,7 +653,7 @@ mod tests {
         assert_eq!(outcome, Outcome { patched: true, digest: Some(COPA.into()), ..Outcome::default() });
         let calls = tools.calls();
         assert_eq!(calls[0], format!("crane auth token --push {REPOSITORY}"));
-        assert_eq!(calls[1], format!("crane digest --platform linux/amd64 docker.io/speed/latest@{INDEX}"));
+        assert_eq!(calls[1], format!("crane manifest docker.io/speed/latest@{INDEX}"));
         assert_eq!(calls[2], format!("crane config docker.io/speed/latest@{AMD64}"));
         assert_eq!(
             calls[4],
@@ -678,7 +686,7 @@ mod tests {
         let place = "127.0.0.1:5000/patched/docker.io/speed/latest";
         let expected = [
             "store /tmp".to_string(),
-            format!("crane digest --platform linux/amd64 docker.io/speed/latest@{INDEX}"),
+            format!("crane manifest docker.io/speed/latest@{INDEX}"),
             format!("crane config {base}"),
             format!("crane digest {place}:v2.0.9-patched"),
             format!("copa patch --image {base} --tag {place}:v2.0.9-patched --addr {BUILDKIT_ADDRESS} --push --timeout 1500s --progress plain"),
@@ -725,10 +733,23 @@ mod tests {
 
     #[tokio::test]
     async fn other_platforms_are_refused_before_copa_runs() {
-        let tools = FakeTools { architecture: "arm64", ..FakeTools::new() };
-        let error = patch(&request(), &tools).await.unwrap_err();
-        assert!(format!("{error:#}").contains("the image is linux/arm64, not linux/amd64"), "{error:#}");
-        assert!(!tools.calls().iter().any(|call| call.starts_with("copa")));
+        let missing = format!(r#"{{"manifests":[{{"digest":"{AMD64}","platform":{{"os":"linux","architecture":"arm64"}}}}]}}"#);
+        let cases = [
+            (FakeTools { architecture: "arm64", ..FakeTools::new() }, "the image is linux/arm64, not linux/amd64"),
+            (FakeTools { index: missing, ..FakeTools::new() }, "the image index has no image for linux/amd64"),
+        ];
+        for (tools, reason) in cases {
+            let error = patch(&request(), &tools).await.unwrap_err();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+            assert!(!tools.calls().iter().any(|call| call.starts_with("copa")));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_image_for_one_platform_is_patched_as_it_is() {
+        let tools = FakeTools { index: r#"{"layers":[]}"#.into(), ..FakeTools::new() };
+        assert!(patch(&request(), &tools).await.unwrap().patched);
+        assert!(tools.calls().iter().any(|call| call.starts_with(&format!("copa patch --image docker.io/speed/latest@{INDEX} --tag"))));
     }
 
     #[tokio::test]
