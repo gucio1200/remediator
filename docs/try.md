@@ -32,7 +32,7 @@ With `trial.enabled` and `dryRun: false`, every proposal except a revert runs in
 |---------|------|------|
 | `Passed` | The candidate ends like the current version, restarts no more often, logs no new permission error and answers its pages as before. | The pull request opens. |
 | `Failed` | The current version is healthy and the candidate is not, a page that worked fails, or the app writes to a root that becomes read-only. | The same candidate is tried again when an empty volume can help, otherwise the next weaker one. |
-| `Inconclusive` | The current version does not run in a trial pod either, or the pod cannot be tried safely. | No pull request; the target waits. |
+| `Inconclusive` | The current version does not run in a trial pod either, or the pod cannot be tried safely. A patched image can still pass, see [Apps that stop without their network](#apps-that-stop-without-their-network). | No pull request; the target waits. |
 | `Untested` | The candidate passed, but a container that runs as root would lose a right it may need for data the trial could not copy, or a look into its pod or its image did not work or did not get through all files. | The next weaker candidate is tried. |
 
 ### Candidates
@@ -86,6 +86,18 @@ Copying may take up to an hour and does not count against `timeoutSeconds`. Neit
 A container without a probe counts as ready as soon as its process runs, long before a slow application has started. When a Service selects the workload, the trial therefore adds a TCP readiness probe on the target port to both pods. The kubelet runs it, so it works without any network.
 
 Many applications open their port only with their database or network. When the current version keeps running until `timeoutSeconds` and only that port stays closed, the trial judges the start alone, and the pull request body says so.
+
+### Apps that stop without their network
+
+Some applications stop or never become ready without their database or API, in both pods. The trial can then only tell whether the candidate gets as far as the current version. That is enough for `ImagePatch`, which keeps the version of the app. Such a trial passes when:
+
+- every container becomes ready, stays unready or stops with the same exit code in both pods;
+- every patched image ran in the candidate;
+- no patched container logs a line that the current version did not, numbers and ids aside, and each one that neither became ready nor finished gets to the same last line.
+
+The pull request body names the containers that were tried only up to the start. What they do with their network shows after the merge, when the operator [checks the change](check.md) and opens a revert pull request if it broke something.
+
+A patched container that stops with another error code fails the trial, unless one of the two was killed, and so does a new permission error. Any other difference leaves it `Inconclusive` and is named in the reason, such as the first log line that differs. For other actions these trials are always `Inconclusive`.
 
 ### Networks without Cilium
 

@@ -2380,6 +2380,8 @@ spec:
               candidatePod:
                 type: object
                 x-kubernetes-preserve-unknown-fields: true
+              compareStarts:
+                type: boolean
               controlPod:
                 type: object
                 x-kubernetes-preserve-unknown-fields: true

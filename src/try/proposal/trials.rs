@@ -29,6 +29,7 @@ pub const LABELS: &str = "labels";
 pub const ANNOTATIONS: &str = "annotations";
 const NAME_LIMIT: usize = 63;
 const CHECKS: &str = "pages";
+const STARTS: &str = "starts";
 const NOTED_CHANGES: usize = 3;
 const UNTRIED_ROOT: &str = "only a trial shows what a read-only root breaks, and trials are off";
 
@@ -185,8 +186,7 @@ pub fn notes(results: &[TrialResult], candidate: &str, hosts: &Hosts) -> Vec<Str
 
 fn start_note(results: &[TrialResult], candidate: &str, hosts: &Hosts) -> Option<String> {
     let names: BTreeSet<&String> = results.iter().filter(|result| result.candidate == candidate).flat_map(|result| result.start_only.iter().flatten()).collect();
-    let ports = if names.len() == 1 { "its port" } else { "their ports" };
-    let note = |who: &str| format!("the trial only covered the start of {who}, because the current version did not open {ports} there");
+    let note = |who: &str| format!("the trial covers {who} only up to the start, because the current version gets no further in a trial pod");
     let named = note(&volumes::listed(&names.iter().map(|name| sanitize::code(name)).collect::<Vec<_>>()));
     let safe = names.len() <= NOTED_CHANGES && names.iter().all(|name| sanitize::name(name)) && sanitize::public_text(&named, hosts).is_empty();
     match names.len() {
@@ -210,6 +210,7 @@ pub fn describe(workload: &WorkloadRef) -> String {
 }
 
 pub fn trial_name(proposal: &Proposal, spec: &TrialSpec) -> String {
+    let checks = if spec.compare_starts { json!([CHECKS, STARTS]) } else { json!(CHECKS) };
     let content = json!([
         proposal.uid(),
         spec.workload,
@@ -220,7 +221,7 @@ pub fn trial_name(proposal: &Proposal, spec: &TrialSpec) -> String {
         spec.copy_volumes,
         spec.copy_limit_gi,
         spec.storage_class_copy_limits_gi,
-        CHECKS
+        checks
     ]);
     let digest = Sha256::digest(serde_json::to_vec(&content).unwrap_or_default());
     let hash = &hex::encode(digest)[..HASH_LENGTH];
@@ -242,6 +243,7 @@ pub fn trial_object(proposal: &Proposal, settings: &TrialSettings, copies: bool,
         copy_limit_gi: settings.copy_limit_gi,
         storage_class_copy_limits_gi: settings.storage_class_copy_limits_gi.clone(),
         prove_root: proposal.spec.action == ActionKind::Hardening,
+        compare_starts: proposal.spec.action == ActionKind::ImagePatch,
     };
     let mut metadata = child_meta(proposal, &trial_name(proposal, &spec));
     metadata.finalizers = Some(vec![FINALIZER.to_string()]);
@@ -575,7 +577,7 @@ mod tests {
         let result = TrialResult { start_only: Some(vec!["data.shop".into()]), ..untested("app", &["fsGroup"], &["data.shop"]) };
         let expected = [
             "not tested: whether a container can still use its volume with the new `fsGroup`",
-            "the trial only covered the start of a container, because the current version did not open its port there",
+            "the trial covers a container only up to the start, because the current version gets no further in a trial pod",
         ];
         assert_eq!(super::notes(&[result], "strict", &hosts), expected);
     }
@@ -584,14 +586,15 @@ mod tests {
     fn notes_say_when_the_trial_only_covered_the_start() {
         let started = |names: &[&str]| TrialResult { start_only: Some(names.iter().map(|name| name.to_string()).collect()), ..result("a", TrialPhase::Passed, "") };
         let cases = [
-            (vec![started(&["app"]), started(&["app"])], "the trial only covered the start of `app`, because the current version did not open its port there"),
-            (vec![started(&["web", "app"])], "the trial only covered the start of `app` and `web`, because the current version did not open their ports there"),
-            (vec![started(&["nas.internal"])], "the trial only covered the start of a container, because the current version did not open its port there"),
-            (vec![started(&["a", "b"]), started(&["c", "d"])], "the trial only covered the start of 4 containers, because the current version did not open their ports there"),
+            (vec![started(&["app"]), started(&["app"])], "`app`"),
+            (vec![started(&["web", "app"])], "`app` and `web`"),
+            (vec![started(&["nas.internal"])], "a container"),
+            (vec![started(&["a", "b"]), started(&["c", "d"])], "4 containers"),
         ];
-        for (results, expected) in cases {
-            assert_eq!(notes(&results, "strict"), [expected]);
-            assert!(notes(&results, "minimal").is_empty() && sanitize::public_text(expected, &Hosts::default()).is_empty(), "{expected}");
+        for (results, who) in cases {
+            let expected = format!("the trial covers {who} only up to the start, because the current version gets no further in a trial pod");
+            assert_eq!(notes(&results, "strict"), [expected.as_str()]);
+            assert!(notes(&results, "minimal").is_empty() && sanitize::public_text(&expected, &Hosts::default()).is_empty(), "{expected}");
         }
         let both = notes(&[started(&["app"]), untested("app", &["capabilities"], &["store"])], "strict");
         assert_eq!(both.iter().map(|note| note.split(' ').next().unwrap()).collect::<Vec<_>>(), ["not", "the"]);
@@ -637,6 +640,13 @@ mod tests {
         assert_ne!(exception.name_any(), name);
         assert_eq!(exception.spec.storage_class_copy_limits_gi, larger.storage_class_copy_limits_gi);
         assert_eq!((trial.spec.copy_volumes, trial.spec.copy_limit_gi), (true, 10));
+        assert!(name.ends_with("-61fd4488c5"), "{name}");
+        let mut of = |action: ActionKind| {
+            proposal.spec.action = action;
+            let trial = trial_object(&proposal, &settings, true, "strict", pair.clone());
+            (trial.name_any() == name, trial.spec.compare_starts, trial.spec.prove_root)
+        };
+        assert_eq!([ActionKind::ImageBump, ActionKind::Hardening, ActionKind::ImagePatch].map(&mut of), [(true, false, false), (true, false, true), (false, true, false)]);
         proposal.metadata.uid = Some("uid-2".into());
         assert_ne!(trial_object(&proposal, &settings, true, "keep-startup-caps", pair).name_any(), name);
         assert_eq!(trial.metadata.finalizers, Some(vec![FINALIZER.to_string()]));

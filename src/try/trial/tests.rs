@@ -31,6 +31,7 @@ use crate::tools::trial::{self, Role, volumes};
 const TRIAL: &str = "library-0a1b2c3d4e";
 const DRIVER: &str = "block.csi.example.com";
 const LOCKED: &str = "sqlite3.OperationalError: attempt to write a readonly database\n";
+const UNREACHED: &str = "starting\ncannot reach the catalog\n";
 
 #[derive(Default)]
 struct Cluster {
@@ -215,6 +216,7 @@ impl Case {
             copy_limit_gi: 10,
             storage_class_copy_limits_gi: BTreeMap::new(),
             prove_root: true,
+            compare_starts: false,
         };
         let mut trial = Trial::new(TRIAL, spec);
         trial.metadata.finalizers = Some(vec![FINALIZER.into()]);
@@ -458,7 +460,7 @@ async fn copies_go_away_when_the_trial_passes_fails_times_out_or_is_deleted() {
 #[tokio::test]
 async fn a_port_opened_by_both_by_one_or_by_neither_decides_the_trial() {
     let web = json!([{"port": 80, "targetPort": 8095}]);
-    let note = "the trial only covered the start of `app`, because the current version did not open its port there";
+    let note = "the trial covers `app` only up to the start, because the current version gets no further in a trial pod";
     let cases = [(true, true, TrialPhase::Passed, None), (true, false, TrialPhase::Failed, None), (false, false, TrialPhase::Passed, Some(note)), (false, true, TrialPhase::Passed, Some(note))];
     let mut hardened = library_server();
     hardened["containers"][0]["securityContext"] = json!({"allowPrivilegeEscalation": false});
@@ -501,6 +503,154 @@ async fn a_failing_probe_of_the_workload_itself_stays_inconclusive() {
     case.expire();
     let status = case.step().await.status.unwrap();
     assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Inconclusive, Some("the current version never became ready in a trial pod, so the trial proves nothing")));
+}
+
+fn ended(code: i32) -> Value {
+    json!({"terminated": {"exitCode": code, "reason": "Error"}})
+}
+
+async fn patched(served: bool) -> Case {
+    let mut candidate = library_server();
+    candidate["containers"][0]["image"] = json!("ghcr.io/example/library:1.0.0-1");
+    let mut case = Case::new(DRIVER, candidate).await;
+    case.ctx.settings.trial_looks = Some("operator".into());
+    case.change("proveRoot", json!(false));
+    case.change("compareStarts", json!(true));
+    if served {
+        case.serve("library", json!([{"port": 80, "targetPort": 8095}]));
+    }
+    case.step().await;
+    for role in [Role::Control, Role::Candidate] {
+        case.report(role, false);
+        case.log(role, UNREACHED);
+    }
+    case
+}
+
+#[tokio::test]
+async fn a_patched_image_that_fails_like_the_current_version_passes_for_its_start() {
+    let case = patched(true).await;
+    let beside = |role: Role, state: Value| {
+        let mut objects = case.cluster.objects.lock().unwrap();
+        let statuses = &mut objects.get_mut(&case.pod(role)).unwrap()["status"]["containerStatuses"];
+        *statuses = json!([statuses[0].clone(), {"name": "proxy", "image": "proxy", "imageID": "", "ready": false, "restartCount": 0, "state": state}]);
+    };
+    case.hold(Role::Control, None, ended(1), true);
+    let status = case.step().await.status.unwrap();
+    assert_eq!((status.phase, status.control.unwrap().outcome, status.candidate.unwrap().outcome), (TrialPhase::Running, PodOutcome::Crashed, PodOutcome::Waiting));
+    case.hold(Role::Candidate, None, ended(1), true);
+    for role in [Role::Control, Role::Candidate] {
+        beside(role, json!({"waiting": {"reason": "ContainerCreating"}}));
+        assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+        beside(role, ended(1));
+    }
+    let trial = case.step().await;
+    let status = trial.status.clone().unwrap();
+    assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Passed, Some("like the current version, the candidate stopped with exit code 1 (Error) and logged nothing new")));
+    assert_eq!((status.start_only, status.looked_at), (Some(vec!["app".to_string()]), None));
+    assert_eq!(notes(&[result_of(&trial)], "strict", &Default::default()), ["the trial covers `app` only up to the start, because the current version gets no further in a trial pod"]);
+    assert_eq!(case.left(), source());
+}
+
+#[tokio::test]
+async fn a_patched_image_that_starts_in_another_way_fails_or_proves_nothing() {
+    let broken = "starting\nlibrary libssl is missing\n";
+    let locked = "starting\nsqlite3.OperationalError: attempt to write a readonly database\ncannot reach the catalog\n";
+    let blocked = json!({"waiting": {"reason": "CreateContainerError"}});
+    let cases = [
+        (ended(127), UNREACHED, None, TrialPhase::Failed, "app stopped with exit code 127 in the candidate but with 1 in the current version"),
+        (ended(1), locked, None, TrialPhase::Failed, "the candidate logged 1 new permission error line that the current version did not"),
+        (ended(1), broken, None, TrialPhase::Inconclusive, "app logged \"library libssl is missing\" only in the candidate, so the trial proves nothing"),
+        (ended(1), "starting\n", None, TrialPhase::Inconclusive, "app logged \"cannot reach the catalog\" last in the current version but not in the candidate, so the trial proves nothing"),
+        (ended(1), UNREACHED, Some("container=app"), TrialPhase::Inconclusive, "the log of app could not be read in full, so the trial proves nothing"),
+        (blocked, UNREACHED, None, TrialPhase::Inconclusive, "the candidate could not start its containers (CreateContainerError), so the trial proves nothing"),
+    ];
+    for (state, log, mute, phase, reason) in cases {
+        let case = patched(false).await;
+        case.hold(Role::Control, None, ended(1), true);
+        case.hold(Role::Candidate, None, state, true);
+        case.log(Role::Candidate, log);
+        *case.cluster.mute.lock().unwrap() = mute;
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.reason.as_deref()), (phase, Some(reason)));
+        assert_eq!(case.left(), source());
+    }
+    let case = patched(false).await;
+    case.hold(Role::Control, None, ended(1), true);
+    case.run(Role::Candidate, true);
+    let status = case.step().await.status.unwrap();
+    let expected = "app became ready in the candidate but stopped with exit code 1 in the current version, so the trial proves nothing";
+    assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Inconclusive, Some(expected)));
+}
+
+#[tokio::test]
+async fn a_log_that_was_cut_off_is_not_compared() {
+    let alike = "like the current version, the candidate stopped with exit code 1 (Error) and logged nothing new";
+    let unread = "the log of app could not be read in full, so the trial proves nothing";
+    let cases = [
+        ("waiting\n".repeat(1_999), TrialPhase::Passed, alike),
+        ("waiting\n".repeat(2_000), TrialPhase::Inconclusive, unread),
+        ("w".repeat(256 * 1024), TrialPhase::Inconclusive, unread),
+    ];
+    for (log, phase, reason) in cases {
+        let case = patched(false).await;
+        for role in [Role::Control, Role::Candidate] {
+            case.hold(role, None, ended(1), true);
+            case.cluster.logs.lock().unwrap().insert(trial::pod_name(TRIAL, role), log.clone());
+        }
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.reason.as_deref()), (phase, Some(reason)));
+    }
+}
+
+#[tokio::test]
+async fn a_patched_image_that_never_becomes_ready_like_the_current_version_passes_for_its_start() {
+    let case = patched(false).await;
+    assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
+    case.expire();
+    let status = case.step().await.status.unwrap();
+    assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Passed, Some("like the current version, the candidate never became ready and logged nothing new")));
+    assert_eq!(status.start_only, Some(vec!["app".to_string()]));
+}
+
+#[tokio::test]
+async fn other_changes_and_pods_that_never_ran_do_not_wait_for_the_candidate() {
+    let stopped = "the current version stopped with exit code 1 (Error) in a trial pod, so the trial proves nothing";
+    let blocked = "the current version could not start its containers (CreateContainerError) in a trial pod, so the trial proves nothing";
+    for (compared, state, reason) in [(false, ended(1), stopped), (true, json!({"waiting": {"reason": "CreateContainerError"}}), blocked)] {
+        let case = patched(true).await;
+        case.change("compareStarts", json!(compared));
+        case.hold(Role::Control, None, state, true);
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.reason.as_deref(), status.start_only), (TrialPhase::Inconclusive, Some(reason), Some(Vec::new())));
+        assert_eq!(case.left(), source());
+    }
+}
+
+#[tokio::test]
+async fn a_patched_job_whose_first_container_fails_alike_passes_for_all_containers_of_its_image() {
+    let job = |image: &str| {
+        let mut pod = library_server();
+        pod["initContainers"] = json!([{"name": "sort", "image": image}]);
+        pod["containers"][0]["image"] = json!(image);
+        pod
+    };
+    let case = Case::new(DRIVER, job("ghcr.io/example/library:1.0.0-1")).await;
+    case.change("controlPod", job("ghcr.io/example/library:1.0.0"));
+    case.change("workload", json!({"apiVersion": "batch/v1", "kind": "CronJob", "namespace": "store", "name": "library"}));
+    case.change("compareStarts", json!(true));
+    case.step().await;
+    for role in [Role::Control, Role::Candidate] {
+        case.bind(role, |_| {});
+        case.log(role, UNREACHED);
+        case.hold(role, None, json!({"waiting": {"reason": "PodInitializing"}}), true);
+        let mut objects = case.cluster.objects.lock().unwrap();
+        let status = &mut objects.get_mut(&case.pod(role)).unwrap()["status"];
+        status["phase"] = json!("Failed");
+        status["initContainerStatuses"] = json!([{"name": "sort", "image": "library", "imageID": "", "ready": false, "restartCount": 0, "state": ended(1)}]);
+    }
+    let status = case.step().await.status.unwrap();
+    assert_eq!((status.phase, status.start_only), (TrialPhase::Passed, Some(vec!["sort".to_string(), "app".to_string()])), "{:?}", status.reason);
 }
 
 #[tokio::test]

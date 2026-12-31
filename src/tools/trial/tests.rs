@@ -407,13 +407,17 @@ fn permission_errors_are_counted_by_new_lines_and_redacted() {
 
 #[test]
 fn a_log_line_with_the_name_of_its_trial_pod_is_not_new() {
-    let lines = |role| {
-        let pod = pod_name("shop-strict-0a1b2c3d4e", role);
-        permission_lines(&format!(r#"{{"level":50,"pid":1,"hostname":"{pod}","msg":"EACCES: permission denied, mkdir '/app/.cache'"}}"#), &pod)
-    };
-    let (control, candidate) = (lines(Role::Control), lines(Role::Candidate));
-    assert_eq!((control.len(), candidate.len()), (1, 1));
-    assert!(new_lines(&control, &candidate).is_empty());
+    let long = format!("{}-0a1b2c3d4e", "s".repeat(46));
+    for trial in ["shop-strict-0a1b2c3d4e", long.as_str()] {
+        let lines = |role| {
+            let pod = pod_name(trial, role);
+            let hostname: String = pod.chars().take(63).collect();
+            permission_lines(&format!(r#"{{"level":50,"pod":"{pod}","hostname":"{hostname}","msg":"EACCES: permission denied, mkdir '/app/.cache'"}}"#), &pod)
+        };
+        let (control, candidate) = (lines(Role::Control), lines(Role::Candidate));
+        assert_eq!((control.len(), candidate.len()), (1, 1));
+        assert!(new_lines(&control, &candidate).is_empty(), "{control:?} {candidate:?}");
+    }
 }
 
 #[test]

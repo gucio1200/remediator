@@ -42,6 +42,8 @@ pub struct TrialSpec {
     pub storage_class_copy_limits_gi: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prove_root: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compare_starts: bool,
 }
 
 fn pod_spec(_: &mut schemars::SchemaGenerator) -> schemars::Schema {

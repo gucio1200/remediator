@@ -14,7 +14,7 @@ Nothing merges by itself: you merge or close, and the operator checks the rollou
 |------|--------------|------------------|
 | **Find** | Scanners and audits report vulnerable images and loose security settings. Everything found in one image, workload or Helm release becomes one `Remediation`. | `kubectl get rem` |
 | **Decide** | The operator collects the possible fixes with their evidence (`Research`). Where a fix needs judgment, an LLM picks one of them (`Analysis`). | `kubectl get rsch,anl` |
-| **Try** | The change is checked against the repository (`Proposal`) and runs next to the current version in the cluster (`Trial`). Only a change that works there opens a pull request. | `kubectl get prop,rtrial` |
+| **Try** | The change is checked against the repository (`Proposal`) and runs next to the current version in the cluster (`Trial`). Only a change that does as well there opens a pull request. | `kubectl get prop,rtrial` |
 | **Check** | After your merge the operator watches the rollout (`Verification`). When the change broke something, it opens a revert pull request. | `kubectl get rver` |
 
 Every object of one target has the same name, so `kubectl get rem,rsch,anl,prop,rver <name>` shows one target from end to end.
