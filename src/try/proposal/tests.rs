@@ -1170,7 +1170,25 @@ async fn a_change_to_a_release_that_cannot_be_rendered_is_not_counted_as_tried()
     let outcome = attempt.run(&Unrendered(vec![reason.into()]), &Files::new(), &Files::new(), Vec::new(), &mut records).await.unwrap();
     assert_eq!(outcome, Outcome::Inconclusive(reason.into()));
     assert_eq!(records.iter().map(|record| (record.phase, record.reason.as_deref())).collect::<Vec<_>>(), [(TrialPhase::Inconclusive, Some(reason))]);
-    let outcome = attempt.run(&Unrendered(Vec::new()), &Files::new(), &Files::new(), Vec::new(), &mut records).await.unwrap();
-    assert_eq!(outcome, Outcome::Passed);
-    assert_eq!(records.iter().map(|record| (record.phase, record.reason.as_deref())).collect::<Vec<_>>(), [(TrialPhase::Passed, Some("the change does not touch a pod template"))]);
+}
+
+#[tokio::test]
+async fn an_image_outside_of_every_pod_template_is_noted_as_untested() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = crate::context::tests::context(root.path(), "exit 0");
+    let settings = TrialSettings::default();
+    let cases = [
+        (bump(), trials::UNTRIED_IMAGE, vec!["not tested: no pod template in the repository names the image, so no trial could run it"]),
+        (ProposalSpec { replacements: Vec::new(), ..bump() }, "the change does not touch a pod template", Vec::new()),
+    ];
+    for (spec, reason, notes) in cases {
+        let proposal = Proposal::new("shop-0a1b2c3d4e", spec);
+        let attempt = Attempt { ctx: &ctx, proposal: &proposal, settings: &settings, candidate: "change" };
+        let mut records = Vec::new();
+        let outcome = attempt.run(&Unrendered(Vec::new()), &Files::new(), &Files::new(), Vec::new(), &mut records).await.unwrap();
+        assert_eq!(outcome, Outcome::Passed);
+        assert_eq!(records.iter().map(|record| (record.phase, record.reason.as_deref())).collect::<Vec<_>>(), [(TrialPhase::Passed, Some(reason))]);
+        assert!(!records.iter().any(trials::unmeasured), "{reason}");
+        assert_eq!(trials::notes(&records, "change", &Hosts::default()), notes);
+    }
 }

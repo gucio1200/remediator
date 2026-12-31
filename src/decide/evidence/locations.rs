@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use anyhow::{Context as _, Result};
 
-use crate::api::{Location, LocationForm, RemediationPolicy, Target, WorkloadRef};
+use crate::api::{ImageTarget, Location, LocationForm, RemediationPolicy, Target, WorkloadRef};
 use crate::context::Context;
 use crate::modules::platforms;
 use crate::tools::image::ImageRef;
@@ -19,12 +19,21 @@ pub async fn collect(
     occurrences: &[(ImageRef, Vec<Occurrence>)],
 ) -> Result<Vec<Location>> {
     let mut found = Vec::new();
+    let written = written(target, occurrences);
     for platform in platforms::select(ctx, policy).await {
-        let located = platform.locate(ctx, &policy.spec.repository, snapshot, target, workloads).await.with_context(|| format!("{} could not locate the target", platform.name()))?;
-        found.extend(located);
+        for target in &written {
+            let located = platform.locate(ctx, &policy.spec.repository, snapshot, target, workloads).await.with_context(|| format!("{} could not locate the target", platform.name()))?;
+            found.extend(located);
+        }
     }
     found.extend(occurrences.iter().flat_map(|(_, list)| list.iter().map(repository)));
     Ok(dedupe(found))
+}
+
+fn written(target: &Target, occurrences: &[(ImageRef, Vec<Occurrence>)]) -> Vec<Target> {
+    let names: BTreeSet<String> = occurrences.iter().map(|(image, _)| image.name()).collect();
+    let named = |name| Target { image: Some(ImageTarget { name, ..ImageTarget::default() }), ..target.clone() };
+    if names.is_empty() { vec![target.clone()] } else { names.into_iter().map(named).collect() }
 }
 
 pub fn current(occurrences: &[(ImageRef, Vec<Occurrence>)]) -> Option<ImageRef> {
@@ -85,6 +94,21 @@ mod tests {
         assert_eq!(located[1].platform, "repository");
         assert_eq!(located[1].form, LocationForm::ImageInline);
         assert_eq!(located[1].path, "k8s/apps/depot/catalog/app/job.yaml");
+    }
+
+    #[test]
+    fn a_patched_image_is_located_under_the_name_the_repository_holds() {
+        let publisher = ImageRef::parse("ghcr.io/example/catalog:3.1.0").unwrap();
+        let patched = ImageRef::parse("ghcr.io/acme/patched/ghcr.io/example/catalog:3.1.0-patched").unwrap();
+        let target = Target::image("ghcr.io/example/catalog");
+        let names = |images: &[&ImageRef]| {
+            let occurrences: Vec<_> = images.iter().map(|image| ((*image).clone(), Vec::new())).collect();
+            written(&target, &occurrences).into_iter().filter_map(|target| target.image).map(|image| image.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&[&patched]), [patched.name()]);
+        assert_eq!(names(&[&patched, &publisher, &publisher]), [patched.name(), publisher.name()]);
+        let workload = Target::workload(WorkloadRef { kind: "Deployment".into(), namespace: "shop".into(), name: "web".into(), ..WorkloadRef::default() });
+        assert_eq!(written(&workload, &[]), [workload]);
     }
 
     #[test]
