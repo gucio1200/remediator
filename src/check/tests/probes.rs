@@ -49,9 +49,49 @@ fn a_probe_that_keeps_failing_while_the_pod_stays_ready_leaves_the_change_unprov
 #[test]
 fn a_probe_that_works_again_passes_and_is_noted() {
     let verdict = follow(baseline(), |minute| applied(vec![rollout(&[], vec![probed(i32::try_from(minute.clamp(4, 8) - 4).unwrap(), minute.min(8))])]));
-    assert_eq!((verdict.phase, since_minute(&verdict)), (VerificationPhase::Passed, 11), "{}", message(&verdict));
+    assert_eq!((verdict.phase, since_minute(&verdict)), (VerificationPhase::Passed, 14), "{}", message(&verdict));
     let note = format!("{SEARCH} health checks: the liveness probe of app in {NEW_POD} failed 4 times (since 2026-12-13T22:57:00Z)");
     assert!(verdict.evidence.contains(&note), "{:?}", verdict.evidence);
+}
+
+#[test]
+fn a_probe_whose_events_come_only_every_five_minutes_still_fails() {
+    let told = |minute: i64| if minute <= 5 { minute } else { minute / 5 * 5 };
+    let verdict = follow(baseline(), |minute| applied(vec![rollout(&[], vec![probed(i32::try_from(told(minute) * 4).unwrap(), told(minute))])]));
+    assert_eq!((verdict.phase, since_minute(&verdict)), (VerificationPhase::Inconclusive, 15), "{}", message(&verdict));
+}
+
+#[test]
+fn a_poll_without_the_events_adds_no_failures() {
+    let told = |minute: i64| match minute {
+        ..=10 => (40, 1),
+        11..=13 => (41, 11),
+        _ => (42, 14),
+    };
+    for gap in [0, 6] {
+        let verdict = follow(baseline(), |minute| {
+            let (count, last) = told(minute);
+            let mut pod = probed(count, last);
+            pod.failed_probes.retain(|_| minute != gap);
+            Facts { events_unread: minute == gap, ..applied(vec![rollout(&[], vec![pod])]) }
+        });
+        assert_eq!((verdict.phase, verdict.failed_probes.values().copied().collect::<Vec<_>>()), (VerificationPhase::Passed, vec![40]), "{gap}: {}", message(&verdict));
+    }
+}
+
+#[tokio::test]
+async fn a_poll_that_cannot_list_the_events_does_not_end_the_check() {
+    let verdict = replay(known(), 20, |minute| {
+        let events = vec![failed(NEW_POD, "Liveness", i32::try_from(minute).unwrap(), minutes(minute))];
+        let mut objects = cluster_with(&checked(1000), Some(PodState::running(NEW_POD, at(30))), events, "started");
+        if minute == 12 {
+            objects.remove(1);
+        }
+        objects
+    })
+    .await;
+    assert_eq!(verdict.phase, VerificationPhase::Inconclusive, "{}", message(&verdict));
+    assert!(message(&verdict).ends_with("but Kubernetes kept the pods ready"), "{}", message(&verdict));
 }
 
 #[test]
@@ -91,6 +131,19 @@ async fn failures_while_the_operator_was_away_do_not_count() {
         }
     }
     assert_eq!((status.phase, check_of(&status)), (VerificationPhase::Passed, (true, "")), "{}", message(&status));
+}
+
+#[tokio::test]
+async fn the_baseline_leaves_out_probes_that_failed_only_while_the_pod_started() {
+    let known = async |started: i64, ready: i64, last: i64| {
+        let mut objects = cluster_with(&checked(977), Some(PodState::running(OLD_POD, at(started - 20))), vec![failed(OLD_POD, "Readiness", 6, at(last))], "");
+        objects[2].1["items"][0]["status"]["conditions"][0]["lastTransitionTime"] = json!(stamp(at(ready)));
+        let (ctx, policy, _root) = stage(objects, Some(PullState::Open)).await;
+        !record(&ctx, &policy, &pending(), None, at(0)).await.failed_probes.is_empty()
+    };
+    for (started, ready, last, expected) in [(-1800, -1700, -1710, false), (-1800, -1700, -60, true), (-86400, -600, -610, true), (-1800, -1700, -1810, true)] {
+        assert_eq!(known(started, ready, last).await, expected, "{started} {ready} {last}");
+    }
 }
 
 #[tokio::test]

@@ -176,8 +176,8 @@ fn a_pod_is_healthy_only_once_its_liveness_probe_could_have_stopped_it() {
         let (seen, settled) = observe("p", Some(&pod), &clock(offset), &Known::default());
         (seen.outcome, settled, seen.probes.iter().map(|check| check.probe).collect::<Vec<_>>())
     };
-    assert_eq!(seen(json!({"periodSeconds": 20}), 70), (PodOutcome::Waiting, false, Vec::new()));
-    assert_eq!(seen(json!({"periodSeconds": 20}), 71), (PodOutcome::Healthy, true, vec![ProbeKind::Readiness, ProbeKind::Liveness]));
+    assert_eq!(seen(json!({"periodSeconds": 20}), 100), (PodOutcome::Waiting, false, Vec::new()));
+    assert_eq!(seen(json!({"periodSeconds": 20}), 101), (PodOutcome::Healthy, true, vec![ProbeKind::Readiness, ProbeKind::Liveness]));
     assert_eq!(seen(json!({"initialDelaySeconds": 600}), 300), (PodOutcome::Healthy, true, vec![ProbeKind::Readiness]));
 }
 
@@ -399,7 +399,6 @@ fn a_verdict_names_the_probe_that_failed() {
     let fine = "while the current version became ready after 9 s and passed its health checks";
     let cases = [
         (crashed(vec![probe(ProbeKind::Startup, Some("not yet"), false), probe(ProbeKind::Liveness, Some(refused), true)]), TrialPhase::Failed, format!("the candidate stopped with exit code 137 (Error) {fine}; the liveness probe of app failed: {refused}")),
-        (crashed(vec![probe(ProbeKind::Startup, Some(late), true)]), TrialPhase::Inconclusive, format!("the candidate stopped with exit code 137 (Error) {fine}; the startup probe of app failed: {late}, which a busy node can cause too")),
         (TrialPod { probes: vec![probe(ProbeKind::Readiness, Some(late), false)], ..pod(PodOutcome::NotReady) }, TrialPhase::Failed, format!("the candidate never became ready {fine}; the readiness probe of app failed: {late}")),
         (crashed(Vec::new()), TrialPhase::Failed, format!("the candidate stopped with exit code 137 (Error) {fine}")),
         (healthy.clone(), TrialPhase::Passed, "the candidate became ready after 9 s and passed its health checks like the current version".into()),
@@ -412,7 +411,6 @@ fn a_verdict_names_the_probe_that_failed() {
     let restarted = |problem: &str| TrialPod { restarts: 2, probes: vec![probe(ProbeKind::Liveness, Some(problem), true)], ..healthy.clone() };
     let again = "the candidate restarted 2 times, the current version 0; the liveness probe of app failed";
     assert_eq!(verdict(&healthy, &restarted(refused), 0), (TrialPhase::Failed, format!("{again}: {refused}")));
-    assert_eq!(verdict(&healthy, &restarted(late), 0), (TrialPhase::Inconclusive, format!("{again}: {late}, which a busy node can cause too")));
     assert_eq!(verdict(&healthy, &healthy, 1), (TrialPhase::Failed, "the candidate logged 1 new permission error line that the current version did not".into()));
     let unstable = "the current version restarted 2 times by itself, so the trial proves nothing; the liveness probe of app failed";
     assert_eq!(verdict(&restarted(refused), &unready, 0), (TrialPhase::Inconclusive, format!("{unstable}: {refused}")));

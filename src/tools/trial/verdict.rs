@@ -1,7 +1,6 @@
 use super::volumes;
 use crate::api::{Page, PodOutcome, TrialPhase, TrialPod, TrialProbe};
 use crate::tools::page;
-use crate::tools::probes::timed_out;
 
 pub fn verdict(control: &TrialPod, candidate: &TrialPod, new_errors: usize) -> (TrialPhase, String) {
     let kept_running = control.outcome == PodOutcome::Running && control.restarts == 0;
@@ -25,9 +24,6 @@ pub fn verdict(control: &TrialPod, candidate: &TrialPod, new_errors: usize) -> (
         Some(_) if control.restarts > 0 => {
             let times = if control.restarts == 1 { "once".to_string() } else { format!("{} times", control.restarts) };
             (TrialPhase::Inconclusive, format!("the current version restarted {times} by itself, so the trial proves nothing{}", blamed(control)))
-        }
-        Some(problem) if ended && check(candidate).is_some_and(|check| check.stopped && check.problem.as_deref().is_some_and(timed_out)) => {
-            (TrialPhase::Inconclusive, format!("{problem}, which a busy node can cause too"))
         }
         Some(problem) => (TrialPhase::Failed, problem),
         None => {

@@ -7,7 +7,7 @@ use kube::ResourceExt;
 use tracing::warn;
 
 use super::expected::{Expected, checked_fields, checked_workloads, expect};
-use super::live::{Events, RESTART_WINDOW, Workload, created, examine, job_pods, jobs_of, last_finished, load, missing_images};
+use super::live::{Events, RESTART_WINDOW, Workload, created, examine, failed_at_start, job_pods, jobs_of, last_finished, load, missing_images};
 use super::logs::read_logs;
 use super::pages::Visit;
 use super::signals::events::webhook_failures;
@@ -21,7 +21,7 @@ use crate::context::Context;
 use crate::modules::forges::PullState;
 use crate::modules::platforms;
 use crate::tools::dependents::{self, Dependent, Look, Operator};
-use crate::tools::probes::{self, REPEATED};
+use crate::tools::probes::{self, FailedProbe, REPEATED};
 use crate::tools::text::fingerprint;
 use crate::tools::workload::Schedule;
 use crate::tools::{trial, work};
@@ -120,8 +120,8 @@ impl<'a> Recorder<'a> {
 
     async fn record_failed_probes(&mut self, workload: &WorkloadRef, label: &str, pods: &[Pod]) {
         let failed = probes::failed(&self.events.namespace(self.ctx, &workload.namespace).await);
-        let own = |uid: &String| pods.iter().any(|pod| pod.metadata.uid.as_ref() == Some(uid));
-        for probe in failed.iter().filter(|probe| probe.count >= REPEATED && own(&probe.pod)).map(|probe| probe.of(label)) {
+        let while_up = |probe: &&FailedProbe| pods.iter().any(|pod| pod.metadata.uid.as_ref() == Some(&probe.pod) && !failed_at_start(pod, probe));
+        for probe in failed.iter().filter(|probe| probe.count >= REPEATED).filter(while_up).map(|probe| probe.of(label)) {
             if !self.baseline.failed_probes.contains(&probe) {
                 self.baseline.failed_probes.push(probe);
             }

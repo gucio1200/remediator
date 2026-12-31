@@ -81,8 +81,8 @@ pub async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<
         return give_up(ctx, trial, status, reason, seconds).await;
     }
     let [control, candidate] = &sides;
-    let (control_seen, control_settled) = observed(ctx, trial, control, status.control.as_ref()).await;
-    let (candidate_seen, candidate_settled) = observed(ctx, trial, candidate, status.candidate.as_ref()).await;
+    let (control_seen, control_settled) = observed(ctx, trial, control, status.control.as_ref()).await?;
+    let (candidate_seen, candidate_settled) = observed(ctx, trial, candidate, status.candidate.as_ref()).await?;
     let stopped = control_settled && !matches!(control_seen.outcome, PodOutcome::Healthy | PodOutcome::Running | PodOutcome::Completed);
     let settled = match comparable(trial, templates.as_ref(), Some(&control_seen)) {
         Some(_) => candidate_settled && sides.iter().all(|side| starts::finished(side.pod.as_ref(), &side.clock)),
@@ -176,15 +176,15 @@ fn overdue(side: &Side, timeout_seconds: u32, now: i64) -> Option<String> {
     Some(format!("{} still waited for {what} {waited} after its pod started", side.who))
 }
 
-async fn observed(ctx: &Context, trial: &Trial, side: &Side, before: Option<&TrialPod>) -> (TrialPod, bool) {
+async fn observed(ctx: &Context, trial: &Trial, side: &Side, before: Option<&TrialPod>) -> Result<(TrialPod, bool)> {
     let ports = before.map(|pod| pod.ports.as_slice()).unwrap_or_default();
     let ends = ends(&trial.spec.workload.kind);
     let (seen, settled) = trial::observe(&side.name, side.pod.as_ref(), &side.clock, &Known { ports, ends, ..Known::default() });
     let failed = seen.restarts > 0 || matches!(seen.outcome, PodOutcome::Crashed | PodOutcome::NotReady | PodOutcome::Completed);
-    match side.pod.as_ref().filter(|pod| settled && failed && pod.spec.as_ref().is_some_and(probes::declared)) {
-        Some(pod) => trial::observe(&side.name, Some(pod), &side.clock, &Known { ports, ends, failed: &data::failed_probes(ctx, pod).await }),
+    Ok(match side.pod.as_ref().filter(|pod| settled && failed && pod.spec.as_ref().is_some_and(probes::declared)) {
+        Some(pod) => trial::observe(&side.name, Some(pod), &side.clock, &Known { ports, ends, failed: &data::failed_probes(ctx, pod).await? }),
         None => (seen, settled),
-    }
+    })
 }
 
 fn outlived(control: &Side, candidate: &Side) -> bool {
@@ -231,9 +231,11 @@ async fn compare(
         Some(starts) => (starts.verdict((&seen_control, &before.lines), (&seen_candidate, &after.lines), new.len()), starts.start_only()),
         None => (trial::verdict(&seen_control, &seen_candidate, new.len()), trial::start_only(&seen_control)),
     };
+    let late = starts.is_none() && new.is_empty() && trial::late(candidate.pod.as_ref(), &seen_candidate);
     let (phase, reason) = match (verdict, wanting, exposure.problem.or(root.unproven)) {
         ((TrialPhase::Passed, _), Some(wanting), _) => (TrialPhase::Failed, wanting),
         ((TrialPhase::Failed, reason), Some(wanting), _) => (TrialPhase::Failed, clip(&format!("{reason}; {wanting}"), REASON_LIMIT)),
+        ((TrialPhase::Failed, reason), None, _) if late => (TrialPhase::Inconclusive, format!("{reason}, which a busy node can cause too")),
         ((TrialPhase::Passed, _), None, Some(problem)) => (TrialPhase::Untested, problem),
         (verdict, ..) => verdict,
     };

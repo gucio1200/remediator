@@ -135,7 +135,10 @@ impl Cluster {
                 let items: Vec<Value> = objects.iter().filter(|(key, object)| listed(key, path) && selected(object, query)).map(|(_, object)| object.clone()).collect();
                 (StatusCode::OK, json!({"kind": "List", "apiVersion": "v1", "metadata": {}, "items": items}))
             }
-            Method::GET => self.objects.lock().unwrap().get(path).cloned().map_or_else(missing, |object| (if object["code"] == 403 { StatusCode::FORBIDDEN } else { StatusCode::OK }, object)),
+            Method::GET => {
+                let code = |object: &Value| object["code"].as_u64().and_then(|code| StatusCode::from_u16(code.try_into().ok()?).ok()).unwrap_or(StatusCode::OK);
+                self.objects.lock().unwrap().get(path).cloned().map_or_else(missing, |object| (code(&object), object))
+            }
             Method::POST if self.objects.lock().unwrap().contains_key(&format!("{path}/{}", sent["metadata"]["name"].as_str().unwrap_or_default())) => {
                 (StatusCode::CONFLICT, json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "AlreadyExists", "message": "the object already exists", "code": 409}))
             }
@@ -565,7 +568,7 @@ async fn a_candidate_that_its_own_health_check_stops_fails_and_the_probe_is_name
         (LATE, TrialPhase::Inconclusive, format!("{stopped}; the liveness probe of app failed: Get \"http://<pod>:8095/health\": context deadline exceeded, which a busy node can cause too")),
     ];
     for (note, phase, reason) in cases {
-        let case = alive(20, strict()).await;
+        let case = alive(15, strict()).await;
         case.end(Role::Candidate, 137, 70, 35);
         case.fail_probe(Role::Candidate, note, 37);
         let status = case.step().await.status.unwrap();
@@ -573,23 +576,56 @@ async fn a_candidate_that_its_own_health_check_stops_fails_and_the_probe_is_name
         assert!(status.candidate.unwrap().probes[0].stopped);
         assert_eq!(case.left(), source());
     }
-    let again = alive(20, strict()).await;
+    let again = alive(15, strict()).await;
     again.expire();
     again.fail_probe(Role::Candidate, REFUSED, 37);
     again.restart(Role::Candidate, 35);
     let reason = format!("the candidate restarted 1 times, the current version 0; the liveness probe of app failed: {SHOWN}");
     let status = again.step().await.status.unwrap();
     assert_eq!((status.phase, status.reason), (TrialPhase::Failed, Some(reason)));
-    let blind = alive(20, strict()).await;
+    let blind = alive(15, strict()).await;
     blind.end(Role::Candidate, 137, 70, 35);
-    blind.cluster.put(Event::url_path(&(), Some("store")), &json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "Forbidden", "message": "not allowed", "code": 403}));
+    blind.fail_probe(Role::Candidate, LATE, 37);
+    let refused = |code: u16| json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "Refused", "message": "not now", "code": code});
+    blind.cluster.put(Event::url_path(&(), Some("store")), &refused(500));
+    let error = step(&blind.ctx, &blind.cluster.trial()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("list the events of"), "{error:#}");
+    assert_eq!(blind.cluster.trial().status.unwrap().phase, TrialPhase::Running);
+    blind.cluster.put(Event::url_path(&(), Some("store")), &refused(403));
     let status = blind.step().await.status.unwrap();
     assert_eq!((status.phase, status.reason.as_deref()), (TrialPhase::Failed, Some(stopped)));
 }
 
 #[tokio::test]
+async fn a_late_answer_excuses_a_candidate_only_when_nothing_else_speaks_against_it() {
+    let hanging = async |candidate: Value| {
+        let case = alive(10, candidate).await;
+        case.end(Role::Candidate, 137, 70, 33);
+        case.fail_probe(Role::Candidate, LATE, 35);
+        case
+    };
+    assert_eq!(hanging(strict()).await.step().await.status.unwrap().phase, TrialPhase::Inconclusive);
+    let denied = hanging(strict()).await;
+    denied.log(Role::Candidate, LOCKED);
+    assert_eq!(denied.step().await.status.unwrap().phase, TrialPhase::Failed);
+    let beside = hanging(strict()).await;
+    let proxy = json!({"name": "proxy", "image": "proxy", "imageID": "", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 1, "reason": "Error", "startedAt": ago(70), "finishedAt": ago(65)}}});
+    beside.cluster.objects.lock().unwrap().get_mut(&beside.pod(Role::Candidate)).unwrap()["status"]["containerStatuses"].as_array_mut().unwrap().push(proxy);
+    assert_eq!(beside.step().await.status.unwrap().phase, TrialPhase::Failed);
+    let mut unwritable = hanging(locked(&["/tmp"])).await;
+    unwritable.ctx.settings.trial_looks = Some("operator".into());
+    unwritable.serve("library", json!([{"port": 80, "targetPort": 8095}]));
+    assert_eq!(unwritable.step().await.status.unwrap().phase, TrialPhase::Running);
+    unwritable.look(Role::Control, report(200, Some(&["/app/cache", "/tmp"])));
+    let status = unwritable.step().await.status.unwrap();
+    let directories: Vec<&str> = status.directories.iter().map(|directory| directory.path.as_str()).collect();
+    assert_eq!((status.phase, directories), (TrialPhase::Failed, vec!["/app/cache"]));
+    assert!(status.reason.unwrap().ends_with("; with a read-only root the app needs an empty volume on /app/cache"));
+}
+
+#[tokio::test]
 async fn the_current_version_has_to_run_longer_than_a_candidate_that_stopped() {
-    let case = alive(20, strict()).await;
+    let case = alive(15, strict()).await;
     case.end(Role::Candidate, 1, 70, 29);
     assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Running);
     case.end(Role::Candidate, 1, 70, 31);

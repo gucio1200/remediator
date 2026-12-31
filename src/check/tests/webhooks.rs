@@ -7,27 +7,48 @@ fn calls(count: i32, last: i64) -> Facts {
     found
 }
 
+fn hooked(template: &Value, pod: PodState, events: Vec<Value>) -> Vec<(String, Value)> {
+    let list = |kind: &str, items: Vec<Value>| json!({"apiVersion": "v1", "kind": kind, "metadata": {"resourceVersion": "1"}, "items": items});
+    let hook = json!({"name": WEBHOOK, "clientConfig": {"caBundle": "Q0E=", "service": {"namespace": "office", "name": "search"}}, "sideEffects": "None", "admissionReviewVersions": ["v1"]});
+    let service = json!({"metadata": {"name": "search", "namespace": "office"}, "spec": {"selector": {"app": "search"}}});
+    let slice = json!({"metadata": {"name": "search-1", "namespace": "office"}, "addressType": "FQDN", "endpoints": [{"addresses": ["search"], "conditions": {"ready": true}}]});
+    let mut objects = cluster_with(template, Some(pod), Vec::new(), "started");
+    objects.extend([
+        ("/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations".into(), list("ValidatingWebhookConfigurationList", vec![json!({"metadata": {"name": "search"}, "webhooks": [hook]})])),
+        ("/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations".into(), list("MutatingWebhookConfigurationList", Vec::new())),
+        ("/api/v1/namespaces/office/services".into(), list("ServiceList", vec![service])),
+        ("/apis/discovery.k8s.io/v1/namespaces/office/endpointslices".into(), list("EndpointSliceList", vec![slice])),
+        ("/apis/events.k8s.io/v1/events".into(), list("EventList", events)),
+    ]);
+    objects
+}
+
 #[tokio::test]
 async fn a_webhook_that_failed_just_before_the_baseline_is_not_watched() {
     let healthy = async |failed: i64| {
-        let list = |kind: &str, items: Vec<Value>| json!({"apiVersion": "v1", "kind": kind, "metadata": {"resourceVersion": "1"}, "items": items});
-        let hook = json!({"name": WEBHOOK, "clientConfig": {"caBundle": "Q0E=", "service": {"namespace": "office", "name": "search"}}, "sideEffects": "None", "admissionReviewVersions": ["v1"]});
-        let service = json!({"metadata": {"name": "search", "namespace": "office"}, "spec": {"selector": {"app": "search"}}});
-        let slice = json!({"metadata": {"name": "search-1", "namespace": "office"}, "addressType": "FQDN", "endpoints": [{"addresses": ["search"], "conditions": {"ready": true}}]});
         let event = warning("CertificateRequest", "web-1", "FailedCreate", &format!("failed calling webhook \"{WEBHOOK}\": context deadline exceeded"), 1, at(failed));
-        let mut objects = cluster_with(&search_pod(977, "search:1"), Some(PodState::running(OLD_POD, at(-86400))), Vec::new(), "started");
-        objects.extend([
-            ("/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations".into(), list("ValidatingWebhookConfigurationList", vec![json!({"metadata": {"name": "search"}, "webhooks": [hook]})])),
-            ("/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations".into(), list("MutatingWebhookConfigurationList", Vec::new())),
-            ("/api/v1/namespaces/office/services".into(), list("ServiceList", vec![service])),
-            ("/apis/discovery.k8s.io/v1/namespaces/office/endpointslices".into(), list("EndpointSliceList", vec![slice])),
-            ("/apis/events.k8s.io/v1/events".into(), list("EventList", vec![event])),
-        ]);
+        let objects = hooked(&search_pod(977, "search:1"), PodState::running(OLD_POD, at(-86400)), vec![event]);
         let (ctx, policy, _root) = stage(objects, Some(PullState::Open)).await;
         record(&ctx, &policy, &pending(), None, at(0)).await.webhooks
     };
     assert_eq!(healthy(-240).await, vec![WEBHOOK]);
     assert!(healthy(-60).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_poll_that_cannot_list_the_failed_calls_does_not_end_the_check() {
+    let ended = async |unread: std::ops::RangeInclusive<i64>| {
+        let before = Baseline { webhooks: vec![WEBHOOK.into()], ..recorded(vec![user(1000)]) };
+        let verdict = replay(before, 20, |minute| {
+            let mut objects = hooked(&hardened(), PodState::running(NEW_POD, at(30)), Vec::new());
+            objects.truncate(objects.len() - usize::from(unread.contains(&minute)));
+            objects
+        })
+        .await;
+        assert_eq!(verdict.phase, VerificationPhase::Passed, "{}", message(&verdict));
+        since_minute(&verdict)
+    };
+    assert_eq!((ended(9..=13).await, ended(30..=30).await), (14, 11));
 }
 
 #[test]

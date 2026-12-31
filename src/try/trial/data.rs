@@ -162,13 +162,13 @@ async fn state(ctx: &Context, pod: &Pod, copied: &Copied, watch: Watch) -> Resul
     })
 }
 
-pub async fn failed_probes(ctx: &Context, pod: &Pod) -> Vec<FailedProbe> {
+pub async fn failed_probes(ctx: &Context, pod: &Pod) -> Result<Vec<FailedProbe>> {
     match events(ctx, pod).await {
-        Ok(events) => probes::failed(&events.iter().filter_map(seen).collect::<Vec<_>>()),
-        Err(error) => {
+        Err(error) if matches!(error.downcast_ref::<kube::Error>(), Some(kube::Error::Api(response)) if response.is_forbidden()) => {
             warn!(pod = %pod.name_any(), "judging the pod without its events: {error:#}");
-            Vec::new()
+            Ok(Vec::new())
         }
+        events => Ok(probes::failed(&events?.iter().filter_map(seen).collect::<Vec<_>>())),
     }
 }
 

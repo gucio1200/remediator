@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 
 use super::{CALLS_CHECK, Case, LOGS_CHECK, Signal, WEBHOOKS_CHECK, check, explained, failing, named, new_errors, stamped};
 use crate::check::facts::{Fresh, JobFacts, PodFacts, WorkloadFacts};
@@ -9,14 +9,23 @@ use crate::tools::probes::{FailedProbe, REPEATED};
 
 const CONTAINERS: &str = " containers";
 const STILL_READY: &str = "Kubernetes kept the pods ready";
+const EVENTS_UNREAD: &str = "the warning events could not be listed";
 const DEPENDENTS_CHECK: &str = "dependents";
+const RARE_EVENTS: TimeDelta = TimeDelta::minutes(6);
 
 struct Trouble<'a> {
     name: String,
     problem: String,
     last: DateTime<Utc>,
+    quiet: TimeDelta,
     workload: Option<&'a WorkloadFacts>,
     lead: Option<(DateTime<Utc>, Option<String>)>,
+}
+
+impl<'a> Trouble<'a> {
+    fn of(name: impl Into<String>, problem: String, last: DateTime<Utc>, workload: Option<&'a WorkloadFacts>) -> Trouble<'a> {
+        Trouble { name: name.into(), problem, last, quiet: SETTLED, workload, lead: None }
+    }
 }
 
 impl<'a> Case<'a> {
@@ -24,6 +33,7 @@ impl<'a> Case<'a> {
         if self.live().is_some() {
             self.count_restarts();
             self.count_failed_probes();
+            self.unsettled.extend(self.facts.events_unread.then(|| EVENTS_UNREAD.to_string()));
         }
         let mut troubles = Vec::new();
         for workload in self.checked() {
@@ -60,14 +70,14 @@ impl<'a> Case<'a> {
     }
 
     fn count_failed_probes(&mut self) {
-        let earlier = std::mem::take(&mut self.status.failed_probes);
         let recount = self.recount();
-        for pod in self.without_job().flat_map(carriers) {
+        let current: Vec<&PodFacts> = self.without_job().flat_map(carriers).collect();
+        self.status.failed_probes.retain(|key, _| current.iter().any(|pod| key.split('/').next() == Some(&pod.uid)));
+        for pod in current {
             let counting = pod.ready && !recount && self.previous.restarts.contains_key(&pod.uid);
             for probe in &pod.failed_probes {
-                let key = probe.of(&pod.uid);
-                let known = if counting { earlier.get(&key).copied().unwrap_or_default().min(probe.count) } else { probe.count };
-                self.status.failed_probes.insert(key, known);
+                let known = self.status.failed_probes.entry(probe.of(&pod.uid)).or_insert(probe.count - 1);
+                *known = if counting { probe.count.min(*known) } else { probe.count };
             }
         }
     }
@@ -85,7 +95,7 @@ impl<'a> Case<'a> {
         let broke = |pod: &&PodFacts| pod.blocked || (soaking && pod.failing && (pod.restarts > 0 || self.status.restarts.contains_key(&pod.uid)));
         let failing: Vec<String> = carriers(workload).filter(broke).map(PodFacts::state).collect();
         let problem = if failing.is_empty() { String::new() } else { format!("not ready: {}", failing.join(", ")) };
-        Trouble { name: format!("{}{CONTAINERS}", workload.label), problem, last: self.now, workload: Some(workload), lead: None }
+        Trouble::of(format!("{}{CONTAINERS}", workload.label), problem, self.now, Some(workload))
     }
 
     fn new_restarts(&self, workload: &'a WorkloadFacts) -> Option<Trouble<'a>> {
@@ -95,7 +105,7 @@ impl<'a> Case<'a> {
         let climbing: Vec<(&PodFacts, i32)> = carriers(workload).filter_map(|pod| Some((pod, pod.restarts - self.status.restarts.get(&pod.uid)?))).filter(|(_, count)| *count > 0).collect();
         let problem = climbing.iter().map(|(pod, count)| format!("{} restarted {}", pod.name, plural(usize::try_from(*count).unwrap_or_default(), "time", "times"))).collect::<Vec<_>>().join("; ");
         let last = climbing.iter().filter_map(|(pod, _)| pod.resumed).max().unwrap_or(self.now);
-        Some(Trouble { name: format!("{} restarts", workload.label), problem, last, workload: Some(workload), lead: None })
+        Some(Trouble::of(format!("{} restarts", workload.label), problem, last, Some(workload)))
     }
 
     fn failed_probes(&self, workload: &'a WorkloadFacts) -> Option<Trouble<'a>> {
@@ -111,12 +121,12 @@ impl<'a> Case<'a> {
         let last = failing.iter().filter_map(|(_, probe, _)| probe.last).max().unwrap_or(self.now);
         let name = format!("{} health checks", workload.label);
         let lead = Some((self.began(&name, last), Some(STILL_READY.to_string())));
-        Some(Trouble { name, problem: named(&problems), last, workload: Some(workload), lead })
+        Some(Trouble { quiet: RARE_EVENTS, lead, ..Trouble::of(name, named(&problems), last, Some(workload)) })
     }
 
     fn broken_pages(&self, workload: &'a WorkloadFacts) -> Option<Trouble<'a>> {
         let problem = named(workload.pages.as_ref()?);
-        Some(Trouble { name: format!("{} pages", workload.label), problem, last: self.now, workload: Some(workload), lead: None })
+        Some(Trouble::of(format!("{} pages", workload.label), problem, self.now, Some(workload)))
     }
 
     fn failed_job(&self, workload: &WorkloadFacts) -> Option<Signal> {
@@ -132,11 +142,11 @@ impl<'a> Case<'a> {
         (self.status.unready, self.status.reported) = (found.unready, found.reported);
         let problem = named(&found.broken.iter().map(|item| item.message.clone()).collect::<Vec<_>>());
         let lead = found.broken.into_iter().next().map(|item| (item.since, item.doubt));
-        Trouble { name: DEPENDENTS_CHECK.into(), problem, last: self.now, workload: None, lead }
+        Trouble { lead, ..Trouble::of(DEPENDENTS_CHECK, problem, self.now, None) }
     }
 
     fn broken_webhooks(&self) -> Trouble<'a> {
-        Trouble { name: WEBHOOKS_CHECK.into(), problem: self.facts.webhooks.join("; "), last: self.now, workload: None, lead: None }
+        Trouble::of(WEBHOOKS_CHECK, self.facts.webhooks.join("; "), self.now, None)
     }
 
     fn failed_calls(&mut self) -> Trouble<'a> {
@@ -161,10 +171,10 @@ impl<'a> Case<'a> {
         let last = last.unwrap_or(self.now);
         let lasted = last - self.began(CALLS_CHECK, last) >= SETTLED;
         let last = if lasted { self.now } else { last };
-        Trouble { name: CALLS_CHECK.into(), problem: problems.join("; "), last, workload: None, lead: None }
+        Trouble::of(CALLS_CHECK, problems.join("; "), last, None)
     }
 
-    fn weigh(&mut self, Trouble { name, problem, last, workload, lead }: Trouble) {
+    fn weigh(&mut self, Trouble { name, problem, last, quiet, workload, lead }: Trouble) {
         if problem.is_empty() {
             let healed = self.healed(&name);
             self.notes.extend((!healed.is_empty()).then(|| format!("{name}: {healed}")));
@@ -181,7 +191,7 @@ impl<'a> Case<'a> {
         if last - since.max(self.soaked_at()) >= SETTLED {
             let doubt = workload.map_or_else(|| self.no_baseline().or(self.mixed()), |workload| self.doubt(workload, since)).or(own);
             self.signals.push(Signal { name, detail, doubt });
-        } else if !self.settled(last) {
+        } else if self.now - last < quiet {
             self.unsettled.push(format!("{name}: {problem}"));
         } else if own.is_none() && workload.is_some_and(|workload| workload.touches || !self.touched()) {
             self.signals.push(Signal { name, detail, doubt: Some(format!("it is stable since {}", stamp(last))) });

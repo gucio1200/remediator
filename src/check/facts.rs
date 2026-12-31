@@ -17,6 +17,7 @@ pub struct Facts {
     pub dependents: Vec<Dependent>,
     pub webhooks: Vec<String>,
     pub calls: BTreeMap<String, FailedCalls>,
+    pub events_unread: bool,
     pub logs: Option<Logs>,
     pub notes: Vec<String>,
 }

@@ -9,6 +9,7 @@ use super::status::{Clock, STUCK, seconds, statuses};
 use super::verdict::{denials, describe};
 use super::{helps, probes};
 use crate::api::{PodOutcome, TrialPhase, TrialPod, TrialProbe};
+use crate::tools::probes::timed_out;
 use crate::tools::text::clean;
 
 const LINE_LIMIT: usize = 200;
@@ -188,10 +189,15 @@ impl<'a> Starts<'a> {
 
 fn checked(control: &TrialPod, candidate: &TrialPod) -> Option<String> {
     let known = |check: &TrialProbe| control.probes.iter().find(|known| known.container == check.container && known.probe == check.probe)?.problem.as_deref();
+    let alike = |before: &str, after: &str| signature(before) == signature(after) || (timed_out(before) && timed_out(after));
     candidate.probes.iter().find_map(|check| {
-        let (before, after) = (known(check)?, check.problem.as_deref()?);
-        let named = || format!("the {} probe of {} failed with \"{after}\" in the candidate but with \"{before}\" in the current version", check.probe, check.container);
-        (signature(before) != signature(after)).then(named)
+        let after = check.problem.as_deref()?;
+        let failed = format!("the {} probe of {} failed with \"{after}\"", check.probe, check.container);
+        match known(check) {
+            Some(before) if alike(before, after) => None,
+            Some(before) => Some(format!("{failed} in the candidate but with \"{before}\" in the current version")),
+            None => Some(format!("{failed} only in the candidate")),
+        }
     })
 }
 
@@ -329,10 +335,13 @@ mod tests {
         use TrialPhase::{Inconclusive, Passed};
         let refused = "dial tcp <pod>:80: connect: connection refused";
         let crashed = || TrialPod { exit_code: Some(1), probes: Vec::new(), ..stopped("") };
+        let unready = || TrialPod { probes: vec![TrialProbe { container: "app".into(), probe: ProbeKind::Readiness, problem: Some("not ready".into()), stopped: false }], ..crashed() };
         let cases = [
             ((0, stopped(refused)), (0, stopped(refused)), Passed, "like the current version, the candidate stopped with exit code 0 and logged nothing new"),
             ((143, stopped(refused)), (0, stopped(refused)), Passed, "like the current version, the candidate stopped with exit code 0 and logged nothing new"),
             ((0, stopped(refused)), (0, stopped("HTTP probe failed with statuscode: 500")), Inconclusive, "the liveness probe of app failed with \"HTTP probe failed with statuscode: 500\" in the candidate but with \"dial tcp <pod>:80: connect: connection refused\" in the current version, so the trial proves nothing"),
+            ((0, stopped("context deadline exceeded")), (0, stopped("request canceled (Client.Timeout exceeded while awaiting headers)")), Passed, "like the current version, the candidate stopped with exit code 0 and logged nothing new"),
+            ((1, crashed()), (1, unready()), Inconclusive, "the readiness probe of app failed with \"not ready\" only in the candidate, so the trial proves nothing"),
             ((0, stopped(refused)), (1, crashed()), Inconclusive, "app stopped with exit code 1 in the candidate but was stopped by its health check in the current version, so the trial proves nothing"),
             ((1, crashed()), (1, stopped(refused)), Inconclusive, "app was stopped by its health check in the candidate but stopped with exit code 1 in the current version, so the trial proves nothing"),
         ];

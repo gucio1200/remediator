@@ -92,7 +92,7 @@ The kubelet runs the probes of the app in both trial pods as it does in the real
 
 A candidate that ends is compared with a current version that has run longer, so a crash after a minute is not missed.
 
-`status.control.probes` and `status.candidate.probes` of the Trial list the probes that had time to fail. When a probe stopped a container or kept it from becoming ready, they hold its last message, and the reason of the trial names it, such as `the liveness probe of app failed: HTTP probe failed with statuscode: 500`. A probe that stopped or restarted a container of the candidate because the answer took too long leaves the trial `Inconclusive`, because a busy node can cause that too.
+`status.control.probes` and `status.candidate.probes` of the Trial list the probes that had time to fail. When a probe stopped a container or kept it from becoming ready, they hold its last message, and the reason of the trial names it, such as `the liveness probe of app failed: HTTP probe failed with statuscode: 500`. When nothing speaks against the candidate except a probe that stopped or restarted a container because the answer took too long, the trial ends `Inconclusive`, because a busy node can cause that too.
 
 ### Readiness
 
@@ -104,7 +104,7 @@ Many applications open their port only with their database or network. When the 
 
 Some applications stop or never become ready without their database or API, in both pods. The trial can then only tell whether the candidate gets as far as the current version. That is enough for `ImagePatch`, which keeps the version of the app, and for a change that only gives containers with a read-only root an empty volume. Such a trial passes when:
 
-- every container becomes ready, stays unready, stops with the same exit code or is stopped by its health check in both pods, and a probe that fails in both gives the same message;
+- every container becomes ready, stays unready, stops with the same exit code or is stopped by its health check in both pods. No probe fails only in the candidate, and one that fails in both gives the same message. Two answers that took too long count as the same;
 - the image of every changed container ran in the candidate;
 - no changed container logs a line that the current version did not, numbers and ids aside, and each one that neither became ready nor finished gets to the same last line. A container that should keep running has not finished, even with exit code 0.
 
