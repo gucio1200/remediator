@@ -31,6 +31,7 @@ const NAME_LIMIT: usize = 63;
 const CHECKS: &str = "pages";
 const STARTS: &str = "starts";
 const NOTED_CHANGES: usize = 3;
+pub const UNTRIED_IMAGE: &str = "no pod template in the repository names the image, so no trial could run it";
 const UNTRIED_ROOT: &str = "only a trial shows what a read-only root breaks, and trials are off";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -188,6 +189,8 @@ pub fn notes(results: &[TrialResult], candidate: &str, hosts: &Hosts) -> Vec<Str
         notes.push(format!("not tested: {more} more {} with data that the trial could not copy", if more == 1 { "container" } else { "containers" }));
     }
     notes.extend(start_note(results, candidate, hosts));
+    let untried = results.iter().any(|result| result.candidate == candidate && result.reason.as_deref() == Some(UNTRIED_IMAGE));
+    notes.extend(untried.then(|| format!("not tested: {UNTRIED_IMAGE}")));
     notes
 }
 

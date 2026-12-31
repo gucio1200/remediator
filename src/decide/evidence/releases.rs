@@ -2,6 +2,7 @@ use super::shorten;
 use crate::api::{ReleaseNote, RemediationPolicy};
 use crate::context::Context;
 use crate::modules::release_notes::{self, Release};
+use crate::tools::engine::upstream_of;
 use crate::tools::image::ImageRef;
 use crate::tools::registry::Registry;
 use crate::tools::version::Version;
@@ -17,6 +18,9 @@ pub struct Upstream {
 }
 
 pub async fn collect(ctx: &Context, policy: &RemediationPolicy, image: &ImageRef, notes: &mut Vec<String>) -> Upstream {
+    let Some(image) = &published_image(image, policy.spec.patched_prefix()) else {
+        return Upstream::default();
+    };
     let labels = match Registry::new().labels(image).await {
         Ok(labels) => labels,
         Err(error) => {
@@ -36,6 +40,13 @@ pub async fn collect(ctx: &Context, policy: &RemediationPolicy, image: &ImageRef
         Err(error) => notes.push(format!("Release notes skipped: {error:#}")),
     }
     upstream
+}
+
+fn published_image(image: &ImageRef, patched_prefix: Option<&str>) -> Option<ImageRef> {
+    match patched_prefix.and_then(|prefix| upstream_of(prefix, image)) {
+        Some(upstream) => Some(upstream).filter(|upstream| upstream.tag.is_some()),
+        None => Some(image.clone()),
+    }
 }
 
 async fn published(ctx: &Context, policy: &RemediationPolicy, source: &str) -> anyhow::Result<Vec<Release>> {
@@ -108,6 +119,16 @@ mod tests {
         let error = published(&ctx, &policy, "https://github.com/example/shop").await.unwrap_err();
         assert_eq!(error.to_string(), "secret forge is not readable");
         assert_eq!(published(&ctx, &policy, "https://git.example.com/example/shop").await.unwrap(), []);
+    }
+
+    #[test]
+    fn a_patched_image_has_the_release_notes_of_its_publisher() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let read = |image: &str| published_image(&ImageRef::parse(image).unwrap(), Some("ghcr.io/owner/patched")).map(|image| image.to_string());
+        let own = format!("ghcr.io/example/catalog:3.1.0@{digest}");
+        assert_eq!(read(&own), Some(own.clone()));
+        assert_eq!(read(&format!("ghcr.io/owner/patched/{}", own.replace("3.1.0", "3.1.0-patched"))).as_deref(), Some("ghcr.io/example/catalog:3.1.0"));
+        assert_eq!(read(&format!("ghcr.io/owner/patched/ghcr.io/example/catalog@{digest}")), None);
     }
 
     fn release(tag: &str) -> Release {

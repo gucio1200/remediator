@@ -7,7 +7,7 @@ use super::furnish::{self, Furnished, Wanted, furnish};
 use super::gate::{Gate, applied, count, gate, verdict};
 use super::kustomize::Render;
 use super::opening::Opening;
-use super::trials::{self, MAX_WORKLOADS, Outcome, Pair, Templates};
+use super::trials::{self, MAX_WORKLOADS, Outcome, Pair, Templates, UNTRIED_IMAGE};
 use super::{TRIAL_POLL, settle};
 use crate::api::{ActionKind, GateCheck, Proposal, ProposalPhase, ProposalSpec, ProposalStatus, TrialPhase, TrialResult, TrialSettings, ValueChange};
 use crate::base::metrics::CheckLabels;
@@ -230,6 +230,7 @@ impl Attempt<'_> {
         let unread = templates.unrendered(base, changed).await?;
         let results = match pairs.len() {
             _ if !unread.is_empty() => unread.into_iter().map(|reason| self.noted(TrialPhase::Inconclusive, reason)).collect(),
+            0 if !self.proposal.spec.replacements.is_empty() => vec![self.noted(TrialPhase::Passed, UNTRIED_IMAGE.into())],
             0 => vec![self.noted(TrialPhase::Passed, "the change does not touch a pod template".into())],
             count if count > MAX_WORKLOADS => vec![self.noted(TrialPhase::Inconclusive, format!("the change touches {count} workloads and at most {MAX_WORKLOADS} are tried"))],
             _ => {
@@ -248,6 +249,7 @@ impl Attempt<'_> {
     }
 
     fn noted(&self, phase: TrialPhase, reason: String) -> TrialResult {
-        TrialResult { candidate: self.candidate.to_string(), phase, reason: Some(reason), untested: Some(Vec::new()), start_only: Some(Vec::new()), ..TrialResult::default() }
+        let measured = TrialResult { untested: Some(Vec::new()), start_only: Some(Vec::new()), directories: Some(Vec::new()), ..TrialResult::default() };
+        TrialResult { candidate: self.candidate.to_string(), phase, reason: Some(reason), ..measured }
     }
 }
