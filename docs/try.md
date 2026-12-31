@@ -148,7 +148,7 @@ A waiting build is dropped when its target has no findings any more, gets other 
 
 Each build gets one Job in the patch namespace (chart value `patchJobs.namespace`):
 
-1. `crane` resolves the image for `patching.platform` and checks its config.
+1. The operator reads the image index and takes the image for `patching.platform`. When that setting names no variant, it is the image that every processor of the architecture can run, not a faster one such as `amd64/v3`.
 2. `copa patch --push` updates the packages. An image without updates ends as `NothingToPatch`, one without a package manager or of a system that Copa does not know as `Unsupported`; neither is published.
 3. With `packageRepository`, `crane mutate` sets the source label.
 4. The result is published as `<registryPrefix>/<registry>/<repository>:<tag>-patched`, either by the Job with [credentials](#credentials) or by a [workflow](#a-workflow-that-publishes).

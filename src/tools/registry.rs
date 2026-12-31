@@ -98,6 +98,8 @@ struct Platform {
     architecture: String,
     #[serde(default)]
     os: String,
+    #[serde(default)]
+    variant: String,
 }
 
 impl Registry {
@@ -376,9 +378,24 @@ fn architecture() -> &'static str {
 }
 
 fn platform(manifests: &[Descriptor], architecture: &str) -> Option<String> {
-    let linux: Vec<&Descriptor> = manifests.iter().filter(|descriptor| descriptor.platform.as_ref().is_some_and(|platform| platform.os == "linux")).collect();
-    let on = |wanted: &str| linux.iter().find(|descriptor| descriptor.platform.as_ref().is_some_and(|platform| platform.architecture == wanted)).copied();
-    on(architecture).or_else(|| on("amd64")).or_else(|| linux.first().copied()).map(|descriptor| descriptor.digest.clone()).filter(|digest| image::valid_digest(digest))
+    let on = |architecture: Option<&str>| widest(manifests, |platform| platform.os == "linux" && architecture.is_none_or(|wanted| platform.architecture == wanted));
+    on(Some(architecture)).or_else(|| on(Some("amd64"))).or_else(|| on(None))
+}
+
+fn widest(manifests: &[Descriptor], fits: impl Fn(&Platform) -> bool) -> Option<String> {
+    let fitting = manifests.iter().filter_map(|descriptor| Some((descriptor.platform.as_ref().filter(|platform| fits(platform))?, &descriptor.digest)));
+    fitting.min_by_key(|(platform, _)| &platform.variant).map(|(_, digest)| digest.clone()).filter(|digest| image::valid_digest(digest))
+}
+
+pub fn platform_image(manifest: &str, platform: &str) -> Result<Option<String>> {
+    let index: Manifest = serde_json::from_str(manifest).context("the manifest is not JSON")?;
+    if index.manifests.is_empty() {
+        return Ok(None);
+    }
+    let mut wanted = platform.split('/');
+    let (os, architecture, variant) = (wanted.next(), wanted.next(), wanted.next());
+    let fits = |found: &Platform| Some(found.os.as_str()) == os && Some(found.architecture.as_str()) == architecture && variant.is_none_or(|variant| found.variant == variant);
+    widest(&index.manifests, fits).map(Some).with_context(|| format!("the image index has no image for {platform}"))
 }
 
 fn sha256(body: &[u8]) -> String {
@@ -548,6 +565,29 @@ mod tests {
         assert_eq!(platform(&index.manifests, "amd64").as_deref(), Some(DIGEST));
         assert_eq!(platform(&index.manifests, "riscv64").as_deref(), Some(DIGEST));
         assert_eq!(platform(&index.manifests[..1], "amd64"), None);
+    }
+
+    #[test]
+    fn the_image_for_every_processor_wins_over_its_faster_variants() {
+        let digest = |number: &str| DIGEST.replace('0', number);
+        let entry = |number: &str, architecture: &str, variant: &str| {
+            let platform = match variant {
+                "" => serde_json::json!({"os": "linux", "architecture": architecture}),
+                variant => serde_json::json!({"os": "linux", "architecture": architecture, "variant": variant}),
+            };
+            serde_json::json!({"digest": digest(number), "platform": platform})
+        };
+        let index = |entries: &[serde_json::Value]| serde_json::json!({"manifests": entries}).to_string();
+        let every = index(&[entry("1", "arm", "v7"), entry("2", "amd64", "v3"), entry("3", "amd64", ""), entry("4", "amd64", "v2"), entry("5", "arm", "v6")]);
+        let chosen = |manifest: &str, platform: &str| platform_image(manifest, platform).map_err(|error| error.to_string());
+        assert_eq!(chosen(&every, "linux/amd64"), Ok(Some(digest("3"))));
+        assert_eq!(chosen(&every, "linux/amd64/v3"), Ok(Some(digest("2"))));
+        assert_eq!(chosen(&every, "linux/arm"), Ok(Some(digest("5"))));
+        assert_eq!(chosen(&every, "linux/arm64"), Err("the image index has no image for linux/arm64".into()));
+        assert_eq!(chosen(&index(&[entry("2", "amd64", "v3"), entry("4", "amd64", "v2")]), "linux/amd64"), Ok(Some(digest("4"))));
+        assert_eq!(chosen(r#"{"config": {"digest": "sha256:0"}, "layers": []}"#, "linux/amd64"), Ok(None));
+        let index: Manifest = serde_json::from_str(&every).unwrap();
+        assert_eq!(platform(&index.manifests, "amd64"), Some(digest("3")));
     }
 
     #[test]
