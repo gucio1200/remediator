@@ -22,6 +22,7 @@ use super::watch::PATIENCE_SECONDS;
 use crate::api::{LABEL_TRIAL_ROLE, PodOutcome, RemediationPolicy, TrialPort, TrialSpec, VolumeData, WorkloadRef};
 use crate::base::settings::Settings;
 use crate::context::tests::context;
+use crate::modules::profilers::kubescape::tests::profile;
 use crate::r#try::proposal::trials::{Outcome, combine, notes, result_of};
 use crate::tools::trial::ports::tests::service;
 use crate::tools::trial::seal::{self, Seal};
@@ -361,6 +362,16 @@ impl Case {
         let status = json!({"name": helper, "image": "operator", "imageID": "", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 0}}});
         self.cluster.objects.lock().unwrap().get_mut(&self.pod(role)).unwrap()["status"]["ephemeralContainerStatuses"] = json!([status]);
         self.cluster.logs.lock().unwrap().insert(format!("{}/{helper}", trial::pod_name(TRIAL, role)), report.to_string());
+    }
+
+    fn record(&self, writes: &[&str]) {
+        let opens: Vec<Value> = writes.iter().map(|path| json!({"path": path, "flags": ["O_WRONLY", "O_CREAT"]})).collect();
+        let recording = profile("library-app", "library", "app", &ago(600), "complete", json!({"opens": opens}));
+        self.cluster.put("/apis/spdx.softwarecomposition.kubescape.io/v1beta1/namespaces/store/containerprofiles/library-app".into(), &recording);
+    }
+
+    fn plan(&self, role: Role) -> Value {
+        serde_json::from_str(self.helpers(role)[0]["args"][1].as_str().unwrap()).unwrap()
     }
 
     fn serve(&self, selector: &str, ports: Value) {
@@ -1293,6 +1304,44 @@ async fn a_recording_that_cannot_be_read_delays_a_trial_but_does_not_stop_it() {
     assert_eq!(case.cluster.trial().status.unwrap().phase, TrialPhase::Running);
     case.recorded("lookedAt", json!(ago(PATIENCE_SECONDS + 5)));
     assert_eq!(case.step().await.status.unwrap().phase, TrialPhase::Passed);
+}
+
+#[tokio::test]
+async fn a_recorded_path_counts_by_where_its_write_lands() {
+    type Case<'a> = (&'a [&'a str], &'a [&'a str], TrialPhase, &'a str, &'a [&'a str]);
+    let cases: [Case; 3] = [
+        (&["/spool/x"], &["/tmp"], TrialPhase::Passed, "the candidate became ready after 20 s like the current version", &[]),
+        (&["/spool/x"], &["/spool", "/tmp"], TrialPhase::Failed, "with a read-only root the app needs an empty volume on /spool", &["/spool"]),
+        (&[], &["/tmp"], TrialPhase::Failed, "app was recorded writing to /spool/x", &[]),
+    ];
+    for (followed, writes, phase, reason, directories) in cases {
+        let case = looking(locked(&["/tmp"])).await;
+        case.record(&["/tmp/x", "/spool/x"]);
+        case.step().await;
+        assert_eq!((&case.plan(Role::Control)["recorded"], case.plan(Role::Candidate).get("recorded")), (&json!(["/spool/x"]), None));
+        case.look(Role::Control, {
+            let mut report = report(200, Some(writes));
+            report["writes"]["followed"] = json!(followed);
+            report
+        });
+        case.look(Role::Candidate, report(200, None));
+        let status = case.step().await.status.unwrap();
+        assert_eq!((status.phase, status.reason.as_deref()), (phase, Some(reason)));
+        assert_eq!(status.directories.iter().map(|directory| directory.path.as_str()).collect::<Vec<_>>(), directories);
+    }
+}
+
+#[tokio::test]
+async fn a_look_waits_for_the_recording_but_not_forever() {
+    let case = looking(locked(&["/tmp"])).await;
+    case.record(&["/spool/x"]);
+    case.cluster.unread.store(true, Ordering::SeqCst);
+    let error = step(&case.ctx, &case.cluster.trial()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("read what Deployment library was recorded doing"), "{error:#}");
+    assert!(case.helpers(Role::Control).is_null());
+    case.recorded("startedAt", json!(ago(PATIENCE_SECONDS + 5)));
+    case.step().await;
+    assert_eq!((&case.plan(Role::Control)["writes"], case.plan(Role::Control).get("recorded")), (&json!(true), None));
 }
 
 #[tokio::test]

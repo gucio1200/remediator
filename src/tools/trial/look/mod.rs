@@ -31,6 +31,8 @@ pub struct Plan {
     pub pages: Vec<Page>,
     #[serde(default)]
     pub writes: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recorded: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -76,12 +78,13 @@ pub async fn run(args: &[String]) -> Result<()> {
             let paths = paths.to_vec();
             work::heavy(move || image::ask(&paths)).await??
         }
-        [mode] if mode == WRITES => {
-            let found = work::heavy(|| own_writes(Path::new(PROCESS))).await??;
+        [mode, recorded @ ..] if mode == WRITES => {
+            let recorded = recorded.to_vec();
+            let found = work::heavy(move || own_writes(Path::new(PROCESS), &recorded)).await??;
             Report { look: VERSION, writes: Some(found), ..Report::default() }
         }
         [plan] => look(&serde_json::from_str(plan).context("the plan of the look is not valid")?).await,
-        _ => bail!("usage: remediator {COMMAND} <PLAN | {WRITES} | {} | {} PATH...>", image::COPY, image::ASK),
+        _ => bail!("usage: remediator {COMMAND} <PLAN | {WRITES} PATH... | {} | {} PATH...>", image::COPY, image::ASK),
     };
     println!("{}", serde_json::to_string(&report).context("write the report")?);
     Ok(())
@@ -95,7 +98,8 @@ async fn look(plan: &Plan) -> Report {
     }
     if plan.writes {
         sleep(SETTLE).await;
-        match work::heavy(|| app_writes(Path::new(PROCESS))).await.and_then(|found| found) {
+        let recorded = plan.recorded.clone();
+        match work::heavy(move || app_writes(Path::new(PROCESS), &recorded)).await.and_then(|found| found) {
             Ok(found) => report.writes = Some(found),
             Err(error) => report.problem = Some(format!("{error:#}")),
         }
@@ -103,17 +107,17 @@ async fn look(plan: &Plan) -> Report {
     report
 }
 
-fn own_writes(process: &Path) -> Result<TrialWrites> {
+fn own_writes(process: &Path, recorded: &[String]) -> Result<TrialWrites> {
     let mounts = std::fs::read_to_string(process.join("mountinfo")).context("read the mount points of the app")?;
-    writes::walk(&process.join("root"), &writes::mounts(&mounts))
+    writes::walk(&process.join("root"), &writes::mounts(&mounts), recorded)
 }
 
-fn app_writes(process: &Path) -> Result<TrialWrites> {
+fn app_writes(process: &Path, recorded: &[String]) -> Result<TrialWrites> {
     writes::shared(process)?;
     let Some(target) = writes::target(process)? else {
-        return own_writes(process);
+        return own_writes(process, recorded);
     };
-    let output = Command::new("/proc/self/exe").args([COMMAND, WRITES]).uid(target.user).gid(target.group).output().context("look as the user of the app")?;
+    let output = Command::new("/proc/self/exe").args([COMMAND, WRITES]).args(recorded).uid(target.user).gid(target.group).output().context("look as the user of the app")?;
     let report = read(&String::from_utf8_lossy(&output.stdout));
     report.and_then(|report| report.writes).context("the files of the app are not readable for its own user")
 }
@@ -131,7 +135,7 @@ mod tests {
             "securityContext": {"runAsUser": 0, "allowPrivilegeEscalation": true, "capabilities": {"drop": ["NET_RAW"]}}
         }))
         .unwrap();
-        let plan = Plan { address: "10.0.0.7".into(), pages: vec![Page { port: 80, path: "/".into(), ..Page::default() }], writes: true };
+        let plan = Plan { address: "10.0.0.7".into(), pages: vec![Page { port: 80, path: "/".into(), ..Page::default() }], writes: true, recorded: vec!["/var/tmp/x".into()] };
         let helper = helper(2, &container, Some(Identity { user: 1000, group: 100 }), "operator", &plan).unwrap();
         let args = json!([COMMAND, serde_json::to_string(&plan).unwrap()]);
         let expected = json!({
@@ -153,7 +157,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_pod_that_hides_its_app_is_reported() {
-        let own = app_writes(Path::new("/proc/self")).unwrap_err();
+        let own = app_writes(Path::new("/proc/self"), &[]).unwrap_err();
         assert_eq!(own.to_string(), "the pod does not show the processes of the app");
         assert!(run(&[]).await.is_err());
         assert!(run(&["{".to_string()]).await.is_err());

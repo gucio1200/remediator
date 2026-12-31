@@ -138,6 +138,8 @@ pub struct TrialWrites {
     pub directories: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub followed: Vec<String>,
     #[serde(default)]
     pub complete: bool,
 }
