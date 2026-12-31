@@ -2612,15 +2612,22 @@ async fn a_pull_request_a_person_closes_while_its_check_finds_nothing_left_is_re
 }
 
 #[tokio::test]
-async fn a_patched_image_says_that_it_stays_until_upstream_has_the_same_fixes() {
+async fn a_patched_image_says_that_it_stays_while_the_repository_holds_it() {
+    const STAYS: &str = "; the patched build stays until the upstream image has the same fixes";
     let mut allowed = analysed();
     allowed.spec.patching = Some(serde_json::from_value(json!({"registryPrefix": PATCHED})).unwrap());
     let wait = RemediationOption { id: "wait".into(), action: ActionKind::Wait, rank: u32::MAX, ..RemediationOption::default() };
     let ends = [(true, Vec::new(), Reason::Clean, "No serious findings remain"), (false, vec![wait], Reason::NoFix, "Waiting for an upstream fix")];
+    let (publisher, patched) = (IMAGE.to_string(), format!("{PATCHED}/{IMAGE}"));
+    let cases = [(vec![&publisher], &publisher, ""), (vec![&patched], &patched, STAYS), (vec![&publisher, &patched], &patched, STAYS), (vec![&publisher, &patched], &publisher, "")];
     for (clean, options, reason, message) in ends {
-        for (name, rest) in [(IMAGE.to_string(), ""), (format!("{PATCHED}/{IMAGE}"), "; the patched build stays until the upstream image has the same fixes")] {
-            let case = Case::patched();
-            case.observe(|findings| findings[0].image = Some(ImageTarget { name, tag: None, digest: Some(NEW.into()) }));
+        for (scanned, held, rest) in &cases {
+            let mut case = Case::patched();
+            case.files.values_mut().for_each(|text| *text = format!("image: {held}:1.0.0@{NEW}\n"));
+            case.observe(|findings| {
+                let found = |name: &&String| Finding { image: Some(ImageTarget { name: name.to_string(), tag: None, digest: Some(NEW.into()) }), ..findings[0].clone() };
+                *findings = scanned.iter().map(found).collect();
+            });
             assert_eq!(case.reconcile(&allowed).await.0.reason, Some(Reason::Researching));
             case.researched(completed(clean, options.clone(), EVIDENCE));
             let (settled, _) = case.reconcile(&allowed).await;
