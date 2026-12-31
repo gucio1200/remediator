@@ -37,7 +37,7 @@ pub fn observe(name: &str, pod: Option<&Pod>, clock: &Clock, known: &Known) -> (
     if settled {
         seen.probes = probes::checks(pod, known, clock.now);
     }
-    let proven = known.ends && !seen.probes.iter().any(|check| check.stopped);
+    let proven = known.ends && !seen.probes.iter().any(|check| check.stopped && facts.main.iter().any(|status| status.name == check.container));
     seen.outcome = if outcome == PodOutcome::Completed && !proven { PodOutcome::Crashed } else { outcome };
     (seen, settled)
 }

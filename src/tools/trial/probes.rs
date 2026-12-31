@@ -1,4 +1,4 @@
-use k8s_openapi::api::core::v1::{ContainerStatus, Pod, Probe};
+use k8s_openapi::api::core::v1::{ContainerState, ContainerStatus, Pod, Probe};
 use kube::ResourceExt;
 
 use super::errors::{POD, anonymous};
@@ -66,9 +66,13 @@ fn tested(pod: &Pod, status: &ContainerStatus, kind: ProbeKind, now: i64) -> boo
 }
 
 fn stopped(pod: &Pod, probe: &Probe, status: &ContainerStatus, failure: &FailedProbe) -> bool {
-    let ended = status.state.as_ref().and_then(|state| state.terminated.as_ref()?.finished_at.as_ref()).map(seconds);
+    let end = |state: Option<&ContainerState>| state?.terminated.as_ref()?.finished_at.as_ref().map(seconds);
+    let over = end(status.state.as_ref());
     let grace = probe.termination_grace_period_seconds.or_else(|| pod.spec.as_ref()?.termination_grace_period_seconds).unwrap_or(GRACE_SECONDS);
-    let soon = ended.zip(failure.last).is_some_and(|(ended, last)| (0..=grace + MARGIN_SECONDS).contains(&(ended - last.timestamp())));
+    let soon = over.or_else(|| end(status.last_state.as_ref())).zip(failure.last).is_some_and(|(ended, last)| {
+        let since = ended - last.timestamp();
+        since <= grace + MARGIN_SECONDS && (since >= 0 || over.is_none())
+    });
     failure.count >= threshold(probe) && soon
 }
 
@@ -173,6 +177,20 @@ mod tests {
         let patient = web(&json!({"livenessProbe": {"failureThreshold": 5, "terminationGracePeriodSeconds": 60}}), &json!({"state": {"terminated": {"exitCode": 137, "finishedAt": time(100)}}}));
         assert!(seen(&patient, &[failed(Liveness, 4, REFUSED, 60)], 100).is_empty());
         assert_eq!(seen(&patient, &[failed(Liveness, 5, REFUSED, 60)], 100), [(Liveness, refused, true)]);
+    }
+
+    #[test]
+    fn a_probe_that_made_its_container_restart_is_named_while_the_container_runs_again() {
+        use ProbeKind::Liveness;
+        let refused = Some("dial tcp <pod>:80: connect: connection refused".to_string());
+        let before = json!({"terminated": {"exitCode": 0, "finishedAt": time(100)}});
+        for state in [json!({"running": {"startedAt": time(130)}}), json!({"waiting": {"reason": "CrashLoopBackOff"}})] {
+            let restarted = web(&json!({"livenessProbe": {}}), &json!({"restartCount": 1, "state": state, "lastState": before}));
+            for (count, last, stopped) in [(3, 95, true), (4, 140, true), (2, 95, false), (3, 89, false)] {
+                let expected = if stopped { vec![(Liveness, refused.clone(), true)] } else { Vec::new() };
+                assert_eq!(seen(&restarted, &[failed(Liveness, count, REFUSED, last)], 145), expected, "{state} {count} {last}");
+            }
+        }
     }
 
     #[test]

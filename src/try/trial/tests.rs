@@ -354,6 +354,13 @@ impl Case {
         status["containerStatuses"][0]["state"] = json!({"terminated": {"exitCode": code, "reason": reason, "startedAt": ago(begun), "finishedAt": ago(ended)}});
     }
 
+    fn restart(&self, role: Role, ended: i64) {
+        let mut objects = self.cluster.objects.lock().unwrap();
+        let container = &mut objects.get_mut(&self.pod(role)).unwrap()["status"]["containerStatuses"][0];
+        container["restartCount"] = json!(1);
+        container["lastState"] = json!({"terminated": {"exitCode": 0, "reason": "Completed", "finishedAt": ago(ended)}});
+    }
+
     fn fail_probe(&self, role: Role, note: &str, last: i64) {
         let pod = trial::pod_name(TRIAL, role);
         self.cluster.put(path::<Event>("store", &format!("{pod}-unhealthy")), &unhealthy(&pod, "app", note, 3, &ago(last)));
@@ -566,6 +573,13 @@ async fn a_candidate_that_its_own_health_check_stops_fails_and_the_probe_is_name
         assert!(status.candidate.unwrap().probes[0].stopped);
         assert_eq!(case.left(), source());
     }
+    let again = alive(20, strict()).await;
+    again.expire();
+    again.fail_probe(Role::Candidate, REFUSED, 37);
+    again.restart(Role::Candidate, 35);
+    let reason = format!("the candidate restarted 1 times, the current version 0; the liveness probe of app failed: {SHOWN}");
+    let status = again.step().await.status.unwrap();
+    assert_eq!((status.phase, status.reason), (TrialPhase::Failed, Some(reason)));
     let blind = alive(20, strict()).await;
     blind.end(Role::Candidate, 137, 70, 35);
     blind.cluster.put(Event::url_path(&(), Some("store")), &json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "Forbidden", "message": "not allowed", "code": 403}));

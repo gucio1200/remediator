@@ -92,7 +92,7 @@ The kubelet runs the probes of the app in both trial pods as it does in the real
 
 A candidate that ends is compared with a current version that has run longer, so a crash after a minute is not missed.
 
-`status.control.probes` and `status.candidate.probes` of the Trial list the probes that had time to fail. When a probe stopped a container or kept it from becoming ready, they hold its last message, and the reason of the trial names it, such as `the liveness probe of app failed: HTTP probe failed with statuscode: 500`. A probe that stopped the candidate because the answer took too long leaves the trial `Inconclusive`, because a busy node can cause that too.
+`status.control.probes` and `status.candidate.probes` of the Trial list the probes that had time to fail. When a probe stopped a container or kept it from becoming ready, they hold its last message, and the reason of the trial names it, such as `the liveness probe of app failed: HTTP probe failed with statuscode: 500`. A probe that stopped or restarted a container of the candidate because the answer took too long leaves the trial `Inconclusive`, because a busy node can cause that too.
 
 ### Readiness
 

@@ -180,7 +180,7 @@ async fn observed(ctx: &Context, trial: &Trial, side: &Side, before: Option<&Tri
     let ports = before.map(|pod| pod.ports.as_slice()).unwrap_or_default();
     let ends = ends(&trial.spec.workload.kind);
     let (seen, settled) = trial::observe(&side.name, side.pod.as_ref(), &side.clock, &Known { ports, ends, ..Known::default() });
-    let failed = matches!(seen.outcome, PodOutcome::Crashed | PodOutcome::NotReady | PodOutcome::Completed);
+    let failed = seen.restarts > 0 || matches!(seen.outcome, PodOutcome::Crashed | PodOutcome::NotReady | PodOutcome::Completed);
     match side.pod.as_ref().filter(|pod| settled && failed && pod.spec.as_ref().is_some_and(probes::declared)) {
         Some(pod) => trial::observe(&side.name, Some(pod), &side.clock, &Known { ports, ends, failed: &data::failed_probes(ctx, pod).await }),
         None => (seen, settled),

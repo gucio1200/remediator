@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::api::{LABEL_TRIAL, LABEL_TRIAL_ROLE, PodOutcome, ProbeKind, TrialPhase, TrialPod, TrialPort, TrialProbe};
 use crate::tools::posture::DEFAULT_CAPABILITIES;
+use crate::tools::probes::FailedProbe;
 
 fn spec(value: Value) -> PodSpec {
     pod_spec(&value).unwrap()
@@ -191,6 +192,16 @@ fn crashes_completions_and_stuck_containers_settle_at_once() {
     let seen = |ends: bool| observe("p", Some(&done), &clock(10), &Known { ends, ..Known::default() }).0;
     assert_eq!(seen(true).outcome, PodOutcome::Completed);
     assert_eq!((seen(false).outcome, seen(false).exit_code), (PodOutcome::Crashed, Some(0)));
+    let mut job = done.clone();
+    job.spec = Some(spec(json!({"initContainers": [{"name": "proxy", "livenessProbe": {}}], "containers": [{"name": "app", "livenessProbe": {}}]})));
+    let ended = |name: &str| json!({"name": name, "image": "", "imageID": "", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 0, "finishedAt": "2026-12-14T10:01:00Z"}}});
+    job.status.as_mut().unwrap().init_container_statuses = Some(serde_json::from_value(json!([ended("proxy")])).unwrap());
+    job.status.as_mut().unwrap().container_statuses = Some(serde_json::from_value(json!([ended("app")])).unwrap());
+    for (container, outcome) in [("proxy", PodOutcome::Completed), ("app", PodOutcome::Crashed)] {
+        let failed = [FailedProbe { pod: "uid".into(), container: container.into(), probe: ProbeKind::Liveness, count: 3, message: "EOF".into(), last: "2026-12-14T10:00:58Z".parse().ok() }];
+        let (seen, _) = observe("p", Some(&job), &clock(70), &Known { ends: true, failed: &failed, ..Known::default() });
+        assert_eq!((seen.outcome, seen.probes.iter().map(|check| check.container.as_str()).collect::<Vec<_>>()), (outcome, vec![container]));
+    }
     let failed: Pod = serde_json::from_value(json!({"metadata": {"name": "p"}, "status": {"phase": "Failed", "reason": "DeadlineExceeded"}})).unwrap();
     let (seen, _) = observe("p", Some(&failed), &clock(10), &Known::default());
     assert_eq!((seen.outcome, seen.terminated.as_deref()), (PodOutcome::Crashed, Some("DeadlineExceeded")));
@@ -398,6 +409,14 @@ fn a_verdict_names_the_probe_that_failed() {
     }
     let unready = TrialPod { probes: vec![probe(ProbeKind::Readiness, Some(refused), false)], ..pod(PodOutcome::NotReady) };
     assert_eq!(verdict(&unready, &healthy, 0), (TrialPhase::Inconclusive, format!("the current version never became ready in a trial pod, so the trial proves nothing; the readiness probe of app failed: {refused}")));
+    let restarted = |problem: &str| TrialPod { restarts: 2, probes: vec![probe(ProbeKind::Liveness, Some(problem), true)], ..healthy.clone() };
+    let again = "the candidate restarted 2 times, the current version 0; the liveness probe of app failed";
+    assert_eq!(verdict(&healthy, &restarted(refused), 0), (TrialPhase::Failed, format!("{again}: {refused}")));
+    assert_eq!(verdict(&healthy, &restarted(late), 0), (TrialPhase::Inconclusive, format!("{again}: {late}, which a busy node can cause too")));
+    assert_eq!(verdict(&healthy, &healthy, 1), (TrialPhase::Failed, "the candidate logged 1 new permission error line that the current version did not".into()));
+    let unstable = "the current version restarted 2 times by itself, so the trial proves nothing; the liveness probe of app failed";
+    assert_eq!(verdict(&restarted(refused), &unready, 0), (TrialPhase::Inconclusive, format!("{unstable}: {refused}")));
+    assert_eq!(verdict(&restarted(refused), &restarted(refused), 0), (TrialPhase::Passed, "the candidate became ready after 9 s like the current version".into()));
 }
 
 #[test]
