@@ -123,6 +123,8 @@ async fn errors_from_before_the_change_or_about_a_volume_do_not_count() {
         ("OSError: [Errno 30] Read-only file system: '/configuration'", true),
         ("EROFS: read-only file system, rename '/app/index' -> '/config/index'", false),
         ("sysctl: error writing /proc/sys/net/core/somaxconn: Read-only file system", false),
+        ("cannot write /etc/hosts: Read-only file system", false),
+        ("cannot write /etc/resolv.conf: Read-only file system", true),
         ("unable to open database file: /config/search.db", false),
         ("{\"msg\":\"no such file or directory, mkdir\",\"path\":\"/config/fonts\"}", false),
         ("open /app/index: read-only file system", true),

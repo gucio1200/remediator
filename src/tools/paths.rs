@@ -1,6 +1,7 @@
 pub const SYSTEM_PATHS: [&str; 3] = ["/dev", "/proc", "/sys"];
 pub const TMP: &str = "/tmp";
-const KUBELET_FILES: [&str; 4] = ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf", "/dev/termination-log"];
+pub const ROOT_FILES: [&str; 2] = ["/etc/hostname", "/etc/resolv.conf"];
+const KUBELET_FILES: [&str; 2] = ["/etc/hosts", "/dev/termination-log"];
 
 pub fn under(path: &str, directory: &str) -> bool {
     let directory = directory.trim_end_matches('/');

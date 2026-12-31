@@ -2708,6 +2708,10 @@ spec:
                               items:
                                 type: string
                               type: array
+                            followed:
+                              items:
+                                type: string
+                              type: array
                           type: object
                       required:
                       - container
@@ -2849,6 +2853,10 @@ spec:
                                 type: string
                               type: array
                             files:
+                              items:
+                                type: string
+                              type: array
+                            followed:
                               items:
                                 type: string
                               type: array

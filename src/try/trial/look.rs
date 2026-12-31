@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -13,7 +13,7 @@ use crate::decide::evidence::pages::{Opening, pages};
 use crate::tools::process;
 use crate::tools::text::clip;
 use crate::tools::trial::look::{self, PREFIX, Plan, image};
-use crate::tools::trial::root::{self, Judgement};
+use crate::tools::trial::root::Judgement;
 use crate::tools::trial::{identity, volumes};
 
 pub const POLL: Duration = Duration::from_secs(5);
@@ -30,11 +30,7 @@ pub enum Looking {
 pub struct Side<'a> {
     pub pod: Option<&'a Pod>,
     pub seen: &'a TrialPod,
-    pub writes: BTreeSet<String>,
-}
-
-pub fn turned(templates: Option<&(PodSpec, PodSpec)>) -> BTreeSet<String> {
-    templates.map(|(before, after)| root::turned(before, after).into_iter().map(|container| container.name.clone()).collect()).unwrap_or_default()
+    pub writes: BTreeMap<String, Vec<String>>,
 }
 
 pub async fn follow(ctx: &Context, trial: &Trial, pods: &Api<Pod>, side: &Side<'_>, waited: Option<i64>) -> Result<Looking> {
@@ -62,7 +58,9 @@ async fn start(ctx: &Context, trial: &Trial, pods: &Api<Pod>, pod: &Pod, spec: &
     let mut helpers = Vec::new();
     for (index, container) in spec.containers.iter().enumerate() {
         let own = |opening: &&Opening| opening.container == container.name;
-        let plan = Plan { address: address.clone(), pages: openings.iter().filter(own).map(|opening| opening.page.clone()).collect(), writes: apart && side.writes.contains(&container.name) };
+        let recorded = side.writes.get(&container.name).filter(|_| apart);
+        let pages = openings.iter().filter(own).map(|opening| opening.page.clone()).collect();
+        let plan = Plan { address: address.clone(), pages, writes: recorded.is_some(), recorded: recorded.cloned().unwrap_or_default() };
         if plan.writes || !plan.pages.is_empty() {
             helpers.push(look::helper(index, container, identity(pod, &container.name), image, &plan)?);
         }

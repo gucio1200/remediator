@@ -98,14 +98,20 @@ pub async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<
     }
     let mut latest = TrialStatus { control: Some(control_seen), candidate: Some(candidate_seen), ..status.clone() };
     let rooted = templates.as_ref().filter(|_| trial.spec.prove_root);
-    if !stopped && !looked(ctx, trial, &pods, &sides, rooted, &mut latest, current).await? {
+    let turned = rooted.filter(|(before, after)| !root::turned(before, after).is_empty());
+    let known = match turned.filter(|_| !stopped && latest.looked_at.is_none()) {
+        Some(_) => recorded(ctx, trial, current - started < PATIENCE_SECONDS).await?,
+        None => BTreeMap::new(),
+    };
+    let writes = turned.map(|(before, after)| root::uncovered(before, after, &known)).unwrap_or_default();
+    if !stopped && !looked(ctx, trial, &pods, &sides, writes, &mut latest, current).await? {
         if latest != status {
             ctx.apply_status::<Trial, _>(&trial.name_any(), &latest).await?;
         }
         return Ok(Action::requeue(look::POLL));
     }
     let patient = epoch(latest.looked_at.as_deref()).is_some_and(|at| current - at < PATIENCE_SECONDS);
-    let recorded = match rooted.filter(|templates| !look::turned(Some(templates)).is_empty()) {
+    let recorded = match turned {
         Some(_) => recorded(ctx, trial, patient).await?,
         None => BTreeMap::new(),
     };
@@ -119,11 +125,10 @@ pub async fn watch(ctx: &Context, trial: &Trial, status: TrialStatus) -> Result<
     Ok(action)
 }
 
-async fn looked(ctx: &Context, trial: &Trial, pods: &Api<Pod>, sides: &[Side; 2], rooted: Option<&(PodSpec, PodSpec)>, latest: &mut TrialStatus, now: i64) -> Result<bool> {
+async fn looked(ctx: &Context, trial: &Trial, pods: &Api<Pod>, sides: &[Side; 2], writes: BTreeMap<String, Vec<String>>, latest: &mut TrialStatus, now: i64) -> Result<bool> {
     let waited = epoch(latest.looked_at.as_deref()).map(|at| now - at);
-    let turned = look::turned(rooted);
     let mut done = true;
-    for (side, seen, writes) in [(&sides[0], &mut latest.control, turned), (&sides[1], &mut latest.candidate, BTreeSet::new())] {
+    for (side, seen, writes) in [(&sides[0], &mut latest.control, writes), (&sides[1], &mut latest.candidate, BTreeMap::new())] {
         let Some(seen) = seen.as_mut() else {
             continue;
         };
