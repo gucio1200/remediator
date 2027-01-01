@@ -139,6 +139,8 @@ pub struct PullRequestRef {
     pub head_sha: String,
     #[serde(default)]
     pub checks: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conflicting: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged_sha: Option<String>,
 }

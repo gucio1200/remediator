@@ -4,7 +4,7 @@ use anyhow::Result;
 use kube::api::DeleteParams;
 
 use super::Orchestrator;
-use super::pull_request::label;
+use super::pull_request::{label, stands};
 use crate::api::*;
 use crate::base::{child_meta, current};
 use crate::check;
@@ -213,8 +213,7 @@ impl Orchestrator<'_> {
                     let lines = vec![format!("Remediation {}", self.name)];
                     self.notice = Some(Message { title: format!("{pull} opened: {}", proposal.spec.title), lines, url: Some(opened.url.clone()) });
                 }
-                let state = if status.phase == ProposalPhase::Draft { "waits for checks" } else { "is ready for review" };
-                self.transition(Reason::Reverting, format!("{pull} {state}"));
+                self.transition(Reason::Reverting, format!("{pull} {}", stands(&status)));
             }
             ProposalPhase::Merged => self.conclude(Reason::Reverted, format!("{pull} merged")),
             ProposalPhase::Closed => {

@@ -108,13 +108,16 @@ pub fn pull_state(pull: &PullRequest) -> PullState {
     }
 }
 
+pub fn conflicting(pull: &PullRequest) -> bool {
+    pull.mergeable == Some(false)
+}
+
 pub fn reference(pull: &PullRequest) -> PullRequestRef {
     PullRequestRef {
         number: pull.number,
         url: pull.html_url.as_ref().map(ToString::to_string).unwrap_or_default(),
         head_sha: pull.head.sha.clone(),
-        checks: String::new(),
-        merged_sha: None,
+        ..PullRequestRef::default()
     }
 }
 

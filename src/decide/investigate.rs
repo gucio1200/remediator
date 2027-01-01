@@ -37,7 +37,7 @@ pub async fn investigate(ctx: &Context, research: &Research) -> Result<ResearchS
     let snapshot = ctx.snapshot(&policy).await?;
     let occurrences = located(&snapshot.files, images);
     let locations = locations::collect(ctx, &policy, &snapshot, case.target, &workloads, &occurrences).await?;
-    let current = locations::current(&occurrences);
+    let current = locations::current(&occurrences, &locations);
     let mut notes = Vec::new();
     let evidence = case.evidence(current.as_ref(), &workloads, &mut notes).await?;
     let input = Input {

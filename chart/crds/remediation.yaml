@@ -1370,6 +1370,20 @@ spec:
                       - Manifest
                       - ChartDefault
                       type: string
+                    image:
+                      nullable: true
+                      properties:
+                        digest:
+                          nullable: true
+                          type: string
+                        name:
+                          type: string
+                        tag:
+                          nullable: true
+                          type: string
+                      required:
+                      - name
+                      type: object
                     owner:
                       nullable: true
                       properties:
@@ -2443,6 +2457,8 @@ spec:
                   checks:
                     default: ""
                     type: string
+                  conflicting:
+                    type: boolean
                   headSha:
                     default: ""
                     type: string

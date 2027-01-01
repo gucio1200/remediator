@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use anyhow::Result;
+use tracing::info;
 
 use super::attempt::evaluate;
 use super::candidates::{Attempt, validated};
@@ -10,12 +11,16 @@ use super::kustomize::Kustomize;
 use super::pull::{track, withdrawn};
 use super::trials::{self, Outcome};
 use super::{POLL, TRIAL_POLL, policed, settle, short};
-use crate::api::{Proposal, ProposalPhase, ProposalSpec, ProposalStatus, PullRequestRef, RemediationPolicy, Trial, TrialResult};
+use crate::api::{Mode, Proposal, ProposalPhase, ProposalSpec, ProposalStatus, PullRequestRef, RemediationPolicy, Trial, TrialResult};
 use crate::context::Context;
 use crate::r#try::rejections::{INVALID, WITHDRAWN};
 
 fn tried(spec: &ProposalSpec, policy: &RemediationPolicy) -> bool {
     policy.spec.trial.enabled && !spec.dry_run && spec.revert_of.is_none()
+}
+
+fn rewritten(spec: &ProposalSpec, policy: &RemediationPolicy) -> bool {
+    !spec.dry_run && spec.revert_of.is_none() && policy.spec.mode(spec.action) == Mode::Propose
 }
 
 pub async fn running(ctx: &Context, records: &mut [TrialResult]) -> bool {
@@ -46,6 +51,11 @@ pub async fn follow(ctx: &Context, proposal: &Proposal, pull: &PullRequestRef, s
     };
     if !matches!(status.phase, ProposalPhase::Draft | ProposalPhase::Open) {
         return wait;
+    }
+    let conflicting = status.pull_request.as_ref().is_some_and(|pull| pull.conflicting);
+    if conflicting && ctx.policy().await.is_ok_and(|policy| rewritten(&proposal.spec, &policy)) {
+        info!(number = pull.number, "the pull request conflicts with the base branch, making its change again");
+        return evaluate(ctx, proposal, status).await;
     }
     match review(ctx, proposal, pull, status).await {
         Ok(None) => wait,

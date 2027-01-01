@@ -28,7 +28,7 @@ use crate::tools::work;
 
 use client::{App, Credentials, explain, retried};
 use graphql::{READY, REVERT};
-use pulls::{operator_branch, own_branch, pull_state, reference, reverts};
+use pulls::{conflicting, operator_branch, own_branch, pull_state, reference, reverts};
 
 pub const PROTECTED: &[&str] = &[".github"];
 
@@ -154,6 +154,7 @@ impl Forge for GitHub {
             url: pull.html_url.as_ref().map(ToString::to_string).unwrap_or_default(),
             state,
             draft: pull.draft.unwrap_or(false),
+            conflicting: state == PullState::Open && conflicting(&pull),
             head_sha: pull.head.sha.clone(),
             merged_sha: if state == PullState::Merged { pull.merge_commit_sha.clone() } else { None },
             checks,
@@ -180,8 +181,7 @@ impl Forge for GitHub {
             number: reverting,
             url: created["url"].as_str().unwrap_or_default().to_string(),
             head_sha: created["headRefOid"].as_str().unwrap_or_default().to_string(),
-            checks: String::new(),
-            merged_sha: None,
+            ..PullRequestRef::default()
         })
     }
 

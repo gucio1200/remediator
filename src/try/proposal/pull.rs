@@ -3,7 +3,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use tracing::{info, warn};
 
-use super::{POLL, RETRY, settle, short};
+use super::{CONFLICT, POLL, RETRY, settle, short};
 use crate::api::{Proposal, ProposalPhase, ProposalStatus, PullRequestRef};
 use crate::base::current;
 use crate::context::Context;
@@ -139,19 +139,25 @@ pub async fn poll(pull: &PullRequestRef, forge: &dyn Forge, status: &mut Proposa
         url: if state.url.is_empty() { pull.url.clone() } else { state.url.clone() },
         head_sha: state.head_sha.clone(),
         checks: label(state.checks).into(),
+        conflicting: state.conflicting,
         merged_sha: state.merged_sha.clone(),
     });
+    let drafted = status.phase == ProposalPhase::Draft && state.draft;
     let (phase, message) = match state.state {
         PullState::Merged => (ProposalPhase::Merged, format!("PR #{number} was merged")),
         PullState::Closed => (ProposalPhase::Closed, format!("PR #{number} was closed without merging")),
-        PullState::Open => match (status.phase, state.draft, state.checks) {
-            (ProposalPhase::Draft, true, Checks::Success) => {
+        PullState::Open if state.conflicting => {
+            let phase = if drafted { ProposalPhase::Draft } else { ProposalPhase::Open };
+            (phase, format!("PR #{number} {CONFLICT}"))
+        }
+        PullState::Open => match (drafted, state.checks) {
+            (true, Checks::Success) => {
                 forge.ready(number).await?;
                 (ProposalPhase::Open, format!("PR #{number} passed its checks and is ready for review"))
             }
-            (ProposalPhase::Draft, true, Checks::Failure) => (ProposalPhase::Draft, format!("Checks failed on PR #{number}")),
-            (ProposalPhase::Draft, true, _) => (ProposalPhase::Draft, format!("PR #{number} waits for checks")),
-            (_, _, Checks::Failure) => (ProposalPhase::Open, format!("Checks failed on PR #{number}")),
+            (true, Checks::Failure) => (ProposalPhase::Draft, format!("Checks failed on PR #{number}")),
+            (true, _) => (ProposalPhase::Draft, format!("PR #{number} waits for checks")),
+            (false, Checks::Failure) => (ProposalPhase::Open, format!("Checks failed on PR #{number}")),
             _ => (ProposalPhase::Open, format!("PR #{number} is ready for review")),
         },
     };

@@ -32,7 +32,7 @@ impl ActionModule for ValuesImageOverride {
         let Some(site) = chart_default(input.locations, files) else {
             return Ok(Vec::new());
         };
-        let Some(image) = running_images(input.target, input.findings, None).into_iter().next() else {
+        let Some(image) = engine::released(&running_images(input.target, input.findings, None), [&site.location]) else {
             return Ok(Vec::new());
         };
         let current = Current::new(image, None);
@@ -54,7 +54,8 @@ impl ActionModule for ValuesImageOverride {
         let target = image_of(option.target.as_ref()).context("the option names no target image")?;
         let change = option.changes.first().context("the option carries no values change")?;
         let hosts = input.ctx.hosts().await?;
-        let (title, body) = override_text(&base, &target, kind_of(change.document.as_deref()), &input.evidence.releases, &hosts)?;
+        let set = input.snapshot.files.get(&change.file).is_some_and(|text| yamledit::get(text, change.document.as_deref(), &change.key).is_some());
+        let (title, body) = override_text(&base, &target, kind_of(change.document.as_deref()), set, &input.evidence.releases, &hosts)?;
         Ok(Rendered { title, body, changes: option.changes.clone(), ..Rendered::default() })
     }
 }
@@ -153,7 +154,11 @@ fn renders_exactly(before: &[String], after: &[String], current: &ImageRef, targ
     (!gone.is_empty() || !new.is_empty())
         && after.iter().filter_map(|image| ImageRef::parse(image)).any(|image| exact(target, &image))
         && new.iter().all(|image| image.as_ref().is_some_and(|image| exact(target, image)))
-        && gone.iter().all(|image| image.as_ref().is_some_and(|image| image.name() == current.name()))
+        && gone.iter().all(|image| image.as_ref().is_some_and(|image| image.name() == current.name() && !is(target, image)))
+}
+
+fn is(target: &ImageTarget, image: &ImageRef) -> bool {
+    ImageRef::parse(&target.to_string()).is_some_and(|target| target.same_build(image))
 }
 
 fn exact(target: &ImageTarget, image: &ImageRef) -> bool {
@@ -226,15 +231,16 @@ fn changes(site: &Site, target: &ImageTarget, shape: &Shape) -> Vec<ValueChange>
     changes
 }
 
-fn override_text(base: &ImageRef, target: &ImageRef, kind: Option<&str>, releases: &[ReleaseNote], hosts: &Hosts) -> Result<(String, String)> {
+fn override_text(base: &ImageRef, target: &ImageRef, kind: Option<&str>, set: bool, releases: &[ReleaseNote], hosts: &Hosts) -> Result<(String, String)> {
     let old = base.tag.as_deref().unwrap_or_default();
     let new = target.tag.as_deref().unwrap_or_default();
     let name = target.name();
     public_fields(&[&base.name(), &name], &[old, new])?;
     let values = kind.map_or_else(|| "values".to_string(), |kind| format!("{kind} values"));
+    let origin = if set { values.as_str() } else { "chart defaults" };
     let title = format!("Override {} image to {new}", target.short());
     let mut body = format!(
-        "Issue:\n- {} from the chart defaults is out of date\n\nSolution:\n- Override {name}{} to {new} in the {values}",
+        "Issue:\n- {} from the {origin} is out of date\n\nSolution:\n- Override {name}{} to {new} in the {values}",
         tagged(&base.short(), old),
         from(old)
     );
@@ -264,7 +270,7 @@ mod tests {
             path: "k8s/apps/database/broker/operator/helmrelease.yaml".into(),
             owner: Some(ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: kind.into(), namespace: Some("database".into()), name: "broker-operator".into() }),
             values_path: values_path.map(str::to_string),
-            chart: None,
+            ..Location::default()
         }
     }
 
@@ -283,7 +289,7 @@ mod tests {
             path: format!("k8s/apps/{name}/{name}/app/helmrelease.yaml"),
             owner: Some(ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: "HelmRelease".into(), namespace: Some(name.into()), name: name.into() }),
             values_path: Some(values_path.into()),
-            chart: None,
+            ..Location::default()
         };
         chart_default(&[location], &Files::new()).unwrap()
     }
@@ -424,6 +430,10 @@ mod tests {
         assert!(!renders_exactly(&before, &before, &current, &target));
         let shared = vec![format!("ghcr.io/broker/broker-operator:2.2.30@{NEW}"), "ghcr.io/broker/sidecar:2.2.30".to_string()];
         assert!(!renders_exactly(&before, &shared, &current, &target));
+        for (set, again) in [(format!(":2.2.30@{NEW}"), format!("@{NEW}")), (format!("@{NEW}"), format!(":2.2.30@{NEW}")), (":2.2.30".to_string(), format!(":2.2.30@{NEW}"))] {
+            let image = |reference: &str| after(&format!("ghcr.io/broker/broker-operator{reference}"));
+            assert!(!renders_exactly(&image(&set), &image(&again), &current, &target), "{set} to {again}");
+        }
         let tagged = ImageTarget { digest: None, ..target };
         assert!(renders_exactly(&before, &after("ghcr.io/broker/broker-operator:2.2.30"), &current, &tagged));
         assert!(!renders_exactly(&before, &after(&format!("ghcr.io/broker/broker-operator:2.2.30@{OLD}")), &current, &tagged));
@@ -515,6 +525,17 @@ mod tests {
         assert_eq!(broken.to_string(), "the chart could not be rendered with the release values");
     }
 
+    #[tokio::test]
+    async fn an_image_the_release_already_sets_is_not_set_again_in_another_form() {
+        let defaults = json!({"image": {"repository": "ghcr.io/broker/broker-operator", "tag": "2.2.29", "digest": ""}});
+        let site = site_of("broker-operator", "image");
+        let current = Current::new(ImageRef::parse("ghcr.io/broker/broker-operator:2.2.29").unwrap(), None);
+        for (values, set) in [("    replicaCount: 1\n".to_string(), false), (format!("    image:\n      tag: 1.0.1@{NEW}\n"), true), (format!("    image:\n      tag: 1.0.1\n      digest: {NEW}\n"), true)] {
+            let shape = shape_for(&Rendered(plain, defaults.clone()), &defaults, &site, &helm_release("broker-operator", &values), &current, &candidate()).await;
+            assert_eq!(shape.is_err(), set, "{values}");
+        }
+    }
+
     #[test]
     fn rebuilds_and_rejected_tags_are_skipped() {
         let candidate = |tag: &str, jump: Jump| Candidate { tag: tag.into(), digest: NEW.into(), jump };
@@ -527,15 +548,21 @@ mod tests {
     async fn the_pull_request_names_the_object_whose_values_change() {
         let root = tempfile::tempdir().unwrap();
         let (ctx, policy, target) = (context(root.path(), OFFLINE), policy(false), Target::image("ghcr.io/broker/broker-operator"));
-        let (snapshot, evidence) = (Snapshot { sha: "abc".into(), files: Files::new() }, Evidence::default());
-        let input = Input { ctx: &ctx, policy: &policy, name: "web-0a1b2c3d4e", target: &target, findings: &[], snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[], patch: None };
+        let evidence = Evidence::default();
         let site = chart_default(&[location(LocationForm::ChartDefault, "HelmRelease", Some("image"))], &Files::new()).unwrap();
         let written = override_options(&site, &current(), vec![scanned("2.2.30", Jump::Patch, report(&[]))], &tag_only()).remove(0);
         let mut plain = written.clone();
         plain.changes[0].document = None;
-        for (option, words) in [(written, "to 2.2.30 in the HelmRelease values"), (plain, "to 2.2.30 in the values")] {
-            let body = ValuesImageOverride.render(&input, &option, None).await.unwrap().body;
-            assert!(body.ends_with(words), "{body}");
+        let release = |values: &str| format!("kind: HelmRelease\nmetadata:\n  name: broker-operator\nspec:\n  values:\n{values}");
+        for (option, values, from, to) in [
+            (&written, "    replicaCount: 1\n", "2.2.29 from the chart defaults is", "to 2.2.30 in the HelmRelease values"),
+            (&written, "    image:\n      tag: 2.2.29\n", "2.2.29 from the HelmRelease values is", "to 2.2.30 in the HelmRelease values"),
+            (&plain, "    replicaCount: 1\n", "2.2.29 from the chart defaults is", "to 2.2.30 in the values"),
+        ] {
+            let snapshot = Snapshot { sha: "abc".into(), files: Files::from([(site.place.file.clone(), release(values))]) };
+            let input = Input { ctx: &ctx, policy: &policy, name: "web-0a1b2c3d4e", target: &target, findings: &[], snapshot: &snapshot, locations: &[], evidence: &evidence, rejected: &[], patch: None };
+            let body = ValuesImageOverride.render(&input, option, None).await.unwrap().body;
+            assert!(body.contains(from) && body.ends_with(to), "{body}");
         }
     }
 
@@ -543,7 +570,7 @@ mod tests {
     fn pull_request_text_is_public() {
         let base = current().image;
         let target = ImageRef::parse(&format!("ghcr.io/broker/broker-operator:2.2.30@{NEW}")).unwrap();
-        let (title, body) = override_text(&base, &target, Some("HelmRelease"), &[], &Hosts::default()).unwrap();
+        let (title, body) = override_text(&base, &target, Some("HelmRelease"), false, &[], &Hosts::default()).unwrap();
         assert_eq!(title, "Override broker-operator image to 2.2.30");
         assert_eq!(
             body,

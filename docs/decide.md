@@ -15,7 +15,7 @@ A platform module (Flux or Argo CD) finds the files behind a workload and reads 
 | Action | What it changes | Needs an analyst |
 |--------|-----------------|------------------|
 | `ImageBump` | The image tag and digest in the repository. | No. |
-| `ValuesImageOverride` | The image in the values of a Helm release, ahead of its chart. | For a major update. |
+| `ValuesImageOverride` | The image in the values of a Helm release, ahead of its chart. It starts from the image the release sets now, so an override is not proposed twice. | For a major update. |
 | `ChartBump` | The chart version of a release. | For a major update. |
 | `ImagePatch` | Builds the same version with newer OS packages, see [try.md](try.md#patched-images). | No. |
 | `Hardening` | Security settings of pods and containers. | For settings the evidence does not prove. |

@@ -42,6 +42,7 @@ pub struct PullRequestState {
     pub url: String,
     pub state: PullState,
     pub draft: bool,
+    pub conflicting: bool,
     pub head_sha: String,
     pub merged_sha: Option<String>,
     pub checks: Checks,

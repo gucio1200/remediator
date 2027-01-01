@@ -224,6 +224,7 @@ struct Repository {
     unreadable: Option<fn(Option<u64>) -> Option<anyhow::Error>>,
     unclosable: bool,
     taken_over: bool,
+    conflicting: bool,
     reads: Mutex<Vec<(String, u64)>>,
 }
 
@@ -260,7 +261,8 @@ impl Forge for Repository {
         let url = "https://github.com/example/gitops/pull/7".into();
         let state = self.found();
         let merged_sha = (state == PullState::Merged).then(|| "c0ffee".into());
-        Ok(PullRequestState { number, url, state, draft: true, head_sha: "c0ffee".into(), merged_sha, checks: Checks::Pending })
+        let conflicting = self.conflicting && self.proposed.lock().unwrap().is_empty();
+        Ok(PullRequestState { number, url, state, draft: true, conflicting, head_sha: "c0ffee".into(), merged_sha, checks: Checks::Pending })
     }
 
     async fn ready(&self, _number: u64) -> anyhow::Result<()> {
@@ -1870,6 +1872,78 @@ async fn an_outdated_update_leaves_the_open_pull_request_alone_until_it_is_plann
     }
 }
 
+fn open_case(phase: ProposalPhase) -> (Case, RemediationPolicy) {
+    let (case, allowed) = waiting_case(phase, Some(opened()));
+    case.settle(Reason::Open, "PR #7 is ready for review");
+    case.change_status(|status| status.pull_request = Some(7));
+    (case, allowed)
+}
+
+#[tokio::test]
+async fn a_pull_request_that_conflicts_with_the_base_branch_gets_its_change_on_the_latest_one() {
+    for phase in [ProposalPhase::Draft, ProposalPhase::Open] {
+        let (mut case, allowed) = open_case(phase);
+        let option = case.option();
+        let mut generations = Vec::new();
+        for setting in ["hostIPC", "hostPID"] {
+            case.files = [(SHOP.to_string(), format!("{SHOP_RELEASE}    defaultPodOptions:\n      {setting}: false\n"))].into();
+            let forge = Arc::new(Repository { files: case.files.clone(), own: Some(opened()), conflicting: true, ..Repository::default() });
+            case.evaluate(&allowed, forge.clone()).await;
+            let waiting = case.proposal().status.unwrap_or_default();
+            assert_eq!((waiting.phase, waiting.message.as_deref()), (ProposalPhase::Outdated, Some(proposal::OUTDATED)));
+            assert!(waiting.pull_request.is_some_and(|pull| pull.number == 7 && pull.conflicting));
+
+            let ((researching, _), logs) = captured(case.reconcile(&allowed)).await;
+            assert_eq!(named(&logs, "research.requested")[0]["fields"]["reason"], "files-changed");
+            assert_eq!((researching.reason, researching.pull_request, researching.refreshing), (Some(Reason::Researching), Some(7), true));
+            let planned = completed(false, vec![option.clone()], EVIDENCE);
+            case.researched(ResearchStatus { files_hash: files_hash(&case.files, &planned.locations), ..planned });
+            case.reconcile(&allowed).await;
+            let (testing, _) = case.reconcile(&allowed).await;
+            assert_eq!(testing.reason, Some(Reason::Testing), "{:?}", testing.message);
+            generations.push(case.proposal().metadata.generation);
+
+            case.evaluate(&allowed, forge.clone()).await;
+            let written = case.proposal().status.unwrap_or_default();
+            assert_eq!((written.phase, written.earlier_change, written.message.as_deref()), (ProposalPhase::Draft, false, Some("PR #7 waits for checks")));
+            let drafts = forge.proposed.lock().unwrap().clone();
+            assert_eq!(drafts.len(), 1);
+            let release = drafts[0].files.get(SHOP).cloned().flatten().unwrap_or_default();
+            assert!(release.contains(setting) && release.contains("allowPrivilegeEscalation: false"), "{release}");
+
+            let (open, _) = case.reconcile(&allowed).await;
+            assert_eq!((open.reason, open.pull_request, open.refreshing), (Some(Reason::Open), Some(7), false));
+            case.evaluate(&allowed, forge.clone()).await;
+            assert_eq!((case.proposal().status.unwrap_or_default().phase, forge.proposed.lock().unwrap().len()), (ProposalPhase::Draft, 1));
+        }
+        assert_eq!(generations, [Some(2), Some(2)]);
+    }
+}
+
+#[tokio::test]
+async fn a_conflict_is_only_named_where_the_operator_may_not_write() {
+    for held in [policy(false, |actions| actions.hardening = Mode::Disabled), policy(true, |_| {})] {
+        let (case, _) = open_case(ProposalPhase::Open);
+        let forge = Arc::new(Repository { files: case.files.clone(), own: Some(opened()), conflicting: true, ..Repository::default() });
+        case.evaluate(&held, forge.clone()).await;
+        let status = case.proposal().status.unwrap_or_default();
+        assert_eq!((status.phase, status.message.as_deref()), (ProposalPhase::Open, Some("PR #7 conflicts with the base branch")));
+        assert!(forge.proposed.lock().unwrap().is_empty() && forge.closed.lock().unwrap().is_empty());
+        let (remediation, _) = case.reconcile(&held).await;
+        assert_eq!((remediation.reason, remediation.message.as_deref()), (Some(Reason::Open), Some("PR #7 conflicts with the base branch")));
+    }
+
+    let (case, allowed) = open_case(ProposalPhase::Open);
+    let forge = Arc::new(Repository { files: case.files.clone(), own: Some(opened()), conflicting: true, taken_over: true, ..Repository::default() });
+    for _ in 0..2 {
+        case.evaluate(&allowed, forge.clone()).await;
+        let status = case.proposal().status.unwrap_or_default();
+        assert_eq!(status.phase, ProposalPhase::Failed);
+        assert_eq!(status.message.as_deref(), Some("someone else committed to the branch of PR #7, so the operator no longer changes it"));
+        assert!(status.pull_request.is_some_and(|pull| pull.conflicting));
+    }
+}
+
 #[tokio::test]
 async fn a_current_plan_opens_and_one_without_findings_does_not() {
     let (case, allowed) = waiting_case(ProposalPhase::Gated, None);
@@ -3293,6 +3367,14 @@ async fn open_reverts_are_followed_every_minute() {
     assert_eq!(proposal::step(&ctx, &revert).await.unwrap(), Action::requeue(Duration::from_secs(60)));
     let followed: Proposal = case.cluster.get(&format!("{}-revert", case.name));
     assert_eq!(followed.status.unwrap_or_default().phase, ProposalPhase::Open);
+
+    let forge = Arc::new(Repository { files: case.files.clone(), conflicting: true, ..Repository::default() });
+    let (ctx, _root) = case.connect(&policy(false, |_| {}), forge.clone()).await;
+    assert_eq!(proposal::step(&ctx, &revert).await.unwrap(), Action::requeue(Duration::from_secs(60)));
+    case.settle(Reason::Reverting, "Revert PR #7 is ready for review");
+    let (status, _) = case.reconcile(&policy(false, |_| {})).await;
+    assert_eq!((status.reason, status.message.as_deref()), (Some(Reason::Reverting), Some("Revert PR #7 conflicts with the base branch")));
+    assert!(forge.proposed.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -37,6 +37,7 @@ const RETRY: Duration = Duration::from_secs(300);
 const TRIAL_POLL: Duration = Duration::from_secs(30);
 const REVERT_POLL: Duration = Duration::from_secs(60);
 pub const OUTDATED: &str = "The findings, files, policy or operator changed since this change was planned, so it is planned again first";
+pub const CONFLICT: &str = "conflicts with the base branch";
 
 pub async fn run(ctx: Arc<Context>) {
     Controller::new(ctx.api::<Proposal>(), watcher::Config::default())
