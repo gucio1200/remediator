@@ -147,7 +147,13 @@ async fn first_job(ctx: &Context, change: &Change<'_>, schedule: &Schedule, appl
     let pod = |job: &Job| job.spec.as_ref().and_then(|spec| spec.template.spec.clone());
     let jobs = jobs_of(ctx, change.workload, schedule).await;
     let first = jobs.into_iter().find(|job| created_job(job).is_some_and(|at| at >= applied - LAG) && change.reached(pod(job).as_ref(), ""));
-    first.ok_or_else(|| JobFacts::Waiting(Cron::parse(&schedule.schedule).and_then(|cron| cron.next(applied, deadline))))
+    let next = || Cron::parse(&schedule.schedule).and_then(|cron| cron.next(applied, deadline));
+    first.ok_or_else(|| deleted_success(schedule, applied).map_or_else(|| JobFacts::Waiting(next()), JobFacts::Deleted))
+}
+
+fn deleted_success(schedule: &Schedule, applied: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let (run, success) = (parse_time(&schedule.last_run)?, parse_time(&schedule.last_success)?);
+    (run >= applied && success >= run).then_some(run)
 }
 
 fn job_facts(job: &Job) -> JobFacts {

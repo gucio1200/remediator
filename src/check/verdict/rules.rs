@@ -118,7 +118,7 @@ fn no_pods(case: &Case) -> Option<Verdict> {
 fn passed(case: &Case) -> Verdict {
     let message = if case.runs_pods() {
         format!("the change is live since {} and healthy after {} minutes", case.live_since(), case.soak().num_minutes())
-    } else if case.checked().any(|workload| matches!(workload.job, Some(JobFacts::Finished(..)))) {
+    } else if case.checked().any(|workload| matches!(workload.job, Some(JobFacts::Finished(..) | JobFacts::Deleted(_)))) {
         "the change is live and the first Job after it succeeded".to_string()
     } else {
         "the change is live, no Job runs before the deadline to check".to_string()

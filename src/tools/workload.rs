@@ -152,6 +152,8 @@ impl<'a> View<'a> {
             schedule: self.object.pointer("/spec/schedule")?.as_str()?.to_string(),
             suspended: self.object.pointer("/spec/suspend").and_then(Value::as_bool).unwrap_or_default(),
             uid: text(self.object, "/metadata/uid").to_string(),
+            last_run: text(self.object, "/status/lastScheduleTime").to_string(),
+            last_success: text(self.object, "/status/lastSuccessfulTime").to_string(),
         })
     }
 
@@ -181,6 +183,8 @@ pub struct Schedule {
     pub schedule: String,
     pub suspended: bool,
     pub uid: String,
+    pub last_run: String,
+    pub last_success: String,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -404,11 +408,12 @@ mod tests {
     #[test]
     fn a_schedule_needs_a_job_template() {
         let template = json!({"spec": {"parallelism": 3, "template": {"spec": pod()}}});
+        let (run, success) = ("2026-12-13T00:00:00Z", "2026-12-13T00:00:07Z");
         let schedule = |spec: Value| {
-            let object = object("batch/v1", "CronJob", spec, Value::Null);
+            let object = object("batch/v1", "CronJob", spec, json!({"lastScheduleTime": run, "lastSuccessfulTime": success}));
             View::of(&object).map(|view| (view.schedule(), view.replicas())).unwrap()
         };
-        let nightly = |suspended: bool| Some(Schedule { schedule: "@daily".into(), suspended, uid: "c0ffee".into() });
+        let nightly = |suspended: bool| Some(Schedule { schedule: "@daily".into(), suspended, uid: "c0ffee".into(), last_run: run.into(), last_success: success.into() });
         assert_eq!(schedule(json!({"schedule": "@daily", "jobTemplate": template})), (nightly(false), 3));
         assert_eq!(schedule(json!({"schedule": "@daily", "suspend": true, "jobTemplate": {"spec": {"template": {"spec": pod()}}}})), (nightly(true), 1));
         assert_eq!(schedule(json!({"schedule": "@daily", "template": {"spec": pod()}})), (None, 1));

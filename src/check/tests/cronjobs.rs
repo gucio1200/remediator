@@ -64,19 +64,38 @@ fn cronjobs_without_a_run_before_the_deadline_pass_with_a_note() {
     assert_eq!(message(&overdue), format!("not finished by the deadline: waiting for the first Job of {DISK} after the change, due at 2026-12-13T22:55:00Z"));
 }
 
+#[test]
+fn cronjobs_that_delete_their_finished_jobs_pass_with_a_note() {
+    let first = judge(&started(cron_baseline()), applied(vec![cron(JobFacts::Pending)]), &spec(), minutes(2));
+    let passed = judge(&first, soaked(applied(vec![cron(JobFacts::Deleted(minutes(5)))]), quiet(0)), &spec(), minutes(6));
+    assert_eq!((passed.phase, message(&passed)), (VerificationPhase::Passed, "the change is live and the first Job after it succeeded"));
+    let note = format!("{DISK}: the Job of 2026-12-13T22:55:00Z succeeded after the change and is already deleted, its logs are not checked");
+    assert!(passed.evidence.contains(&note), "{:?}", passed.evidence);
+}
+
+async fn without_jobs(status: Value, operator: DateTime<Utc>) -> Option<JobFacts> {
+    let template = json!({"spec": {"restartPolicy": "OnFailure", "containers": [{"name": "smartctl", "image": "ghcr.io/example/smartctl:7.5"}]}});
+    let schedule = json!({"schedule": "25 23 * * *", "jobTemplate": {"spec": {"template": template}}});
+    let cronjob = json!({"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": "report", "namespace": "monitoring"}, "spec": schedule, "status": status});
+    let jobs = json!({"apiVersion": "batch/v1", "kind": "JobList", "metadata": {"resourceVersion": "1"}, "items": []});
+    let path = "/apis/batch/v1/namespaces/monitoring";
+    let (mut ctx, _policy, _root) = stage(vec![(format!("{path}/cronjobs/report"), cronjob), (format!("{path}/jobs"), jobs)], None).await;
+    ctx.started = operator;
+    let workload = WorkloadRef { api_version: "batch/v1".into(), kind: "CronJob".into(), namespace: "monitoring".into(), name: "report".into(), container: None };
+    let status = VerificationStatus { applied_at: Some(stamp(minutes(1))), ..started(cron_baseline()) };
+    inspect(&ctx, &workload, &spec(), &status, &[], &mut Events::default(), minutes(12)).await.0.job
+}
+
 #[tokio::test]
 async fn a_schedule_that_is_due_before_the_new_deadline_is_awaited() {
-    let template = json!({"spec": {"restartPolicy": "OnFailure", "containers": [{"name": "smartctl", "image": "ghcr.io/example/smartctl:7.5"}]}});
-    let cronjob = json!({"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": "report", "namespace": "monitoring"}, "spec": {"schedule": "25 23 * * *", "jobTemplate": {"spec": {"template": template}}}});
-    let jobs = json!({"apiVersion": "batch/v1", "kind": "JobList", "metadata": {"resourceVersion": "1"}, "items": []});
-    let next = async |operator: DateTime<Utc>| {
-        let path = "/apis/batch/v1/namespaces/monitoring";
-        let (mut ctx, _policy, _root) = stage(vec![(format!("{path}/cronjobs/report"), cronjob.clone()), (format!("{path}/jobs"), jobs.clone())], None).await;
-        ctx.started = operator;
-        let workload = WorkloadRef { api_version: "batch/v1".into(), kind: "CronJob".into(), namespace: "monitoring".into(), name: "report".into(), container: None };
-        let status = VerificationStatus { applied_at: Some(stamp(minutes(1))), ..started(cron_baseline()) };
-        inspect(&ctx, &workload, &spec(), &status, &[], &mut Events::default(), minutes(12)).await.0.job
-    };
-    assert_eq!(next(DateTime::default()).await, Some(JobFacts::Waiting(None)));
-    assert_eq!(next(minutes(10)).await, Some(JobFacts::Waiting(Some(minutes(35)))));
+    assert_eq!(without_jobs(json!({}), DateTime::default()).await, Some(JobFacts::Waiting(None)));
+    assert_eq!(without_jobs(json!({}), minutes(10)).await, Some(JobFacts::Waiting(Some(minutes(35)))));
+}
+
+#[tokio::test]
+async fn a_deleted_job_counts_when_its_cronjob_reports_a_success_after_the_change() {
+    for (run, success, expected) in [(5, 6, JobFacts::Deleted(minutes(5))), (5, 4, JobFacts::Waiting(None)), (0, 6, JobFacts::Waiting(None))] {
+        let status = json!({"lastScheduleTime": stamp(minutes(run)), "lastSuccessfulTime": stamp(minutes(success))});
+        assert_eq!(without_jobs(status, DateTime::default()).await, Some(expected), "scheduled at {run}, succeeded at {success}");
+    }
 }

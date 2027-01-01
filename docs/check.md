@@ -29,7 +29,7 @@ When the Remediation does not hand over the merge within five minutes, the Verif
    - calls to the webhook that failed at least three times while it had ready endpoints.
 4. **Health checks.** Kubernetes acts on a probe only when it fails several times in a row; then the pod is not ready or restarts, which is trouble as above. A startup, readiness or liveness probe that fails now and then shows only in the events. When one failed at least three times since its pod became ready and still fails three minutes after the soak, the check ends `Inconclusive`, because Kubernetes kept the pod ready. A probe that fails all the time gets an event only every five minutes, so it counts as working again after six minutes without one. One that failed like this before the merge too does not count, and one that works again is only noted.
 
-At the end all pods must be ready, and the logs may hold no permission error that the old pods did not log. A line counts as known when it differs only in numbers, ids or the name of its pod. For a CronJob the first Job created after the change must succeed; when none is due before the deadline, the check passes with a note.
+At the end all pods must be ready, and the logs may hold no permission error that the old pods did not log. A line counts as known when it differs only in numbers, ids or the name of its pod. For a CronJob the first Job created after the change must succeed; when none is due before the deadline, the check passes with a note. When the CronJob keeps no finished Jobs, the time of the last success in its status counts instead, and the logs are not checked.
 
 After a restart of the operator the soak, the deadline and the counts begin anew, so a power cut does not count against the change.
 
