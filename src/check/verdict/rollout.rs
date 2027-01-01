@@ -90,6 +90,9 @@ impl Case<'_> {
                 Some(JobFacts::Waiting(None)) => self.notes.push(format!("{label} has no run before {}, the next Job is not checked", stamp(self.deadline_at()))),
                 Some(JobFacts::Running(job)) => self.waiting_for = Some(format!("Job {job} of {label} to finish")),
                 Some(JobFacts::Finished(job, JobState::Succeeded)) => self.notes.push(format!("{label}: Job {job} succeeded after the change")),
+                Some(JobFacts::Deleted(run)) => {
+                    self.notes.push(format!("{label}: the Job of {} succeeded after the change and is already deleted, its logs are not checked", stamp(*run)));
+                }
                 None if workload.pods.is_empty() => self.notes.push(format!("{label} runs no pods, {UNCHECKED}")),
                 Some(JobFacts::Finished(..)) | None => {}
             }

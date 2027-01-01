@@ -79,4 +79,5 @@ pub enum JobFacts {
     Waiting(Option<DateTime<Utc>>),
     Running(String),
     Finished(String, JobState),
+    Deleted(DateTime<Utc>),
 }
