@@ -35,7 +35,7 @@ impl ActionModule for ChartBump {
         let Some(site) = chart_site(input.locations, &input.snapshot.files) else {
             return Ok(Vec::new());
         };
-        let Some(current) = running_images(input.target, input.findings, None).into_iter().next() else {
+        let Some(current) = engine::released(&running_images(input.target, input.findings, None), [&site.location]) else {
             return Ok(Vec::new());
         };
         let baseline = input.baseline(&current).await?;
@@ -73,6 +73,7 @@ impl ActionModule for ChartBump {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ChartSite {
+    location: Location,
     chart: ChartRef,
     source: Place,
     release: RenderInputs,
@@ -116,7 +117,7 @@ fn chart_site(locations: &[Location], files: &Files) -> Option<ChartSite> {
         let chart = location.chart.clone()?;
         let source = platform.version_place(files, location)?;
         let release = platform.render_inputs(files, location)?;
-        Some(ChartSite { chart, source, release })
+        Some(ChartSite { location: location.clone(), chart, source, release })
     })
 }
 
@@ -159,10 +160,6 @@ fn index_versions(text: &str, name: &str) -> Result<Vec<String>> {
     Ok(index.entries.get(name).into_iter().flatten().filter_map(|entry| scalar(&entry.version)).collect())
 }
 
-fn unchanged(image: &ImageRef, current: &ImageRef) -> bool {
-    image.tag == current.tag && image.digest.as_ref().is_none_or(|digest| current.digest.as_ref() == Some(digest))
-}
-
 fn matching_images(references: &[String], current: &ImageRef) -> Vec<ImageRef> {
     let mut images: Vec<ImageRef> =
         references.iter().filter_map(|reference| ImageRef::parse(reference)).filter(|image| image.name() == current.name()).collect();
@@ -181,7 +178,7 @@ async fn rendered_images(site: &ChartSite, version: &str, current: &ImageRef) ->
         }
     };
     let images = matching_images(&work::heavy(move || render::images(&manifests)).await.ok()?, current);
-    (!images.is_empty() && !images.iter().any(|image| unchanged(image, current))).then_some(images)
+    (!images.is_empty() && !images.iter().any(|image| image.same_build(current))).then_some(images)
 }
 
 async fn scan_all(input: &Input<'_>, images: Vec<ImageRef>) -> Result<Option<Vec<(ImageRef, Arc<Report>)>>> {
@@ -270,6 +267,7 @@ echo '{"matches":[]}'"#;
             owner: Some(ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: "HelmRelease".into(), namespace: Some("depot".into()), name: owner.into() }),
             values_path: Some("image".into()),
             chart: Some(chart),
+            image: None,
         }
     }
 
@@ -357,8 +355,8 @@ echo '{"matches":[]}'"#;
             "docker.io/library/busybox:1.37".to_string(),
         ];
         assert_eq!(matching_images(&references, &current), vec![image("ghcr.io/example/catalog:3.2.0.5840")]);
-        assert!(unchanged(&image("ghcr.io/example/catalog:3.1.0.5799"), &current));
-        assert!(!unchanged(&image(&format!("ghcr.io/example/catalog:3.1.0.5799@{NEW}")), &current));
+        assert!(image("ghcr.io/example/catalog:3.1.0.5799").same_build(&current));
+        assert!(!image(&format!("ghcr.io/example/catalog:3.1.0.5799@{NEW}")).same_build(&current));
         let baseline = report(&[("A", "apk", true), ("B", "go-module", true)]);
         let better = vec![(image("ghcr.io/example/catalog:3.2.0.5840"), Arc::new(report(&[("B", "go-module", true)])))];
         let candidate = assess(&baseline, "5.3.0", "5.4.0", better).unwrap();

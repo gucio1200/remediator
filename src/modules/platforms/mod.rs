@@ -142,6 +142,7 @@ mod tests {
             owner: Some(ObjectRef { kind: "HelmRelease".into(), name: "web".into(), ..ObjectRef::default() }),
             values_path: Some("image".into()),
             chart: Some(ChartRef { name: "generic".into(), version: "1.0.0".into(), source_path: Some("web.yaml".into()), ..ChartRef::default() }),
+            image: None,
         };
         for (platform, expected) in [("flux", Some([true; 3])), ("argocd", Some([false; 3])), ("repository", None)] {
             let location = found_by(platform);

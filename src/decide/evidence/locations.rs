@@ -5,6 +5,7 @@ use anyhow::{Context as _, Result};
 use crate::api::{ImageTarget, Location, LocationForm, RemediationPolicy, Target, WorkloadRef};
 use crate::context::Context;
 use crate::modules::platforms;
+use crate::tools::engine;
 use crate::tools::image::ImageRef;
 use crate::tools::repo::{Form, Occurrence, Snapshot};
 
@@ -36,8 +37,11 @@ fn written(target: &Target, occurrences: &[(ImageRef, Vec<Occurrence>)]) -> Vec<
     if names.is_empty() { vec![target.clone()] } else { names.into_iter().map(named).collect() }
 }
 
-pub fn current(occurrences: &[(ImageRef, Vec<Occurrence>)]) -> Option<ImageRef> {
-    let (image, found) = occurrences.iter().find(|(_, found)| !found.is_empty()).or_else(|| occurrences.first())?;
+pub fn current(occurrences: &[(ImageRef, Vec<Occurrence>)], locations: &[Location]) -> Option<ImageRef> {
+    let Some((image, found)) = occurrences.iter().find(|(_, found)| !found.is_empty()) else {
+        let running: Vec<ImageRef> = occurrences.iter().map(|(image, _)| image.clone()).collect();
+        return engine::released(&running, locations).or_else(|| running.first().cloned());
+    };
     let mut image = image.clone();
     if image.tag.is_none() {
         image.tag = found.iter().find_map(|occurrence| occurrence.tag.clone());
@@ -50,7 +54,7 @@ fn repository(occurrence: &Occurrence) -> Location {
         Form::Inline { .. } => LocationForm::ImageInline,
         Form::Split { .. } => LocationForm::ImageSplit,
     };
-    Location { platform: REPOSITORY.into(), form, path: occurrence.path.clone(), owner: None, values_path: None, chart: None }
+    Location { platform: REPOSITORY.into(), form, path: occurrence.path.clone(), ..Location::default() }
 }
 
 fn dedupe(locations: Vec<Location>) -> Vec<Location> {
@@ -83,8 +87,7 @@ mod tests {
             form: LocationForm::ImageSplit,
             path: "k8s/apps/depot/catalog/app/helmrelease.yaml".into(),
             owner: Some(ObjectRef { api_version: "helm.toolkit.fluxcd.io/v2".into(), kind: "HelmRelease".into(), namespace: Some("depot".into()), name: "catalog".into() }),
-            values_path: None,
-            chart: None,
+            ..Location::default()
         };
         let mut found = vec![flux.clone()];
         found.extend(occurrences.iter().map(repository));
@@ -117,9 +120,20 @@ mod tests {
         let older = ImageRef::parse(&format!("ghcr.io/example/catalog@{OLD}")).unwrap();
         let pinned = ImageRef::parse("ghcr.io/example/catalog:3.2.0").unwrap();
         let occurrences = [(older.clone(), repo::locate(&repo, &older)), (pinned.clone(), repo::locate(&repo, &pinned))];
-        assert_eq!(current(&occurrences), Some(pinned));
-        assert_eq!(current(&[(older.clone(), Vec::new())]), Some(older));
-        assert_eq!(current(&[]), None);
+        assert_eq!(current(&occurrences, &[]), Some(pinned));
+        assert_eq!(current(&[(older.clone(), Vec::new())], &[]), Some(older));
+        assert_eq!(current(&[], &[]), None);
+    }
+
+    #[test]
+    fn current_image_is_the_one_the_release_sets() {
+        let image = |text: &str| ImageRef::parse(text).unwrap();
+        let (before, now) = (image("ghcr.io/example/catalog:3.1.0"), image(&format!("ghcr.io/example/catalog@{OLD}")));
+        let sets = |text: &str| [Location { form: LocationForm::ChartDefault, image: Some(crate::tools::engine::image_target(&image(text))), ..Location::default() }];
+        let running = [(before.clone(), Vec::new()), (now, Vec::new())];
+        assert_eq!(current(&running, &sets(&format!("ghcr.io/example/catalog:3.2.0@{OLD}"))), Some(image(&format!("ghcr.io/example/catalog:3.2.0@{OLD}"))));
+        assert_eq!(current(&running, &sets("ghcr.io/example/catalog:3.1.0")), Some(before.clone()));
+        assert_eq!(current(&running, &sets("ghcr.io/example/catalog:3.3.0")), Some(before));
     }
 
     #[test]
@@ -127,7 +141,7 @@ mod tests {
         let repo = files(&[("k8s/a.yaml", &format!("image: ghcr.io/example/catalog:3.1.0.5799@{OLD}\n"))]);
         let digest_only = ImageRef::parse(&format!("ghcr.io/example/catalog@{OLD}")).unwrap();
         let found = repo::locate(&repo, &digest_only);
-        let image = current(&[(digest_only, found)]).unwrap();
+        let image = current(&[(digest_only, found)], &[]).unwrap();
         assert_eq!(image.tag.as_deref(), Some("3.1.0.5799"));
         assert_eq!(image.digest.as_deref(), Some(OLD));
     }

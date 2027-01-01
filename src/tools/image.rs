@@ -124,6 +124,14 @@ impl ImageRef {
         ImageRef { tag: Some(tag.to_string()), digest: Some(digest.to_string()), ..self.clone() }
     }
 
+    pub fn same_build(&self, other: &ImageRef) -> bool {
+        let same = match (&self.digest, &other.digest) {
+            (Some(digest), Some(other)) => digest == other,
+            _ => self.tag == other.tag,
+        };
+        same && self.name() == other.name()
+    }
+
     pub fn short(&self) -> String {
         self.repository.rsplit('/').next().unwrap_or(&self.repository).to_string()
     }
@@ -166,6 +174,18 @@ mod tests {
         assert!(image.spellings().contains(&"docker.io/library/python".to_string()));
         let image = ImageRef::parse("index.docker.io/anchore/grype:v0.122.1").unwrap();
         assert_eq!(image.name(), "docker.io/anchore/grype");
+    }
+
+    #[test]
+    fn the_digest_decides_whether_two_images_are_the_same_build() {
+        let same = |left: &str, right: &str| ImageRef::parse(left).unwrap().same_build(&ImageRef::parse(right).unwrap());
+        let other = DIGEST.replace('0', "1");
+        assert!(same(&format!("python:3.15@{DIGEST}"), &format!("docker.io/library/python@{DIGEST}")));
+        assert!(same("python:3.15", &format!("python:3.15@{DIGEST}")));
+        assert!(!same(&format!("python:3.15@{other}"), &format!("python:3.15@{DIGEST}")));
+        assert!(!same("python:3.15", &format!("python@{DIGEST}")));
+        assert!(!same("python:3.15", "python:3.16"));
+        assert!(!same("python:3.15", "ghcr.io/example/python:3.15"));
     }
 
     #[test]

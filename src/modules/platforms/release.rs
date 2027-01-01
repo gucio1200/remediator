@@ -5,6 +5,7 @@ use tracing::warn;
 
 use crate::api::{ChartRef, Location, LocationForm, ObjectRef, RepositorySpec, WorkloadRef};
 use crate::tools::chart::ChartDefaults;
+use crate::tools::engine;
 use crate::tools::image::ImageRef;
 use crate::tools::render::{self, ValuesPath};
 use crate::tools::repo::Files;
@@ -94,7 +95,7 @@ impl Release {
     }
 
     fn location(&self, form: LocationForm, place: &Place, values_path: Option<String>) -> Location {
-        Location { platform: self.platform.into(), form, path: place.file.clone(), owner: Some(self.owner.clone()), values_path, chart: self.chart.clone() }
+        Location { platform: self.platform.into(), form, path: place.file.clone(), owner: Some(self.owner.clone()), values_path, chart: self.chart.clone(), image: None }
     }
 
     pub fn source_locations(&self) -> Vec<Location> {
@@ -130,7 +131,12 @@ impl Release {
         let Some(loaded) = defaults.get(chart).and_then(Option::as_ref) else {
             return Vec::new();
         };
-        self.defaulted(loaded.image_paths(&self.merged(), &self.name, &self.namespace, image, self.skip_schema).await)
+        let values = self.merged();
+        let paths = loaded.image_paths(&values, &self.name, &self.namespace, image, self.skip_schema).await;
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        self.defaulted(paths, loaded.image_set(&values, &self.name, &self.namespace, image, self.skip_schema).await.as_ref())
     }
 
     fn configured(&self, image: &ImageRef) -> Vec<Location> {
@@ -138,8 +144,9 @@ impl Release {
         render::image_paths(&self.merged(), image).into_iter().map(|path| self.location(LocationForm::HelmValues, pinned(&path.pointer), Some(path.key))).collect()
     }
 
-    fn defaulted(&self, paths: Vec<ValuesPath>) -> Vec<Location> {
-        paths.into_iter().map(|path| self.location(LocationForm::ChartDefault, &self.overrides, Some(path.key))).collect()
+    fn defaulted(&self, paths: Vec<ValuesPath>, set: Option<&ImageRef>) -> Vec<Location> {
+        let set = set.map(engine::image_target);
+        paths.into_iter().map(|path| Location { image: set.clone(), ..self.location(LocationForm::ChartDefault, &self.overrides, Some(path.key)) }).collect()
     }
 }
 
@@ -446,9 +453,10 @@ mod tests {
         let release = layered(&[("values.yaml", json!({"replicas": 1}))]);
         assert!(release.configured(&image("ghcr.io/example/web")).is_empty());
         let defaults = render::image_paths(&json!({"web": {"image": {"repository": "ghcr.io/example/web"}}}), &image("ghcr.io/example/web"));
-        let found = release.defaulted(defaults);
+        let found = release.defaulted(defaults, Some(&image("ghcr.io/example/web:1.0.0")));
         assert_eq!(values_paths(&found), [("release.yaml", "web.image")]);
         assert_eq!(found[0].form, LocationForm::ChartDefault);
+        assert_eq!(found[0].image.as_ref().map(ToString::to_string).as_deref(), Some("ghcr.io/example/web:1.0.0"));
     }
 
     #[test]

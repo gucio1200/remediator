@@ -10,7 +10,7 @@ A target is one of three things:
 - a workload, for failed posture controls;
 - a Helm release, for security settings its values leave open.
 
-`spec.findings` of the Remediation lists what was found: the source, the kind, the image, the workloads, the vulnerabilities by severity and the failed controls. A finding that three scans in a row no longer report leaves the list. When a source gives no answer, its findings stay as they are.
+`spec.findings` of the Remediation lists what was found: the source, the kind, the image, the workloads, the vulnerabilities by severity and the failed controls. A finding that three scans in a row no longer report leaves the list; that of an image leaves at once when the source reports another image for all of its containers. When a source gives no answer, its findings stay as they are.
 
 `sources.excludeNamespaces` of the policy leaves workloads out. The pods of its own trials and the Jobs that build its patched images never count, although a scanner reports them like any other workload.
 

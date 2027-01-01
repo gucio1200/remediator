@@ -96,6 +96,7 @@ pub fn manifest_locations(
         owner: Some(owner.clone()),
         values_path: Some(values_path),
         chart: None,
+        image: None,
     };
     if workload.container.is_none() && image.is_none() {
         return vec![location(dotted(pod))];

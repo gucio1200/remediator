@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use tracing::{info, warn};
 
-use crate::api::ImageTarget;
+use crate::api::{ImageTarget, Location};
 use crate::tools::image::ImageRef;
 use crate::tools::plan::Scanned;
 use crate::tools::registry::Registry;
@@ -71,6 +71,17 @@ pub fn reference(image: &ImageRef) -> String {
 
 pub fn image_target(image: &ImageRef) -> ImageTarget {
     ImageTarget { name: image.name(), tag: image.tag.clone(), digest: image.digest.clone() }
+}
+
+pub fn released<'l>(running: &[ImageRef], locations: impl IntoIterator<Item = &'l Location>) -> Option<ImageRef> {
+    let set: Vec<ImageRef> = locations.into_iter().filter_map(|location| ImageRef::parse(&location.image.as_ref()?.to_string())).collect();
+    if set.is_empty() {
+        return running.first().cloned();
+    }
+    running.iter().find_map(|image| {
+        let set = set.iter().find(|set| set.same_build(image))?;
+        Some(ImageRef { tag: set.tag.clone().or_else(|| image.tag.clone()), ..image.clone() })
+    })
 }
 
 pub fn pinned(files: &Files, image: &ImageRef) -> Result<Option<Pinned>> {
@@ -179,6 +190,23 @@ mod tests {
         let plain = Current::new(patched.clone(), None);
         assert!(!plain.patched);
         assert_eq!(plain.upstream, ImageRef { digest: None, ..patched });
+    }
+
+    #[test]
+    fn the_release_decides_which_running_image_is_the_current_one() {
+        let image = |text: &str| ImageRef::parse(text).unwrap();
+        let sets = |images: &[&str]| images.iter().map(|text| Location { image: Some(image_target(&image(text))), ..Location::default() }).collect::<Vec<_>>();
+        let (before, now) = (image("docker.io/library/cache:1.4.0-alpine"), image(&format!("docker.io/library/cache@{DIGEST}")));
+        let running = [before.clone(), now];
+        let found = |set: &[&str]| released(&running, &sets(set));
+        assert_eq!(found(&[&format!("cache:1.5.0-alpine@{DIGEST}")]), Some(image(&format!("docker.io/library/cache:1.5.0-alpine@{DIGEST}"))));
+        assert_eq!(found(&[&format!("cache@{DIGEST}")]), Some(image(&format!("docker.io/library/cache@{DIGEST}"))));
+        assert_eq!(found(&["cache:1.4.0-alpine"]), Some(before.clone()));
+        assert_eq!(found(&["cache:1.5.0-alpine"]), None);
+        assert_eq!(found(&["cache:1.5.0-alpine", "cache:1.4.0-alpine"]), Some(before.clone()));
+        assert_eq!(found(&[]), Some(before.clone()));
+        assert_eq!(released(&running, &[Location::default()]), Some(before));
+        assert_eq!(released(&[], &sets(&["cache:1.5.0-alpine"])), None);
     }
 
     #[test]

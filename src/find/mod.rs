@@ -111,13 +111,27 @@ async fn update(ctx: &Context, scan: Scan, missed: &mut Missed) -> Result<()> {
 
 fn gone(missed: &mut Missed, stored: &Stored, scan: &Scan) -> BTreeSet<String> {
     let seen: BTreeSet<&str> = scan.observed.iter().map(|observed| observed.finding.name.as_str()).collect();
+    let running: BTreeSet<(&str, &WorkloadRef)> = scan.observed.iter().flat_map(|observed| containers(&observed.finding)).collect();
+    let replaced = |finding: &Finding| {
+        finding.image.is_some() && !finding.workloads.is_empty() && finding.workloads.iter().all(|workload| running.contains(&(finding.source.as_str(), workload)))
+    };
     let absent = stored.values().flat_map(|spec| spec.findings.iter().flatten()).filter(|finding| !seen.contains(finding.name.as_str()));
     let counts = absent.map(|finding| {
         let before = missed.get(&finding.name).copied().unwrap_or_default();
-        (finding.name.clone(), if scan.silent.contains(finding.source.as_str()) { before } else { before + 1 })
+        let count = match finding.source.as_str() {
+            _ if replaced(finding) => MISSES,
+            source if scan.silent.contains(source) => before,
+            _ => before + 1,
+        };
+        (finding.name.clone(), count)
     });
     *missed = counts.collect();
     missed.iter().filter(|(_, count)| **count >= MISSES).map(|(name, _)| name.clone()).collect()
+}
+
+fn containers(finding: &Finding) -> impl Iterator<Item = (&str, &WorkloadRef)> {
+    let named = finding.workloads.iter().filter(|workload| finding.image.is_some() && workload.container.is_some());
+    named.map(|workload| (finding.source.as_str(), workload))
 }
 
 fn wanted(stored: &Stored, scan: Scan, gone: &BTreeSet<String>) -> BTreeMap<String, Wanted> {
@@ -182,7 +196,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::api::{ObjectRef, RemediationPolicySpec, Severities};
+    use crate::api::{ImageTarget, ObjectRef, RemediationPolicySpec, Severities};
     use crate::base::Cluster;
     use crate::upgrade::tests::{self as fake, cluster, object};
 
@@ -333,6 +347,30 @@ mod tests {
             }
             assert_eq!(writes, [Vec::new(), Vec::new(), written(&[SHOP]), Vec::new()]);
             assert_eq!(scans.names(SHOP).unwrap(), ["b"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_finding_of_an_image_goes_at_once_when_all_its_containers_run_another_one() {
+        let runs = |source: &str, tag: &str, containers: &[Option<&str>]| Finding {
+            image: Some(ImageTarget { name: SHOP.into(), tag: Some(tag.into()), digest: None }),
+            workloads: containers.iter().map(|container| WorkloadRef { container: container.map(Into::into), ..workload("store") }).collect(),
+            ..finding(source, tag, 1)
+        };
+        let (app, sidecar, unnamed) = (Some("app"), Some("sidecar"), None);
+        for (before, after, left) in [
+            (runs("scans", "1.0.0", &[app]), runs("scans", "1.1.0", &[app]), vec!["1.1.0"]),
+            (runs("scans", "1.0.0", &[app]), runs("scans", "1.1.0", &[app, sidecar]), vec!["1.1.0"]),
+            (runs("scans", "1.0.0", &[app, sidecar]), runs("scans", "1.1.0", &[app]), vec!["1.0.0", "1.1.0"]),
+            (runs("scans", "1.0.0", &[app]), runs("scans", "1.1.0", &[sidecar]), vec!["1.0.0", "1.1.0"]),
+            (runs("scans", "1.0.0", &[unnamed]), runs("scans", "1.1.0", &[unnamed]), vec!["1.0.0", "1.1.0"]),
+            (runs("audit", "1.0.0", &[app]), runs("scans", "1.1.0", &[app]), vec!["1.0.0", "1.1.0"]),
+            (runs("scans", "1.0.0", &[]), runs("scans", "1.1.0", &[app]), vec!["1.0.0", "1.1.0"]),
+            (Finding { image: None, ..runs("scans", "1.0.0", &[app]) }, runs("scans", "1.1.0", &[app]), vec!["1.0.0", "1.1.0"]),
+        ] {
+            let mut scans = Scans::of(vec![remediation(SHOP, Some(vec![before]))]).await;
+            assert_eq!(scans.run(vec![finds("scans", vec![(SHOP, after)])]).await, written(&[SHOP]));
+            assert_eq!(scans.names(SHOP).unwrap(), left);
         }
     }
 

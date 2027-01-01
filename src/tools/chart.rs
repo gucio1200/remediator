@@ -55,6 +55,16 @@ impl ChartDefaults {
     pub async fn image_paths(&self, values: &Value, release: &str, namespace: &str, image: &ImageRef, skip_schema: bool) -> Vec<ValuesPath> {
         image_paths(&self.values, &Templated { chart: &self.chart, skip_schema }, values, release, namespace, image).await
     }
+
+    pub async fn image_set(&self, values: &Value, release: &str, namespace: &str, image: &ImageRef, skip_schema: bool) -> Option<ImageRef> {
+        match (Templated { chart: &self.chart, skip_schema }).images(values, release, namespace).await {
+            Ok(images) => only(&images, image),
+            Err(error) => {
+                debug!(release, error = %format!("{error:#}"), "the chart could not be rendered to read the image it sets");
+                None
+            }
+        }
+    }
 }
 
 struct Templated<'c> {
@@ -117,6 +127,12 @@ async fn image_paths(defaults: &Value, templates: &dyn ImageTemplates, values: &
         }
     }
     found
+}
+
+fn only(images: &[String], image: &ImageRef) -> Option<ImageRef> {
+    let mut found = images.iter().filter_map(|text| ImageRef::parse(text)).filter(|found| found.name() == image.name());
+    let first = found.next()?;
+    found.all(|other| other == first).then_some(first)
 }
 
 fn probe(values: &Value, pointer: &str, digest: bool) -> Option<Value> {
@@ -313,6 +329,15 @@ pub(crate) mod tests {
 
     fn reference(text: &str) -> ImageRef {
         ImageRef::parse(text).unwrap()
+    }
+
+    #[test]
+    fn the_image_a_release_sets_is_the_only_one_with_its_name() {
+        let set = |images: &[&str]| only(&images.iter().map(|image| image.to_string()).collect::<Vec<_>>(), &reference("docker.io/library/cache"));
+        assert_eq!(set(&["cache:1.5.0", "ghcr.io/example/cache:2.0.0"]), Some(reference("docker.io/library/cache:1.5.0")));
+        assert_eq!(set(&["cache:1.5.0", "docker.io/library/cache:1.5.0"]), Some(reference("docker.io/library/cache:1.5.0")));
+        assert_eq!(set(&["cache:1.5.0", "cache:1.4.0"]), None);
+        assert_eq!(set(&["ghcr.io/example/cache:2.0.0", "{{ broken }}"]), None);
     }
 
     fn keys(paths: &[ValuesPath]) -> Vec<&str> {

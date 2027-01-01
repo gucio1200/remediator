@@ -129,5 +129,5 @@ pub(super) fn release_locations(application: &Value, parent: Option<&Parent>, fi
         return found;
     }
     let declared = Manifest::of(application, parent, files).files.into_iter();
-    declared.map(|path| Location { platform: PLATFORM.into(), form: LocationForm::HelmValues, path, owner: Some(reference(application)), values_path: None, chart: None }).collect()
+    declared.map(|path| Location { platform: PLATFORM.into(), form: LocationForm::HelmValues, path, owner: Some(reference(application)), ..Location::default() }).collect()
 }
