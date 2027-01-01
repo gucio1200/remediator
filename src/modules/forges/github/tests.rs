@@ -63,6 +63,12 @@ fn pull_json(number: u64) -> String {
     json!({"url": format!("https://api.github.com/repos/o/n/pulls/{number}"), "id": number, "number": number, "locked": false, "html_url": format!("https://github.com/o/n/pull/{number}"), "head": {"ref": "remediation/app", "sha": "abc"}, "base": {"ref": "main", "sha": "def"}, "labels": [{"id": 1, "node_id": "l1", "url": "https://api.github.com/repos/o/n/labels/remediator", "name": LABEL, "color": "5319e7", "default": false}]}).to_string()
 }
 
+fn mergeable_json(number: u64, mergeable: &Value) -> String {
+    let mut pull: Value = serde_json::from_str(&pull_json(number)).unwrap();
+    pull["mergeable"] = mergeable.clone();
+    pull.to_string()
+}
+
 async fn forge(responses: Vec<String>) -> GitHub {
     recording(responses).await.0
 }
@@ -245,7 +251,7 @@ async fn a_failed_create_finds_the_pull_request_it_opened() {
 }
 
 #[tokio::test]
-async fn a_change_the_pull_request_already_has_makes_no_commit() {
+async fn a_change_the_pull_request_already_has_makes_no_commit_unless_it_conflicts() {
     use crate::tools::endpoint::tests::reply;
     let json = [("content-type", "application/json")];
     let draft = Draft { files: [("app.yaml".to_string(), Some("a: 1\n".to_string()))].into(), ..draft() };
@@ -273,42 +279,66 @@ async fn a_change_the_pull_request_already_has_makes_no_commit() {
         "POST /repos/o/n/git/trees",
     ];
 
-    let (github, requests) = recording(vec![open("Bump app"), commits(), blob(), commit("head1", "t1", &["base0"]), commit("base0", "t0", &[]), tree("t1")]).await;
-    let pull = github.propose(&draft).await.unwrap();
-    assert_eq!((pull.number, pull.head_sha.as_str()), (7, "head1"));
-    assert_eq!(*requests.lock().unwrap(), compared);
+    let same = || vec![commits(), blob(), commit("head1", "t1", &["base0"]), commit("base0", "t0", &[]), tree("t1")];
+    let asked = "GET /repos/o/n/pulls/7";
+
+    for mergeable in [json!(true), json!(null)] {
+        let responses = [vec![open("Bump app")], same(), vec![reply("200 OK", &json, &mergeable_json(7, &mergeable))]].concat();
+        let (github, requests) = recording(responses).await;
+        let pull = github.propose(&draft).await.unwrap();
+        assert_eq!((pull.number, pull.head_sha.as_str()), (7, "head1"));
+        assert_eq!(*requests.lock().unwrap(), [&compared[..], &[asked]].concat(), "{mergeable}");
+    }
+
+    let newest = vec![open("Bump app"), commits(), blob(), commit("head1", "t1", &["abc"]), commit("abc", "t0", &[]), tree("t1")];
+    let (github, requests) = recording(newest).await;
+    assert_eq!(github.propose(&draft).await.unwrap().head_sha, "head1");
+    assert_eq!(requests.lock().unwrap().iter().filter(|request| request.as_str() == asked).count(), 0);
 
     let reference = |sha: &str| {
         let url = format!("https://api.github.com/repos/o/n/git/commits/{sha}");
         json!({"ref": "refs/heads/remediation/app", "node_id": "r1", "url": "https://api.github.com/repos/o/n/git/refs/heads/remediation/app", "object": {"type": "commit", "sha": sha, "url": url}})
     };
-    let responses = vec![
-        open("Old title"),
-        commits(),
-        blob(),
-        commit("head1", "t1", &["base0"]),
-        commit("base0", "t0", &[]),
-        tree("t2"),
-        commit("abc", "t3", &["base0"]),
-        tree("t4"),
-        reply("201 Created", &json, r#"{"sha":"c5"}"#),
-        reply("200 OK", &json, &json!([reference("head1")]).to_string()),
-        reply("200 OK", &json, &reference("c5").to_string()),
-        reply("200 OK", &json, &pull_json(7)),
-    ];
-    let (github, requests) = recording(responses).await;
-    let pull = github.propose(&draft).await.unwrap();
-    assert_eq!((pull.number, pull.head_sha.as_str()), (7, "c5"));
-    let requests = requests.lock().unwrap().clone();
+    let pushed = || {
+        vec![
+            commit("abc", "t3", &["base0"]),
+            tree("t4"),
+            reply("201 Created", &json, r#"{"sha":"c5"}"#),
+            reply("200 OK", &json, &json!([reference("head1")]).to_string()),
+            reply("200 OK", &json, &reference("c5").to_string()),
+        ]
+    };
     let moved = [
         "GET /repos/o/n/git/commits/abc",
         "POST /repos/o/n/git/trees",
         "POST /repos/o/n/git/commits",
         "GET /repos/o/n/git/matching-refs/heads/remediation/app",
         "PATCH /repos/o/n/git/refs/heads/remediation/app",
-        "PATCH /repos/o/n/pulls/7",
     ];
-    assert_eq!(requests, compared.iter().chain(&moved).map(|request| request.to_string()).collect::<Vec<_>>());
+
+    let other = vec![open("Old title"), commits(), blob(), commit("head1", "t1", &["base0"]), commit("base0", "t0", &[]), tree("t2")];
+    let (github, requests) = recording([other, pushed(), vec![reply("200 OK", &json, &pull_json(7))]].concat()).await;
+    let pull = github.propose(&draft).await.unwrap();
+    assert_eq!((pull.number, pull.head_sha.as_str()), (7, "c5"));
+    assert_eq!(*requests.lock().unwrap(), [&compared[..], &moved, &["PATCH /repos/o/n/pulls/7"]].concat());
+
+    let conflict = vec![reply("200 OK", &json, &mergeable_json(7, &json!(false)))];
+    let (github, requests) = recording([vec![open("Bump app")], same(), conflict, pushed()].concat()).await;
+    let pull = github.propose(&draft).await.unwrap();
+    assert_eq!((pull.number, pull.head_sha.as_str()), (7, "c5"));
+    assert_eq!(*requests.lock().unwrap(), [&compared[..], &[asked], &moved].concat());
+}
+
+#[tokio::test]
+async fn a_pull_request_conflicts_only_once_the_host_is_sure_of_it() {
+    use crate::tools::endpoint::tests::reply;
+    let json = [("content-type", "application/json")];
+    for (mergeable, state, conflicting) in [(json!(false), "open", true), (json!(true), "open", false), (json!(null), "open", false), (json!(false), "closed", false)] {
+        let mut pull: Value = serde_json::from_str(&mergeable_json(7, &mergeable)).unwrap();
+        pull["state"] = json!(state);
+        let answers = vec![reply("200 OK", &json, &pull.to_string()), reply("200 OK", &json, "{}"), reply("200 OK", &json, "{}")];
+        assert_eq!(forge(answers).await.pull_request(7).await.unwrap().conflicting, conflicting, "{mergeable} {state}");
+    }
 }
 
 #[tokio::test]

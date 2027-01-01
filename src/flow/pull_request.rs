@@ -8,12 +8,21 @@ use crate::api::*;
 use crate::decide::plan::Cause;
 use crate::find::known::Round;
 use crate::modules::forges::{PullState, Withdrawal};
+use crate::r#try::proposal;
 use crate::r#try::rejections::{self, Closing};
 
 pub const NO_PULL: &str = "No pull request: ";
 
 pub fn label(status: &ProposalStatus) -> String {
     status.pull_request.as_ref().map(|pull| format!("PR #{}", pull.number)).unwrap_or_else(|| "PR".into())
+}
+
+pub fn stands(status: &ProposalStatus) -> &'static str {
+    match (status.phase, &status.pull_request) {
+        (_, Some(pull)) if pull.conflicting => proposal::CONFLICT,
+        (ProposalPhase::Draft, _) => "waits for checks",
+        _ => "is ready for review",
+    }
 }
 
 pub fn kept(status: &ProposalStatus) -> String {
@@ -29,7 +38,6 @@ impl Orchestrator<'_> {
             return Ok(());
         }
         let number = status.pull_request.as_ref().map(|pull| pull.number);
-        let state = if status.phase == ProposalPhase::Draft { "waits for checks" } else { "is ready for review" };
         if self.status.state() != Reason::Open && self.before.pull_request != number {
             self.announce(format!("{pull} opened: {}", proposal.spec.title), vec![format!("Remediation {}", self.name)]);
         }
@@ -38,7 +46,7 @@ impl Orchestrator<'_> {
         {
             self.prepare_verification(number).await?;
         }
-        self.transition(Reason::Open, format!("{pull} {state}"));
+        self.transition(Reason::Open, format!("{pull} {}", stands(status)));
         Ok(())
     }
 

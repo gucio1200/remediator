@@ -6,13 +6,15 @@ use serde_json::{Value, json};
 
 use super::GitHub;
 use super::client::{explain, retried};
+use super::pulls::conflicting;
 use crate::modules::forges::Draft;
 
 impl GitHub {
     pub async fn push(&self, draft: &Draft, found: Option<&PullRequest>) -> Result<String> {
         let entries = self.entries(draft).await?;
         if let Some(pull) = found
-            && self.unchanged(&pull.head.sha, &entries).await?
+            && let Some(base) = self.unchanged(&pull.head.sha, &entries).await?
+            && (base == draft.base_sha || !conflicting(&self.read_pull(pull.number).await?))
         {
             return Ok(pull.head.sha.clone());
         }
@@ -34,13 +36,14 @@ impl GitHub {
         Ok(entries)
     }
 
-    async fn unchanged(&self, head: &str, entries: &[Value]) -> Result<bool> {
+    async fn unchanged(&self, head: &str, entries: &[Value]) -> Result<Option<String>> {
         let commit = self.git_commit(head).await?;
-        let [parent] = commit.parents.as_slice() else {
-            return Ok(false);
+        let [base] = commit.parents.as_slice() else {
+            return Ok(None);
         };
-        let parent = self.git_commit(&parent.sha).await?;
-        Ok(self.tree(&parent.tree.sha, entries).await? == commit.tree.sha)
+        let parent = self.git_commit(&base.sha).await?;
+        let same = self.tree(&parent.tree.sha, entries).await? == commit.tree.sha;
+        Ok(same.then(|| base.sha.clone()))
     }
 
     async fn commit(&self, base: &str, draft: &Draft, entries: &[Value]) -> Result<String> {

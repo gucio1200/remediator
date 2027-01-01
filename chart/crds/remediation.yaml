@@ -2443,6 +2443,8 @@ spec:
                   checks:
                     default: ""
                     type: string
+                  conflicting:
+                    type: boolean
                   headSha:
                     default: ""
                     type: string

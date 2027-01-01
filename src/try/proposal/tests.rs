@@ -192,7 +192,7 @@ fn check<'a>(gate: &'a Gate, name: &str) -> &'a GateCheck {
 }
 
 fn open_pull(draft: bool, checks: Checks) -> PullRequestState {
-    PullRequestState { number: 7, url: "https://github.com/o/r/pull/7".into(), state: PullState::Open, draft, head_sha: "c0ffee".into(), merged_sha: None, checks }
+    PullRequestState { number: 7, url: "https://github.com/o/r/pull/7".into(), state: PullState::Open, draft, conflicting: false, head_sha: "c0ffee".into(), merged_sha: None, checks }
 }
 
 fn with_phase(phase: ProposalPhase) -> ProposalStatus {
@@ -1049,6 +1049,22 @@ async fn a_draft_marked_ready_by_hand_is_open() {
     assert_eq!(status.phase, ProposalPhase::Open);
     assert_eq!(status.pull_request.as_ref().map(|pull| pull.checks.as_str()), Some("none"));
     assert!(forge.readied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_pull_request_that_conflicts_with_the_base_branch_is_not_marked_ready() {
+    for (phase, draft, checks, kept) in [
+        (ProposalPhase::Draft, true, Checks::Success, ProposalPhase::Draft),
+        (ProposalPhase::Draft, true, Checks::None, ProposalPhase::Draft),
+        (ProposalPhase::Draft, false, Checks::Success, ProposalPhase::Open),
+        (ProposalPhase::Open, false, Checks::Failure, ProposalPhase::Open),
+    ] {
+        let forge = FakeForge { pull: Some(PullRequestState { conflicting: true, ..open_pull(draft, checks) }), ..FakeForge::default() };
+        let mut status = with_phase(phase);
+        assert_eq!(poll(&pull_ref(), &forge, &mut status).await.unwrap(), Some(POLL));
+        assert_eq!((status.phase, status.message.as_deref()), (kept, Some("PR #7 conflicts with the base branch")));
+        assert!(status.pull_request.is_some_and(|pull| pull.conflicting) && forge.readied.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
