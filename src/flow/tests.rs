@@ -41,6 +41,7 @@ const IMAGE: &str = "ghcr.io/example/catalog";
 const PATCHED: &str = "ghcr.io/gucio1200/patched";
 const OLD: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
 const NEW: &str = "sha256:736df3c558c88ead5bcb132e7325855c58434ff3254a9dbc514a3501788a7a3c";
+const ENTERED: &str = "2026-12-01T10:00:00Z";
 
 fn finding(name: &str, critical: u32) -> Finding {
     Finding { name: name.into(), source: "kubescape".into(), severities: Severities { critical, ..Severities::default() }, ..Finding::default() }
@@ -392,6 +393,7 @@ impl Case {
             }),
         };
         let status = RemediationStatus {
+            since: Some(ENTERED.into()),
             serious: Some(serious(std::slice::from_ref(&found))),
             known: Some(round.known),
             seed: Some(round.seed),
@@ -1347,11 +1349,9 @@ fn a_target_keeps_the_time_it_entered_its_phase() {
 
 #[tokio::test]
 async fn an_open_pull_request_is_checked_again_when_its_findings_change() {
-    const OPENED: &str = "2026-12-01T10:00:00Z";
     let mut case = Case::hardening();
     case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
     case.open_pull(None);
-    case.change_status(|status| status.since = Some(OPENED.into()));
     let option = case.option();
     case.fail("C-0017");
     let allowed = analysed();
@@ -1384,7 +1384,7 @@ async fn an_open_pull_request_is_checked_again_when_its_findings_change() {
     let (proposed, forge) = case.reconcile(&allowed).await;
     assert_eq!(proposed.reason, Some(Reason::Open));
     assert_eq!(proposed.message.as_deref(), Some("PR #7 waits for checks"));
-    assert_eq!((proposed.pull_request, proposed.refreshing, proposed.since.as_deref()), (Some(7), false, Some(OPENED)));
+    assert_eq!((proposed.pull_request, proposed.refreshing, proposed.since.as_deref()), (Some(7), false, Some(ENTERED)));
     assert!(proposed.rejected.is_empty(), "{:?}", proposed.rejected);
     assert!(forge.closed.lock().unwrap().is_empty());
 }
