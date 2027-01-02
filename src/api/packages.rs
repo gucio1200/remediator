@@ -3,6 +3,8 @@ use std::fmt::{Display, Formatter};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::common::zero;
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PackageUpdates {
@@ -44,6 +46,8 @@ pub struct ClosedIds {
 pub struct ClosedFindings {
     pub before: u32,
     pub after: u32,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub new: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closes: Option<ClosedIds>,
 }

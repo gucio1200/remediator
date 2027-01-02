@@ -22,6 +22,8 @@ A platform module (Flux or Argo CD) finds the files behind a workload and reads 
 | `Exception` | Accepts the risk in the cluster for a limited time. | Always. |
 | `Wait` | Nothing. | No. |
 
+A newer image or chart version is an option when it is clearly better than what runs now: it closes at least twice as many serious findings as it brings, none of the new ones is known to be exploited, and it has no more critical ones in all. A finding known to be exploited counts here whatever its severity. Most releases bring something new along, so waiting for one without any new finding could take for ever. The notes of the option say what it closes and brings. When a newer version closes something but is not clearly better, `status.message` names it, for example `Waiting for a better version: 3.2.0 closes 4 serious findings and brings 6 new ones`.
+
 Options carry a rank. Without an analyst, or when the analyst gives no answer, the best-ranked option that needs no judgment is used.
 
 ## Hardening

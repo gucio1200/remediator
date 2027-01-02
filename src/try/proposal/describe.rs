@@ -15,7 +15,8 @@ pub fn commit(spec: &ProposalSpec, notes: &[String]) -> String {
 
 pub fn pull(spec: &ProposalSpec, notes: &[String]) -> String {
     let found = spec.findings.iter().flat_map(|findings| {
-        let counts = format!("critical and high findings: {} → {}", findings.before, findings.after);
+        let new = if findings.new > 0 { format!(", {} of them new", findings.new) } else { String::new() };
+        let counts = format!("critical and high findings: {} → {}{new}", findings.before, findings.after);
         [Some(counts), findings.closes.as_ref().map(|closed| format!("closes {}", listed(closed)))]
     });
     let body = bulleted(&spec.body, found.flatten().chain(notes.iter().cloned()));
@@ -146,15 +147,15 @@ mod tests {
     #[test]
     fn ids_and_counts_stay_out_of_the_commit() {
         let needed = PackageUpdate { closes: closed(&["VULN-2", "VULN-1"], 3), ..update("openssl", true) };
-        let findings = Some(ClosedFindings { before: 42, after: 8, closes: None });
+        let findings = Some(ClosedFindings { before: 42, after: 8, ..ClosedFindings::default() });
         let both = ProposalSpec { findings, ..spec(vec![needed], 0) };
         assert_eq!(commit(&both, &[]), format!("{BODY}\n- Needed: openssl 1.0-r0 → 1.1-r0"));
         let text = pull(&both, &[]);
         assert!(text.starts_with(&format!("{BODY}\n- Critical and high findings: 42 → 8\n\n| Package |")), "{text}");
         assert!(text.ends_with("| openssl | 1.0-r0 | 1.1-r0 | needed: VULN-2, VULN-1 and 3 more |"), "{text}");
 
-        let only = ProposalSpec { packages: None, findings: Some(ClosedFindings { before: 42, after: 8, closes: closed(&["VULN-2", "VULN-1"], 0) }), ..both };
-        assert_eq!((commit(&only, &[]), pull(&only, &[])), (BODY.to_string(), format!("{BODY}\n- Critical and high findings: 42 → 8\n- Closes VULN-2 and VULN-1")));
+        let only = ProposalSpec { packages: None, findings: Some(ClosedFindings { before: 42, after: 8, new: 3, closes: closed(&["VULN-2", "VULN-1"], 0) }), ..both };
+        assert_eq!((commit(&only, &[]), pull(&only, &[])), (BODY.to_string(), format!("{BODY}\n- Critical and high findings: 42 → 8, 3 of them new\n- Closes VULN-2 and VULN-1")));
     }
 
     #[test]

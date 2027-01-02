@@ -296,7 +296,7 @@ impl Orchestrator<'_> {
             let reason = if decision.is_some() { Reason::Deferred } else { Reason::NoFix };
             let message = match decision.map(|decision| decision.summary).filter(|summary| !summary.is_empty()).or(why) {
                 Some(message) => message,
-                None => self.with_patched("Waiting for an upstream fix").await?,
+                None => self.with_patched(&actions::waiting(&option)).await?,
             };
             self.settle(reason, message);
             return Ok(());

@@ -137,7 +137,7 @@ fn shown(settings: &PullRequestsSpec, patch: &PatchStatus) -> (Option<PackageUpd
     });
     let closes = patch.packages.as_ref().and_then(|packages| packages.closes.clone()).filter(|_| packages.is_none());
     let counts = patch.scan_before.as_ref().zip(patch.scan.as_ref()).filter(|_| settings.vulnerabilities);
-    (packages, counts.map(|(before, after)| ClosedFindings { before: before.serious, after: after.serious, closes }))
+    (packages, counts.map(|(before, after)| ClosedFindings { before: before.serious, after: after.serious, new: 0, closes }))
 }
 
 fn patch_text(current: &Current, base: &ImageRef, target: &ImageRef, packages: Option<&PackageUpdates>) -> Result<(String, String)> {
@@ -320,7 +320,7 @@ mod tests {
         assert_eq!(packages.updates.iter().filter(|update| update.needed).count(), 2);
 
         let (packages, findings) = chosen(true, true);
-        assert_eq!(findings, Some(ClosedFindings { before: 5, after: 1, closes: None }));
+        assert_eq!(findings, Some(ClosedFindings { before: 5, after: 1, ..ClosedFindings::default() }));
         assert_eq!(packages.unwrap().updates[0].closes.as_ref().unwrap().ids, ["VULN-2", "VULN-1"]);
 
         let (packages, findings) = chosen(false, true);

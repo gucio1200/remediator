@@ -5,11 +5,11 @@ use anyhow::{Context as _, Result, bail, ensure};
 use async_trait::async_trait;
 use regex::Regex;
 
-use super::{ActionModule, Input, Rendered};
+use super::{ActionModule, Input, Rendered, counted, wait};
 use crate::api::{ActionKind, Decision, Finding, ImageTarget, Mode, ReleaseNote, RemediationOption, RemediationPolicy, Replacement, Target};
 use crate::tools::engine::{self, Candidate, Current};
 use crate::tools::image::ImageRef;
-use crate::tools::plan::{self, Scanned};
+use crate::tools::plan::{self, Change, Scanned};
 use crate::tools::registry::Registry;
 use crate::tools::repo::{self, Files, Form, Occurrence};
 use crate::tools::sanitize::{self, Hosts};
@@ -35,7 +35,9 @@ impl ActionModule for ImageBump {
         };
         let baseline = input.baseline(&current.image).await?;
         let scanned = scan_candidates(input, &current, |candidate| !input.rejected.contains(&bump_id(&candidate.tag))).await?;
-        Ok(bump_options(&current, plan::preferred(&baseline, scanned, current.patched)))
+        let reason = plan::passed_over(&baseline, scanned.iter().map(Scanned::named));
+        let preferred = plan::preferred(&baseline, scanned, current.patched);
+        Ok(if preferred.is_empty() { wait::for_better(reason) } else { bump_options(&current, preferred) })
     }
 
     async fn render(&self, input: &Input<'_>, option: &RemediationOption, _decision: Option<&Decision>) -> Result<Rendered> {
@@ -50,7 +52,7 @@ impl ActionModule for ImageBump {
         let current = Current::new(base, input.policy.spec.patched_prefix());
         let hosts = input.ctx.hosts().await?;
         let (title, body) = bump_text(&current, &target, &input.evidence.releases, &hosts)?;
-        Ok(Rendered { title, body, replacements, ..Rendered::default() })
+        Ok(Rendered { title, body, findings: counted(input, option), replacements, ..Rendered::default() })
     }
 }
 
@@ -58,17 +60,18 @@ fn bump_id(tag: &str) -> String {
     format!("bump:{tag}")
 }
 
-fn bump_options(current: &Current, preferred: Vec<Scanned>) -> Vec<RemediationOption> {
+fn bump_options(current: &Current, preferred: Vec<(Scanned, Change)>) -> Vec<RemediationOption> {
     preferred
         .into_iter()
         .enumerate()
-        .map(|(position, candidate)| RemediationOption {
+        .map(|(position, (candidate, change))| RemediationOption {
             id: bump_id(&candidate.tag),
             action: ActionKind::ImageBump,
             base: Some(engine::image_target(&current.image)),
             target: Some(ImageTarget { name: current.upstream.name(), tag: Some(candidate.tag.clone()), digest: Some(candidate.digest.clone()) }),
             scan: Some(candidate.report.summary()),
-            notes: notes(current, &candidate),
+            brings: change.brings,
+            notes: notes(current, &candidate).into_iter().chain(change.note()).collect(),
             rank: plan::rank(ActionKind::ImageBump, position),
             ..RemediationOption::default()
         })
@@ -660,7 +663,7 @@ pub mod tests {
         let candidates = vec![
             scanned("1.27.4-alpine", Jump::Rebuild, report(&[("C", "apk", false)])),
             scanned("1.27.5-alpine", Jump::Patch, report(&[("B", "apk", true), ("C", "apk", false)])),
-            scanned("1.28.0-alpine", Jump::Minor, report(&[("C", "apk", false), ("Z", "apk", true)])),
+            scanned("1.28.0-alpine", Jump::Minor, report(&[("C", "apk", false), ("Y", "apk", true), ("Z", "apk", true)])),
         ];
         let options = bump_options(&current, plan::preferred(&baseline, candidates, false));
         let ids: Vec<&str> = options.iter().map(|option| option.id.as_str()).collect();

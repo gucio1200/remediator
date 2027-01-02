@@ -2,7 +2,7 @@ use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::common::{ActionKind, ImageTarget, ObjectRef, ScanSummary, StepPhase, Target, ValueChange};
+use super::common::{ActionKind, ImageTarget, ObjectRef, ScanSummary, StepPhase, Target, ValueChange, zero};
 
 const FINDINGS_MARK: char = '#';
 
@@ -121,6 +121,8 @@ pub struct RemediationOption {
     pub changes: Vec<ValueChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan: Option<ScanSummary>,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub brings: u32,
     #[serde(default)]
     pub notes: Vec<String>,
     #[serde(default)]

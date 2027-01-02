@@ -22,6 +22,10 @@ pub struct WorkloadRef {
     pub container: Option<String>,
 }
 
+pub(super) fn zero(count: &u32) -> bool {
+    *count == 0
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PageKind {
     #[default]

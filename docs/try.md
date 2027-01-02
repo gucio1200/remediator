@@ -182,7 +182,7 @@ Solution:
 
 The title names up to three needed packages and the commit message lists the same versions as text. With more than ten rows, those updated along are folded.
 
-`pullRequests.vulnerabilities` adds the advisory ids to the needed rows and the number of critical and high findings before and after, but never to the commit message. With `pullRequests.packages: false` the text only names both images. Both settings are part of the [policy](policy.md#pull-request-texts). An image whose scan lists no packages keeps the short text too.
+`pullRequests.vulnerabilities` adds the advisory ids to the needed rows and the number of critical and high findings before and after, but never to the commit message. An update to a newer version gets the same count with the number of new findings. With `pullRequests.packages: false` the text only names both images. Both settings are part of the [policy](policy.md#pull-request-texts). An image whose scan lists no packages keeps the short text too.
 
 ### Nodes
 
@@ -264,7 +264,7 @@ jobs:
 
 ### Back to the publisher's image
 
-A patched image only bridges the time until its publisher has the same fixes. At every evaluation (`limits.evaluationIntervalHours`) the operator scans what the publisher offers now: the current build of the same tag and up to five newer versions. When one of them has no serious finding that the patched image does not have, the operator proposes to go back to it. That needs `actions.imageBump` and also happens when the patched image has no serious findings left. Until then `status.message` says that the patched build stays. The release notes the analyst reads and the pull request links are the publisher's too.
+A patched image only bridges the time until its publisher has the same fixes. At every evaluation (`limits.evaluationIntervalHours`) the operator scans what the publisher offers now: the current build of the same tag and up to five newer versions. When one of them has no serious finding that the patched image does not have, or is [clearly better](decide.md#options), the operator proposes to go back to it. That needs `actions.imageBump` and also happens when the patched image has no serious findings left. Until then `status.message` says that the patched build stays. The release notes the analyst reads and the pull request links are the publisher's too.
 
 A tag that is no version, such as `latest` or a commit hash, has no newer versions. There the operator only notices a new build under the same tag.
 
