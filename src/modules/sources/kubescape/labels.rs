@@ -1,11 +1,17 @@
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, Utc};
+use kube::api::DynamicObject;
+
 use crate::api::WorkloadRef;
+use crate::base::retry;
 use crate::tools::image::ImageRef;
 use crate::tools::workload::{BUILTIN, Builtin};
 
 const IMAGE_TAG: &str = "kubescape.io/image-tag";
 const IMAGE_ID: &str = "kubescape.io/image-id";
+const SCANNED_AT: &str = "kubescape.io/timestamp";
+const REPORTED_AT: &str = "kubescape.io/report-created-at";
 pub const API_GROUP: &str = "kubescape.io/workload-api-group";
 pub const API_VERSION: &str = "kubescape.io/workload-api-version";
 pub const KIND: &str = "kubescape.io/workload-kind";
@@ -34,6 +40,12 @@ pub fn workload_of(labels: &BTreeMap<String, String>) -> Option<WorkloadRef> {
         name: label(NAME)?,
         container: label(CONTAINER),
     })
+}
+
+pub fn written(object: &DynamicObject) -> Option<DateTime<Utc>> {
+    let annotations = object.metadata.annotations.as_ref()?;
+    let scanned = annotations.get(SCANNED_AT).and_then(|seconds| DateTime::from_timestamp(seconds.parse().ok()?, 0));
+    scanned.or_else(|| retry::parsed(annotations.get(REPORTED_AT)?))
 }
 
 pub fn image_of(annotations: &BTreeMap<String, String>) -> Option<ImageRef> {

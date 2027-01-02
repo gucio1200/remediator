@@ -3,8 +3,9 @@ mod own_changes;
 mod values_audit;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 
-use crate::api::{Finding, RemediationPolicy, Target};
+use crate::api::{Finding, FindingType, RemediationPolicy, Target};
 use crate::base::Cluster;
 use crate::modules::scanners::Scans;
 use crate::tools::image::ImageRef;
@@ -15,12 +16,31 @@ pub struct Observed {
     pub finding: Finding,
 }
 
+#[derive(Default)]
+pub struct Collected {
+    pub observed: Vec<Observed>,
+    pub reports: Vec<Reports>,
+}
+
+pub struct Reports {
+    pub kind: FindingType,
+    pub written: Vec<DateTime<Utc>>,
+}
+
+impl Reports {
+    pub fn middle(&self) -> Option<DateTime<Utc>> {
+        let mut written = self.written.clone();
+        written.sort();
+        written.get(written.len().saturating_sub(1) / 2).copied()
+    }
+}
+
 #[async_trait]
 pub trait Source: Send + Sync {
     fn name(&self) -> &'static str;
     fn title(&self) -> &'static str;
     fn enabled(&self, policy: &RemediationPolicy) -> bool;
-    async fn collect(&self, cluster: &Cluster, policy: &RemediationPolicy) -> anyhow::Result<Vec<Observed>>;
+    async fn collect(&self, cluster: &Cluster, policy: &RemediationPolicy) -> anyhow::Result<Collected>;
     async fn scanned(&self, _cluster: &Cluster, _scans: &Scans, _policy: &RemediationPolicy, _findings: &[Finding], _image: &ImageRef) -> anyhow::Result<Option<Report>> {
         Ok(None)
     }
@@ -42,6 +62,12 @@ pub fn reporting(findings: &[Finding]) -> Vec<Box<dyn Source>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_of_the_reports_are_not_newer_than_the_middle_one() {
+        let middle = |seconds: &[i64]| Reports { kind: FindingType::Posture, written: seconds.iter().filter_map(|at| DateTime::from_timestamp(*at, 0)).collect() }.middle().map(|at| at.timestamp());
+        assert_eq!([middle(&[]), middle(&[7]), middle(&[9, 1]), middle(&[9, 1, 5]), middle(&[9, 9, 1, 2])], [None, Some(7), Some(1), Some(5), Some(2)]);
+    }
 
     #[test]
     fn findings_name_their_sources() {

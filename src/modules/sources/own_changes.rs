@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use super::{Observed, Source};
+use super::{Collected, Observed, Source};
 use crate::api::{ActionKind, FailedControl, Finding, FindingType, FixPath, Mode, ObjectRef, RemediationPolicy, Target, WorkloadRef};
 use crate::base::Cluster;
 use crate::modules::{forges, platforms};
@@ -26,14 +26,14 @@ impl Source for OwnChanges {
         policy.spec.sources.values_audit.enabled && policy.spec.mode(ActionKind::Hardening) != Mode::Disabled && !policy.spec.repository.branch_prefix.is_empty()
     }
 
-    async fn collect(&self, cluster: &Cluster, policy: &RemediationPolicy) -> anyhow::Result<Vec<Observed>> {
+    async fn collect(&self, cluster: &Cluster, policy: &RemediationPolicy) -> anyhow::Result<Collected> {
         let prefix = &policy.spec.repository.branch_prefix;
         let setting = Check::ReadOnlyRoot.field().unwrap_or_default();
         let changed = forges::build(cluster, policy).await?.merged_branches(prefix, setting).await?;
-        let mut observed = Vec::new();
         if changed.is_empty() {
-            return Ok(observed);
+            return Ok(Collected::default());
         }
+        let mut observed = Vec::new();
         for platform in platforms::configured(policy) {
             for (owner, workloads) in platform.releases(&cluster.client).await? {
                 if !changed.contains(&format!("{prefix}{}", Target::release(owner.clone()).slug())) {
@@ -45,7 +45,7 @@ impl Source for OwnChanges {
                 }
             }
         }
-        Ok(observed)
+        Ok(Collected { observed, ..Collected::default() })
     }
 }
 

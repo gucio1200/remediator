@@ -11,6 +11,12 @@ use crate::modules::notifiers::Message;
 const HISTORY: usize = 20;
 const RETRY_HOURS: u32 = 6;
 
+pub fn since(before: &RemediationStatus, status: &RemediationStatus, now: String) -> Option<String> {
+    let (earlier, phase) = (before.standing().phase(), status.standing().phase());
+    let entered = earlier != phase || before.since.is_none() && !phase.settled();
+    if entered { Some(now) } else { before.since.clone() }
+}
+
 impl Orchestrator<'_> {
     pub fn due(&self) -> bool {
         let next = self.status.next_evaluation.as_deref().and_then(|at| DateTime::parse_from_rfc3339(at).ok());

@@ -1327,11 +1327,31 @@ async fn a_merged_pull_request_does_not_verify_a_later_plan() {
     }
 }
 
+#[test]
+fn a_target_keeps_the_time_it_entered_its_phase() {
+    let at = |reason: Reason, refreshing: bool, since: Option<&str>| RemediationStatus { reason: Some(reason), refreshing, since: since.map(Into::into), ..RemediationStatus::default() };
+    let cases = [
+        (at(Reason::NoFix, false, Some("earlier")), at(Reason::Researching, false, None), Some("now")),
+        (at(Reason::Researching, false, Some("earlier")), at(Reason::Analyzing, false, None), Some("earlier")),
+        (at(Reason::Researching, false, None), at(Reason::Analyzing, false, None), Some("now")),
+        (at(Reason::Testing, false, Some("earlier")), at(Reason::Open, false, None), Some("now")),
+        (at(Reason::Open, false, Some("earlier")), at(Reason::Researching, true, None), Some("earlier")),
+        (at(Reason::Testing, true, Some("earlier")), at(Reason::Open, false, None), Some("earlier")),
+        (at(Reason::Testing, true, Some("earlier")), at(Reason::NoFix, false, None), Some("now")),
+        (at(Reason::NoFix, false, None), at(Reason::Deferred, false, None), None),
+    ];
+    for (before, after, since) in cases {
+        assert_eq!(super::status::since(&before, &after, "now".into()).as_deref(), since, "{before:?} {after:?}");
+    }
+}
+
 #[tokio::test]
 async fn an_open_pull_request_is_checked_again_when_its_findings_change() {
+    const OPENED: &str = "2026-12-01T10:00:00Z";
     let mut case = Case::hardening();
     case.files = [(SHOP.to_string(), SHOP_RELEASE.to_string())].into();
     case.open_pull(None);
+    case.change_status(|status| status.since = Some(OPENED.into()));
     let option = case.option();
     case.fail("C-0017");
     let allowed = analysed();
@@ -1364,7 +1384,7 @@ async fn an_open_pull_request_is_checked_again_when_its_findings_change() {
     let (proposed, forge) = case.reconcile(&allowed).await;
     assert_eq!(proposed.reason, Some(Reason::Open));
     assert_eq!(proposed.message.as_deref(), Some("PR #7 waits for checks"));
-    assert_eq!((proposed.pull_request, proposed.refreshing), (Some(7), false));
+    assert_eq!((proposed.pull_request, proposed.refreshing, proposed.since.as_deref()), (Some(7), false, Some(OPENED)));
     assert!(proposed.rejected.is_empty(), "{:?}", proposed.rejected);
     assert!(forge.closed.lock().unwrap().is_empty());
 }

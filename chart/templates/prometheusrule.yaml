@@ -1,0 +1,121 @@
+{{- with .Values.metrics.prometheusRule }}
+{{- if .enabled }}
+{{- $own := printf "namespace=%q,service=%q" $.Release.Namespace (include "remediator.fullname" $) }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "remediator.fullname" $ }}
+  labels:
+    {{- include "remediator.labels" $ | nindent 4 }}
+    {{- with .labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: remediator
+      rules:
+        - alert: RemediatorDown
+          expr: absent(up{ {{- $own -}} } == 1)
+          for: 15m
+          labels:
+            severity: critical
+            namespace: {{ $.Release.Namespace }}
+          annotations:
+            summary: The remediator does not answer
+            description: Nothing is found, proposed or checked until its pod is ready again.
+        - alert: RemediatorPolicyNotReady
+          expr: min by (namespace) (remediator_policy_ready{ {{- $own -}} }) == 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: The policy of the remediator cannot be used
+            description: The message column of "kubectl get rpol" says what is missing.
+        - alert: RemediatorReportsStale
+          expr: time() - max by (namespace, source, kind) (remediator_report_timestamp_seconds{ {{- $own -}} }) > {{ .reportHours }} * 3600
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: The scans of {{ "{{ $labels.source }}" }} are out of date
+            description: Half of its {{ "{{ $labels.kind }}" }} reports are older than {{ .reportHours }} hours, so new findings are missed. Check the scheduled scan of {{ "{{ $labels.source }}" }}.
+        - alert: RemediatorControllerFails
+          expr: |-
+            sum by (namespace, controller) (increase(remediator_reconciles_total{ {{- $own }},result="error"}[3h])) > 1
+              unless sum by (namespace, controller) (increase(remediator_reconciles_total{ {{- $own }},result="success"}[3h])) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: The remediator fails at every {{ "{{ $labels.controller }}" }}
+            description: No attempt worked in the last three hours. The warnings in its log say why.
+        - alert: RemediatorScansFail
+          expr: |-
+            sum by (namespace) (increase(remediator_scans_total{ {{- $own }},outcome="failed"}[6h])) > 5
+              and sum by (namespace) (increase(remediator_scans_total{ {{- $own }},outcome="failed"}[6h])) > sum by (namespace) (increase(remediator_scans_total{ {{- $own }},outcome="scanned"}[6h]))
+          labels:
+            severity: warning
+          annotations:
+            summary: Most image scans of the remediator fail
+            description: '{{ "{{ $value | humanize }}" }} scans failed in the last six hours, more than worked. Without them no newer version or patched image is found.'
+        - alert: RemediatorBuildsFail
+          expr: |-
+            sum by (namespace) (increase(remediator_patches_total{ {{- $own }},result="Failed"}[24h])) > 3
+              unless sum by (namespace) (increase(remediator_patches_total{ {{- $own }},result="Succeeded"}[24h])) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: No patched image could be built for a day
+            description: '{{ "{{ $value | humanize }}" }} builds failed in the last 24 hours and none worked. "kubectl get rpatch" shows the last error.'
+        - alert: RemediatorAnalystFails
+          expr: |-
+            sum by (namespace, analyst) (increase(remediator_analyst_requests_total{ {{- $own }},outcome="failed"}[12h])) > 2
+              unless sum by (namespace, analyst) (increase(remediator_analyst_requests_total{ {{- $own }},outcome="accepted"}[12h])) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: The analyst {{ "{{ $labels.analyst }}" }} gives no answers
+            description: None of its requests worked in the last twelve hours, so another analyst or the ranking decides.
+        - alert: RemediatorTargetsFail
+          expr: |-
+            max by (namespace, reason) (remediator_remediations{ {{- $own }},reason=~"ResearchFailed|AnalysisFailed|ProposalFailed"})
+              and max by (namespace, reason) (remediator_remediations{ {{- $own }},reason=~"ResearchFailed|AnalysisFailed|ProposalFailed"} offset 7h)
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: Targets still end as {{ "{{ $labels.reason }}" }} after a retry
+            description: '{{ "{{ $value }}" }} targets are affected. "kubectl get remediations -o wide" shows their messages.'
+        - alert: RemediatorTargetStuck
+          expr: time() - max by (namespace, phase, reason, remediation) (remediator_oldest_target_timestamp_seconds{ {{- $own }},phase=~"Deciding|Trying|Checking"}) > {{ .phaseHours }} * 3600
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: A target does not get past {{ "{{ $labels.reason }}" }}
+            description: '{{ "{{ $labels.remediation }}" }} has been in the phase {{ "{{ $labels.phase }}" }} for more than {{ .phaseHours }} hours, so its pull request does not come. Its message says what it waits for.'
+        - alert: RemediatorPullRequestWaits
+          expr: time() - max by (namespace, remediation) (remediator_oldest_target_timestamp_seconds{ {{- $own }},phase="PullRequest"}) > {{ .pullRequestHours }} * 3600
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: A pull request has been open for more than {{ .pullRequestHours }} hours
+            description: The one of {{ "{{ $labels.remediation }}" }} waits for its checks or for somebody to merge it. Open pull requests take the places of new ones.
+        - alert: RemediatorRevertWaits
+          expr: time() - max by (namespace, remediation) (remediator_oldest_target_timestamp_seconds{ {{- $own }},reason="Reverting"}) > 3600
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: A change broke something and is not taken back yet
+            description: The revert pull request of {{ "{{ $labels.remediation }}" }} is not merged.
+        - alert: RemediatorRevertFailed
+          expr: max by (namespace, remediation) (remediator_oldest_target_timestamp_seconds{ {{- $own }},reason="RevertFailed"}) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: A change broke something and no revert could be opened
+            description: Take the change of {{ "{{ $labels.remediation }}" }} back by hand.
+{{- end }}
+{{- end }}

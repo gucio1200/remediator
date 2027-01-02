@@ -67,6 +67,12 @@ metrics:
     enabled: false
     interval: 1m
     labels: {}
+  prometheusRule:
+    enabled: false
+    labels: {}
+    reportHours: 36
+    phaseHours: 24
+    pullRequestHours: 72
 
 networkPolicy:
   enabled: false

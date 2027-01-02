@@ -16,6 +16,7 @@ use super::posture::{COMPLETE_SCAN, node_defaults, posture_finding, scan_of};
 use super::storage::{GROUP, VERSION, full_spec, page_params, storage_error};
 use super::vulnerabilities::image_finding_name;
 use crate::api::{FailedControl, Finding, FindingType, FixPath, ImageTarget, ObjectRef, Severities, Target, WorkloadRef, slug};
+use crate::modules::sources::Observed;
 
 const DIGEST: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
 const OTHER: &str = "sha256:229b0685768aec0adf7f0d9536890c93bcffc06b17336e1c1fdd4372c4c27dca";
@@ -606,6 +607,18 @@ async fn a_stored_report_counts_only_in_the_format_of_the_selected_scanner() {
     let broken = format!("{:#}", found.pop().unwrap().unwrap_err());
     assert!(broken.starts_with("the Kubescape vulnerability manifest ") && broken.contains(" is unreadable: invalid type: string \"none\", expected a sequence"), "{broken}");
     assert!(found.into_iter().all(|found| found.unwrap().is_none()));
+}
+
+#[test]
+fn reports_tell_when_they_were_written() {
+    let report = |annotations: Value| object(json!({"apiVersion": "spdx.softwarecomposition.kubescape.io/v1beta1", "kind": "VulnerabilityManifestSummary", "metadata": {"name": "web", "creationTimestamp": "2026-12-01T00:00:00Z", "annotations": annotations}}));
+    let scanned = report(json!({"kubescape.io/timestamp": "1796983200"}));
+    let reported = report(json!({"kubescape.io/report-created-at": "2026-12-11T10:00:05.083767625Z"}));
+    let (broken, silent) = (report(json!({"kubescape.io/timestamp": "soon"})), report(json!({})));
+    let at = |object: &DynamicObject| super::labels::written(object).map(|at| at.timestamp());
+    assert_eq!([at(&scanned), at(&reported), at(&broken), at(&silent)], [Some(1_796_983_200), Some(1_796_983_205), None, None]);
+    let counted = |objects: &[DynamicObject]| reports(FindingType::Posture, objects).map(|reports| reports.written.len());
+    assert_eq!([counted(&[scanned, silent.clone()]), counted(&[silent]), counted(&[])], [Some(1), None, Some(0)]);
 }
 
 #[test]
