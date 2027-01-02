@@ -32,7 +32,7 @@ The phase says where a target is, the reason says why. Both are fields of the st
 | `Done` | `Clean` | No serious finding is left, nobody has reported the target for a day, or the repository already has the change. |
 | | `Verified` | The merged change is live and healthy. |
 | | `Excepted` | The risk is accepted with an exception in the cluster. |
-| `Waiting` | `NoFix` | No fix is released yet. |
+| `Waiting` | `NoFix` | No fix is released yet, or no newer version is clearly better. |
 | | `Deferred` | The LLM advises to wait; the message says why. |
 | | `NoAnalyst` | Every option needs an analyst and the policy names none. |
 | | `Disabled` | The policy switches this kind of change off. |

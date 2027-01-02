@@ -59,7 +59,7 @@ fn severity_rank(severity: &str) -> usize {
     SEVERITY_ORDER.iter().position(|known| *known == severity).unwrap_or(SEVERITY_ORDER.len())
 }
 
-fn count(value: usize) -> u32 {
+pub fn count(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
@@ -75,6 +75,18 @@ impl Report {
             .filter(|f| SERIOUS.contains(&f.severity.as_str()))
             .map(|f| (f.id.clone(), f.package.clone()))
             .collect()
+    }
+
+    pub fn all(&self) -> BTreeSet<(String, String)> {
+        self.findings.iter().map(|f| (f.id.clone(), f.package.clone())).collect()
+    }
+
+    pub fn critical(&self) -> usize {
+        self.findings.iter().filter(|f| f.severity == SERIOUS[0]).map(|f| (&f.id, &f.package)).collect::<BTreeSet<_>>().len()
+    }
+
+    pub fn exploited(&self) -> BTreeSet<(String, String)> {
+        self.details.iter().filter(|(_, detail)| detail.kev).map(|(finding, _)| finding.clone()).collect()
     }
 
     pub fn serious_fixable(&self) -> usize {

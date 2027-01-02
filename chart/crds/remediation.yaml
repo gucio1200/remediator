@@ -1480,6 +1480,9 @@ spec:
                       required:
                       - name
                       type: object
+                    brings:
+                      minimum: 0.0
+                      type: integer
                     changes:
                       default: []
                       items:
@@ -2256,6 +2259,9 @@ spec:
                     required:
                     - ids
                     type: object
+                  new:
+                    minimum: 0.0
+                    type: integer
                 required:
                 - after
                 - before

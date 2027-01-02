@@ -4,13 +4,13 @@ use serde_json::Value;
 use tracing::debug;
 
 use super::image_bump::{disabled, from, image_of, public_fields, release_notes, running_images, scan_candidates, tagged};
-use super::{ActionModule, Input, Rendered};
+use super::{ActionModule, Input, Rendered, counted, wait};
 use crate::api::{ActionKind, Decision, ImageTarget, Location, LocationForm, ReleaseNote, RemediationOption, ValueChange};
 use crate::modules::platforms::{self, Place, RenderInputs};
 use crate::tools::chart::{self, ChartDefaults, ImageTemplates};
 use crate::tools::engine::{self, Candidate, Current};
 use crate::tools::image::ImageRef;
-use crate::tools::plan::{self, Scanned};
+use crate::tools::plan::{self, Change, Scanned};
 use crate::tools::repo::Files;
 use crate::tools::sanitize::Hosts;
 use crate::tools::version::Jump;
@@ -38,9 +38,10 @@ impl ActionModule for ValuesImageOverride {
         let current = Current::new(image, None);
         let baseline = input.baseline(&current.image).await?;
         let scanned = scan_candidates(input, &current, |candidate| worth_overriding(candidate, input.rejected)).await?;
+        let reason = plan::passed_over(&baseline, scanned.iter().map(Scanned::named));
         let preferred = plan::preferred(&baseline, scanned, false);
-        let Some(first) = preferred.first() else {
-            return Ok(Vec::new());
+        let Some((first, _)) = preferred.first() else {
+            return Ok(wait::for_better(reason));
         };
         let chart = site.location.chart.as_ref().context("the release names no chart to render the override with")?;
         ensure!(files.contains_key(&site.place.file), "{} is missing from the repository snapshot", site.place.file);
@@ -56,7 +57,7 @@ impl ActionModule for ValuesImageOverride {
         let hosts = input.ctx.hosts().await?;
         let set = input.snapshot.files.get(&change.file).is_some_and(|text| yamledit::get(text, change.document.as_deref(), &change.key).is_some());
         let (title, body) = override_text(&base, &target, kind_of(change.document.as_deref()), set, &input.evidence.releases, &hosts)?;
-        Ok(Rendered { title, body, changes: option.changes.clone(), ..Rendered::default() })
+        Ok(Rendered { title, body, findings: counted(input, option), changes: option.changes.clone(), ..Rendered::default() })
     }
 }
 
@@ -191,11 +192,11 @@ fn worth_overriding(candidate: &Candidate, rejected: &[String]) -> bool {
     candidate.jump != Jump::Rebuild && !rejected.contains(&override_id(&candidate.tag))
 }
 
-fn override_options(site: &Site, current: &Current, preferred: Vec<Scanned>, shape: &Shape) -> Vec<RemediationOption> {
+fn override_options(site: &Site, current: &Current, preferred: Vec<(Scanned, Change)>, shape: &Shape) -> Vec<RemediationOption> {
     preferred
         .into_iter()
         .enumerate()
-        .map(|(position, candidate)| {
+        .map(|(position, (candidate, change))| {
             let target = target_of(current, &candidate, shape.pin != Pin::Tag);
             RemediationOption {
                 id: override_id(&candidate.tag),
@@ -205,7 +206,8 @@ fn override_options(site: &Site, current: &Current, preferred: Vec<Scanned>, sha
                 target: Some(target),
                 requires_analyst: candidate.jump == Jump::Major,
                 scan: Some(candidate.report.summary()),
-                notes: vec![candidate.jump.describe().to_string(), "overrides the chart default image".into()],
+                brings: change.brings,
+                notes: [candidate.jump.describe().to_string(), "overrides the chart default image".into()].into_iter().chain(change.note()).collect(),
                 rank: plan::rank(ActionKind::ValuesImageOverride, position),
                 ..RemediationOption::default()
             }
@@ -405,12 +407,12 @@ mod tests {
         let site = chart_default(&[location(LocationForm::ChartDefault, "HelmRelease", Some("image"))], &Files::new()).unwrap();
         let candidate = Scanned { digest: NEW.into(), ..scanned("2.2.30", Jump::Patch, report(&[])) };
         let value = |option: &RemediationOption, field: &str| option.changes.iter().find(|change| change.key.ends_with(field)).map(|change| change.value.clone());
-        let in_tag = override_options(&site, &current(), vec![candidate.clone()], &Shape { pin: Pin::InTag, name: Vec::new() }).remove(0);
+        let in_tag = override_options(&site, &current(), vec![(candidate.clone(), Change::default())], &Shape { pin: Pin::InTag, name: Vec::new() }).remove(0);
         let target = in_tag.target.clone().unwrap();
         assert_eq!(target.digest.as_deref(), Some(NEW));
         assert_eq!(value(&in_tag, ".tag"), Some(format!("2.2.30@{NEW}")));
         assert!(deployed_as(&target, &ImageRef::parse(&format!("{}:{}", target.name, value(&in_tag, ".tag").unwrap())).unwrap()));
-        let split = override_options(&site, &current(), vec![candidate], &Shape { pin: Pin::Digest, name: Vec::new() }).remove(0);
+        let split = override_options(&site, &current(), vec![(candidate, Change::default())], &Shape { pin: Pin::Digest, name: Vec::new() }).remove(0);
         assert_eq!(value(&split, ".tag").as_deref(), Some("2.2.30"));
         assert_eq!(value(&split, ".digest").as_deref(), Some(NEW));
         assert!(deployed_as(&target, &ImageRef::parse(&format!("{}@{NEW}", target.name)).unwrap()));
@@ -550,7 +552,7 @@ mod tests {
         let (ctx, policy, target) = (context(root.path(), OFFLINE), policy(false), Target::image("ghcr.io/broker/broker-operator"));
         let evidence = Evidence::default();
         let site = chart_default(&[location(LocationForm::ChartDefault, "HelmRelease", Some("image"))], &Files::new()).unwrap();
-        let written = override_options(&site, &current(), vec![scanned("2.2.30", Jump::Patch, report(&[]))], &tag_only()).remove(0);
+        let written = override_options(&site, &current(), vec![(scanned("2.2.30", Jump::Patch, report(&[])), Change::default())], &tag_only()).remove(0);
         let mut plain = written.clone();
         plain.changes[0].document = None;
         let release = |values: &str| format!("kind: HelmRelease\nmetadata:\n  name: broker-operator\nspec:\n  values:\n{values}");

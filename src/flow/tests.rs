@@ -2691,7 +2691,12 @@ async fn a_patched_image_says_that_it_stays_while_the_repository_holds_it() {
     let mut allowed = analysed();
     allowed.spec.patching = Some(serde_json::from_value(json!({"registryPrefix": PATCHED})).unwrap());
     let wait = RemediationOption { id: "wait".into(), action: ActionKind::Wait, rank: u32::MAX, ..RemediationOption::default() };
-    let ends = [(true, Vec::new(), Reason::Clean, "No serious findings remain"), (false, vec![wait], Reason::NoFix, "Waiting for an upstream fix")];
+    let passed_over = RemediationOption { notes: vec!["Keep the version".into(), "1.2.0 closes 1 serious finding and brings 1 new one".into()], ..wait.clone() };
+    let ends = [
+        (true, Vec::new(), Reason::Clean, "No serious findings remain"),
+        (false, vec![wait], Reason::NoFix, "Waiting for an upstream fix"),
+        (false, vec![passed_over], Reason::NoFix, "Waiting for a better version: 1.2.0 closes 1 serious finding and brings 1 new one"),
+    ];
     let (publisher, patched) = (IMAGE.to_string(), format!("{PATCHED}/{IMAGE}"));
     let cases = [(vec![&publisher], &publisher, ""), (vec![&patched], &patched, STAYS), (vec![&publisher, &patched], &patched, STAYS), (vec![&publisher, &patched], &publisher, "")];
     for (clean, options, reason, message) in ends {

@@ -9,7 +9,7 @@ use serde_json::Value;
 use tracing::{debug, warn};
 
 use super::image_bump::{disabled, running_images};
-use super::{ActionModule, Input, Rendered};
+use super::{ActionModule, Input, Rendered, counted, wait};
 use crate::api::{ActionKind, ChartRef, Decision, Location, RemediationOption, ValueChange};
 use crate::modules::platforms::{self, Place, RenderInputs};
 use crate::tools::image::ImageRef;
@@ -18,7 +18,8 @@ use crate::tools::repo::Files;
 use crate::tools::scan::Report;
 use crate::tools::unavailable::unavailable;
 use crate::tools::version::{self, Jump};
-use crate::tools::{engine, plan, render, work};
+use crate::tools::plan::{self, Change};
+use crate::tools::{engine, render, work};
 
 pub struct ChartBump;
 
@@ -53,7 +54,9 @@ impl ActionModule for ChartBump {
             };
             candidates.extend(assess(&baseline, &site.chart.version, &version, scanned));
         }
-        Ok(chart_options(&site, &current, candidates))
+        let (better, others): (Vec<ChartCandidate>, Vec<ChartCandidate>) = candidates.into_iter().partition(|candidate| candidate.change.clearly_better());
+        let reason = plan::passed_over(&baseline, others.iter().map(|candidate| (candidate.version.as_str(), candidate.report.as_ref())));
+        Ok(if better.is_empty() { wait::for_better(reason.map(|reason| format!("chart {reason}"))) } else { chart_options(&site, &current, better) })
     }
 
     async fn render(&self, input: &Input<'_>, option: &RemediationOption, _decision: Option<&Decision>) -> Result<Rendered> {
@@ -67,7 +70,7 @@ impl ActionModule for ChartBump {
             .with_context(|| format!("no researched chart is pinned in {}", change.file))?;
         let short = option.base.as_ref().and_then(|base| ImageRef::parse(&base.name)).map_or_else(|| chart.name.clone(), |image| image.short());
         let (title, body) = chart_text(chart, version, &short);
-        Ok(Rendered { title, body, changes: option.changes.clone(), ..Rendered::default() })
+        Ok(Rendered { title, body, findings: counted(input, option), changes: option.changes.clone(), ..Rendered::default() })
     }
 }
 
@@ -85,6 +88,7 @@ struct ChartCandidate {
     jump: Jump,
     image: ImageRef,
     report: Arc<Report>,
+    change: Change,
 }
 
 #[derive(Deserialize)]
@@ -197,11 +201,9 @@ async fn scan_all(input: &Input<'_>, images: Vec<ImageRef>) -> Result<Option<Vec
 }
 
 fn assess(baseline: &Report, chart_version: &str, version: &str, scanned: Vec<(ImageRef, Arc<Report>)>) -> Option<ChartCandidate> {
-    if scanned.is_empty() || !scanned.iter().all(|(_, report)| plan::acceptable(baseline, report, false)) {
-        return None;
-    }
-    let (image, report) = scanned.into_iter().max_by_key(|(_, report)| report.serious().len())?;
-    Some(ChartCandidate { version: version.to_string(), jump: version::jump(chart_version, version), image, report })
+    let compared = scanned.into_iter().map(|(image, report)| (Change::between(baseline, &report), image, report));
+    let (change, image, report) = compared.max_by_key(|(change, _, report)| (!change.clearly_better(), report.serious().len()))?;
+    Some(ChartCandidate { version: version.to_string(), jump: version::jump(chart_version, version), image, report, change })
 }
 
 fn chart_options(site: &ChartSite, current: &ImageRef, mut candidates: Vec<ChartCandidate>) -> Vec<RemediationOption> {
@@ -225,7 +227,8 @@ fn chart_options(site: &ChartSite, current: &ImageRef, mut candidates: Vec<Chart
                 reason: String::new(),
             }],
             scan: Some(candidate.report.summary()),
-            notes: vec![format!("chart {}", candidate.jump.describe()), format!("renders {}", candidate.image)],
+            brings: candidate.change.brings,
+            notes: [format!("chart {}", candidate.jump.describe()), format!("renders {}", candidate.image)].into_iter().chain(candidate.change.note()).collect(),
             rank: plan::rank(ActionKind::ChartBump, position),
             allowed_keys: Vec::new(),
             corrects: Vec::new(),
@@ -360,9 +363,14 @@ echo '{"matches":[]}'"#;
         let baseline = report(&[("A", "apk", true), ("B", "go-module", true)]);
         let better = vec![(image("ghcr.io/example/catalog:3.2.0.5840"), Arc::new(report(&[("B", "go-module", true)])))];
         let candidate = assess(&baseline, "5.3.0", "5.4.0", better).unwrap();
-        assert_eq!(candidate.jump, Jump::Minor);
-        let worse = vec![(image("ghcr.io/example/catalog:3.2.0.5840"), Arc::new(report(&[("Z", "apk", true)])))];
-        assert!(assess(&baseline, "5.3.0", "5.4.0", worse).is_none());
+        assert!(candidate.change.clearly_better() && candidate.jump == Jump::Minor);
+        let clean = (image("ghcr.io/example/catalog:3.2.0.5840"), Arc::new(report(&[])));
+        let worse = (image("ghcr.io/example/catalog:3.1.9"), Arc::new(report(&[("Y", "apk", true), ("Z", "apk", true)])));
+        for scanned in [vec![worse.clone()], vec![clean.clone(), worse.clone()], vec![worse, clean]] {
+            let candidate = assess(&baseline, "5.3.0", "5.4.0", scanned).unwrap();
+            assert!(!candidate.change.clearly_better());
+            assert_eq!(candidate.image, image("ghcr.io/example/catalog:3.1.9"));
+        }
         assert!(assess(&baseline, "5.3.0", "5.4.0", Vec::new()).is_none());
     }
 
@@ -375,6 +383,7 @@ echo '{"matches":[]}'"#;
             jump,
             image: image("ghcr.io/example/catalog:3.2.0.5840"),
             report: Arc::new(findings),
+            change: Change::default(),
         };
         let options = chart_options(
             &site,

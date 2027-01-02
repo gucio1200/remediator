@@ -104,12 +104,12 @@ Without analysts the best-ranked option that needs no judgment is used.
 
 ## Pull request texts
 
-What the pull request of a patched image tells, see [what the pull request says](try.md#what-the-pull-request-says).
+What a pull request tells, see [what the pull request says](try.md#what-the-pull-request-says).
 
 | Field | Default | Meaning |
 |-------|---------|---------|
-| `pullRequests.packages` | `true` | Name the updated system packages with their versions, in the title, the commit and the pull request. |
-| `pullRequests.vulnerabilities` | `false` | Show the advisory ids the update closes and the number of critical and high findings before and after, in the pull request only. Everybody who can read the repository then sees what the running version is vulnerable to. |
+| `pullRequests.packages` | `true` | Name the updated system packages of a patched image with their versions, in the title, the commit and the pull request. |
+| `pullRequests.vulnerabilities` | `false` | Show the number of critical and high findings before and after the update and how many are new, and for a patched image the advisory ids it closes, in the pull request only. Everybody who can read the repository then sees what the running version is vulnerable to. |
 
 ## Notifications
 

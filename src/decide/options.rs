@@ -89,6 +89,15 @@ mod tests {
         assert!(rank(Vec::new(), &[]).is_empty());
     }
 
+    #[test]
+    fn a_reason_to_wait_replaces_the_plain_wait() {
+        let wait = |reason: &str| RemediationOption { notes: vec!["Keep".into(), reason.into()], ..option("wait", ActionKind::Wait, u32::MAX) };
+        let found = vec![(7, option("wait", ActionKind::Wait, u32::MAX)), (3, wait("override")), (0, wait("bump")), (1, option("patch:3.1.0", ActionKind::ImagePatch, 1))];
+        let ranked = rank(found, &[]);
+        assert_eq!(ids(&ranked), vec!["patch:3.1.0", "wait"]);
+        assert_eq!(actions::waiting(&ranked[1]), "Waiting for a better version: bump");
+    }
+
     #[tokio::test]
     async fn a_missing_database_stops_the_options_and_other_failures_become_notes() {
         let snapshot = |text: String| Snapshot { sha: "abc".into(), files: [("k8s/apps/depot/catalog/app/helmrelease.yaml".to_string(), text)].into() };
