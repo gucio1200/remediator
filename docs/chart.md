@@ -30,6 +30,10 @@
 | `storage.tmpSizeLimit` | `16Gi` | emptyDir for the unpacked layers of the images being scanned, two at a time: 5.9 GiB for a 2 GiB compressed image, 18.6 GiB for a 7 GiB one. Going over evicts the pod. |
 | `storage.cacheSizeLimit` | `16Gi` | emptyDir for the Grype database (3.5 GiB). An update keeps the old copy until the new one is in place, and two scans updating at once peaked at 10.6 GiB. |
 | `metrics.serviceMonitor.enabled` | `false` | ServiceMonitor for the Prometheus Operator. |
+| `metrics.prometheusRule.enabled` | `false` | PrometheusRule with the [alerts](status.md#alerts). They need the ServiceMonitor. |
+| `metrics.prometheusRule.reportHours` | `36` | Age of the scanner's reports that raises an alert; set it above the time between two scheduled scans. |
+| `metrics.prometheusRule.phaseHours` | `24` | Time a target may spend in one step before an alert. |
+| `metrics.prometheusRule.pullRequestHours` | `72` | Time a pull request may stay open before an alert. |
 | `dashboard.enabled` | `false` | ConfigMap with both Grafana dashboards, for the Grafana sidecar. |
 | `networkPolicy.enabled` | `false` | NetworkPolicy: ingress only to the metrics port, egress only to DNS, port 443, the API server and, with `networkPolicy.pages`, pods. |
 | `networkPolicy.metricsFrom` | `[]` | Peers allowed to scrape metrics; empty allows every source. With `trials.networkPolicy.enforced` trial pods are added, because their check needs the port. |
@@ -37,7 +41,7 @@
 | `networkPolicy.pages` | `true` | Allow TCP to the pods of every namespace, so that a check can [open the web pages](check.md#web-pages) of a changed workload. Without it no page is compared. |
 | `networkPolicy.extraEgress` | `[]` | More egress rules, for example to an in-cluster analyst on plain http. |
 
-The usual values work too: `image.pullPolicy`, `imagePullSecrets`, `nameOverride`, `fullnameOverride`, `serviceAccount.*`, `podAnnotations`, `podLabels`, `priorityClassName`, `nodeSelector`, `tolerations`, `affinity`, `metrics.port`, `metrics.serviceMonitor.interval`, `metrics.serviceMonitor.labels` and `dashboard.annotations`.
+The usual values work too: `image.pullPolicy`, `imagePullSecrets`, `nameOverride`, `fullnameOverride`, `serviceAccount.*`, `podAnnotations`, `podLabels`, `priorityClassName`, `nodeSelector`, `tolerations`, `affinity`, `metrics.port`, `metrics.serviceMonitor.interval`, `metrics.serviceMonitor.labels`, `metrics.prometheusRule.labels` and `dashboard.annotations`.
 
 ## Upgrades
 

@@ -58,8 +58,11 @@ On `:8080/metrics`, in the OpenMetrics format:
 | Metric | Labels |
 |--------|--------|
 | `remediator_remediations` | `phase`, `reason` |
+| `remediator_oldest_target_timestamp_seconds` | `phase`, `reason`, `remediation` |
 | `remediator_open_pull_requests` | |
+| `remediator_policy_ready` | |
 | `remediator_findings` | `source`, `kind`, `severity` |
+| `remediator_report_timestamp_seconds` | `source`, `kind` |
 | `remediator_transitions_total` | `phase`, `reason`, `action` |
 | `remediator_reconciles_total` | `controller`, `result` |
 | `remediator_finding_changes_total` | `source`, `kind`, `change` |
@@ -72,6 +75,7 @@ On `:8080/metrics`, in the OpenMetrics format:
 | `remediator_analyst_requests_total` | `analyst`, `outcome` |
 | `remediator_analyst_request_duration_seconds` | `analyst` |
 | `remediator_decisions_total` | `action`, `risk`, `decided_by` |
+| `remediator_patches_total` | `result` |
 | `remediator_proposal_transitions_total` | `phase`, `action` |
 | `remediator_gate_checks_total` | `check`, `result` |
 | `remediator_trials_total` | `result`, `candidate` |
@@ -79,7 +83,30 @@ On `:8080/metrics`, in the OpenMetrics format:
 
 A counter appears with its first event, so `increase()` alone misses that event. Add the series that are new in the window, as the dashboards do.
 
+`remediator_report_timestamp_seconds` is the time the middle report of a scanner was written: half of its reports are older. It is 0 when the scanner holds no report at all. `remediator_oldest_target_timestamp_seconds` names, for every reason a target has to leave again, the one that has been in its phase the longest, and since when; `status.since` of every Remediation holds the same time.
+
 Metrics and `/healthz` have no authentication and listen on every pod address; the chart value `networkPolicy.enabled` limits who reaches them.
+
+## Alerts
+
+`metrics.prometheusRule.enabled=true` in the chart adds a PrometheusRule for the Prometheus Operator. It covers what the operator cannot tell by itself, because it is down, waits or keeps failing:
+
+| Alert | Severity | Fires when |
+|-------|----------|------------|
+| `RemediatorDown` | critical | The operator has given no metrics for 15 minutes. |
+| `RemediatorPolicyNotReady` | warning | The policy is missing or unusable, for example because of a missing Secret. |
+| `RemediatorReportsStale` | warning | Half of the reports of a scanner are older than `reportHours` (36), so its scheduled scan no longer runs. |
+| `RemediatorControllerFails` | warning | A source or a step of the operator had only errors for three hours. |
+| `RemediatorScansFail` | warning | More image scans failed than worked in six hours. |
+| `RemediatorBuildsFail` | warning | At least four builds of patched images failed in a day and none worked. One image alone is tried three times. |
+| `RemediatorAnalystFails` | warning | An LLM answered nothing for twelve hours. |
+| `RemediatorTargetsFail` | warning | Targets are still in `ResearchFailed`, `AnalysisFailed` or `ProposalFailed` after their retry. |
+| `RemediatorTargetStuck` | warning | A target has been in `Deciding`, `Trying` or `Checking` for more than `phaseHours` (24), so no pull request comes. |
+| `RemediatorPullRequestWaits` | warning | A pull request has been open for more than `pullRequestHours` (72). |
+| `RemediatorRevertWaits` | critical | A change broke something and its revert is still not merged after an hour. |
+| `RemediatorRevertFailed` | critical | A change broke something and no revert could be opened. |
+
+Every alert carries the namespace of the operator, so one route on that label sends them all to one place.
 
 ## Log lines
 

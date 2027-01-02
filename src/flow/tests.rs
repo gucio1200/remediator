@@ -41,6 +41,7 @@ const IMAGE: &str = "ghcr.io/example/catalog";
 const PATCHED: &str = "ghcr.io/gucio1200/patched";
 const OLD: &str = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd";
 const NEW: &str = "sha256:736df3c558c88ead5bcb132e7325855c58434ff3254a9dbc514a3501788a7a3c";
+const ENTERED: &str = "2026-12-01T10:00:00Z";
 
 fn finding(name: &str, critical: u32) -> Finding {
     Finding { name: name.into(), source: "kubescape".into(), severities: Severities { critical, ..Severities::default() }, ..Finding::default() }
@@ -392,6 +393,7 @@ impl Case {
             }),
         };
         let status = RemediationStatus {
+            since: Some(ENTERED.into()),
             serious: Some(serious(std::slice::from_ref(&found))),
             known: Some(round.known),
             seed: Some(round.seed),
@@ -1327,6 +1329,24 @@ async fn a_merged_pull_request_does_not_verify_a_later_plan() {
     }
 }
 
+#[test]
+fn a_target_keeps_the_time_it_entered_its_phase() {
+    let at = |reason: Reason, refreshing: bool, since: Option<&str>| RemediationStatus { reason: Some(reason), refreshing, since: since.map(Into::into), ..RemediationStatus::default() };
+    let cases = [
+        (at(Reason::NoFix, false, Some("earlier")), at(Reason::Researching, false, None), Some("now")),
+        (at(Reason::Researching, false, Some("earlier")), at(Reason::Analyzing, false, None), Some("earlier")),
+        (at(Reason::Researching, false, None), at(Reason::Analyzing, false, None), Some("now")),
+        (at(Reason::Testing, false, Some("earlier")), at(Reason::Open, false, None), Some("now")),
+        (at(Reason::Open, false, Some("earlier")), at(Reason::Researching, true, None), Some("earlier")),
+        (at(Reason::Testing, true, Some("earlier")), at(Reason::Open, false, None), Some("earlier")),
+        (at(Reason::Testing, true, Some("earlier")), at(Reason::NoFix, false, None), Some("now")),
+        (at(Reason::NoFix, false, None), at(Reason::Deferred, false, None), None),
+    ];
+    for (before, after, since) in cases {
+        assert_eq!(super::status::since(&before, &after, "now".into()).as_deref(), since, "{before:?} {after:?}");
+    }
+}
+
 #[tokio::test]
 async fn an_open_pull_request_is_checked_again_when_its_findings_change() {
     let mut case = Case::hardening();
@@ -1364,7 +1384,7 @@ async fn an_open_pull_request_is_checked_again_when_its_findings_change() {
     let (proposed, forge) = case.reconcile(&allowed).await;
     assert_eq!(proposed.reason, Some(Reason::Open));
     assert_eq!(proposed.message.as_deref(), Some("PR #7 waits for checks"));
-    assert_eq!((proposed.pull_request, proposed.refreshing), (Some(7), false));
+    assert_eq!((proposed.pull_request, proposed.refreshing, proposed.since.as_deref()), (Some(7), false, Some(ENTERED)));
     assert!(proposed.rejected.is_empty(), "{:?}", proposed.rejected);
     assert!(forge.closed.lock().unwrap().is_empty());
 }

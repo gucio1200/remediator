@@ -11,10 +11,10 @@ use serde_json::json;
 use tracing::warn;
 
 use crate::api::{Finding, MANAGER, Remediation, RemediationPolicy, RemediationSpec, Target, WorkloadRef};
-use crate::base::metrics::{ChangeLabels, FindingLabels};
+use crate::base::metrics::{ChangeLabels, FindingLabels, ReportLabels};
 use crate::context::Context;
 use crate::modules::patchers::{self, Patcher};
-use crate::modules::sources::{self, Observed, Source};
+use crate::modules::sources::{self, Observed, Reports, Source};
 use crate::tools::trial::is_trial_pod;
 
 const MISSES: u32 = 3;
@@ -25,6 +25,7 @@ type Missed = BTreeMap<String, u32>;
 #[derive(Default)]
 struct Scan {
     observed: Vec<Observed>,
+    reports: Vec<(&'static str, Reports)>,
     silent: BTreeSet<&'static str>,
 }
 
@@ -72,14 +73,28 @@ async fn scan(ctx: &Context, policy: &RemediationPolicy, sources: &[Box<dyn Sour
         let found = source.collect(ctx, policy).await;
         ctx.metrics.reconciled(&format!("source-{}", source.name()), found.is_ok());
         match found {
-            Ok(found) => scan.observed.extend(scope(found, &policy.spec.sources.exclude_namespaces, patcher.as_deref())),
+            Ok(found) => {
+                scan.observed.extend(scope(found.observed, &policy.spec.sources.exclude_namespaces, patcher.as_deref()));
+                scan.reports.extend(found.reports.into_iter().map(|reports| (source.name(), reports)));
+            }
             Err(error) => {
                 warn!(source = source.name(), error = %format!("{error:#}"), "the source gave no answer, its findings stay as they are");
                 scan.silent.insert(source.name());
             }
         }
     }
+    aged(ctx, &scan);
     scan
+}
+
+fn aged(ctx: &Context, scan: &Scan) {
+    if scan.silent.is_empty() {
+        ctx.metrics.report_times.clear();
+    }
+    for (source, reports) in &scan.reports {
+        let labels = ReportLabels { source: source.to_string(), kind: format!("{:?}", reports.kind) };
+        ctx.metrics.report_times.get_or_create(&labels).set(reports.middle().map_or(0, |at| at.timestamp()));
+    }
 }
 
 async fn update(ctx: &Context, scan: Scan, missed: &mut Missed) -> Result<()> {
@@ -193,11 +208,13 @@ fn record<'a>(ctx: &Context, findings: impl Iterator<Item = &'a Finding>) {
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
+    use chrono::DateTime;
     use serde_json::Value;
 
     use super::*;
-    use crate::api::{ImageTarget, ObjectRef, RemediationPolicySpec, Severities};
+    use crate::api::{FindingType, ImageTarget, ObjectRef, RemediationPolicySpec, Severities};
     use crate::base::Cluster;
+    use crate::modules::sources::Collected;
     use crate::upgrade::tests::{self as fake, cluster, object};
 
     const SHOP: &str = "ghcr.io/example/shop";
@@ -209,14 +226,19 @@ mod tests {
         name: &'static str,
         enabled: bool,
         found: Option<Found>,
+        written: Option<Vec<i64>>,
     }
 
     fn finds(name: &'static str, found: Found) -> Box<dyn Source> {
-        Box::new(Scanner { name, enabled: true, found: Some(found) })
+        Box::new(Scanner { name, enabled: true, found: Some(found), written: None })
     }
 
     fn fails(name: &'static str) -> Box<dyn Source> {
-        Box::new(Scanner { name, enabled: true, found: None })
+        Box::new(Scanner { name, enabled: true, found: None, written: None })
+    }
+
+    fn reports(name: &'static str, written: &[i64]) -> Box<dyn Source> {
+        Box::new(Scanner { name, enabled: true, found: Some(Vec::new()), written: Some(written.to_vec()) })
     }
 
     #[async_trait]
@@ -233,9 +255,13 @@ mod tests {
             self.enabled
         }
 
-        async fn collect(&self, _cluster: &Cluster, _policy: &RemediationPolicy) -> Result<Vec<Observed>> {
+        async fn collect(&self, _cluster: &Cluster, _policy: &RemediationPolicy) -> Result<Collected> {
             let found = self.found.as_ref().context("the scanner is away")?;
-            Ok(found.iter().map(|(image, finding)| observed(image, finding.clone())).collect())
+            let written = self.written.iter().map(|written| written.iter().filter_map(|at| DateTime::from_timestamp(*at, 0)).collect());
+            Ok(Collected {
+                observed: found.iter().map(|(image, finding)| observed(image, finding.clone())).collect(),
+                reports: written.map(|written| Reports { kind: FindingType::Vulnerability, written }).collect(),
+            })
         }
     }
 
@@ -324,6 +350,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_age_of_the_reports_is_kept_while_a_source_gives_no_answer() {
+        let mut scans = Scans::of(Vec::new()).await;
+        let line = |source: &str, at: i64| format!("remediator_report_timestamp_seconds{{source=\"{source}\",kind=\"Vulnerability\"}} {at}");
+        let steps = [
+            (vec![reports("scans", &[500, 100, 300]), finds("audit", Vec::new())], vec![line("scans", 300)]),
+            (vec![fails("scans"), reports("audit", &[900])], vec![line("audit", 900), line("scans", 300)]),
+            (vec![reports("scans", &[]), reports("audit", &[900])], vec![line("audit", 900), line("scans", 0)]),
+            (vec![finds("audit", Vec::new())], Vec::new()),
+        ];
+        for (sources, wanted) in steps {
+            scans.run(sources).await;
+            let text = scans.ctx.metrics.render();
+            let mut found: Vec<&str> = text.lines().filter(|line| line.starts_with("remediator_report_timestamp_seconds{")).collect();
+            found.sort();
+            assert_eq!(found, wanted);
+        }
+    }
+
+    #[tokio::test]
     async fn a_source_without_an_answer_keeps_its_findings() {
         let mut scans = Scans::of(vec![remediation(SHOP, Some(vec![finding("scans", "a", 1), finding("audit", "b", 0)]))]).await;
         for _ in 0..5 {
@@ -341,7 +386,7 @@ mod tests {
             for _ in 0..4 {
                 let mut sources = vec![finds("audit", vec![(SHOP, finding("audit", "b", 0))])];
                 if listed {
-                    sources.push(Box::new(Scanner { name: "scans", enabled: false, found: None }));
+                    sources.push(Box::new(Scanner { name: "scans", enabled: false, found: None, written: None }));
                 }
                 writes.push(scans.run(sources).await);
             }

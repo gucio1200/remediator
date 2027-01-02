@@ -11,6 +11,7 @@ use kube::runtime::watcher;
 use tracing::info;
 
 use crate::api::{Patch, PatchPhase, PatchStatus, PatchWait, RemediationPolicy};
+use crate::base::metrics::ResultLabel;
 use crate::base::{Error, current, retry};
 use crate::context::Context;
 use crate::modules::patchers::{self, Patcher};
@@ -65,6 +66,11 @@ fn tried(failed: PatchStatus, now: DateTime<Utc>) -> PatchStatus {
     PatchStatus { phase: PatchPhase::Pending, waiting_for: Some(PatchWait::Retry), message: Some(message), failures, retry_at, job: None, completed_at: None, ..failed }
 }
 
+fn ended(next: &PatchStatus) -> Option<PatchPhase> {
+    let result = if next.waiting_for == Some(PatchWait::Retry) { PatchPhase::Failed } else { next.phase };
+    result.finished().then_some(result)
+}
+
 fn changed(previous: Option<&PatchStatus>, next: &PatchStatus) -> bool {
     previous != Some(&PatchStatus { retry_at: previous.and_then(|status| status.retry_at.clone()), ..next.clone() })
 }
@@ -116,6 +122,9 @@ async fn advance(ctx: &Context, patch: &Patch) -> anyhow::Result<Action> {
             let target = ctx.target_of(&patch.spec.remediation).await;
             log::patch_phase(&target, patch, patcher, from, &next);
             ctx.event(patch, trouble, &format!("{:?}", next.phase), &message).await;
+            if let Some(result) = ended(&next) {
+                ctx.metrics.patches.get_or_create(&ResultLabel { result: format!("{result:?}") }).inc();
+            }
         }
     }
     Ok(match retry::remaining(next.retry_at.as_deref(), Utc::now()) {
@@ -191,11 +200,11 @@ mod tests {
         assert_eq!((first.phase, first.waiting_for, first.failures, first.job.as_deref()), (PatchPhase::Pending, Some(PatchWait::Retry), 1, None));
         assert_eq!(first.message.as_deref(), Some("Attempt 1 of 3 failed, the next one starts at 2026-12-10T11:01:00Z: the Job builds/a failed: timeout"));
         assert_eq!(first.retry_at.as_deref(), Some("2026-12-10T11:01:00Z"));
-        assert_eq!(first.started_at, failed.started_at);
+        assert_eq!((first.started_at.as_ref(), ended(&first)), (failed.started_at.as_ref(), Some(PatchPhase::Failed)));
         let second = tried(PatchStatus { failures: 1, ..failed.clone() }, now());
         assert_eq!((second.failures, second.retry_at.as_deref()), (2, Some("2026-12-10T16:01:00Z")));
         let last = PatchStatus { failures: 2, ..failed };
-        assert_eq!(tried(last.clone(), now()), last);
+        assert_eq!((tried(last.clone(), now()), ended(&last)), (last.clone(), Some(PatchPhase::Failed)));
     }
 
     #[test]
@@ -211,7 +220,9 @@ mod tests {
     #[test]
     fn a_waiting_patch_names_what_it_waits_for() {
         let waiting = held(&PatchStatus { failures: 1, ..PatchStatus::default() }, PatchWait::Build, "Waiting for another build to finish".into(), now(), POLL);
-        assert_eq!((waiting.phase, waiting.waiting_for, waiting.failures), (PatchPhase::Pending, Some(PatchWait::Build), 1));
+        assert_eq!((waiting.phase, waiting.waiting_for, waiting.failures, ended(&waiting)), (PatchPhase::Pending, Some(PatchWait::Build), 1, None));
+        assert_eq!([PatchPhase::Building, PatchPhase::Scanning].map(|phase| ended(&status(phase, 1).unwrap())), [None, None]);
+        assert_eq!(ended(&status(PatchPhase::NothingToPatch, 1).unwrap()), Some(PatchPhase::NothingToPatch));
         assert_eq!(retry::remaining(waiting.retry_at.as_deref(), now()), Some(POLL));
         assert_eq!(retry::remaining(waiting.retry_at.as_deref(), now() + TimeDelta::minutes(1)), None);
     }

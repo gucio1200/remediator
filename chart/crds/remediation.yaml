@@ -1002,6 +1002,9 @@ spec:
                     minimum: 0.0
                     type: integer
                 type: object
+              since:
+                nullable: true
+                type: string
               sources:
                 nullable: true
                 type: string

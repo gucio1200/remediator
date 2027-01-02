@@ -199,6 +199,8 @@ pub struct RemediationStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<Reason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
@@ -251,6 +253,10 @@ pub struct RemediationStatus {
 impl RemediationStatus {
     pub fn state(&self) -> Reason {
         self.reason.unwrap_or_default()
+    }
+
+    pub fn standing(&self) -> Reason {
+        if self.refreshing { Reason::Open } else { self.state() }
     }
 
     pub fn has_open_pull_request(&self) -> bool {

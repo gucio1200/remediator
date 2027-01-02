@@ -5,7 +5,7 @@ use k8s_openapi::api::core::v1::ServiceAccount;
 use kube::api::Api;
 use tracing::warn;
 
-use super::{Observed, Source};
+use super::{Collected, Observed, Source};
 use crate::api::{FailedControl, Finding, FindingType, FixPath, ObjectRef, RemediationPolicy, Target, WorkloadRef};
 use crate::base::Cluster;
 use crate::modules::platforms;
@@ -30,7 +30,7 @@ impl Source for ValuesAudit {
         policy.spec.sources.values_audit.enabled
     }
 
-    async fn collect(&self, cluster: &Cluster, policy: &RemediationPolicy) -> anyhow::Result<Vec<Observed>> {
+    async fn collect(&self, cluster: &Cluster, policy: &RemediationPolicy) -> anyhow::Result<Collected> {
         let seccomp_default = policy.spec.sources.seccomp_default;
         let mut releases = Vec::new();
         for platform in platforms::configured(policy) {
@@ -55,7 +55,7 @@ impl Source for ValuesAudit {
                 }
             }
         }
-        Ok(observed)
+        Ok(Collected { observed, ..Collected::default() })
     }
 }
 

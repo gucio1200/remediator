@@ -26,6 +26,19 @@ pub struct FindingLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct ReportLabels {
+    pub source: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct OldestLabels {
+    pub phase: String,
+    pub reason: String,
+    pub remediation: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct ReconcileLabels {
     pub controller: String,
     pub result: String,
@@ -125,6 +138,9 @@ pub struct Metrics {
     registry: Registry,
     pub remediations: Family<StateLabels, Gauge>,
     pub findings: Family<FindingLabels, Gauge>,
+    pub report_times: Family<ReportLabels, Gauge>,
+    pub oldest_targets: Family<OldestLabels, Gauge>,
+    pub policy_ready: Gauge,
     pub open_pull_requests: Gauge,
     pub reconciles: Family<ReconcileLabels, Counter>,
     pub transitions: Family<TransitionLabels, Counter>,
@@ -138,6 +154,7 @@ pub struct Metrics {
     pub analyst_requests: Family<AnalystLabels, Counter>,
     pub analyst_duration: Histograms<AnalystLabel>,
     pub decisions: Family<DecisionLabels, Counter>,
+    pub patches: Family<ResultLabel, Counter>,
     pub proposal_transitions: Family<ProposalLabels, Counter>,
     pub gate_checks: Family<CheckLabels, Counter>,
     pub trials: Family<TrialLabels, Counter>,
@@ -148,9 +165,12 @@ impl Metrics {
     pub fn new() -> Metrics {
         let mut registry = Registry::with_prefix("remediator");
         let own = &mut registry;
-        Metrics {
+        let metrics = Metrics {
             remediations: listed(own, "remediations", "Remediations by phase and reason"),
             findings: listed(own, "findings", "Findings by source, type and severity"),
+            report_times: timed(own, "report_timestamp", "When the middle report of a source was written, so half of its reports are older; 0 while it has none", Family::default()),
+            oldest_targets: timed(own, "oldest_target_timestamp", "Since when the target that is longest in an unsettled phase is in it, by phase and reason", Family::default()),
+            policy_ready: listed(own, "policy_ready", "1 while the policy can be used, 0 while it is missing or has a problem"),
             open_pull_requests: listed(own, "open_pull_requests", "Pull requests opened by the operator and still open"),
             reconciles: listed(own, "reconciles", "Reconciliations by controller and result"),
             transitions: listed(own, "transitions", "Remediation state changes by phase, reason and action"),
@@ -164,12 +184,20 @@ impl Metrics {
             analyst_requests: listed(own, "analyst_requests", "Questions to analysts by analyst and outcome: accepted, rejected or failed"),
             analyst_duration: timed(own, "analyst_request_duration", "Time analysts took to answer, by analyst", Family::new_with_constructor(analyst_histogram)),
             decisions: listed(own, "decisions", "Decisions by action, risk and who decided: analyst or ranking"),
+            patches: listed(own, "patches", "Attempts to patch an image by result: Succeeded, NothingToPatch, Unsupported or Failed"),
             proposal_transitions: listed(own, "proposal_transitions", "Proposal phase changes by phase and action"),
             gate_checks: listed(own, "gate_checks", "Proposal gate check results by check and result"),
             trials: listed(own, "trials", "Finished in-cluster trials by result and candidate"),
             verifications: listed(own, "verifications", "Finished rollout verifications by result: Passed, Failed or Inconclusive"),
             registry,
+        };
+        for outcome in ["scanned", "failed"] {
+            let _ = metrics.scans.get_or_create(&OutcomeLabel { outcome: outcome.into() });
         }
+        for result in ["Succeeded", "Failed"] {
+            let _ = metrics.patches.get_or_create(&ResultLabel { result: result.into() });
+        }
+        metrics
     }
 
     pub fn reconciled(&self, controller: &str, ok: bool) {
@@ -268,6 +296,9 @@ mod tests {
         metrics.proposal_transitions.get_or_create(&ProposalLabels { phase: "DryRun".into(), action: "Hardening".into() }).inc();
         metrics.finding_changes.get_or_create(&ChangeLabels { source: "kubescape".into(), kind: "Posture".into(), change: "new".into() }).inc();
         metrics.research_active.inc();
+        metrics.policy_ready.set(1);
+        metrics.report_times.get_or_create(&ReportLabels { source: "scanner".into(), kind: "Vulnerability".into() }).set(1_765_447_200);
+        metrics.oldest_targets.get_or_create(&OldestLabels { phase: "Trying".into(), reason: "Patching".into(), remediation: "web-0a1b2c3d4e".into() }).set(1_765_447_200);
         let text = metrics.render();
         for line in [
             "remediator_analyst_requests_total{analyst=\"proxy\",outcome=\"accepted\"} 1",
@@ -285,6 +316,12 @@ mod tests {
             "remediator_proposal_transitions_total{phase=\"DryRun\",action=\"Hardening\"} 1",
             "remediator_finding_changes_total{source=\"kubescape\",kind=\"Posture\",change=\"new\"} 1",
             "remediator_research_active 1",
+            "remediator_policy_ready 1",
+            "remediator_report_timestamp_seconds{source=\"scanner\",kind=\"Vulnerability\"} 1765447200",
+            "remediator_oldest_target_timestamp_seconds{phase=\"Trying\",reason=\"Patching\",remediation=\"web-0a1b2c3d4e\"} 1765447200",
+            "remediator_scans_total{outcome=\"failed\"} 0",
+            "remediator_patches_total{result=\"Succeeded\"} 0",
+            "remediator_patches_total{result=\"Failed\"} 0",
         ] {
             assert!(text.contains(line), "{line} is missing from\n{text}");
         }

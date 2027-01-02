@@ -1,12 +1,14 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kube::ResourceExt;
 use kube::api::ListParams;
 use tracing::warn;
 
 use crate::api::{Phase, Reason, Remediation, RemediationPolicy, RemediationPolicyStatus, RemediationStatus};
-use crate::base::now;
-use crate::base::metrics::StateLabels;
+use crate::base::{now, retry};
+use crate::base::metrics::{OldestLabels, StateLabels};
 use crate::context::Context;
 
 pub async fn run(ctx: Arc<Context>) {
@@ -14,7 +16,10 @@ pub async fn run(ctx: Arc<Context>) {
     loop {
         match refresh(&ctx, last.as_ref()).await {
             Ok(status) => last = Some(status),
-            Err(error) => warn!(error = %format!("{error:#}"), "policy status was not refreshed"),
+            Err(error) => {
+                ctx.metrics.policy_ready.set(0);
+                warn!(error = %format!("{error:#}"), "policy status was not refreshed");
+            }
         }
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
@@ -35,6 +40,25 @@ pub fn summarize(statuses: &[RemediationStatus]) -> RemediationPolicyStatus {
         *status.reasons.entry(format!("{reason:?}")).or_default() += 1;
     }
     status
+}
+
+fn oldest(remediations: &[Remediation]) -> Vec<(OldestLabels, i64)> {
+    let mut oldest: BTreeMap<String, (OldestLabels, i64)> = BTreeMap::new();
+    for remediation in remediations {
+        let Some(status) = &remediation.status else {
+            continue;
+        };
+        let (reason, since) = (status.standing(), status.since.as_deref().and_then(retry::parsed));
+        let Some(since) = since.filter(|_| !matches!(reason.phase(), Phase::Done | Phase::Waiting)).map(|since| since.timestamp()) else {
+            continue;
+        };
+        let labels = OldestLabels { phase: format!("{:?}", reason.phase()), reason: format!("{reason:?}"), remediation: remediation.name_any() };
+        let kept = oldest.entry(labels.reason.clone()).or_insert_with(|| (labels.clone(), since));
+        if since < kept.1 {
+            *kept = (labels, since);
+        }
+    }
+    oldest.into_values().collect()
 }
 
 async fn problems(ctx: &Context, policy: &RemediationPolicy) -> Vec<String> {
@@ -69,7 +93,11 @@ fn secret_problem(name: &str, found: anyhow::Result<bool>) -> Option<String> {
 
 async fn refresh(ctx: &Context, last: Option<&RemediationPolicyStatus>) -> anyhow::Result<RemediationPolicyStatus> {
     let policy = ctx.policy().await?;
-    let remediations = ctx.api::<Remediation>().list(&ListParams::default()).await?;
+    let remediations = ctx.api::<Remediation>().list(&ListParams::default()).await?.items;
+    ctx.metrics.oldest_targets.clear();
+    for (labels, since) in oldest(&remediations) {
+        ctx.metrics.oldest_targets.get_or_create(&labels).set(since);
+    }
     let statuses: Vec<RemediationStatus> = remediations.into_iter().map(|item| item.status.unwrap_or_default()).collect();
     let mut status = summarize(&statuses);
     ctx.metrics.remediations.clear();
@@ -79,6 +107,7 @@ async fn refresh(ctx: &Context, last: Option<&RemediationPolicyStatus>) -> anyho
     ctx.metrics.open_pull_requests.set(i64::from(status.open_pull_requests));
     let problems = problems(ctx, &policy).await;
     status.ready = problems.is_empty();
+    ctx.metrics.policy_ready.set(i64::from(status.ready));
     status.message = Some(if problems.is_empty() {
         if policy.spec.dry_run { "Ready, dry run: no pull requests are opened".into() } else { "Ready".into() }
     } else {
@@ -120,6 +149,26 @@ mod tests {
         assert_eq!(again, [1, 1, 1]);
         assert_eq!((with(Reason::Reverting, |status| status.revert_pull_request = Some(8)), with(Reason::Reverting, |_| {})), (1, 0));
         assert_eq!([Reason::Verifying, Reason::Verified, Reason::Rejected].map(|reason| with(reason, |_| {})), [0, 0, 0]);
+    }
+
+    #[test]
+    fn the_oldest_target_of_each_reason_is_named_while_it_has_to_move_on() {
+        let target = |name: &str, reason: Reason, since: Option<&str>, refreshing: bool| {
+            let mut remediation = Remediation::new(name, Default::default());
+            remediation.status = Some(RemediationStatus { reason: Some(reason), since: since.map(Into::into), refreshing, ..RemediationStatus::default() });
+            remediation
+        };
+        let found = oldest(&[
+            target("web", Reason::Patching, Some("2026-12-11T12:00:00Z"), false),
+            target("shop", Reason::Patching, Some("2026-12-11T10:00:00Z"), false),
+            target("cache", Reason::Patching, None, false),
+            target("report", Reason::Researching, Some("2026-12-10T10:00:00Z"), true),
+            target("worker", Reason::NoFix, Some("2026-12-01T10:00:00Z"), false),
+            target("catalog", Reason::Verified, Some("2026-12-01T10:00:00Z"), false),
+            target("store", Reason::RevertFailed, Some("2026-12-11T10:00:30Z"), false),
+        ]);
+        let shown: Vec<(&str, &str, &str, i64)> = found.iter().map(|(labels, since)| (labels.phase.as_str(), labels.reason.as_str(), labels.remediation.as_str(), since - 1_796_983_200)).collect();
+        assert_eq!(shown, [("PullRequest", "Open", "report", -86_400), ("Trying", "Patching", "shop", 0), ("Failed", "RevertFailed", "store", 30)]);
     }
 
     #[test]

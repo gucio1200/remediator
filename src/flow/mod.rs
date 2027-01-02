@@ -207,6 +207,7 @@ impl<'a> Orchestrator<'a> {
             self.status.proposed_decision = None;
         }
         let news = self.remember();
+        self.status.since = status::since(&self.before, &self.status, now());
         if self.status != self.before {
             self.status.updated_at = Some(now());
             self.ctx.apply_status::<Remediation, _>(&self.name, &self.status).await?;
